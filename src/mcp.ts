@@ -612,11 +612,11 @@ export function mcpServer(
 
 /**
  * The user's skills as the MCP Skills extension serves them, read as the user for each request:
- * the ones their assistant can get with `read`, at skill://<page id>/<name>/SKILL.md with their
- * files beside it, so two with one name stay two. One the extension can't serve as an Agent Skill,
- * such as one whose frontmatter it can't read, is left out, and stays in `context` and `read`.
- * Only the addresses its entry gives are served, exactly as it gives them, and any other answers
- * as a skill that isn't there.
+ * the ones offered to their assistant in the list, and by its address any it can get with `read`,
+ * at skill://<page id>/<name>/SKILL.md with its files beside it, so two with one name stay two.
+ * One the extension can't serve as an Agent Skill, such as one whose frontmatter it can't read, is
+ * left out, and stays in `context` and `read`. Only the addresses its entry gives are served,
+ * exactly as it gives them, and any other answers as a skill that isn't there.
  */
 function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
   // Its entry, with each file's digest and size, from the text served, or nothing when it can't be served.
