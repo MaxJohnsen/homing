@@ -336,6 +336,9 @@ test('only assistants checked to keep the model off the card get it', async () =
   const { tools } = await chatgpt.client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), ['act', 'context', 'read', 'remember', 'search']);
   assert.equal(tools.find((tool) => tool.name === 'act')?._meta, undefined);
+  // Claude Code cuts a tool's description at 4,096 characters when it loads tools up front
+  // (https://code.claude.com/docs/en/mcp), so what an assistant is told must fit in that.
+  for (const tool of tools) assert.ok((tool.description ?? '').length <= 4096, `${tool.name}'s description is ${tool.description?.length} characters`);
   await assert.rejects(throughTheCard(chatgpt, 'decide', { proposal: id, approve: true }), /Tool decide not found/);
   await assert.rejects(chatgpt.client.readResource({ uri: 'ui://homing/approval.html' }));
   assert.deepEqual(await rules(ana, space), []);
