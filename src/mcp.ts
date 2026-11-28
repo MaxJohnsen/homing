@@ -455,7 +455,7 @@ export function mcpServer(
         "A member's change to a space's shared rules becomes a request to its admins, which the user sends first. " +
         "Don't offer a rule only for the user instead, since that isn't the same thing. Give the user the link it returns. " +
         "space.create creates a space the user asks for, once they've said whether it's just for them or with others. " +
-        "A space that others would see, such as one open to everyone in a shared space, waits for the user's approval. " +
+        "A space that others would see waits for the user's approval. " +
         'space.suggest suggests a space that is your own idea, which the user can change and create, or decline: ' +
         'only when a project or part of their life keeps coming up and nothing they have fits. ' +
         "space.rename renames a space they're an admin of that only they can open. " +
@@ -463,7 +463,7 @@ export function mcpServer(
         'the user approves it in Homing. Name someone the user shares a space with by name, and anyone else by email. ' +
         "knowledge.publish proposes sharing one of the user's private items with everyone in its space, when they want it shared: " +
         'they approve exactly what is shared. Everyone who can open its space sees it, which takes in the spaces above it up to the first closed one, so share an item where it is. ' +
-        "task.share proposes sharing one of the user's private tasks with everyone in its space, such as one for the team: keep it with `remember` first. " +
+        "task.share proposes sharing one of the user's private tasks with everyone in its space: keep it with `remember` first. " +
         'space.archive takes a space whose work is done, such as a finished project or a past trip, and the spaces in it out of everyday context; nothing is deleted. ' +
         'Suggest it only when the user says so or it clearly is. A space only the user has is archived, or reopened, as soon as they ask; ' +
         'one others have, or your own idea, waits for their approval. ' +
@@ -474,12 +474,12 @@ export function mcpServer(
         'proposal.withdraw withdraws a proposal or request of the user\'s that still waits, when they no longer want it; it never decides it. ' +
         'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before. ' +
         "space.share, only when the user asks to share a space in their personal space with others, proposes it: they choose where it goes, who has it and what becomes of its rules, and approve once. " +
-        'space.export gives the link where the user downloads a space as they see it, with the spaces in it they can open, when they ask for an export or a copy. ' +
+        'space.export gives the link where the user downloads a space as they see it, when they ask for an export or a copy. ' +
         "space.model_off turns model processing off in a space the user is an admin of, when they ask: Homing then sends nothing in it, or in the spaces in it, to its own model. " +
-        'It changes nothing about what you can read. Only the user turns it back on, in Homing. ' +
+        'Only the user turns it back on, in Homing. ' +
         "mailbox.list gives the next stretch of the user's connected mailbox, oldest first, one entry for each conversation; its answer says how to go on. " +
         'mailbox.never_read adds a sender or a folder to a mailbox’s never-read list, only when the user says so. ' +
-        'plan.propose proposes several of these changes as one decision, when one request needs them together, such as sharing what is known in a space, adding someone to it and a rule: ' +
+        'plan.propose proposes several of these changes as one decision, when one request needs them together: ' +
         'they are all in one space, the user approves the whole plan as it is or declines it, and approving makes every change at once, or none. ' +
         'Only what the user decides alone goes in: a request to a space\'s admins goes on its own, and routine work, such as keeping knowledge or a space only the user will have, is done first, outside the plan. ' +
         'Nothing can be added to a plan: to revise one, withdraw it and propose it again.',
