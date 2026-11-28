@@ -6,6 +6,7 @@ import { parse } from 'yaml';
 import type { Session } from './db.ts';
 import { applying, applyingAlready, inclusionColumns, inclusionJoin, withInclusion, type Inclusion } from './guidance.ts';
 import { checkSpace, current, insertItem, itemColumns, sideOf, termsOf, visible, visibleContent, wordsIn, type Item } from './knowledge.ts';
+import { placesFor } from './places.ts';
 import { accessibleSpaces, listSpaces } from './spaces.ts';
 
 /** A file in a skill's folder, such as SKILL.md or references/tone.md. */
@@ -64,18 +65,19 @@ export async function readSkillFolder(folder: string): Promise<{ files: SkillFil
   return { files: files.sort((a, b) => a.path.localeCompare(b.path)), skipped: skipped.sort() };
 }
 
-/** A skill Homing comes with, from its own skills folder, with a page reference made from its name. */
-export interface HomingSkill {
+/** A skill's folder as an assistant gets it: its page reference, its name and its files. */
+export interface SkillFolder {
   pageId: string;
   name: string;
   files: SkillFile[];
 }
 
 /**
- * Homing's own skills, each a SKILL.md folder in its skills folder, read once as Homing starts.
- * Nothing of them is kept in the database, so a new version of one applies with the next start.
+ * Homing's own skills, each a SKILL.md folder in its skills folder, read once as Homing starts,
+ * with a page reference made from its name. Nothing of them is kept in the database, so a new
+ * version of one applies with the next start.
  */
-const homingSkills: HomingSkill[] = await Promise.all(
+const homingSkills: SkillFolder[] = await Promise.all(
   (await readdir(fileURLToPath(new URL('../skills/', import.meta.url)), { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -89,7 +91,7 @@ const homingSkills: HomingSkill[] = await Promise.all(
 );
 
 /** One of Homing's own skills, by its reference. */
-export function homingSkill(pageId: string): HomingSkill | undefined {
+export function homingSkill(pageId: string): SkillFolder | undefined {
   return homingSkills.find((skill) => skill.pageId === pageId);
 }
 
@@ -104,6 +106,42 @@ export async function learningSkill(s: Session, kind: string, spaceId: string): 
   const name = learningSkills.get(kind);
   if (!name) return undefined;
   return (await skillsFor(s, spaceId)).find((skill) => skill.name === name) ?? homingSkills.find((skill) => skill.name === name);
+}
+
+/**
+ * The skills offered to the person's assistant, each once, as readSkill reads it: those it can get
+ * by reference, but not one in a space they see archived, as far as they can see, nor one that
+ * skillsFor doesn't give in its own space, since another with its name is used there instead.
+ * Then Homing's own that are offered to them.
+ */
+export async function offeredSkills(s: Session): Promise<SkillFolder[]> {
+  const archived = new Set((await listSpaces(s)).filter((space) => space.archived).map((space) => space.id));
+  const skills = (await skillFolders(s)).filter((skill) => !archived.has(skill.spaceId));
+  const used = new Map<string, Set<string>>();
+  for (const spaceId of new Set(skills.map((skill) => skill.spaceId))) {
+    used.set(spaceId, new Set((await skillsFor(s, spaceId)).map((skill) => skill.pageId)));
+  }
+  return [...skills.filter((skill) => used.get(skill.spaceId)!.has(skill.pageId)), ...(await offeredHomingSkills(s))];
+}
+
+/** A skill the person's assistant can get by its reference, offered or not: any readSkill reads, and Homing's own that are offered. */
+export async function offeredSkill(s: Session, pageId: string): Promise<SkillFolder | undefined> {
+  if (homingSkill(pageId)) return (await offeredHomingSkills(s)).find((skill) => skill.pageId === pageId);
+  return (await skillFolders(s, pageId))[0];
+}
+
+/**
+ * Homing's own skills that are offered to the person, as context offers them: the one that says how
+ * to learn from a kind of place, where one of its kind is connected and working, unless a skill of
+ * theirs with its name applies there instead.
+ */
+async function offeredHomingSkills(s: Session): Promise<SkillFolder[]> {
+  const offered = new Set<string>();
+  for (const place of await placesFor(s)) {
+    const skill = place.status === 'connected' ? await learningSkill(s, place.kind, place.space) : undefined;
+    if (skill && homingSkill(skill.pageId)) offered.add(skill.pageId);
+  }
+  return homingSkills.filter((skill) => offered.has(skill.pageId));
 }
 
 /**
@@ -329,20 +367,9 @@ export interface SkillView extends Skill {
 
 /** A skill the person's assistant can get, whether its space is one they can open or one above. */
 export async function readSkill(s: Session, pageId: string): Promise<SkillView | undefined> {
-  const [title] = await s.tx<{ name: string; spaceId: string; privateTo: string | null }[]>`
-    select t.body as name, t.space_id, t.private_to from content t
-    join pages p on p.id = t.page_id and p.type = 'skill'
-    where t.page_id = ${pageId}::uuid and t.kind = 'title' and ${visibleContent(s, 't')} and ${current(s, 't')}
-    order by t.private_to is null
-    limit 1
-  `;
+  const [title] = await skillFolders(s, pageId);
   if (!title) return undefined;
-  const files = await s.tx<SkillFile[]>`
-    select path, body from content
-    where page_id = ${pageId}::uuid and kind = 'file' and private_to is not distinct from ${title.privateTo}::uuid
-      and ${visibleContent(s, 'content')} and ${current(s, 'content')}
-    order by path
-  `;
+  const { files } = title;
   const skillMd = files.find((file) => file.path === 'SKILL.md')?.body ?? '';
   const [space] = await s.tx<{ name: string }[]>`
     select name from spaces where id = ${title.spaceId}::uuid and id in (${accessibleSpaces(s)})
@@ -362,6 +389,29 @@ export async function readSkill(s: Session, pageId: string): Promise<SkillView |
     files: files.filter((file) => file.path !== 'SKILL.md'),
     replaces: above.map(({ pageId: other, spaceName }) => ({ pageId: other, spaceName })),
   };
+}
+
+/**
+ * The skills the person's assistant can get by reference, or the one with this reference, by name,
+ * each with its files on one side: the person's own where they have it, or else the shared one.
+ */
+async function skillFolders(s: Session, pageId?: string) {
+  return s.tx<(SkillFolder & { spaceId: string; privateTo: string | null })[]>`
+    select t.page_id, t.name, t.space_id, t.private_to, coalesce((
+      select json_agg(json_build_object('path', f.path, 'body', f.body) order by f.path) from content f
+      where f.page_id = t.page_id and f.kind = 'file' and f.private_to is not distinct from t.private_to
+        and ${visibleContent(s, 'f')} and ${current(s, 'f')}
+    ), '[]') as files
+    from (
+      select distinct on (title.page_id) title.page_id, title.body as name, title.space_id, title.private_to
+      from content title
+      join pages p on p.id = title.page_id and p.type = 'skill'
+      where title.kind = 'title' and ${pageId === undefined ? s.tx`true` : s.tx`title.page_id = ${pageId}::uuid`}
+        and ${visibleContent(s, 'title')} and ${current(s, 'title')}
+      order by title.page_id, title.private_to is null
+    ) t
+    order by t.name, t.page_id
+  `;
 }
 
 /** The name and description of a skill, from the frontmatter of its SKILL.md. */
