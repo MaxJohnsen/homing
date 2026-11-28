@@ -413,6 +413,19 @@ export const samplePages: PagesData = {
   ],
 };
 
+/** An item Ana's assistant wrote in place of three from the project's first months, which say only what still explains today. */
+export const sampleJoined: PageData['items'][number] = {
+  id: 'item-joined', text: 'The relaunch started in April 2025, after a survey where 62% of readers couldn’t find what they looked for. Acme won the work in May, and design began in June.',
+  shared: false, by: { name: 'Ana Berg', you: true }, agent: 'Claude', writtenAt: daysAgo(0, 1),
+  sources: [{ id: 'source-5', reference: 'Email from Gunnar Holm, April 3, 2025', excerpt: 'The survey is clear: 62% couldn’t find what they were looking for. We’re rebuilding the site this year.' }],
+  replaced: { text: 'Northwind decided to rebuild its website in April 2025, after a reader survey: 62% said they couldn’t find what they were looking for.', shared: false, until: daysAgo(0, 1) },
+  joined: [
+    { text: 'Northwind asked three agencies to pitch for the relaunch in April 2025. Acme pitched on April 28, with Cara and Jon.' },
+    { text: 'Acme won the relaunch on May 12, 2025, and design started in June with a workshop in Bergen.' },
+  ],
+  earlier: [],
+};
+
 /** A page with a little of everything: an update only Ana sees, a correction, sources and Markdown. */
 export const samplePage: PageData = {
   id: '7d1c2a40-0000-4000-8000-000000000001',

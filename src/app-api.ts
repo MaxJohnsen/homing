@@ -531,6 +531,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             readFrom: item.readFrom,
             // What it replaced, and so what others still see when it's your private update to something shared.
             replaced: item.replaced && { text: item.replaced.body, shared: item.replaced.shared, until: item.createdAt },
+            // The others it replaced, when it replaced several with one.
+            joined: item.joined.map((one) => ({ text: one.body })),
             earlier: history
               .filter((entry) => entry.itemId === item.id)
               .map((entry) => ({ text: entry.body, ...authorOf(names, person, entry.writtenBy, entry.agent, entry.imported, entry.editAgent), writtenAt: entry.writtenAt, until: entry.replacedAt })),

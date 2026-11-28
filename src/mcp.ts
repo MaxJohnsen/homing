@@ -27,6 +27,7 @@ import {
   tellingWords,
   wordsIn,
   supersedeItem,
+  foldItems,
   ungather,
   writeOverview,
   updateItem,
@@ -364,6 +365,7 @@ export function mcpServer(
         "an existing page with that title is used, or a new one is created. Leave out the page for small things without a clear subject, and they go on the space's Notes page. " +
         'Sources alone, without text, are kept as evidence. ' +
         "Use replaces when something an assistant wrote is no longer true, and updates to correct an item on the user's private side. " +
+        'To replace several items on one page with one, such as old detail that tells one story, give replaces all of them. ' +
         'To change part of a long item, give edits, not the whole text or a note beside it. ' +
         'What a person wrote themselves stays theirs, and pages show who wrote each item. ' +
         'Change what the user wrote only when they ask you to: on their private side with updates, and what they shared with replaces, as their own update, which others see once they share it. ' +
@@ -383,7 +385,8 @@ export function mcpServer(
           ),
         page: text().max(200).optional().describe('The title of the page for its subject, or a page reference'),
         type: text().max(40).optional().describe('The type of a new page, such as person, project or decision'),
-        replaces: text()
+        replaces: z
+          .union([text(), z.array(text()).min(1).max(50)])
           .optional()
           .describe("An item an assistant wrote that is no longer true because of this, such as item:…. Something shared becomes the user's own update of it, as does shared text the user wrote, when they ask"),
         updates: text()
@@ -1139,7 +1142,8 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
   if (kind === 'item') {
     const item = await readItem(s, id);
     if (!item) throw missing;
-    const names = await peopleNames(s, [item.writtenBy, ...item.history.map((revision) => revision.writtenBy)]);
+    const names = await peopleNames(s, [item.writtenBy, ...item.history.map((revision) => revision.writtenBy), ...item.joined.map((one) => one.writtenBy)]);
+    const joined = item.joined.map((one) => ref('item', one.id));
     const rule = item.kind === 'requirement' || item.kind === 'preference';
     const what = rule ? `A ${item.kind}, ` : item.path ? `The skill file ${item.path}, ` : '';
     const fromMail = learned(links, item.readFrom);
@@ -1169,10 +1173,22 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
       // Your update of something shared says what the others still see.
       ...(item.updates
         ? [`A private update: for the user it replaces ${ref('item', item.updates)}, which others in the space still see.${item.supersedes !== item.updates ? ` It replaced ${ref('item', item.supersedes!)}.` : ''}`]
-        : item.supersedes
-          ? [`It replaced ${ref('item', item.supersedes)}.`]
-          : []),
+        : joined.length
+          ? [`It replaced ${joined.length} items with one: ${[joined.slice(0, -1).join(', '), joined.at(-1)].join(' and ')}.`]
+          : item.supersedes
+            ? [`It replaced ${ref('item', item.supersedes)}.`]
+            : []),
       ...item.sources.map((source) => `- Source: ${describeSource(links, source, Boolean(source.readThrough))}`),
+      ...(item.joined.length
+        ? [
+            '\n## What it replaced',
+            // Exactly as written, as earlier versions are.
+            ...item.joined.flatMap((one) => {
+              const by = `by ${author(names, one.writtenBy, one.agent, one.imported, one.editAgent)}, until ${day(item.createdAt)} (${ref('item', one.id)})`;
+              return one.body === oneLine(one.body) ? [`- ${quote(one.body)}, ${by}`] : [`- ${capitalize(by)}:`, ...fenced(one.body)];
+            }),
+          ]
+        : []),
       ...(item.history.length
         ? [
             '\n## Earlier versions',
@@ -1199,7 +1215,7 @@ async function remember(
     text?: string;
     page?: string;
     type?: string;
-    replaces?: string;
+    replaces?: string | string[];
     updates?: string;
     edits?: Edit[];
     gatherInto?: string;
@@ -1212,14 +1228,21 @@ async function remember(
   if (['guidance', 'skill'].includes(input.type?.toLowerCase() ?? '')) throw new Refused(onlyPeople);
   if (input.type?.toLowerCase() === 'overview') throw new Refused('Save a space\'s overview with overview: true, not as a page.');
   if (input.replaces && input.updates) throw new Refused('Use either replaces or updates, not both.');
+  // Several items are replaced with one, and the same one named twice is one.
+  const replacing = input.replaces === undefined ? [] : [...new Set((typeof input.replaces === 'string' ? [input.replaces] : input.replaces).map((one) => parseRef(one, 'item')))];
+  const several = replacing.length > 1;
+  if (several && input.edits) throw new Refused('Edits change one item. To replace several with one, give the text that replaces them. Nothing was changed.');
+  if (several && input.text === undefined) throw new Refused('Give the text that replaces them all. Nothing was changed.');
 
   // What it names by reference decides its space: the item it replaces or updates, its page, or the collection.
-  const changing = input.replaces ?? input.updates;
+  const changing = replacing[0] ?? (input.updates === undefined ? undefined : parseRef(input.updates, 'item'));
   if (input.edits && input.text !== undefined) throw new Refused('Give either text or edits, not both.');
   if (input.edits && changing === undefined) throw new Refused('Edits change an item: name it with updates or replaces, such as item:….');
-  const item = changing === undefined ? undefined : await readItem(s, parseRef(changing, 'item'));
-  if (changing !== undefined && !item) throw new Refused('There is no item with that reference that you can see.');
-  if (item && item.kind !== 'text') throw new Refused(onlyPeople);
+  const item = changing === undefined ? undefined : await readItem(s, changing);
+  if (changing !== undefined && !item) {
+    throw new Refused(several ? `There is no item with the reference ${ref('item', changing)} that you can see. Nothing was changed.` : 'There is no item with that reference that you can see.');
+  }
+  if (item && item.kind !== 'text' && !several) throw new Refused(onlyPeople);
   const page = !item && input.page && /^page:/i.test(input.page) ? await namedPage(s, input.page) : undefined;
   const collection = input.gatherInto ?? input.removeFrom;
   const named = item
@@ -1265,6 +1288,11 @@ async function remember(
     return `Kept as evidence on your private side: ${sources.map((id) => ref('source', id)).join(', ')}. Search finds it.${there}`;
   }
 
+  if (several) {
+    const saved = await foldItems(s, replacing, { body: input.text!, sources });
+    const refs = replacing.map((id) => ref('item', id));
+    return `Saved as ${ref('item', saved.id)}. ${[refs.slice(0, -1).join(', '), refs.at(-1)].join(' and ')} are kept as what used to be true, in its history.${there}`;
+  }
   if (item) {
     const itemId = item.id;
     // Edits are made to the text as it is when it changes, through the same update or replacement as a whole text.

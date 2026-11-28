@@ -2,7 +2,8 @@
 //
 // Ana works for Acme and Ben for Beta. Each has a page of knowledge on their
 // client's shared side, a private note on it that cites an email and has an
-// earlier version, notes in their personal space, moved out and back, a
+// earlier version, two more there that their assistant replaced with one,
+// notes in their personal space, moved out and back, a
 // shared and a private rule for their client, a skill, a rule their assistant proposed and
 // they haven't decided yet, their work mailbox connected in their client's
 // space, only for them, and a call to Homing's model about their client. Each tries to read and
@@ -28,6 +29,7 @@ import {
   addSource,
   archivePage,
   createPage,
+  foldItems,
   gather,
   listPages,
   movePage,
@@ -63,6 +65,8 @@ interface Client {
   space: string;
   pages: string[];
   items: Item[];
+  /** What their assistant replaced with one of the items. */
+  folded: Item[];
   rules: Item[];
   skill: { pageId: string; name: string };
   source: Source;
@@ -89,6 +93,9 @@ before(async () => {
     privateRule: 'Ana writes Acme reports in Norwegian',
     skill: 'acme-status-report',
     proposed: 'Write Acme reports in Norwegian',
+    early: 'Acme first set its launch for 1 February',
+    late: 'Acme moved its launch in January',
+    joined: 'Acme moved its launch from 1 February to 1 March',
   });
   beta = await client('Beta', 'Ben', {
     shared: 'Beta’s budget is approved',
@@ -100,6 +107,9 @@ before(async () => {
     privateRule: 'Ben keeps Beta updates short',
     skill: 'beta-budget-review',
     proposed: 'Send Beta invoices in euros',
+    early: 'Beta began its budget review in March',
+    late: 'Beta ended its budget review in April',
+    joined: 'Beta reviewed its budget from March to April',
   });
 });
 
@@ -129,7 +139,7 @@ for (const [layer, sql] of [
             assert.equal(await readPage(s, page), undefined);
             assert.equal(await spaceOfPage(s, page), undefined);
           }
-          for (const item of target.items) assert.equal(await readItem(s, item.id), undefined);
+          for (const item of [...target.items, ...target.folded]) assert.equal(await readItem(s, item.id), undefined);
           for (const task of target.tasks) assert.equal(await readTask(s, task), undefined);
           assert.equal((await peopleNames(s, [target.person.id])).size, 0);
         }, sql);
@@ -139,7 +149,7 @@ for (const [layer, sql] of [
     test('nobody finds another client’s knowledge in search', async () => {
       for (const { intruder, target } of attempts()) {
         const own = [intruder.space, intruder.person.personalSpaceId];
-        for (const text of [...bodies(target.items), target.source.excerpt]) {
+        for (const text of [...bodies(target.items), ...bodies(target.folded), target.source.excerpt]) {
           const hits = await as(intruder.person, (s) => search(s, text), sql);
           assert.deepEqual(hits.filter((hit) => !own.includes(hit.spaceId)), []);
         }
@@ -187,6 +197,14 @@ for (const [layer, sql] of [
           assert.equal(await as(intruder.person, (s) => supersedeItem(s, item.id, { body: 'Changed' }), sql), undefined);
           // Nor share it, even as a person editing directly.
           await assert.rejects(as({ ...intruder.person, direct: true }, (s) => s.tx`select publish_item(${item.id}::uuid, ${item.spaceId}::uuid, ${item.body})`, sql), refused);
+        }
+        // Nor replace them with one, alone or with their own, which says nothing of whether they're there.
+        const mine = intruder.items.at(-1)!.id;
+        for (const ids of [target.items.map((item) => item.id), [mine, target.items.at(-1)!.id], [target.folded[0].id, mine]]) {
+          const theirs = ids.find((id) => id !== mine)!;
+          await assert.rejects(as({ person: intruder.person.id, agent: 'Claude' }, (s) => foldItems(s, ids, { body: 'Changed' }), sql), {
+            message: `There is no item with the reference item:${theirs} that you can see. Nothing was changed.`,
+          });
         }
       }
       await assertUntouched();
@@ -301,9 +319,10 @@ for (const [layer, sql] of [
 
 describe('straight against the database', () => {
   test('each person reads only their own client’s rows', async () => {
-    for (const { name, person, space, pages: ownPages, items, rules: ownRules, skill, source, proposal, connection, modelCall } of [acme, beta]) {
+    for (const { name, person, space, pages: ownPages, items, folded, rules: ownRules, skill, source, proposal, connection, modelCall } of [acme, beta]) {
       await as(person, async (s) => {
         const texts = await s.tx`select body from content where kind = 'text' order by created_at`;
+        const removals = await s.tx`select supersedes, folded_into from content where kind = 'removed' and folded_into is not null`;
         const rules = await s.tx`select body from content where kind in ('requirement', 'preference') order by created_at`;
         const titles = await s.tx`select body from content where kind = 'title' order by created_at`;
         const sources = await s.tx`select excerpt from sources order by created_at`;
@@ -326,7 +345,8 @@ describe('straight against the database', () => {
         const modelCalls = await s.tx`select id, spaces from model_calls`;
         const moves = await s.tx`select page_id, moved_from from page_moves order by at`;
 
-        assert.deepEqual(texts.map((row) => row.body), bodies(items));
+        assert.deepEqual(texts.map((row) => row.body), bodies([...items, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())));
+        assert.deepEqual(removals.map((row) => [row.supersedes, row.foldedInto]), [[folded[1].id, items.at(-1)!.id]]);
         assert.deepEqual(rules.map((row) => row.body), bodies(ownRules));
         assert.deepEqual(titles.map((row) => row.body), [`${name} plans`, 'Notes', skill.name]);
         assert.deepEqual(sources.map((row) => row.excerpt), [source.excerpt, `From: Gunnar <gunnar@${connection.address.split('@')[1]}>`]);
@@ -376,6 +396,19 @@ describe('straight against the database', () => {
       await assert.rejects(as(me, (s) => s.tx`
         insert into citations (content_id, source_id) values (${intruder.items[1].id}, ${target.source.id})
       `), refused);
+      // Nor take one of theirs off their page by folding it into something, theirs or the intruder's own, nor fold their own into theirs.
+      const [joined, folded] = [target.items.at(-1)!, target.folded[0]];
+      for (const [supersedes, into, privateTo] of [[target.items[1].id, joined.id, me.id], [target.items[1].id, joined.id, target.person.id], [joined.id, joined.id, me.id]]) {
+        await assert.rejects(as({ ...me, agent: 'Claude' }, (s) => s.tx`
+          insert into content (space_id, page_id, private_to, kind, body, supersedes, folded_into)
+          values (${target.space}, ${joined.pageId}, ${privateTo}, 'removed', '', ${supersedes}, ${into})
+        `), refused);
+      }
+      const [ownJoined] = intruder.items.slice(-1);
+      await assert.rejects(as({ ...me, agent: 'Claude' }, (s) => s.tx`
+        insert into content (space_id, page_id, private_to, kind, body, supersedes, folded_into)
+        values (${intruder.space}, ${ownJoined.pageId}, ${me.id}, 'removed', '', ${ownJoined.id}, ${folded.id})
+      `), (error: { code?: string }) => ['42501', '23503'].includes(error.code ?? ''));
 
       // Nor a place there, on another's connection or their own, nor a connection or credentials of the other's.
       for (const connection of [target.connection.id, intruder.connection.id]) {
@@ -517,6 +550,10 @@ describe('straight against the database', () => {
         imported((own) => ({ items: [item({ page, space: own.space, private: true })] })),
         imported((own) => ({ items: [item({ page: own.page, space: own.space, supersedes: theirs.id })] })),
         imported((own) => ({ items: [item({ page: own.page, space: own.space, publishedFrom: theirs.id })] })),
+        imported((own) => {
+          const kept = item({ page: own.page, space: own.space, private: true });
+          return { items: [kept, item({ page: own.page, space: own.space, private: true, kind: 'removed', body: '', supersedes: kept.id, foldedInto: theirs.id })] };
+        }),
         imported(() => ({ sources: [{ id: crypto.randomUUID(), space: target.space, private: false, reference: null, excerpt: 'Hello', createdAt: now, imported: {} }] })),
         imported(() => ({ tasks: [{ id: crypto.randomUUID(), space: target.space, private: false, title: 'Hello', description: null, due: null, doneAt: null, createdAt: now, updatedAt: now, imported: {} }] })),
         imported(() => ({ citations: [{ item: intruder.items[1].id, source: target.source.id }] })),
@@ -709,6 +746,9 @@ async function client(
     privateRule: string;
     skill: string;
     proposed: string;
+    early: string;
+    late: string;
+    joined: string;
   },
 ): Promise<Client> {
   const p = await person(personName);
@@ -750,6 +790,11 @@ async function client(
   const proposal = await as({ person: p.id, agent: 'Claude' }, (s) =>
     proposeRule(s, { action: 'add rule', spaceId: client.space, kind: 'preference', text: notes.proposed, shared: true }),
   );
+  // Old detail on the client's page, which their assistant replaced with one item.
+  const { folded, joined } = await as({ person: p.id, agent: 'Claude' }, async (s) => {
+    const folded = [await writeItem(s, { pageId: client.pages[0], body: notes.early }), await writeItem(s, { pageId: client.pages[0], body: notes.late })];
+    return { folded, joined: await foldItems(s, folded.map((item) => item.id), { body: notes.joined }) };
+  });
   const connection = await mailbox(p, client.space, `${personName.toLowerCase()}@${name.toLowerCase()}.test`);
   // A call to Homing's model about the client, recorded and settled as Homing does around one.
   const modelCall = await as(p, async (s) => {
@@ -757,7 +802,7 @@ async function client(
     await s.tx`select settle_model_call(${call}::uuid, 'done', 0.0002, 'provider', 900, 40)`;
     return call;
   });
-  return { ...client, proposal, connection, modelCall };
+  return { ...client, items: [...client.items, joined], folded, proposal, connection, modelCall };
 }
 
 /** Someone's work mailbox, connected in a space only for them, as signing in to Microsoft leaves it. */
@@ -1463,7 +1508,7 @@ async function assertUntouched() {
         and not exists (select from content removal where removal.supersedes = content.id)
       order by created_at
     `;
-    assert.deepEqual(stored.map((row) => row.body), bodies([...items, ...rules]));
+    assert.deepEqual(stored.map((row) => row.body), bodies([...items, ...rules].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())));
   }
   const proposals = await admin`select state from proposals where id in ${admin([acme.proposal.id, beta.proposal.id])}`;
   assert.deepEqual(proposals.map((row) => row.state), ['open', 'open']);

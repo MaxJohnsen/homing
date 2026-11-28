@@ -78,7 +78,7 @@ The first time a stretch reaches the newest mail, the history is read. Write tha
 The review comes once, with the user there. You wrote the old years without knowing how they turned out. Now you know, so go through everything you wrote with that knowledge, a space at a time and a page at a time. It takes a session of its own, or several: note in the log which spaces are done, so the next session carries on from there.
 
 - **Settle what later mail settled.** A plan that was carried out or dropped, a price, a date or a role that changed: replace the item with how it stands now, and say what it was. A question on the Open page that got its answer: replace it with the answer, and say when it was settled.
-- **Shorten what no longer matters.** You can rewrite an item, one at a time. You can't remove one, or join several. So where a page tells an old period in more detail than anyone needs today, update each item down to what still explains today, and leave whole what may still hold. What an item said before stays in its history.
+- **Shorten what no longer matters.** Where a page tells an old period in more detail than anyone needs today, replace the items that tell one story with one that keeps what still explains today: give `replaces` all of them. Leave whole what may still hold. What they said stays in the new item's history.
 - **Say what has ended.** A client that left, a company that was sold or closed, a person who moved on: say so, with its date, on the page and in the space's overview.
 - **Bring each overview up to date**: where it stands now and what is open.
 - **Make tasks** for what the user still has to do or follow up.

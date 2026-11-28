@@ -25,6 +25,8 @@ export interface Item {
   editAgent: string | null;
   /** The item this one replaced, if any. */
   supersedes: string | null;
+  /** For the removal of an item replaced with others by one: that one (spec §3). */
+  foldedInto: string | null;
   /** Guidance that also applies in the spaces below its own. Knowledge never does. */
   reachesDown: boolean;
   /** For shared knowledge published from someone's private side: the private original, which only they see. */
@@ -139,9 +141,10 @@ export interface Page {
   archived: { at: Date; by: string | null; since: boolean } | null;
   /**
    * The current items, each with its sources, the kind of place Homing read what it rests on in, if
-   * it read any itself, and the earlier item it replaced, if any.
+   * it read any itself, the earlier item it replaced, if any, and the others it replaced when it
+   * replaced several with one.
    */
-  items: (Item & { sources: Citation[]; readFrom: string | null; replaced: Replaced | null })[];
+  items: (Item & { sources: Citation[]; readFrom: string | null; replaced: Replaced | null; joined: { id: string; body: string }[] })[];
 }
 
 /** What an item replaced. When your private update replaced a shared item, others still see that one. */
@@ -383,6 +386,89 @@ export async function supersedeItem(
 }
 
 /**
+ * Replaces several items with one (spec §3): what an assistant may replace, wholly on the person's
+ * private side, on one page, such as old detail that tells one story. The new item is theirs, on
+ * that page, where the first of them stood, and replaces that one. Each of the others gets a
+ * removal that replaces it and names the new item, so all of them leave the page as a replaced
+ * item does, and stay in the new item's history. It rests on everything each of them rested on.
+ * They're held until the transaction ends, in one order, so a change to one of them at the same
+ * moment, or another fold of it, comes wholly before or after, and is then refused. The first that
+ * can't be replaced this way is refused, saying which and why, and nothing changes.
+ */
+export async function foldItems(s: Session, itemIds: string[], input: { body: string; sources?: string[] }): Promise<Item> {
+  const me = personOf(s.principal) ?? null;
+  const ids = [...new Set(itemIds.map((id) => id.toLowerCase()))];
+  if (ids.length < 2) throw new Error('A fold replaces several items.');
+  const held = await s.tx<(Item & { pageType: string | null; firstAt: Date; wholly: boolean })[]>`
+    select ${itemColumns(s, 'c')}, p.type as page_type, f.created_at as first_at,
+           -- Its line is the person's own back to the first: a line becomes shared, if at all, only at its start.
+           c.private_to = ${me}::uuid and f.private_to = ${me}::uuid as wholly
+    from content c
+    join pages p on p.id = c.page_id
+    join content f on f.id = first_of(c.id)
+    where c.id in ${s.tx(ids)} and ${visible(s, 'c')}
+    order by c.id
+    for update of c
+  `;
+  const waiting = await s.tx<{ id: string; item: string }[]>`
+    select p.id, x.item from proposals p, unnest(${s.tx.array(ids)}::uuid[]) as x (item)
+    where p.private_to = ${me}::uuid and p.state = 'open' and p.expires_at > now()
+      and ((p.action = 'publish' and p.item_id = x.item)
+           or (p.action = 'plan' and p.change -> 'steps' @> jsonb_build_array(jsonb_build_object('action', 'publish', 'item', x.item))))
+  `;
+  const notPerson = s.principal.agent !== undefined || me === null;
+  for (const id of ids) {
+    const it = `item:${id}`;
+    const refuse = (why: string) => new AccessDenied(`${why} Nothing was changed.`);
+    const item = held.find((one) => one.id === id);
+    if (!item) throw refuse(`There is no item with the reference ${it} that you can see.`);
+    if (item.kind !== 'text' || item.pageType === 'guidance' || item.pageType === 'skill') throw refuse(`${it} isn't knowledge, so it isn't replaced with others.`);
+    if (item.pageType === 'overview') throw refuse(`${it} is an overview of the space, which stays one short summary.`);
+    const replacement = await replacementOf(s, id);
+    if (replacement) throw refuse(`${it} is no longer current. It was replaced by item:${replacement.id}.`);
+    if (item.privateTo === null) throw refuse(`${it} is shared, and only what's wholly on the user's private side is replaced with others.`);
+    const copy = await copyOf(s, id);
+    if (copy) throw refuse(`The user shared ${it} as item:${copy}, which stands for it, and only what's wholly on the user's private side is replaced with others.`);
+    if (!item.wholly) throw refuse(`${it} is the user's own update of something shared, and only what's wholly on the user's private side is replaced with others.`);
+    const proposal = waiting.find((one) => one.item === id);
+    if (proposal) throw refuse(`Sharing ${it} waits for the user (proposal:${proposal.id}), so it stays as it is until they decide.`);
+    if (notPerson && byPerson(item)) {
+      throw refuse(
+        ownText(s, item)
+          ? `The user wrote ${it} themselves, so only they replace it. If they asked you to shorten it, use updates on it instead.`
+          : importedAuthor(item.imported)
+            ? `Someone wrote ${it} before it was imported, so agents never change it.`
+            : `A person wrote ${it}, so agents never change it.`,
+      );
+    }
+    if (item.pageId !== held.find((one) => one.id === ids[0])!.pageId) throw refuse(`${it} is on another page than item:${ids[0]}, and only items on one page are replaced with one.`);
+  }
+  // The new item stands where the first of them stood on the page, and replaces it.
+  const [first, ...others] = [...held].sort((a, b) => a.firstAt.getTime() - b.firstAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime());
+  const item = await insertItem(s, { sources: input.sources, body: input.body, pageId: first.pageId, spaceId: first.spaceId, privateTo: me, kind: 'text', supersedes: first.id });
+  await s.tx`
+    insert into content (page_id, space_id, private_to, kind, body, supersedes, folded_into)
+    select ${first.pageId}::uuid, ${first.spaceId}::uuid, ${me}::uuid, 'removed', '', other, ${item.id}::uuid
+    from unnest(${s.tx.array(others.map((other) => other.id))}::uuid[]) as other
+  `;
+  // What each of them rested on, back to the first version of each, since an earlier version may
+  // rest on what the later ones don't cite themselves. Their lines are wholly the person's own.
+  await s.tx`
+    with recursive line (id, supersedes, depth) as (
+      select c.id, c.supersedes, 0 from content c where c.id in ${s.tx(ids)} and ${visible(s, 'c')}
+      union all
+      select c.id, c.supersedes, line.depth + 1 from content c join line on c.id = line.supersedes
+      where ${visible(s, 'c')} and line.depth < 100
+    )
+    select carry_citations(line.id, ${item.id}::uuid) from line
+  `;
+  // And what they rested on outside the exports they were imported from, added up, as carrying
+  // keeps one count.
+  await s.tx`select carry_sources_elsewhere(${item.id}::uuid)`;
+  return item;
+}
+
+/**
  * The text an item gets, as long as its page keeps. Made from its current text, it's made from
  * what the item says once nothing else can change or replace it until the transaction ends, so a
  * change made meanwhile is built on, or refused, and never silently undone.
@@ -430,7 +516,12 @@ export async function readPage(s: Session, pageId: string): Promise<Page | undef
       from content r
       where r.id = case when content.private_to is not null and chain.nearest_shared is not null
                         then chain.nearest_shared else content.supersedes end
-    ) as replaced
+    ) as replaced, coalesce((
+      -- The others it replaced, when it replaced several with one, oldest first.
+      select json_agg(json_build_object('id', j.id, 'body', j.body) order by j.created_at)
+      from content m join content j on j.id = m.supersedes
+      where m.folded_into = content.id and ${visible(s, 'm')} and ${visible(s, 'j')}
+    ), '[]') as joined
     from content
     left join chain on chain.id = content.id
     left join content first on first.id = chain.first
@@ -602,7 +693,26 @@ export async function readItem(s: Session, itemId: string) {
   // Your original of something you shared as a copy: the copy stands for it, and may have been replaced since.
   const copy = item.privateTo ? await copyOf(s, itemId) : undefined;
   const sharedAs = copy ? { id: copy, replacedBy: (await replacementOf(s, copy)) ?? null } : null;
-  return { ...item, history, replacedBy: await replacementOf(s, itemId), sharedAs };
+  return { ...item, history, replacedBy: await replacementOf(s, itemId), sharedAs, joined: await joinedIn(s, item) };
+}
+
+/** One of the items an item replaced along with others, as it was then. */
+export type Joined = Pick<Item, 'id' | 'body' | 'writtenBy' | 'agent' | 'editAgent' | 'imported'>;
+
+/**
+ * The items this one replaced when it replaced several with one: the one it stands in place of,
+ * then the others, oldest first. None for any other item.
+ */
+async function joinedIn(s: Session, item: Pick<Item, 'id' | 'supersedes'>): Promise<Joined[]> {
+  const others = await s.tx<{ id: string }[]>`
+    select supersedes as id from content where folded_into = ${item.id}::uuid and ${visible(s, 'content')}
+  `;
+  if (others.length === 0 || item.supersedes === null) return [];
+  return s.tx<Joined[]>`
+    select id, body, written_by, agent, edit_agent, imported from content
+    where id in ${s.tx([item.supersedes, ...others.map((other) => other.id)])} and ${visible(s, 'content')}
+    order by id = ${item.supersedes}::uuid desc, created_at
+  `;
 }
 
 /** The knowledge pages in a space that the viewer can see, most recently changed first. */
@@ -1241,9 +1351,9 @@ export async function search(
 }
 
 export function itemColumns(s: Session, table?: string) {
-  if (!table) return s.tx`id, page_id, space_id, kind, path, private_to, body, written_by, agent, edit_agent, supersedes, reaches_down, published_from, published_by, published_at, created_at, updated_at, imported`;
+  if (!table) return s.tx`id, page_id, space_id, kind, path, private_to, body, written_by, agent, edit_agent, supersedes, folded_into, reaches_down, published_from, published_by, published_at, created_at, updated_at, imported`;
   const t = s.tx(table);
-  return s.tx`${t}.id, ${t}.page_id, ${t}.space_id, ${t}.kind, ${t}.path, ${t}.private_to, ${t}.body, ${t}.written_by, ${t}.agent, ${t}.edit_agent, ${t}.supersedes, ${t}.reaches_down, ${t}.published_from, ${t}.published_by, ${t}.published_at, ${t}.created_at, ${t}.updated_at, ${t}.imported`;
+  return s.tx`${t}.id, ${t}.page_id, ${t}.space_id, ${t}.kind, ${t}.path, ${t}.private_to, ${t}.body, ${t}.written_by, ${t}.agent, ${t}.edit_agent, ${t}.supersedes, ${t}.folded_into, ${t}.reaches_down, ${t}.published_from, ${t}.published_by, ${t}.published_at, ${t}.created_at, ${t}.updated_at, ${t}.imported`;
 }
 
 function sourceColumns(s: Session) {
@@ -1273,11 +1383,12 @@ export async function insertItem(
  * The item, if the viewer can see it and may change it where it is, or replace it. An agent, or a
  * space's routine, never changes what a person wrote, except the person's own assistant changing
  * their own text (ownText): on their private side where it is, and on the shared side by replacing
- * it, as their own update of it.
+ * it, as their own update of it. It's held until the transaction ends, so a change or a replacement
+ * of it at the same moment, or of several items with one, comes wholly before this one, and is seen.
  */
 async function changeableItem(s: Session, itemId: string, how: 'update' | 'replace'): Promise<Item | undefined> {
   const [item] = await s.tx<Item[]>`
-    select ${itemColumns(s)} from content where id = ${itemId}::uuid and ${visible(s, 'content')}
+    select ${itemColumns(s)} from content where id = ${itemId}::uuid and ${visible(s, 'content')} for update
   `;
   if (!item) return undefined;
   const replacement = await replacementOf(s, itemId);
@@ -1305,11 +1416,12 @@ export function personWrote(s: Session, item: Item): string {
 
 /**
  * The item that replaced this one, as far as the viewer can see: for everyone if anything did, or
- * only for the viewer, by their own update of something shared.
+ * only for the viewer, by their own update of something shared. One replaced with others by a
+ * single item was replaced by that one.
  */
 async function replacementOf(s: Session, itemId: string): Promise<{ id: string; at: Date; shared: boolean } | undefined> {
   const [replacement] = await s.tx<{ id: string; at: Date; shared: boolean }[]>`
-    select id, created_at as at, private_to is null as shared from content
+    select coalesce(folded_into, id) as id, created_at as at, private_to is null as shared from content
     where supersedes = ${itemId}::uuid and ${visibleContent(s, 'content')}
     order by private_to is not null, created_at
     limit 1

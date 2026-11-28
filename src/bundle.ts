@@ -116,7 +116,7 @@ const lineSchemas = {
   items: z.strictObject({
     id, page: id, space: id, kind: z.enum(['title', 'text', 'requirement', 'preference', 'file', 'removed']),
     path: text(1000).nullable(), body: text(longest.file), visibility: side, author: authorSchema, createdAt: moment, writtenAt: moment,
-    supersedes: id.nullable(), onlyHere: z.boolean().optional(), reachesDown: z.boolean().optional(), publishedFrom: id.nullable(),
+    supersedes: id.nullable(), onlyHere: z.boolean().optional(), reachesDown: z.boolean().optional(), foldedInto: id.optional(), publishedFrom: id.nullable(),
     published: z.strictObject({ by: key.nullable(), at: moment }).nullable(), sources: z.array(id).max(10_000), sourcesElsewhere: z.number().int().min(0).max(1_000_000), imported,
   }),
   revisions: z.strictObject({
@@ -306,15 +306,22 @@ type Kind = (typeof kinds)[number];
 const Sort = { knowledge: 0, guidance: 1, skill: 2, overview: 3 } as const;
 const sortOf = (type: string | null) => (type === 'guidance' ? Sort.guidance : type === 'skill' ? Sort.skill : type === 'overview' ? Sort.overview : Sort.knowledge);
 /** What each sort of page holds. */
-const holds: Kind[][] = [['title', 'text'], ['requirement', 'preference', 'removed'], ['title', 'file', 'removed'], ['text']];
+const holds: Kind[][] = [['title', 'text', 'removed'], ['requirement', 'preference', 'removed'], ['title', 'file', 'removed'], ['text']];
 
-/** What's kept of each item for what comes after it, packed in a number: its kind, side, reach, whether it's been replaced, its space and its page. */
-const packItem = (kind: number, isPrivate: boolean, reaches: boolean, space: number, page: number) => kind + (isPrivate ? 8 : 0) + (reaches ? 16 : 0) + space * 64 + page * 64 * 2 ** 20;
+/**
+ * What's kept of each item for what comes after it, packed in a number: its kind, side, reach,
+ * whether it's been replaced, whether it's the exporter's own back to its first version, whether it
+ * replaced one of theirs, its space and its page.
+ */
+const packItem = (kind: number, isPrivate: boolean, reaches: boolean, wholly: boolean, replacesOwn: boolean, space: number, page: number) =>
+  kind + (isPrivate ? 8 : 0) + (reaches ? 16 : 0) + (wholly ? 64 : 0) + (replacesOwn ? 128 : 0) + space * 256 + page * 256 * 2 ** 20;
 const itemKind = (packed: number) => kinds[packed % 8];
 const itemPrivate = (packed: number) => Math.floor(packed / 8) % 2 === 1;
 const itemReaches = (packed: number) => Math.floor(packed / 16) % 2 === 1;
 const itemReplaced = (packed: number) => Math.floor(packed / 32) % 2 === 1;
-const itemPage = (packed: number) => Math.floor(packed / (64 * 2 ** 20));
+const itemWholly = (packed: number) => Math.floor(packed / 64) % 2 === 1;
+const itemReplacesOwn = (packed: number) => Math.floor(packed / 128) % 2 === 1;
+const itemPage = (packed: number) => Math.floor(packed / (256 * 2 ** 20));
 
 /** A rule or a skill's file with characters that hide what it says, until something replaces it. */
 interface Hiding {
@@ -689,13 +696,24 @@ export class Reader {
     if (item.kind === 'removed' && (replaced === undefined || itemPrivate(replaced) !== (item.visibility === 'private'))) throw apart(`item ${item.id} removes something it can’t`);
     // A removal reaches as far as what it removes, so the spaces below see it's gone.
     if (item.kind === 'removed' && item.reachesDown !== itemReaches(replaced!)) throw apart(`item ${item.id} reaches further or less far than what it removes`);
+    // On knowledge, a removal is of text wholly the exporter's own, replaced with others by another
+    // current item of theirs on its page before it, which replaced one of theirs, and only there is one.
+    const folded = item.foldedInto === undefined ? undefined : this.items.get(item.foldedInto);
+    if ((item.foldedInto !== undefined) !== (item.kind === 'removed' && sort === Sort.knowledge)) throw apart(`item ${item.id} removes something it can’t`);
+    if (item.foldedInto !== undefined && (itemKind(replaced!) !== 'text' || !itemWholly(replaced!) || item.visibility !== 'private')) throw apart(`item ${item.id} removes something it can’t`);
+    if (item.foldedInto !== undefined && (item.foldedInto === item.supersedes || folded === undefined || itemPage(folded) !== pageAt || itemKind(folded) !== 'text' || !itemPrivate(folded) || itemReplaced(folded) || !itemReplacesOwn(folded))) {
+      throw apart(`item ${item.id} was folded into something that isn’t another current item of the exporter’s own on its page before it, in place of one of theirs`);
+    }
     if (item.kind === 'text' && replaced !== undefined && (itemKind(replaced) !== 'text' || (item.visibility === 'shared' && itemPrivate(replaced)))) throw apart(`item ${item.id} replaces something it can’t`);
     if (item.publishedFrom !== null) {
       const original = this.items.get(item.publishedFrom);
       if (original === undefined || itemPage(original) !== pageAt || !itemPrivate(original) || item.visibility !== 'shared' || item.kind !== 'text') throw apart(`item ${item.id} was shared from something that isn’t on its page before it`);
     }
     const reaches = item.kind === 'removed' ? itemReaches(replaced!) : sort === Sort.skill || (sort === Sort.guidance && item.onlyHere !== true);
-    this.items.set(item.id, packItem(kinds.indexOf(item.kind), item.visibility === 'private', reaches, space, pageAt));
+    const isPrivate = item.visibility === 'private';
+    // A line is shared, if at all, at its start, so it's wholly theirs when its first version is.
+    const wholly = isPrivate && (replaced === undefined || itemWholly(replaced));
+    this.items.set(item.id, packItem(kinds.indexOf(item.kind), isPrivate, reaches, wholly, replaced !== undefined && itemPrivate(replaced), space, pageAt));
 
     // What's there now, counted on its side, and what it replaced no longer.
     if (item.kind === 'text' || item.kind === 'requirement' || item.kind === 'preference' || (item.kind === 'title' && sort === Sort.skill)) {
@@ -743,7 +761,8 @@ export class Reader {
       add('items', {
         id: to(item.id), page: to(item.page), space: to(item.space), kind: item.kind, path: item.path,
         body: item.kind === 'title' ? oneLineTitle(item.body) || 'Untitled' : this.verbatim(item.kind, item.body),
-        private: item.visibility === 'private', supersedes: item.supersedes && to(item.supersedes), reachesDown: reaches, publishedFrom: item.publishedFrom && to(item.publishedFrom),
+        private: item.visibility === 'private', supersedes: item.supersedes && to(item.supersedes), foldedInto: item.foldedInto === undefined ? null : to(item.foldedInto),
+        reachesDown: reaches, publishedFrom: item.publishedFrom && to(item.publishedFrom),
         publishedAt: item.published?.at ?? null, createdAt: this.inOrder('items', item.createdAt), writtenAt: item.writtenAt,
         imported: {
           id: item.id, author: this.by(item.author), ...(item.published?.by && { publishedBy: this.personOf(item.published.by) }),

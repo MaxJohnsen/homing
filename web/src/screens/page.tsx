@@ -252,7 +252,7 @@ function Details({ item, yourUpdate, onCorrect, onRestore, onShare, space }: {
         </figure>
       ))}
       {item.sources.length === 0 && !byPerson && !item.sharedBy && <p className="text-muted-foreground">No sources are kept for it.</p>}
-      <EarlierVersions current={item} earlier={item.earlier} replaced={yourUpdate ? null : item.replaced} onRestore={onRestore} />
+      <EarlierVersions current={item} earlier={item.earlier} replaced={yourUpdate ? null : item.replaced} joined={item.joined} onRestore={onRestore} />
       {(onCorrect || onShare) && (
         <div className="flex flex-wrap gap-2">
           {onCorrect && <Button variant="outline" size="sm" onClick={onCorrect}>Correct it</Button>}

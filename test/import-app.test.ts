@@ -20,7 +20,7 @@ import { inspect, mentions } from '../src/bundle.ts';
 import { discard, discardStale, endKept, receive } from '../src/import.ts';
 import { bundleFiles, bundleManifest, rewriteReferences, type Manifest } from '../src/export.ts';
 import { addInclude, addRule, removeRule } from '../src/guidance.ts';
-import { addSource, archivePage, createPage, gather, publishItem, supersedeItem, updateItem, writeItem, writeOverview } from '../src/knowledge.ts';
+import { addSource, archivePage, createPage, foldItems, gather, publishItem, supersedeItem, updateItem, writeItem, writeOverview } from '../src/knowledge.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, createSpace, listSpaces } from '../src/spaces.ts';
@@ -118,6 +118,12 @@ before(async () => {
   // A space whose creator isn't known, as when they've left.
   await admin`update spaces set created_by = null, agent = null where id = ${legal}`;
   await as({ person: ana.id, agent: 'Claude' }, (s) => writeItem(s, { pageId: gunnar, body: 'Gunnar asked for the budget by Friday.' }));
+  // Old detail her assistant replaced with one item.
+  await as({ person: ana.id, agent: 'Claude' }, async (s) => {
+    const joined = await writeItem(s, { pageId: gunnar, body: 'Gunnar joined Northwind in 2019.' });
+    const promoted = await writeItem(s, { pageId: gunnar, body: 'Gunnar became project manager in 2021.' });
+    await foldItems(s, [joined.id, promoted.id], { body: 'Gunnar joined Northwind in 2019, and became project manager in 2021.' });
+  });
   // Ana's own note, which her assistant changed for her, so it stays hers.
   const bergen = await as({ ...ana, direct: true }, (s) => writeItem(s, { pageId: gunnar, body: 'Gunnar works from Bergen on Fridays.' }));
   await as({ person: ana.id, agent: 'Claude' }, (s) => updateItem(s, bergen.id, { body: 'Gunnar works from Bergen on Mondays and Fridays.' }));
@@ -423,6 +429,14 @@ test('an export that’s damaged, changed or too big is refused, with nothing cr
     ['a page in a space outside it', bundle((m) => { m.pages[0].space = cara.personalSpaceId; }), /isn’t in the export/],
     ['a circle of replacements', bundle((m) => { const later = m.items.find((item) => item.supersedes)!; m.items.find((item) => item.id === later.supersedes)!.supersedes = later.id; }), /isn’t on its page before it/],
     ['a removal that reaches elsewhere than its rule', bundle((m) => { const removal = m.items.find((item) => item.kind === 'removed')!; removal.reachesDown = !removal.reachesDown; }), /reaches further or less far/],
+    // A fold's removal is of what's wholly the exporter's own, into another current item of theirs that replaced one of theirs.
+    ['a fold into what it removes', bundle((m) => { const removal = m.items.find((item) => item.foldedInto)!; removal.foldedInto = removal.supersedes!; }), /folded into something that isn’t another current item/],
+    ['a fold into what was replaced', bundle((m) => {
+      const removal = m.items.find((item) => item.foldedInto)!;
+      removal.foldedInto = m.items.find((item) => item.id === removal.foldedInto)!.supersedes!;
+    }), /folded into something that isn’t another current item/],
+    ['a fold into what replaced nothing', bundle((m) => { m.items.find((item) => item.foldedInto)!.foldedInto = m.items.find((item) => item.body === 'Gunnar asked for the budget by Friday.')!.id; }), /folded into something that isn’t another current item/],
+    ['a fold of an update of something shared', bundle((m) => { m.items.find((item) => item.foldedInto)!.supersedes = m.items.find((item) => item.body === 'Project manager at Northwind, moving to Oslo in 2027.')!.id; }), /removes something it can’t/],
     ['a wrong type', bundle((m) => Object.assign(m.items[0], { body: 42 })), /changed or damaged/],
     ['a name nobody can see', bundle((m) => { m.spaces[1].name = 'Web\u202esite'; }), /name Homing doesn’t take/],
     // What the database would refuse as it's written, found before anything is.
@@ -1214,7 +1228,7 @@ function meaning(m: Manifest) {
   return {
     items: m.items.map((entry) => ({
       page: pages.get(entry.page), kind: entry.kind, path: entry.path, body: words(entry.body), visibility: entry.visibility, author: by(entry.author),
-      createdAt: entry.createdAt, writtenAt: entry.writtenAt, onlyHere: entry.onlyHere, reachesDown: entry.reachesDown, supersedes: item(entry.supersedes), publishedFrom: item(entry.publishedFrom),
+      createdAt: entry.createdAt, writtenAt: entry.writtenAt, onlyHere: entry.onlyHere, reachesDown: entry.reachesDown, supersedes: item(entry.supersedes), foldedInto: item(entry.foldedInto ?? null), publishedFrom: item(entry.publishedFrom),
       published: entry.published && { by: someone(entry.published.by), at: entry.published.at }, sources: entry.sources.map((id) => sources.get(id)), sourcesElsewhere: entry.sourcesElsewhere,
     })),
     spaces: m.spaces.map((space) => ({
