@@ -182,7 +182,8 @@ const cardClients = ['https://claude.ai/oauth/mcp-oauth-client-metadata'];
 /**
  * What an assistant asked for, as the log says it, such as `mcp: Claude
  * tools/call act`: the method and the tool or resource, each only when it's
- * a plain name, never the arguments or anything else a person wrote.
+ * a plain name, never the arguments or anything else a person wrote. A
+ * skill's address holds its name and its files' paths, so it's only `skill`.
  * Undefined for what isn't logged.
  */
 function askedFor(body: string, assistant: string): string | undefined {
@@ -194,7 +195,7 @@ function askedFor(body: string, assistant: string): string | undefined {
   }
   const plain = (value: unknown): value is string => typeof value === 'string' && /^[\w:/.-]{1,200}$/.test(value);
   if (!plain(message?.method) || message.method.startsWith('notifications/')) return undefined;
-  const what = [message.params?.name, message.params?.uri].find(plain);
+  const what = [message.params?.name, message.params?.uri].find(plain)?.replace(/^skill:.*/i, 'skill');
   return `mcp: ${assistant} ${message.method}${what ? ` ${what}` : ''}`;
 }
 

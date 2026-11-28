@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY, registerAppResource } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { SkillsExtension, skillEntry, type SkillSource } from '@modelcontextprotocol/server/ext/skills';
 import postgres from 'postgres';
 import * as z from 'zod';
 import { AccessDenied, personOf, withPrincipal, type Session, type Sql } from './db.ts';
@@ -47,7 +48,7 @@ import {
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { afterDecision, type Notifier } from './notify.ts';
 import { decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
-import { homingSkill, learningSkill, skillsFor, skillsMatching } from './skills.ts';
+import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, type FindAccount } from './people.ts';
 import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasksIn, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
@@ -597,7 +598,60 @@ export function mcpServer(
     );
   }
 
+  // The user's skills, for assistants that take skills from MCP servers, as skills of their own.
+  new SkillsExtension({
+    source: skillSource(sql, principal),
+    cacheHint: { ttlMs: 0, cacheScope: 'private' },
+    // Its warnings name a skill, which a person wrote, and the log never says what a person wrote.
+    onWarning: () => console.warn('mcp: a skill was left out'),
+  }).attach(server);
+
   return server;
+}
+
+/**
+ * The user's skills as the MCP Skills extension serves them, read as the user for each request:
+ * the ones their assistant can get with `read`, at skill://<page id>/<name>/SKILL.md with their
+ * files beside it, so two with one name stay two. One the extension can't serve as an Agent Skill,
+ * such as one whose frontmatter it can't read, is left out, and stays in `context` and `read`.
+ * Anything else answers as a skill that isn't there.
+ */
+function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
+  // Its entry, with each file's digest and size, from the text served, or nothing when it can't be served.
+  const served = async (skill: SkillFolder) => {
+    const plain = skill.files.every((file) => file.path.split('/').every((part) => part && part !== '.' && part !== '..'));
+    try {
+      return plain ? { skill, entry: await skillEntry(`${skill.pageId}/${skill.name}`, Object.fromEntries(skill.files.map((file) => [file.path, file.body]))) } : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  // The skill a URI is in, served, and the path of its file there.
+  const at = async (uri: string) => {
+    const [, pageId, name, path] = /^skill:\/\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/([a-z0-9-]+)\/(.+)$/.exec(URL.parse(uri)?.href ?? '') ?? [];
+    const skill = pageId ? await withPrincipal(sql, principal, (s) => offeredSkill(s, pageId)) : undefined;
+    const found = skill?.name === name ? await served(skill) : undefined;
+    try {
+      return found && { ...found, path: path.split('/').map(decodeURIComponent).join('/') };
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    list: async () => {
+      const skills = await Promise.all((await withPrincipal(sql, principal, offeredSkills)).map(served));
+      return { skills: skills.flatMap((found) => (found ? [found.entry] : [])) };
+    },
+    get: async (uri) => {
+      const found = await at(uri);
+      return found?.path === 'SKILL.md' ? found.entry : undefined;
+    },
+    read: async (uri) => {
+      const found = await at(uri);
+      const file = found?.skill.files.find((candidate) => candidate.path === found.path);
+      return file && { text: file.body, mimeType: file.path.endsWith('.md') ? 'text/markdown' : 'text/plain' };
+    },
+  };
 }
 
 /** A proposal as the card shows it, read as the person. */

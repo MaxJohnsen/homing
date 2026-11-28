@@ -47,12 +47,12 @@ import {
   type Source,
 } from '../src/knowledge.ts';
 import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, type PlanStep, type Proposal } from '../src/proposals.ts';
-import { saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
+import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks } from '../src/tasks.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { makeCollaborative } from '../src/share-space.ts';
 import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.ts';
-import { Assistant, assistants, testAssistants } from './assistant.ts';
+import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { vault } from '../src/vault.ts';
@@ -243,6 +243,9 @@ for (const [layer, sql] of [
           assert.equal((await skillsFor(s, target.space)).length, 0);
           assert.deepEqual((await skillsFor(s, intruder.space)).map((skill) => skill.pageId), [intruder.skill.pageId]);
           assert.equal(await readPage(s, target.skill.pageId), undefined);
+          // Nor as a skill of their assistant's own: theirs, and Homing's for their mailbox.
+          assert.deepEqual((await offeredSkills(s)).map((skill) => skill.name), [intruder.skill.name, 'learn-from-a-mailbox']);
+          assert.equal(await offeredSkill(s, target.skill.pageId), undefined);
           const found = await search(s, target.skill.name.replaceAll('-', ' '));
           assert.ok(found.every((hit) => hit.spaceId === intruder.space || hit.spaceId === intruder.person.personalSpaceId));
           const fitting = await skillsMatching(s, `${target.skill.name.replaceAll('-', ' ')} ${target.name}`, 20);
@@ -784,6 +787,13 @@ async function mailbox(who: { id: string }, space: string, address: string) {
   });
 }
 
+/** A new conversation in someone's assistant that takes skills from Homing, connected after they allowed it. */
+async function withSkills(homing: Homing, who: Member, document = assistants.claude) {
+  const assistant = new Assistant(homing.url, document);
+  await assistant.connect(who.browser);
+  return assistant.open(takesSkills);
+}
+
 describe('through the app’s endpoints', () => {
   let homing: Homing;
   let ana: SignedIn;
@@ -1054,7 +1064,7 @@ describe('through the app’s endpoints', () => {
 describe('through an include', () => {
   let homing: Homing;
   let ana: Member, ben: Member, cara: Member;
-  let acme: string, lounge: string, rule: string, office: string;
+  let acme: string, lounge: string, rule: string, invoice: string, office: string;
   // What Ben must never learn: Acme's rules and skill, and that the lounge includes them.
   const secret = /Acme|acme-invoice|prices|Norwegian/;
 
@@ -1063,7 +1073,7 @@ describe('through an include', () => {
     [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
     // Ana's client Acme, which Ben can't open, and a lounge they share, whose guidance includes
     // Acme's rules, first for Ana and then for everyone, and Acme's skill.
-    ({ acme, lounge, rule } = await as({ person: ana.id, direct: true }, async (s) => {
+    ({ acme, lounge, rule, invoice } = await as({ person: ana.id, direct: true }, async (s) => {
       const acme = await createSpace(s, { name: 'Acme' });
       const rule = await addRule(s, { spaceId: acme, kind: 'requirement', body: 'Never send Acme prices by email', shared: true });
       await addRule(s, { spaceId: acme, kind: 'preference', body: 'Ana writes Acme reports in Norwegian' });
@@ -1074,7 +1084,7 @@ describe('through an include', () => {
       await addInclude(s, { spaceId: lounge, included: { space: acme } });
       await addInclude(s, { spaceId: lounge, included: { space: acme }, shared: true });
       await addInclude(s, { spaceId: lounge, included: { skill: skill.pageId }, shared: true });
-      return { acme, lounge, rule: rule.id };
+      return { acme, lounge, rule: rule.id, invoice: skill.pageId };
     }));
     // An office Ana shares with Cara, whose guidance includes, only for Ana, a studio they can both open.
     office = await as({ person: ana.id, direct: true }, async (s) => {
@@ -1137,6 +1147,21 @@ describe('through an include', () => {
     assert.equal((await ben.browser.json(`/api/spaces/${lounge}/includes`, { space: acme })).status, 404);
   });
 
+  test('nor as a skill of his assistant’s own', async () => {
+    // Ben's Claude is connected already, so it's his other assistant.
+    const [anas, bens] = [await withSkills(homing, ana), await withSkills(homing, ben, assistants.chatgpt)];
+    // Ana gets Acme's skill once, though it applies in Acme and in the lounge.
+    assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri), [`skill://${invoice}/acme-invoice/SKILL.md`]);
+    const seen: unknown[] = [await bens.skills.list()];
+    assert.deepEqual((seen[0] as { skills: unknown[] }).skills, []);
+    const address = `skill://${invoice}/acme-invoice/SKILL.md`;
+    const answers = await skillAnswers(bens, address);
+    assert.deepEqual(answers, await unknownSkillAnswers(bens, address));
+    seen.push(answers);
+    assert.doesNotMatch(JSON.stringify(seen), secret);
+    for (const chat of [anas, bens]) await chat.close();
+  });
+
   test('nor through an export, nor anything of someone else’s own include', async () => {
     const holds = async (who: Member, space: string, sql: typeof db) => {
       const manifest = (await as(who, (s) => manifestOf(s, space, homing.url), sql))!;
@@ -1186,6 +1211,78 @@ describe('through an include', () => {
     assert.equal((await as({ person: ben.id, direct: true }, (s) => s.tx`update includes set removed_at = now() where space_id = ${lounge} returning id`)).length, 0);
     await assert.rejects(as(ben, (s) => s.tx`delete from includes where space_id = ${lounge}`), refused);
     assert.equal((await admin`select count(*)::int as count from includes where space_id = ${lounge} and removed_at is null`)[0].count, 2);
+  });
+});
+
+describe('through the skills an assistant gets', () => {
+  let homing: Homing;
+
+  before(async () => {
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), ...testAssistants });
+  });
+
+  after(() => homing.close());
+
+  test('each assistant gets only its person’s skills, and anyone else’s answers as a skill that isn’t there', async () => {
+    const [ana, cara, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara'), await member(homing.url, 'Ben')];
+    const files = (name: string, description: string) => [
+      { path: 'SKILL.md', body: `---\nname: ${name}\ndescription: ${description}\n---\n\nSteps for ${name}\n` },
+      { path: 'references/notes.md', body: `Notes for ${name}` },
+    ];
+    // Ana's client Acme, with its shared skill, one only she has there and one in her personal space.
+    // Cara looks after Acme with her, and has a closed board below it that Ana isn't in.
+    const { acme, status, pricing, diary } = await as({ person: ana.id, direct: true }, async (s) => {
+      const acme = await createSpace(s, { name: 'Acme' });
+      await addMember(s, acme, cara.id, 'admin');
+      return {
+        acme,
+        status: await saveSkill(s, { spaceId: acme, files: files('acme-status-report', 'How Acme wants its status report'), shared: true }),
+        pricing: await saveSkill(s, { spaceId: acme, files: files('acme-pricing', 'How Ana prices Acme’s work') }),
+        diary: await saveSkill(s, { spaceId: ana.personalSpaceId, files: files('ana-diary', 'How Ana keeps her diary') }),
+      };
+    });
+    const minutes = await as({ person: cara.id, direct: true }, async (s) => {
+      const board = await createSpace(s, { name: 'Board', parentId: acme, closed: true });
+      return saveSkill(s, { spaceId: board, files: files('board-minutes', 'How the board keeps its minutes'), shared: true });
+    });
+    // Ben's client Beta, with its skill, and his mailbox, which brings Homing's skill for learning from it.
+    const { beta, budget } = await as({ person: ben.id, direct: true }, async (s) => {
+      const beta = await createSpace(s, { name: 'Beta' });
+      return { beta, budget: await saveSkill(s, { spaceId: beta, files: files('beta-budget-review', 'How Beta reviews its budget'), shared: true }) };
+    });
+    await mailbox(ben, beta, 'ben@beta.test');
+    const sessions: { who: Member; chat: Awaited<ReturnType<typeof withSkills>>; theirs: { pageId: string; name: string }[] }[] = [
+      { who: ana, chat: await withSkills(homing, ana), theirs: [status, pricing, diary] },
+      { who: cara, chat: await withSkills(homing, cara), theirs: [status, minutes] },
+      { who: ben, chat: await withSkills(homing, ben), theirs: [budget] },
+    ];
+    // What each skill holds, by the digests in the listing of someone who gets it.
+    const listings = await Promise.all(sessions.map(({ chat }) => chat.skills.list()));
+    const pageOf = (address: string) => /^skill:\/\/([0-9a-f-]{36})\//.exec(address)![1];
+    const digests = new Map(listings.flatMap(({ skills }) => skills.map((skill) => [pageOf(skill.uri), skill.resources === 'dynamic' ? [] : skill.resources.map((file) => file.digest.slice('sha256:'.length))])));
+    const learning = listings[2].skills.find((skill) => skill.frontmatter.name === 'learn-from-a-mailbox')!;
+    const learn = { pageId: pageOf(learning.uri), name: 'learn-from-a-mailbox' };
+    sessions[2].theirs.push(learn);
+    const all = [status, pricing, diary, minutes, budget, learn];
+
+    for (const [n, { who, chat, theirs }] of sessions.entries()) {
+      assert.deepEqual(listings[n].skills.map((skill) => skill.uri).sort(), theirs.map((skill) => `skill://${skill.pageId}/${skill.name}/SKILL.md`).sort(), who.name);
+      const seen: unknown[] = [listings[n]];
+      const others = all.filter((skill) => !theirs.includes(skill));
+      for (const other of others) {
+        for (const path of ['SKILL.md', 'references/notes.md']) {
+          const address = `skill://${other.pageId}/${other.name}/${path}`;
+          const answers = await skillAnswers(chat, address);
+          assert.deepEqual(answers, await unknownSkillAnswers(chat, address), `${who.name}: ${address}`);
+          seen.push(answers);
+        }
+      }
+      // Nothing they got names another's skills, points to them, or holds the digest of anything in them.
+      const hidden = others.flatMap((other) => [other.name, other.pageId, ...(digests.get(other.pageId) ?? [])]);
+      assert.ok(others.every((other) => digests.get(other.pageId)?.length), 'every skill is someone’s');
+      assert.doesNotMatch(JSON.stringify(seen), new RegExp(hidden.join('|')), who.name);
+      await chat.close();
+    }
   });
 });
 

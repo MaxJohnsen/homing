@@ -71,7 +71,7 @@ Guidance is rules and skills. It applies down the tree, the more specific rule w
 **Stored like knowledge.** Guidance uses the same pages and content as knowledge (§3), with its own rules for who may write it, how far it reaches and how it loads. There are two reserved page types, fixed when the page is created:
 
 - A **guidance page.** One per space, with one item per rule. A rule is a requirement or a preference, and can be marked *only here*. It exports as AGENTS.md.
-- A **skill page.** Instructions plus files such as references and scripts, kept as a SKILL.md folder in the [Agent Skills](https://agentskills.io/specification) format, so it comes back out as it went in. It can be served as `skill://` resources. Homing makes skills available; whether an agent can run a skill's scripts depends on its client.
+- A **skill page.** Instructions plus files such as references and scripts, kept as a SKILL.md folder in the [Agent Skills](https://agentskills.io/specification) format, so it comes back out as it went in. An assistant that takes skills from the servers it connects to also gets it as a skill of its own (§10). Homing makes skills available; whether an agent can run a skill's scripts depends on its client.
 
 Homing picks the rules that apply and puts them in order, and requirements always load. Skills are picked by relevance.
 
@@ -381,15 +381,16 @@ Full details are available on demand.
 
 ## 10. The agent interface
 
-Agents use five MCP tools, to be refined by benchmark 2. `remember` changes your private state; `act` does everything else.
+Agents use five MCP tools, to be refined by benchmark 2, and the person's skills. `remember` changes your private state; `act` does everything else.
 
-| Tool | Purpose |
+| What | Purpose |
 |---|---|
 | `context` | Resolve the space and assemble context, including pending proposals |
 | `search` | Search everything you are authorized to see |
 | `read` | Get details, including action schemas, proposals and skills |
 | `remember` | Create or update your private state: knowledge, notes, annotations, identifiers and private tasks |
 | `act` | Change an external system, publish, or make a governed change: `mail.send`, `asana.create_task`, `knowledge.publish`, `guidance.propose`, … |
+| Skills | The person's skills, as skills of the assistant's own, for an assistant that takes skills from MCP servers |
 
 The line between `remember` and `act` is where a change happens and whom it affects:
 
@@ -416,6 +417,7 @@ More about the tools:
 - What rests on something Homing read in a place says so to everyone who sees it, whoever wrote or corrected it: to assistants wherever they read or find it, and in the app beside who wrote it. It says that it rests on an email Homing read and is what was taken from it, not the email's own words, and nothing else of the email, which only its owner opens. It goes by what the item rests on, so rewriting or sharing it can't lose it (§3).
 - When an agent proposes sharing something, Homing tells it who will see it: everyone who can open its space, which takes in the spaces above it, up to the first closed one. So the agent shares it where it is, rather than copying it to reach more people.
 - A new system adds actions to `act`, never new tools. `act` validates arguments, authorization and approvals.
+- An assistant that takes skills from MCP servers, such as Claude Code, gets the person's skills as skills of its own, to load one when a task needs it. They are the skills `read` gets: those in the spaces the person can open and those that reach them from above or through an include, each once, the person's own version where they have one, and Homing's own where it's offered (§2). Each comes whole, every file as `read` gives it, and two with one name in different spaces stay two. Nothing is added to say where a skill applies: `context` still says which apply in a space. A skill that can't be served as an Agent Skill, such as one whose frontmatter doesn't fit that format, is left out, and still comes with `context` and `read`. One the person can't get answers as one that isn't there, and skills are only read this way, never changed.
 - Whether an action publishes depends on its effect, not its name. A draft in a shared mailbox counts as publishing.
 - The account used for an outgoing action is the one you chose, or the only one that fits, and otherwise Homing asks. It never comes from the space, and Homing never moves to another account on its own.
 
