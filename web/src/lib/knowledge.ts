@@ -69,6 +69,8 @@ export interface ItemData {
   readFrom?: string | null;
   /** What it replaced. When it's your private update of something shared that the others still see, shared is true. */
   replaced: { text: string; shared: boolean; until: string } | null;
+  /** The others it replaced, when it replaced several items with one. */
+  joined?: { text: string }[];
   /** What it said before it was last changed, oldest first, each with who wrote that version. */
   earlier: Version[];
 }

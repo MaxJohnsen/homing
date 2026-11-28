@@ -114,6 +114,8 @@ export interface Manifest {
     onlyHere?: boolean;
     /** For a removal: whether it reaches the spaces below, as what it removed did. */
     reachesDown?: boolean;
+    /** For the removal of an item replaced with others by one: that one. */
+    foldedInto?: string;
     /** For a shared copy of the exporter's own private item: that item. */
     publishedFrom: string | null;
     published: { by: string | null; at: string } | null;
@@ -672,6 +674,7 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
             ...(item.kind === 'requirement' || item.kind === 'preference' ? { onlyHere: !item.reachesDown } : {}),
             // A removal reaches as far as what it removes, so the spaces below see it's gone.
             ...(item.kind === 'removed' ? { reachesDown: item.reachesDown } : {}),
+            ...(item.foldedInto ? { foldedInto: item.foldedInto } : {}),
             publishedFrom: item.publishedFrom && itemIds.has(item.publishedFrom) ? item.publishedFrom : null,
             published: item.publishedAt ? { by: key(item.publishedBy) ?? key(elsewhere(item.imported, item.imported?.publishedBy)), at: time(item.publishedAt) } : null,
             sources: (cited.get(item.id) ?? []).filter((citation) => citation.here).map((citation) => citation.sourceId),
@@ -800,8 +803,9 @@ interface Context {
 }
 
 /**
- * The items in an order they can be written in, what one replaced or was shared from before it,
- * and otherwise as they were made. Something it replaced that isn't among them is left as it is.
+ * The items in an order they can be written in, what one replaced, was shared from or was folded
+ * into before it, and otherwise as they were made. Something it replaced that isn't among them is
+ * left as it is.
  */
 function inWritingOrder(items: Item[]): Item[] {
   const byId = new Map(items.map((item) => [item.id, item]));
@@ -822,7 +826,7 @@ function inWritingOrder(items: Item[]): Item[] {
       if (doing.has(item.id)) continue;
       doing.add(item.id);
       stack.push([item, true]);
-      for (const before of [item.publishedFrom, item.supersedes]) {
+      for (const before of [item.publishedFrom, item.supersedes, item.foldedInto]) {
         const target = before === null ? undefined : byId.get(before);
         if (target && !done.has(target.id)) stack.push([target, false]);
       }

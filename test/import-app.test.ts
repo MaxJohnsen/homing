@@ -20,7 +20,7 @@ import { inspect, mentions } from '../src/bundle.ts';
 import { discard, discardStale, endKept, receive } from '../src/import.ts';
 import { bundleFiles, bundleManifest, rewriteReferences, type Manifest } from '../src/export.ts';
 import { addInclude, addRule, removeRule } from '../src/guidance.ts';
-import { addSource, archivePage, createPage, gather, publishItem, supersedeItem, updateItem, writeItem, writeOverview } from '../src/knowledge.ts';
+import { addSource, archivePage, createPage, foldItems, gather, publishItem, supersedeItem, updateItem, writeItem, writeOverview } from '../src/knowledge.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, createSpace, listSpaces } from '../src/spaces.ts';
@@ -118,6 +118,12 @@ before(async () => {
   // A space whose creator isn't known, as when they've left.
   await admin`update spaces set created_by = null, agent = null where id = ${legal}`;
   await as({ person: ana.id, agent: 'Claude' }, (s) => writeItem(s, { pageId: gunnar, body: 'Gunnar asked for the budget by Friday.' }));
+  // Old detail her assistant replaced with one item.
+  await as({ person: ana.id, agent: 'Claude' }, async (s) => {
+    const joined = await writeItem(s, { pageId: gunnar, body: 'Gunnar joined Northwind in 2019.' });
+    const promoted = await writeItem(s, { pageId: gunnar, body: 'Gunnar became project manager in 2021.' });
+    await foldItems(s, [joined.id, promoted.id], { body: 'Gunnar joined Northwind in 2019, and became project manager in 2021.' });
+  });
   // Ana's own note, which her assistant changed for her, so it stays hers.
   const bergen = await as({ ...ana, direct: true }, (s) => writeItem(s, { pageId: gunnar, body: 'Gunnar works from Bergen on Fridays.' }));
   await as({ person: ana.id, agent: 'Claude' }, (s) => updateItem(s, bergen.id, { body: 'Gunnar works from Bergen on Mondays and Fridays.' }));
@@ -1214,7 +1220,7 @@ function meaning(m: Manifest) {
   return {
     items: m.items.map((entry) => ({
       page: pages.get(entry.page), kind: entry.kind, path: entry.path, body: words(entry.body), visibility: entry.visibility, author: by(entry.author),
-      createdAt: entry.createdAt, writtenAt: entry.writtenAt, onlyHere: entry.onlyHere, reachesDown: entry.reachesDown, supersedes: item(entry.supersedes), publishedFrom: item(entry.publishedFrom),
+      createdAt: entry.createdAt, writtenAt: entry.writtenAt, onlyHere: entry.onlyHere, reachesDown: entry.reachesDown, supersedes: item(entry.supersedes), foldedInto: item(entry.foldedInto ?? null), publishedFrom: item(entry.publishedFrom),
       published: entry.published && { by: someone(entry.published.by), at: entry.published.at }, sources: entry.sources.map((id) => sources.get(id)), sourcesElsewhere: entry.sourcesElsewhere,
     })),
     spaces: m.spaces.map((space) => ({
