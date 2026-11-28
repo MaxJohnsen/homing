@@ -602,8 +602,9 @@ export function mcpServer(
   new SkillsExtension({
     source: skillSource(sql, principal),
     cacheHint: { ttlMs: 0, cacheScope: 'private' },
-    // Its warnings name a skill, which a person wrote, and the log never says what a person wrote.
-    onWarning: () => console.warn('mcp: a skill was left out'),
+    // Never called, since a skill it would refuse is left out before it sees it. It's here so the
+    // extension's own handler, which names the skill, can never write to the log.
+    onWarning: () => {},
   }).attach(server);
 
   return server;

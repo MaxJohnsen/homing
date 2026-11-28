@@ -1,9 +1,10 @@
 // Skills over MCP (spec §2, §10). An assistant that takes skills from the servers it connects to,
 // as Claude Code does, gets the person's skills as skills of its own: every one its `read` gets,
-// each once and whole, at an address of its own, and Homing's skill for learning from a mailbox
-// when it's offered to them. Ana runs Acme, with the Website project below it; Cara is her
-// colleague there, and Gunnar, from the client, is only in a closed workshop below it. Microsoft
-// is a stand-in.
+// each once and whole, at an address of its own, but not one in a space they see archived or one
+// another with its name is used instead of in its own space, which still open by their address,
+// and Homing's skill for learning from a mailbox when it's offered to them. Ana runs Acme, with
+// the Website project below it; Cara is her colleague there, and Gunnar, from the client, is only
+// in a closed workshop below it. Microsoft is a stand-in.
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -12,7 +13,7 @@ import { after, before, mock, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { removeSkill, saveSkill } from '../src/skills.ts';
-import { addMember, createSpace } from '../src/spaces.ts';
+import { addMember, archiveSpace, createSpace } from '../src/spaces.ts';
 import { Assistant, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
@@ -159,6 +160,37 @@ test('a private skill reaches only its owner’s assistant, and a shared one eve
   for (const chat of [anas, caras, gunnars]) await chat.close();
 });
 
+test('an assistant isn’t offered a skill in a space the person sees archived, nor one another is used instead of in its own space, and still opens both', async () => {
+  const { ana, cara, gunnar, acme: space, workshop } = await acme();
+  const { report, mine, minutes, invoice } = await as(direct(ana), async (s) => ({
+    report: await saveSkill(s, { spaceId: space, files: [{ path: 'SKILL.md', body: skillMd('status-report', 'Writes Acme’s status report.') }], shared: true }),
+    // Ana's own with its name in Acme, which is used there instead of the shared one, for her.
+    mine: await saveSkill(s, { spaceId: space, files: [{ path: 'SKILL.md', body: skillMd('status-report', 'Ana’s way for Acme.') }] }),
+    minutes: await saveSkill(s, { spaceId: workshop, files: [{ path: 'SKILL.md', body: skillMd('minutes', 'Takes the workshop’s minutes.') }], shared: true }),
+    invoice: await saveSkill(s, { spaceId: ana.personalSpaceId, files: [{ path: 'SKILL.md', body: skillMd('invoice', 'Prepares an invoice.') }] }),
+  }));
+  const [anas, caras, gunnars] = [await assistantOf(ana), await assistantOf(cara), await assistantOf(gunnar)];
+  assert.deepEqual(await listed(anas), [uri(mine.pageId, 'status-report'), uri(minutes.pageId, 'minutes'), uri(invoice.pageId, 'invoice')].sort());
+  assert.deepEqual(await listed(caras), [uri(report.pageId, 'status-report')]);
+  assert.deepEqual(await listed(gunnars), [uri(report.pageId, 'status-report'), uri(minutes.pageId, 'minutes')].sort());
+
+  // Ana archives Acme, and the spaces in it with it, so their skills aren't offered to anyone who sees that.
+  await as(direct(ana), (s) => archiveSpace(s, space, true));
+  assert.deepEqual(await listed(anas), [uri(invoice.pageId, 'invoice')]);
+  assert.deepEqual(await listed(caras), []);
+  // Gunnar, only in the closed workshop, can't see that Acme is archived, and learns nothing of it.
+  assert.deepEqual(await listed(gunnars), [uri(report.pageId, 'status-report'), uri(minutes.pageId, 'minutes')].sort());
+
+  // Each one still opens by its address, and with read.
+  for (const skill of [report, mine, minutes]) {
+    const { skill: entry } = await anas.skills.get(uri(skill.pageId, skill.name));
+    assert.match((await anas.skills.read(entry)).text!, new RegExp(`^---\\nname: ${skill.name}\\n`));
+    assert.ok((await anas.call('read', { ref: `page:${skill.pageId}` })).text.includes(skill.name));
+  }
+  assert.equal((await caras.skills.get(uri(report.pageId, 'status-report'))).skill.uri, uri(report.pageId, 'status-report'));
+  for (const chat of [anas, caras, gunnars]) await chat.close();
+});
+
 test('a skill opens only at the address its entry gives, and one near it answers as a skill that isn’t there, whoever’s it is', async () => {
   const { ana, cara, acme: space } = await acme();
   const { report, talks } = await as(direct(ana), async (s) => ({
@@ -214,6 +246,12 @@ test('Homing’s skill for learning from a mailbox comes with a connected mailbo
   const context = (await anas.call('context', { request: 'Learn from my mailbox', space: `space:${space}` })).text;
   assert.ok(context.includes(`follow the skill learn-from-a-mailbox (page:${entry.uri.slice('skill://'.length, 'skill://'.length + 36)})`), context);
   assert.equal((await anas.skills.read(entry)).text, skillFile);
+  // A mailbox whose connection needs Ana to sign in again doesn't bring it, until she has.
+  await admin`update connections set status = 'needs attention' where person_id = ${ana.id}`;
+  assert.deepEqual(await listed(anas), []);
+  assert.deepEqual(await skillAnswers(anas, entry.uri), await unknownSkillAnswers(anas, entry.uri));
+  await admin`update connections set status = 'connected' where person_id = ${ana.id}`;
+  assert.deepEqual(await listed(anas), [entry.uri]);
   // Cara, with no mailbox of her own, doesn't get it, though she works where Ana's is.
   const caras = await assistantOf(cara);
   assert.deepEqual(await listed(caras), []);

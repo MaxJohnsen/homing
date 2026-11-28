@@ -36,7 +36,7 @@ You have a private side in every space you can access, including spaces you can 
 
 **Guidance** tells agents how to behave.
 - A **rule** is either a *requirement* (must be followed) or a *preference* (can be overridden by a more specific one).
-- A **skill** describes how to do a task. Assistants that support skills from MCP servers, such as Claude and Claude Code, get yours as skills of their own.
+- A **skill** describes how to do a task. Assistants that support skills from MCP servers, such as [Claude and Claude Code](https://github.com/modelcontextprotocol/ext-skills/blob/main/docs/implementations.md), get yours as skills of their own.
 - Guidance applies to its space and every space below it, unless it is marked *only here*.
 - Guidance can include other guidance instead of copying it. Including it never gives anyone access to it.
 

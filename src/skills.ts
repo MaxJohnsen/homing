@@ -109,15 +109,22 @@ export async function learningSkill(s: Session, kind: string, spaceId: string): 
 }
 
 /**
- * Every skill the person's assistant can get by its reference, each once, as readSkill reads it:
- * those in the spaces they can open and those that reach them from above or through an include,
- * their private version where they have one. Then Homing's own that are offered to them.
+ * The skills offered to the person's assistant, each once, as readSkill reads it: those it can get
+ * by reference, but not one in a space they see archived, as far as they can see, nor one that
+ * skillsFor doesn't give in its own space, since another with its name is used there instead.
+ * Then Homing's own that are offered to them.
  */
 export async function offeredSkills(s: Session): Promise<SkillFolder[]> {
-  return [...(await skillFolders(s)), ...(await offeredHomingSkills(s))];
+  const archived = new Set((await listSpaces(s)).filter((space) => space.archived).map((space) => space.id));
+  const skills = (await skillFolders(s)).filter((skill) => !archived.has(skill.spaceId));
+  const used = new Map<string, Set<string>>();
+  for (const spaceId of new Set(skills.map((skill) => skill.spaceId))) {
+    used.set(spaceId, new Set((await skillsFor(s, spaceId)).map((skill) => skill.pageId)));
+  }
+  return [...skills.filter((skill) => used.get(skill.spaceId)!.has(skill.pageId)), ...(await offeredHomingSkills(s))];
 }
 
-/** One skill of offeredSkills, by its reference. */
+/** A skill the person's assistant can get by its reference, offered or not: any readSkill reads, and Homing's own that are offered. */
 export async function offeredSkill(s: Session, pageId: string): Promise<SkillFolder | undefined> {
   if (homingSkill(pageId)) return (await offeredHomingSkills(s)).find((skill) => skill.pageId === pageId);
   return (await skillFolders(s, pageId))[0];
