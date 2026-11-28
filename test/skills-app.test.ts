@@ -159,6 +159,37 @@ test('a private skill reaches only its owner’s assistant, and a shared one eve
   for (const chat of [anas, caras, gunnars]) await chat.close();
 });
 
+test('a skill opens only at the address its entry gives, and one near it answers as a skill that isn’t there, whoever’s it is', async () => {
+  const { ana, cara, acme: space } = await acme();
+  const { report, talks } = await as(direct(ana), async (s) => ({
+    report: await saveSkill(s, { spaceId: space, files: [{ path: 'SKILL.md', body: skillMd('status-report', 'Writes Acme’s status report.') }], shared: true }),
+    talks: await saveSkill(s, { spaceId: ana.personalSpaceId, files: [{ path: 'SKILL.md', body: skillMd('salary-talks', 'Prepares Ana’s salary talks.') }] }),
+  }));
+  // A skill's folder with and without a slash, its name alone or as the folder, another scheme,
+  // its reference in capitals, and its name or SKILL.md written with a percent sign.
+  const near = (pageId: string, name: string) => [
+    `skill://${pageId}/${name}`,
+    `skill://${pageId}/${name}/`,
+    name,
+    `skill://${name}/SKILL.md`,
+    `file:///${pageId}/${name}/SKILL.md`,
+    `skill://${pageId.toUpperCase()}/${name}/SKILL.md`,
+    `skill://${pageId}/%${name.charCodeAt(0).toString(16)}${name.slice(1)}/SKILL.md`,
+    `skill://${pageId}/${name}/SKILL%2Emd`,
+  ];
+  const nobodys = near(crypto.randomUUID(), 'no-such-skill');
+  const [anas, caras] = [await assistantOf(ana), await assistantOf(cara)];
+  // Ana's own skills, the shared one Cara gets too, and Ana's private one, which Cara can't.
+  for (const [chat, skill] of [[anas, report], [anas, talks], [caras, report], [caras, talks]] as const) {
+    for (const [n, address] of near(skill.pageId, skill.name).entries()) {
+      const answers = await skillAnswers(chat, address);
+      assert.ok(answers.every((answer) => answer.startsWith('{"code":-32602,')), `${address}\n${answers.join('\n')}`);
+      assert.deepEqual(answers, await skillAnswers(chat, nobodys[n]), address);
+    }
+  }
+  for (const chat of [anas, caras]) await chat.close();
+});
+
 /** Someone connects their work mailbox in a space, all the way through Microsoft's page. */
 async function connectMailbox(who: Member, space: string) {
   const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.name.toLowerCase()}.${crypto.randomUUID()}@acme.test`, name: `${who.name} Berg` };

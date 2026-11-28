@@ -614,7 +614,8 @@ export function mcpServer(
  * the ones their assistant can get with `read`, at skill://<page id>/<name>/SKILL.md with their
  * files beside it, so two with one name stay two. One the extension can't serve as an Agent Skill,
  * such as one whose frontmatter it can't read, is left out, and stays in `context` and `read`.
- * Anything else answers as a skill that isn't there.
+ * Only the addresses its entry gives are served, exactly as it gives them, and any other answers
+ * as a skill that isn't there.
  */
 function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
   // Its entry, with each file's digest and size, from the text served, or nothing when it can't be served.
@@ -626,16 +627,11 @@ function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
       return undefined;
     }
   };
-  // The skill a URI is in, served, and the path of its file there.
+  // The skill served whose reference an address starts with. The rest of it is checked against its entry.
   const at = async (uri: string) => {
-    const [, pageId, name, path] = /^skill:\/\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/([a-z0-9-]+)\/(.+)$/.exec(URL.parse(uri)?.href ?? '') ?? [];
+    const [, pageId] = /^skill:\/\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\//.exec(uri) ?? [];
     const skill = pageId ? await withPrincipal(sql, principal, (s) => offeredSkill(s, pageId)) : undefined;
-    const found = skill?.name === name ? await served(skill) : undefined;
-    try {
-      return found && { ...found, path: path.split('/').map(decodeURIComponent).join('/') };
-    } catch {
-      return undefined;
-    }
+    return skill && served(skill);
   };
   return {
     list: async () => {
@@ -644,11 +640,14 @@ function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
     },
     get: async (uri) => {
       const found = await at(uri);
-      return found?.path === 'SKILL.md' ? found.entry : undefined;
+      return found?.entry.uri === uri ? found.entry : undefined;
     },
+    // A file at an address its entry lists, whose path is the rest of that address.
     read: async (uri) => {
       const found = await at(uri);
-      const file = found?.skill.files.find((candidate) => candidate.path === found.path);
+      const listed = found && found.entry.resources !== 'dynamic' && found.entry.resources.some((resource) => resource.uri === uri);
+      const path = listed ? uri.split('/').slice(4).map(decodeURIComponent).join('/') : undefined;
+      const file = found?.skill.files.find((candidate) => candidate.path === path);
       return file && { text: file.body, mimeType: file.path.endsWith('.md') ? 'text/markdown' : 'text/plain' };
     },
   };
