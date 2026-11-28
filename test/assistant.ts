@@ -2,10 +2,18 @@
 // names itself with a client metadata document on its own site, sends the
 // person to Homing to sign in and allow it, then acts as them over MCP.
 
-import { Client, StreamableHTTPClientTransport, type OAuthClientProvider } from '@modelcontextprotocol/client';
+import assert from 'node:assert/strict';
+import { Client, StreamableHTTPClientTransport, type ClientOptions, type OAuthClientProvider } from '@modelcontextprotocol/client';
+import { SKILLS_EXTENSION_ID, SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import type { Browser } from './browser.ts';
 
 const redirectUrl = 'http://localhost:9999/callback';
+
+/** An assistant that takes skills from the servers it connects to, as Claude Code does, on the newest protocol it speaks. */
+export const takesSkills: ClientOptions = {
+  capabilities: { extensions: { [SKILLS_EXTENSION_ID]: {} } },
+  versionNegotiation: { mode: 'auto' },
+};
 
 /** Assistants' client metadata documents, as their own sites serve them. */
 export const assistants = {
@@ -89,9 +97,9 @@ export class Assistant {
     await new StreamableHTTPClientTransport(this.mcpUrl, { authProvider: this.provider }).finishAuth(callback.searchParams);
   }
 
-  /** A new MCP session, like a new conversation. */
-  async open() {
-    const client = new Client({ name: this.metadata.client_name, version: '1.0.0' });
+  /** A new MCP session, like a new conversation, with what the assistant supports, such as skills. */
+  async open(options?: ClientOptions) {
+    const client = new Client({ name: this.metadata.client_name, version: '1.0.0' }, options);
     await client.connect(new StreamableHTTPClientTransport(this.mcpUrl, { authProvider: this.provider }));
     const call = async (name: string, args: Record<string, unknown>) => {
       const result = await client.callTool({ name, arguments: args });
@@ -99,8 +107,31 @@ export class Assistant {
       return { text, failed: Boolean(result.isError) };
     };
     const tools = async () => (await client.listTools()).tools.map((tool) => tool.name).sort();
-    return { call, tools, client, close: () => client.close() };
+    return { call, tools, client, skills: new SkillsClient(client), close: () => client.close() };
   }
+}
+
+type Session = Awaited<ReturnType<Assistant['open']>>;
+
+/** How Homing answers getting the skill at an address and reading the file there, with the address left out, so answers compare. */
+export async function skillAnswers(session: Session, address: string): Promise<string[]> {
+  const answer = async (attempt: Promise<unknown>) => {
+    try {
+      await attempt;
+      return 'served';
+    } catch (error) {
+      const { code, message, data } = error as { code?: number; message: string; data?: unknown };
+      return JSON.stringify({ code, message, data }).replaceAll(address, '…');
+    }
+  };
+  return [await answer(session.skills.get(address)), await answer(session.client.readResource({ uri: address }))];
+}
+
+/** How Homing answers for a skill that isn't there, at the address with a reference nobody has: invalid params, as for any unknown address. */
+export async function unknownSkillAnswers(session: Session, address: string): Promise<string[]> {
+  const answers = await skillAnswers(session, address.replace(/^skill:\/\/[0-9a-f-]{36}/, `skill://${crypto.randomUUID()}`));
+  assert.ok(answers.every((answer) => answer.startsWith('{"code":-32602,')), answers.join('\n'));
+  return answers;
 }
 
 /** Follows redirects in the browser until a page of Homing's own, or the assistant's callback. */

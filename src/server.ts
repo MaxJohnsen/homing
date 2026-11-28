@@ -12,7 +12,7 @@ import { authDatabaseUrl, connect, type Sql } from './db.ts';
 import { smtpMailer, type Mailer } from './email.ts';
 import { keepTidy } from './import.ts';
 import { setupLink } from './invites.ts';
-import { mcpServer } from './mcp.ts';
+import { approvalCard, mcpServer } from './mcp.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
 import { vault } from './vault.ts';
@@ -181,8 +181,10 @@ const cardClients = ['https://claude.ai/oauth/mcp-oauth-client-metadata'];
 
 /**
  * What an assistant asked for, as the log says it, such as `mcp: Claude
- * tools/call act`: the method and the tool or resource, each only when it's
- * a plain name, never the arguments or anything else a person wrote.
+ * tools/call act`: the method, and the tool when it's a plain name, never the
+ * arguments or anything else a person wrote. An address can hold a skill's
+ * name or a file's path, so it's only `skill` or `resource`, unless it's
+ * Homing's own approval card, and what's asked of skills is only `skill`.
  * Undefined for what isn't logged.
  */
 function askedFor(body: string, assistant: string): string | undefined {
@@ -194,7 +196,13 @@ function askedFor(body: string, assistant: string): string | undefined {
   }
   const plain = (value: unknown): value is string => typeof value === 'string' && /^[\w:/.-]{1,200}$/.test(value);
   if (!plain(message?.method) || message.method.startsWith('notifications/')) return undefined;
-  const what = [message.params?.name, message.params?.uri].find(plain);
+  const { name, uri } = message.params ?? {};
+  const what =
+    message.method === 'tools/call'
+      ? plain(name) && name
+      : message.method.startsWith('skills/')
+        ? (name !== undefined || uri !== undefined) && 'skill'
+        : uri !== undefined && (uri === approvalCard ? approvalCard : typeof uri === 'string' && /^skill:/i.test(uri) ? 'skill' : 'resource');
   return `mcp: ${assistant} ${message.method}${what ? ` ${what}` : ''}`;
 }
 
