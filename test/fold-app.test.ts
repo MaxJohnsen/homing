@@ -12,11 +12,11 @@ import { strFromU8, unzipSync } from 'fflate';
 import { authDatabaseUrl } from '../src/db.ts';
 import { bundleManifest } from '../src/export.ts';
 import { addRule } from '../src/guidance.ts';
-import { createPage, foldItems, supersedeItem, writeItem } from '../src/knowledge.ts';
+import { addSource, createPage, foldItems, search, supersedeItem, writeItem } from '../src/knowledge.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, importAgain, member, refused, share, until, type Member } from './helpers.ts';
+import { admin, as, db, importAgain, importInto, member, refused, share, until, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -139,6 +139,55 @@ test('an assistant replaces several of its own items on a page with one, which s
   // One item named twice is one replaced, as on its own.
   const once = await claude.call('remember', { replaces: [`item:${told}`, `item:${told}`], text: `${story} The site has run since.` });
   assert.equal(once.text, `Saved as item:${savedAs(once)}. item:${told} is kept as what used to be true. It's in Acme (space:${acme}), where that item is.`);
+  await claude.close();
+});
+
+test('the item that replaced several is replaced with others in turn, and each keeps what it replaced', async () => {
+  const { ana, acme, claude } = await world();
+  // What each said, by its reference.
+  const said = new Map<string, string>();
+  const saved = (text: string, answer: { text: string; failed: boolean }) => {
+    const item = savedAs(answer);
+    said.set(item, text);
+    return item;
+  };
+  const write = async (text: string) => saved(text, await claude.call('remember', { space: `space:${acme}`, page: 'Northwind', text }));
+  const fold = async (items: string[], text: string) => saved(text, await claude.call('remember', { replaces: items.map((item) => `item:${item}`), text }));
+  // What stands first on the page is written first.
+  const client = await write('Northwind has been Acme’s client since 2015.');
+  const [asked, won, pilot] = [await write('Northwind asked for a new booking site in March 2022.'), await write('Acme won the tender in April 2022.'), await write('The pilot went live in Bergen in June 2022.')];
+  const page = await pageOf(client);
+  const tender = await fold([asked, won], 'Acme won Northwind’s tender for a new booking site in spring 2022.');
+  const booking = await fold([tender, pilot], 'Acme won Northwind’s tender for a new booking site in spring 2022, and its pilot went live in Bergen that June.');
+  // The client item stood first, so the newest stands in its place, and the one before it is removed.
+  const text = 'Northwind has been Acme’s client since 2015. Acme built its booking site in 2022.';
+  const latest = await fold([booking, client], text);
+
+  // Each says what it replaced, and each it replaced says what replaced it.
+  const replaced: [string, string[]][] = [[tender, [asked, won]], [booking, [tender, pilot]], [latest, [client, booking]]];
+  for (const [item, those] of replaced) {
+    const read = (await claude.call('read', { ref: `item:${item}` })).text;
+    assert.ok(read.includes(`\nIt replaced 2 items with one: item:${those[0]} and item:${those[1]}.\n`), read);
+    const listed = read.split('\n## What it replaced\n')[1].split('\n').filter((line) => line.startsWith('- '));
+    assert.deepEqual(listed.map((line) => /\(item:([0-9a-f-]{36})\)$/.exec(line)![1]), those, read);
+    for (const old of those) {
+      assert.match((await claude.call('read', { ref: `item:${old}` })).text, new RegExp(`\\nNo longer true since ${today()}: replaced by item:${item}\\.(\\n|$)`), old);
+    }
+  }
+
+  // Only the newest is current: on the page, in the search for what is current, and in what changed.
+  assert.deepEqual(await itemsOn(claude, page), [latest]);
+  const hits = await as({ person: ana.id, agent: 'Claude' }, (s) => search(s, 'Northwind booking site Bergen tender client', { current: true }));
+  const all = [client, asked, won, pilot, tender, booking, latest];
+  assert.deepEqual(hits.filter((hit) => all.includes(hit.id)).map((hit) => hit.id), [latest]);
+  const changes = (await ana.browser.json('/api/changes')).body.changes.filter((change: { pageId: string }) => change.pageId === page);
+  assert.deepEqual(changes.map((change: { itemId: string }) => change.itemId), [latest]);
+
+  // Nothing is deleted: every earlier item is kept as it was, each removed by a mark that names what replaced it.
+  const rows = await admin`select id, body from content where id in ${admin(all)}`;
+  assert.deepEqual(new Map(rows.map((row) => [row.id, row.body])), said);
+  const marks = await admin`select supersedes, folded_into from content where page_id = ${page} and kind = 'removed' order by created_at`;
+  assert.deepEqual(marks.map((mark) => [mark.supersedes, mark.foldedInto]), [[won, tender], [pilot, booking], [booking, latest]]);
   await claude.close();
 });
 
@@ -366,24 +415,64 @@ test('a page with items replaced with one moves, is exported and imported, and i
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
+test('imported items resting on sources their export didn’t hold, replaced with one, leave it resting on all of those', async () => {
+  const { ana, acme, claude } = await world();
+  // Her assistant's notes in Acme rest on notes she keeps in her personal space, which no export of Acme holds:
+  // two under one item and its earlier version, five under another, and none under a third.
+  await as({ person: ana.id, agent: 'Claude' }, async (s) => {
+    const page = await createPage(s, { spaceId: acme, title: 'Northwind contract' });
+    const notes = async (count: number) => {
+      const kept: string[] = [];
+      for (let at = 0; at < count; at++) kept.push((await addSource(s, { spaceId: ana.personalSpaceId, excerpt: `Contract note ${count}.${at}` })).id);
+      return kept;
+    };
+    const signed = await writeItem(s, { pageId: page, body: 'Northwind signed in 2022.', sources: await notes(2) });
+    await supersedeItem(s, signed.id, { body: 'Northwind signed in March 2022.' });
+    await writeItem(s, { pageId: page, body: 'The contract runs to 2027.', sources: await notes(5) });
+    await writeItem(s, { pageId: page, body: 'Notice is three months.' });
+  });
+  const response = await ana.browser.fetch(`/api/spaces/${acme}/export`);
+  const copy = await importAgain(ana, new Uint8Array(await response.arrayBuffer()), 'Acme, imported');
+  const there = new Map((await admin`select body, id from content where space_id = ${copy} and kind = 'text'`).map((row) => [row.body, row.id]));
+  const text = 'Northwind signed in March 2022, for a contract that runs to 2027 with three months’ notice.';
+  const story = savedAs(await claude.call('remember', {
+    replaces: ['Northwind signed in March 2022.', 'The contract runs to 2027.', 'Notice is three months.'].map((body) => `item:${there.get(body)}`),
+    text,
+  }));
+
+  // Sharing it says it rests on all seven, and so does exporting it again, in homing.json and on its page.
+  const sharing = (await ana.browser.json(`/api/items/${story}/publication`)).body;
+  assert.deepEqual([sharing.hiddenElsewhere, sharing.hiddenUnseen, sharing.copy], [7, 0, true]);
+  const again = unzipSync(new Uint8Array(await (await ana.browser.fetch(`/api/spaces/${copy}/export`)).arrayBuffer()));
+  const manifest = bundleManifest((path) => strFromU8(again[path]));
+  assert.equal(manifest.items.find((item) => item.id === story)!.sourcesElsewhere, 7);
+  const readable = Object.entries(again).find(([path, file]) => path.startsWith('knowledge/') && strFromU8(file).includes('title: Northwind contract'))!;
+  assert.ok(strFromU8(readable[1]).includes(`${text}\n\n_Also rests on 7 sources not in this export._`), strFromU8(readable[1]));
+  await claude.close();
+});
+
 test('straight against the database, an item is folded into another only as replacing it on the writer’s own side would be allowed', async () => {
   const { ana, cara, acme } = await world();
   const claude = { person: ana.id, agent: 'Claude' };
   const carasClaude = { person: cara.id, agent: 'Claude' };
+  // What an item is folded into replaced one of its writer's own, as the new item of a fold does.
+  const replacing = async (s: Parameters<typeof writeItem>[0], pageId: string, body: string) =>
+    (await supersedeItem(s, (await writeItem(s, { pageId, body: `${body} At first.` })).id, { body }))!.id;
   // A page only Ana sees, written by her assistant, and one everyone in Acme sees.
-  const { page, mine, other, into } = await as(claude, async (s) => {
+  const { page, mine, other, alone, into, retired, gone } = await as(claude, async (s) => {
     const page = await createPage(s, { spaceId: acme, title: 'Northwind' });
-    const [mine, other, into] = [await writeItem(s, { pageId: page, body: 'One.' }), await writeItem(s, { pageId: page, body: 'Two.' }), await writeItem(s, { pageId: page, body: 'Both.' })];
-    return { page, mine: mine.id, other: other.id, into: into.id };
+    const [mine, other, alone] = [await writeItem(s, { pageId: page, body: 'One.' }), await writeItem(s, { pageId: page, body: 'Two.' }), await writeItem(s, { pageId: page, body: 'Alone.' })];
+    const retired = await replacing(s, page, 'Retired.');
+    await supersedeItem(s, retired, { body: 'Retired, since.' });
+    return { page, mine: mine.id, other: other.id, alone: alone.id, into: await replacing(s, page, 'Both.'), retired, gone: await replacing(s, page, 'Gone.') };
   });
   const [title] = await admin`select id from content where page_id = ${page} and kind = 'title'`;
   const hers = await as({ ...ana, direct: true }, async (s) => (await writeItem(s, { pageId: page, body: 'Mine.' })).id);
   const open = await as({ ...ana, direct: true }, (s) => createPage(s, { spaceId: acme, title: 'Acme', shared: true }));
   const theirs = await as({ ...cara, direct: true }, async (s) => (await writeItem(s, { pageId: open, body: 'Shared.', shared: true })).id);
-  const [anas, caras] = [
-    await as(claude, async (s) => (await writeItem(s, { pageId: open, body: 'Ana’s.' })).id),
-    await as(carasClaude, async (s) => (await writeItem(s, { pageId: open, body: 'Cara’s.' })).id),
-  ];
+  const [anas, caras] = [await as(claude, (s) => replacing(s, open, 'Ana’s.')), await as(carasClaude, (s) => replacing(s, open, 'Cara’s.'))];
+  // Ana's own update of what Cara shared, which only Ana sees.
+  const update = await as({ ...ana, direct: true }, async (s) => (await supersedeItem(s, theirs, { body: 'Shared, as Ana has it.' }))!.id);
   const fold = (who: { person: string; agent?: string; direct?: true }, values: { supersedes: string; foldedInto: string | null; on?: string; kind?: string; privateTo?: string | null }) =>
     as(who, (s) => s.tx`
       insert into content (page_id, space_id, private_to, kind, body, supersedes, folded_into)
@@ -391,6 +480,7 @@ test('straight against the database, an item is folded into another only as repl
     `);
   // Allowed: the person's own assistant folding its own text into its own.
   await fold(claude, { supersedes: other, foldedInto: into });
+  await fold(claude, { supersedes: gone, foldedInto: into });
   // Not what a person wrote, unless the person does it, nor a title, nor into what isn't text.
   await assert.rejects(fold(claude, { supersedes: hers, foldedInto: into }), refused);
   await fold({ ...ana, direct: true }, { supersedes: hers, foldedInto: into });
@@ -403,6 +493,17 @@ test('straight against the database, an item is folded into another only as repl
   // Cara can't fold Ana's, nor fold her own into Ana's: she can't see them.
   await assert.rejects(fold(carasClaude, { on: open, supersedes: anas, foldedInto: caras }), refused);
   await assert.rejects(fold(carasClaude, { on: open, supersedes: caras, foldedInto: anas }), refused);
+  // Nor into itself, into what's no longer current, by a replacement or a fold, into what didn't
+  // replace something of hers, as her update of something shared didn't, or into what's on another
+  // page. Into what isn't there, the answer is the same.
+  for (const [on, supersedes, foldedInto] of [[page, into, into], [page, mine, retired], [page, mine, gone], [page, mine, alone], [open, anas, update], [page, mine, anas], [page, mine, crypto.randomUUID()]]) {
+    await assert.rejects(fold(claude, { on, supersedes, foldedInto }), refused, `${supersedes} into ${foldedInto}`);
+  }
+  // Nor her own update of something shared, even as she edits directly: it isn't wholly hers.
+  await assert.rejects(fold({ ...ana, direct: true }, { on: open, supersedes: update, foldedInto: anas }), refused);
+  // What is wholly hers goes into that one.
+  const alsoHers = await as(claude, async (s) => (await writeItem(s, { pageId: open, body: 'Ana’s too.' })).id);
+  await fold(claude, { on: open, supersedes: alsoHers, foldedInto: anas });
   // A removal on a knowledge page is always folded into something, and only a removal is.
   await assert.rejects(fold(claude, { supersedes: mine, foldedInto: null }), { code: '23514' });
   await assert.rejects(fold(claude, { supersedes: mine, foldedInto: into, kind: 'text' }), { code: '23514' });
@@ -410,5 +511,35 @@ test('straight against the database, an item is folded into another only as repl
   const rule = await as({ ...ana, direct: true }, (s) => addRule(s, { spaceId: acme, kind: 'preference', body: 'Keep it short.' }));
   const another = await as({ ...ana, direct: true }, (s) => addRule(s, { spaceId: acme, kind: 'preference', body: 'Keep it plain.' }));
   await assert.rejects(fold({ ...ana, direct: true }, { on: rule.pageId, supersedes: rule.id, foldedInto: another.id }), { code: '23514' });
-  assert.deepEqual((await admin`select supersedes from content where folded_into = ${into} order by created_at`).map((row) => row.supersedes), [other, hers]);
+  assert.deepEqual((await admin`select supersedes from content where folded_into = ${into} order by created_at`).map((row) => row.supersedes), [other, gone, hers]);
+
+  // Nor through an import, which the store checks the same way as it's written.
+  const now = new Date().toISOString();
+  const imported = (items: Record<string, unknown>[]) => {
+    const space = crypto.randomUUID();
+    const page = crypto.randomUUID();
+    return {
+      from: { instance: 'https://elsewhere.test', exportedBy: 'Ana', exportedAt: now, space: crypto.randomUUID() },
+      spaces: [{ id: space, name: 'Imported', parent: null, closed: false, archivedAt: null, imported: {} }],
+      pages: [{ id: page, space, type: null, createdAt: now, archivedAt: null, imported: {} }],
+      items: items.map((fields) => ({ page, space, kind: 'text', path: null, body: 'Hello', private: true, supersedes: null, reachesDown: false, publishedFrom: null, publishedAt: null, createdAt: now, writtenAt: now, imported: {}, ...fields })),
+    };
+  };
+  // Each with items of its own: x, y, z and w, in that order.
+  const items = (shape: (x: string, y: string, z: string, w: string) => Record<string, unknown>[]) =>
+    imported(shape(crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()));
+  const removal = (supersedes: string, foldedInto: string) => ({ id: crypto.randomUUID(), kind: 'removed', body: '', supersedes, foldedInto });
+  // One that holds together goes in, and is undone here.
+  await assert.rejects(as({ ...ana, direct: true }, async (s) => {
+    await importInto(s, items((x, y, z) => [{ id: x }, { id: y }, { id: z, supersedes: y }, removal(x, z)]) as never);
+    throw new Error('undone');
+  }), /undone/);
+  for (const bundle of [
+    items((x) => [{ id: x }, removal(x, x)]),
+    items((x, y, z, w) => [{ id: x }, { id: y }, { id: z, supersedes: y }, { id: w, supersedes: z }, removal(x, z)]),
+    items((x, y) => [{ id: x }, { id: y }, removal(x, y)]),
+    items((x, y, z, w) => [{ id: x, private: false }, { id: y, supersedes: x }, { id: z }, { id: w, supersedes: z }, removal(y, w)]),
+  ]) {
+    await assert.rejects(as({ ...ana, direct: true }, (s) => importInto(s, bundle as never)), refused, JSON.stringify(bundle.items));
+  }
 });

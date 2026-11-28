@@ -462,6 +462,9 @@ export async function foldItems(s: Session, itemIds: string[], input: { body: st
     )
     select carry_citations(line.id, ${item.id}::uuid) from line
   `;
+  // And what they rested on outside the exports they were imported from, added up, as carrying
+  // keeps one count.
+  await s.tx`select carry_sources_elsewhere(${item.id}::uuid)`;
   return item;
 }
 

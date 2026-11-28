@@ -54,7 +54,9 @@ end
 $$;
 
 -- Folding an item into another is replacing it on the writer's own side: the
--- same rule as for text, of text they see, into text of their own they see.
+-- same rule as for text, of text they see that's theirs back to its first
+-- version, into another current text item of theirs on the page that itself
+-- replaced one of theirs, so it's never on the shared side.
 create or replace function check_replacement() returns trigger
 language plpgsql set search_path = public, pg_temp
 as $$
@@ -78,7 +80,14 @@ begin
           and (new.folded_into is null or (
             replaced.kind = 'text'
             and ((current_agent() is null and current_space_id() is null) or not by_person(replaced.written_by, replaced.agent, replaced.imported))
-            and exists (select from content joined where joined.id = new.folded_into and joined.kind = 'text' and joined.private_to = new.private_to)
+            and exists (select from content f where f.id = first_of(replaced.id) and f.private_to = new.private_to)
+            and new.folded_into <> new.supersedes
+            and exists (
+              select from content joined
+              join content earlier on earlier.id = joined.supersedes and earlier.private_to = new.private_to
+              where joined.id = new.folded_into and joined.kind = 'text' and joined.private_to = new.private_to and joined.page_id = new.page_id
+                and not exists (select from content later where later.supersedes = joined.id)
+            )
           ))
         else false
       end
@@ -88,6 +97,30 @@ begin
   return new;
 end
 $$;
+
+-- What the item that replaced several with one rests on outside the exports
+-- they were imported from: what each of them did, added up, since carrying
+-- each one's citations keeps only one count. An earlier version counts what
+-- its item does, so only the items themselves are counted. Only for the
+-- person's own item, and theirs on its page, as carry_citations.
+create function carry_sources_elsewhere(fold uuid) returns void
+language sql security definer set search_path = public, pg_temp
+as $$
+  with folded as (
+    select (f.imported ->> 'sourcesElsewhere')::integer as n
+    from content t
+    join content f on f.id = t.supersedes or f.id in (select m.supersedes from content m where m.folded_into = t.id)
+    where t.id = fold and t.private_to = current_person_id() and t.written_by is not distinct from current_person_id()
+      and t.space_id in (select accessible_spaces())
+      and exists (select from content m where m.folded_into = t.id)
+      and f.page_id = t.page_id and f.private_to = current_person_id() and f.imported ? 'sourcesElsewhere'
+  )
+  update content t set imported = coalesce(t.imported, '{}') || jsonb_build_object('sourcesElsewhere', (select sum(n) from folded))
+  where t.id = fold and exists (select from folded)
+$$;
+
+revoke execute on function carry_sources_elsewhere from public;
+grant execute on function carry_sources_elsewhere to homing_app;
 
 -- Writes a batch of an import as 0038 has it, with what each removal folded
 -- the item it replaces into.

@@ -429,6 +429,14 @@ test('an export that’s damaged, changed or too big is refused, with nothing cr
     ['a page in a space outside it', bundle((m) => { m.pages[0].space = cara.personalSpaceId; }), /isn’t in the export/],
     ['a circle of replacements', bundle((m) => { const later = m.items.find((item) => item.supersedes)!; m.items.find((item) => item.id === later.supersedes)!.supersedes = later.id; }), /isn’t on its page before it/],
     ['a removal that reaches elsewhere than its rule', bundle((m) => { const removal = m.items.find((item) => item.kind === 'removed')!; removal.reachesDown = !removal.reachesDown; }), /reaches further or less far/],
+    // A fold's removal is of what's wholly the exporter's own, into another current item of theirs that replaced one of theirs.
+    ['a fold into what it removes', bundle((m) => { const removal = m.items.find((item) => item.foldedInto)!; removal.foldedInto = removal.supersedes!; }), /folded into something that isn’t another current item/],
+    ['a fold into what was replaced', bundle((m) => {
+      const removal = m.items.find((item) => item.foldedInto)!;
+      removal.foldedInto = m.items.find((item) => item.id === removal.foldedInto)!.supersedes!;
+    }), /folded into something that isn’t another current item/],
+    ['a fold into what replaced nothing', bundle((m) => { m.items.find((item) => item.foldedInto)!.foldedInto = m.items.find((item) => item.body === 'Gunnar asked for the budget by Friday.')!.id; }), /folded into something that isn’t another current item/],
+    ['a fold of an update of something shared', bundle((m) => { m.items.find((item) => item.foldedInto)!.supersedes = m.items.find((item) => item.body === 'Project manager at Northwind, moving to Oslo in 2027.')!.id; }), /removes something it can’t/],
     ['a wrong type', bundle((m) => Object.assign(m.items[0], { body: 42 })), /changed or damaged/],
     ['a name nobody can see', bundle((m) => { m.spaces[1].name = 'Web\u202esite'; }), /name Homing doesn’t take/],
     // What the database would refuse as it's written, found before anything is.
