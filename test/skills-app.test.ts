@@ -250,7 +250,7 @@ test('a skill the Skills extension can’t serve is left out, and the rest are s
   await anas.close();
 });
 
-test('the log names a skill an assistant asked for only as a skill, never its name or files', async () => {
+test('the log names a skill or a file an assistant asked for only as a skill or a resource, never its name or path', async () => {
   const logged = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), ...testAssistants, logRequests: true });
   try {
     const ana = await member(logged.url, 'Ana');
@@ -262,14 +262,29 @@ test('the log names a skill an assistant asked for only as a skill, never its na
     const [entry] = (await anas.skills.list()).skills;
     await anas.skills.get(entry.uri);
     await anas.skills.read(entry, 'raise.md');
-    await anas.client.readResource({ uri: uri(report.pageId, 'salary-talks', 'secret.md') }).catch(() => undefined);
+    // Its name alone, and a file's path as an address of Homing's, alone, after its reference, or in another scheme.
+    await anas.skills.get('salary-talks').catch(() => undefined);
+    for (const address of [uri(report.pageId, 'salary-talks', 'secret.md'), 'salary-talks/raise.md', `${report.pageId}/salary-talks/raise.md`, `skills://${report.pageId}/salary-talks/raise.md`, 'file:///salary-talks/raise.md']) {
+      await anas.client.readResource({ uri: address }).catch(() => undefined);
+    }
+    // Homing's own approval card is named as itself.
+    await anas.client.readResource({ uri: 'ui://homing/approval.html' }).catch(() => undefined);
     await anas.close();
     const log = lines.mock.calls.map((call) => String(call.arguments[0]));
     lines.mock.restore();
-    for (const asked of ['skills/list', 'skills/get skill', 'resources/read skill']) {
-      assert.ok(log.some((line) => new RegExp(`^mcp: Claude ${asked}, \\d+ ms, [1-9]\\d* bytes$`).test(line)), `${asked}\n${log.join('\n')}`);
-    }
-    assert.ok(log.every((line) => !/salary|raise|secret|SKILL\.md/.test(line)), log.join('\n'));
+    const asked = log.filter((line) => /^mcp: Claude (skills|resources)\//.test(line)).map((line) => line.replace(/, \d+ ms, [1-9]\d* bytes$/, ''));
+    assert.deepEqual(
+      asked.sort(),
+      [
+        'skills/list',
+        ...Array(2).fill('skills/get skill'),
+        ...Array(2).fill('resources/read skill'),
+        ...Array(4).fill('resources/read resource'),
+        'resources/read ui://homing/approval.html',
+      ].map((what) => `mcp: Claude ${what}`).sort(),
+      log.join('\n'),
+    );
+    assert.ok(log.every((line) => !new RegExp(`salary|raise|secret|SKILL\\.md|${report.pageId}`).test(line)), log.join('\n'));
   } finally {
     await logged.close();
   }

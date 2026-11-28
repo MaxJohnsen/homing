@@ -102,7 +102,7 @@ const itemLength = 20_000;
 const text = () => z.string().trim().min(1).max(itemLength);
 
 /** The approval card, shown in the conversation by assistants that support MCP Apps. */
-const approvalCard = 'ui://homing/approval.html';
+export const approvalCard = 'ui://homing/approval.html';
 
 const guidanceInput = z.strictObject({
   space: text()
