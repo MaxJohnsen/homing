@@ -28,7 +28,7 @@
     "better-auth": "^1.7.8",
     "nodemailer": "^10.6.1",
     "pg": "^8.23.1",
-    "postgres": "^3.4.9",
+    "postgres": "^4.1.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "yaml": "^2.9.1",
