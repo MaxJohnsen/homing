@@ -157,7 +157,13 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     if (!said) console.warn('microsoft: an email’s folder didn’t match its mailbox’s folders, so Homing withholds it. If this keeps happening, Graph’s ids for emails’ folders may not be its folders’ own. Said once.');
     said = true;
   };
-  const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced);
+  // And, once, that Graph didn't translate the ids of emails a search found, saying how without ids or anything a person wrote.
+  let told = false;
+  const untranslated = (how: string) => {
+    if (!told) console.warn(`microsoft: Graph didn’t translate the ids of emails a search found into immutable ones (${how}), so Homing left those emails out. Said once.`);
+    told = true;
+  };
+  const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced, untranslated);
   return {
     id: 'microsoft',
     name: 'Microsoft 365',
@@ -346,6 +352,8 @@ interface Mailbox {
   never: NeverRead;
   /** Where an email is, its own folder's name first, or undefined when Homing can't tell. */
   where(message: Record<string, unknown>): Promise<Where | undefined>;
+  /** Says, once, that Graph didn't translate ids a search found, and how. */
+  untranslated(how: string): void;
 }
 
 /** A mailbox's folder, as Graph gives it: its name, the folder it's in, and the well-known name of one the never-read list starts with. */
@@ -382,7 +390,7 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
   return known;
 }
 
-async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void): Promise<Mailbox> {
+async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
   const token = await access.token();
   let asked = 0;
   const get = async (path: string, prefer: string[] = [immutableIds]) => {
@@ -394,7 +402,7 @@ async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Ma
     return graph(settings, token, path, { body, signal: access.signal });
   };
   const never = access.neverRead ?? [];
-  return { get, post, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced) };
+  return { get, post, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced), untranslated };
 }
 
 /** Graph doesn't have it. */
@@ -505,10 +513,11 @@ export async function searchMail(box: Mailbox, words: string, top: number): Prom
  * A page of the mailbox's own search, each email with its immutable id, as everything else Homing
  * reads gives it. Graph's search gives ordinary ids, which change when an email moves, whatever it's
  * asked to prefer, so Homing asks for those and has Graph translate them, in one more request, before
- * anything else sees them. A page holds far fewer than the 1,000 one translation takes. An email
- * whose id doesn't translate, such as one deleted since, is left out, and so is one whose translation
- * isn't an id. Anything else that isn't what Graph documents is no answer. How many emails Graph
- * gave, the ones left out too, comes along.
+ * anything else sees them, in Graph's answer by the id asked for. A page holds far fewer than the
+ * 1,000 one translation takes. An email whose id doesn't translate, such as one deleted since, is
+ * left out, and so is one whose translation isn't an id, and Homing says so once. A page of which
+ * none translates is no answer, never nothing found, and so is anything else that isn't what Graph
+ * documents. How many emails Graph gave, the ones left out too, comes along.
  */
 async function searchPage(box: Mailbox, link: string): Promise<{ value: Record<string, unknown>[]; next?: string; given: number }> {
   const page = pageOf(await box.get(link, []));
@@ -517,11 +526,18 @@ async function searchPage(box: Mailbox, link: string): Promise<{ value: Record<s
   const inputIds = [...new Set(page.value.map((message) => message.id as string))];
   const translated = pageOf(await box.post('/v1.0/me/translateExchangeIds', { inputIds, sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' }));
   const immutable = new Map<string, string>();
-  for (const { sourceId, targetId } of translated.value) if (typeof sourceId === 'string' && typeof targetId === 'string' && graphIds.test(targetId)) immutable.set(sourceId, targetId);
+  let how: string | undefined;
+  for (const { sourceId, targetId, errorDetails } of translated.value) {
+    if (typeof sourceId === 'string' && typeof targetId === 'string' && graphIds.test(targetId)) immutable.set(sourceId, targetId);
+    // Graph's own code for why, with only what its codes are made of, or what was wrong with the translation.
+    else how ??= typeof targetId === 'string' ? 'a translation that isn’t an id' : String((errorDetails as { code?: unknown } | null)?.code ?? 'no translation').replace(/[^\w.-]/g, '').slice(0, 60);
+  }
   const value = page.value.flatMap((message) => {
     const id = immutable.get(message.id as string);
     return id ? [{ ...message, id }] : [];
   });
+  if (value.length < page.value.length) box.untranslated(`${page.value.length - value.length} of ${page.value.length}: ${how ?? 'not in the answer'}`);
+  if (value.length === 0) throw new MicrosoftUnreachable('Graph');
   return { value, next: page.next, given: page.value.length };
 }
 

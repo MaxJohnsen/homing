@@ -174,8 +174,8 @@ export class MicrosoftStandIn {
   private readonly slowness = new Map<string, number>();
   /** Accounts whose mailbox answers badly, how, and to which requests. */
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
-  /** Emails whose ids Graph doesn't translate, by their immutable ids, as for one deleted since a search found it. */
-  private readonly untranslatable = new Set<string>();
+  /** Emails whose ids Graph doesn't translate, by their immutable ids, as for one deleted since a search found it, or translates into something that isn't an id. */
+  private readonly untranslatable = new Map<string, 'not found' | 'not an id'>();
   /** How many milliseconds refreshing a sign-in takes. */
   private refreshDelay = 0;
   private server?: Server;
@@ -328,9 +328,9 @@ export class MicrosoftStandIn {
     else this.badly.delete(account.oid);
   }
 
-  /** Graph doesn't translate this email's ordinary id from now on, as for one deleted since a search found it. */
-  cantTranslate(id: string) {
-    this.untranslatable.add(id);
+  /** Graph doesn't translate this email's ordinary id from now on, as for one deleted since a search found it, or translates it into something that isn't an id. */
+  cantTranslate(id: string, how: 'not found' | 'not an id' = 'not found') {
+    this.untranslatable.set(id, how);
   }
 
   /** The account's mailbox answers after this many milliseconds, or at once again with 0. */
@@ -410,8 +410,8 @@ export class MicrosoftStandIn {
 
   /**
    * Translates emails' ordinary ids into their immutable ones, as Graph's translateExchangeIds does:
-   * up to 1,000 at once, each with its translation, or the reason it has none. Homing asks only for
-   * that, and never with none.
+   * up to 1,000 at once, each with its translation, or the reason it has none, in an order of its
+   * own. Homing asks only for that, and never with none.
    */
   private translate(account: Account, type: string, text: string): { status: number; body: unknown } {
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
@@ -430,11 +430,14 @@ export class MicrosoftStandIn {
     return {
       status: 200,
       body: {
-        value: ids.map((sourceId) => {
-          const email = mailbox.emails.find((one) => ordinaryId(one) === sourceId);
-          if (!email || this.untranslatable.has(email.id)) return { sourceId, errorDetails: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } };
-          return { sourceId, targetId: email.id };
-        }),
+        value: ids
+          .map((sourceId) => {
+            const email = mailbox.emails.find((one) => ordinaryId(one) === sourceId);
+            const how = email && this.untranslatable.get(email.id);
+            if (!email || how === 'not found') return { sourceId, errorDetails: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } };
+            return { sourceId, targetId: how === 'not an id' ? `${email.id}/` : email.id };
+          })
+          .reverse(),
       },
     };
   }

@@ -1312,12 +1312,31 @@ describe('following one subject forward: mailbox.list with about is a look that 
     const again = await look(session, 'Fjordline', { from: dayOf(at(650)) });
     assert.ok(again.text.includes(`\nAlready in Homing from it: ${item} in Acme, on the page "Fjordline loan"`), again.text);
 
-    // One whose id Graph doesn't translate, as one deleted since the search, is left out, never cited by an id that changes.
+    // One whose id Graph doesn't translate, as one deleted since the search, or translates into something that isn't
+    // an id, is left out, never cited by an id that changes, and Homing says so once, with no id or words of the mail.
     microsoft.cantTranslate(ids.paid);
-    const without = await look(session, 'Fjordline', { from: dayOf(at(650)) });
-    assert.ok(!without.failed, without.text);
-    assert.deepEqual(stretchOf(without.text).ids, [ids.dispute, ids.private]);
-    assert.doesNotMatch(without.text, /AAMk/);
+    microsoft.cantTranslate(ids.dispute, 'not an id');
+    const warn = console.warn;
+    const said: string[] = [];
+    console.warn = (...line: unknown[]) => said.push(line.join(' '));
+    try {
+      const without = await look(session, 'Fjordline', { from: dayOf(at(650)) });
+      assert.ok(!without.failed, without.text);
+      assert.deepEqual(stretchOf(without.text).ids, [ids.signed, ids.private]);
+      assert.ok(!without.text.includes(ids.paid) && !without.text.includes(ids.dispute) && !/AAMk/.test(without.text), without.text);
+      // A page none of whose emails translate is no answer, never nothing found, and moves nothing.
+      microsoft.cantTranslate(ids.private);
+      const before = await readingOf(place);
+      const none = await look(session, 'Fjordline', { from: dayOf(at(650)) });
+      assert.ok(none.failed, none.text);
+      assert.match(none.text, /^Microsoft didn't answer for the user's mailbox [^ ]+\. Try again later\./);
+      assert.deepEqual(await readingOf(place), before);
+    } finally {
+      console.warn = warn;
+    }
+    const told = said.filter((line) => /didn’t translate the ids of emails a search found/.test(line));
+    assert.equal(told.length, 1, said.join('\n'));
+    for (const secret of [...Object.values(ids), 'Fjordline', 'Gunnar', 'AAMk']) assert.ok(!told[0].includes(secret), told[0]);
     await session.close();
   });
 
@@ -1431,7 +1450,10 @@ describe('following one subject forward: mailbox.list with about is a look that 
   test('when the search gave all it gives, or Homing stopped before it gave all it found, the look says more may match', async () => {
     const { account, session } = await world();
     const base = Date.now() - 1500 * day;
-    for (let one = 0; one < 1001; one++) microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Ferry timetable ${one}`, html: '<p>Timetable.</p>', at: new Date(base + one * day) });
+    const ferries: string[] = [];
+    for (let one = 0; one < 1001; one++) ferries.push(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Ferry timetable ${one}`, html: '<p>Timetable.</p>', at: new Date(base + one * day) }));
+    // One Graph can't translate is left out, and Graph still gave as many as it gives.
+    microsoft.cantTranslate(ferries[500]);
     const [asked, searches, translations] = [microsoft.asked.graph, microsoft.asked.searches, microsoft.asked.translations];
     const capped = await look(session, 'Ferry');
     assert.ok(!capped.failed, capped.text);
@@ -1440,7 +1462,7 @@ describe('following one subject forward: mailbox.list with about is a look that 
     assert.equal(microsoft.asked.translations - translations, microsoft.asked.searches - searches);
     assert.match(capped.text, /The mailbox's search gives 1,000 emails at most, and it gave that many, so more may match, older or newer, than this lists: ask again with fewer, narrower words to be sure of the whole subject\./);
     // Graph gave its newest thousand, so the oldest shown is the second delivered, and Homing puts them in order.
-    assert.match(capped.text, /: 100 emails in 100 conversations, oldest first\. 900 more that match/);
+    assert.match(capped.text, /: 100 emails in 100 conversations, oldest first\. 899 more that match/);
     assert.ok(capped.text.includes('"Ferry timetable 1"') && !capped.text.includes('"Ferry timetable 0"'));
 
     // A page of two, so the pages Homing asks for at once end before the search does.
@@ -1452,6 +1474,26 @@ describe('following one subject forward: mailbox.list with about is a look that 
     assert.match(stopped.text, new RegExp(`: ${2 * pagesAtMost} emails in ${2 * pagesAtMost} conversations, oldest first\\. Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, and those missing may be older than the ones here\\. Ask again the same way first, since Homing then gets further; only if it says this again, ask with fewer, narrower words\\.`));
     await session.close();
     await other.session.close();
+  });
+
+  test('a look whose requests run out on translating a page says it stopped, and shows nothing of that page', async () => {
+    const { account, session } = await world();
+    // Two to a page, newest first: the newest two in the inbox, every other in a folder of its own. The first page
+    // takes its search, its translation, the four and the inbox, and each next one its search, its translation and two
+    // folders, so the tenth page's translation is one request more than one look makes.
+    const ids: string[] = [];
+    for (let one = 0; one < 22; one++) {
+      ids.push(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Slipway ${one}`, html: '<p>Slipway.</p>', at: new Date(Date.now() - (40 - one) * day), folder: one >= 20 ? 'inbox' : `Slipway ${one}` }));
+    }
+    microsoft.shortPages(account, 2);
+    assert.equal(7 + 4 * (pagesAtMost - 2) + 2, mostRequests + 1);
+    const [searches, translations] = [microsoft.asked.searches, microsoft.asked.translations];
+    const answer = await look(session, 'Slipway');
+    assert.ok(!answer.failed, answer.text);
+    assert.deepEqual([microsoft.asked.searches - searches, microsoft.asked.translations - translations], [pagesAtMost, pagesAtMost - 1]);
+    assert.match(answer.text, /Homing stopped before the mailbox's search gave all it found/);
+    assert.deepEqual(stretchOf(answer.text).ids, ids.slice(4));
+    await session.close();
   });
 
   test('a look that ran out of requests placing emails in their folders gets further asked again the same way, since the folders are remembered', async () => {

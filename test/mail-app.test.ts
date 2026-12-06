@@ -308,6 +308,12 @@ test('an email search finds is cited by its immutable id: it reads once in its t
   const mail = again.text.slice(again.text.indexOf("## Email in the user's mailbox"));
   assert.match(mail, /subject "Northwind budget" \(microsoft:/);
   assert.ok(!mail.includes(gunnar) && !/AAMk/.test(mail), mail);
+  // A page none of whose emails translate is no answer, never nothing found.
+  const lone = microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, subject: 'Harbor fee', html: '<p>The harbor fee is due.</p>', at: new Date() });
+  microsoft.cantTranslate(lone);
+  const none = await claude.call('search', { query: 'Harbor fee' });
+  assert.match(none.text, /Microsoft didn't answer for the user's mailbox [^ ]+, so this leaves it out/);
+  assert.ok(!none.text.includes(lone) && !/AAMk/.test(none.text), none.text);
   await claude.close();
 });
 
