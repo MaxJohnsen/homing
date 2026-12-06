@@ -10,7 +10,8 @@
 // documents it: in order only with a filter on the same field first, at most
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
 // to follow, whose $skip counts items that aren't emails too, so only the
-// link leads on. Its
+// link leads on. A search gives its newest 1,000 at most, in pages with a next
+// link too, and can't be combined with a filter or an order. Its
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
@@ -457,8 +458,15 @@ export class MicrosoftStandIn {
           const text = `${email.from.name} ${email.from.address} ${email.subject} ${textOf(email.html)}`.toLowerCase();
           return terms.every((term) => text.includes(term));
         })
-        .sort((a, b) => b.at.getTime() - a.at.getTime());
-      return { status: 200, body: { value: matches.slice(0, top).map(fields), ...(matches.length > top && { '@odata.nextLink': `${this.url}/next` }) } };
+        .sort((a, b) => b.at.getTime() - a.at.getTime())
+        // As Graph: a search gives 1,000 at most, however many match.
+        .slice(0, 1000);
+      // Pages that may hold fewer than asked for, and a next link of its own to follow.
+      const skip = Number(url.searchParams.get('$skip') ?? 0);
+      const end = skip + Math.min(top, mailbox.pageCap ?? top);
+      const next = new URL(url);
+      next.searchParams.set('$skip', String(end));
+      return { status: 200, body: { value: matches.slice(skip, end).map(fields), ...(end < matches.length && { '@odata.nextLink': next.toString() }) } };
     }
     // Emails by when they arrived, to the second, as Graph keeps that, and by their conversation, each
     // clause as Graph filters it, and all of them at once.

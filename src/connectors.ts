@@ -116,6 +116,13 @@ export interface InOrder {
    * through it, partly, and when time or requests ran out there, it fails, so the next tries again.
    */
   list(access: Access, window: { from: Date; until: Date; most: number }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }>;
+  /**
+   * The items the system's own search finds for some words, as a list in order gives them, in any
+   * order, without what's never read, so Homing can follow one subject forward. Whether that's all
+   * it found: capped when its search gives so many at most and gave that many, stopped when it had
+   * asked the system as much or as long as it may at once. A kind without it is still read in order.
+   */
+  search?(access: Access, words: string): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }>;
 }
 
 /** An item as a list in order gives it: its envelope, its first words, and where it is there, such as an email's folder by name. */

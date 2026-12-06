@@ -195,7 +195,11 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           const read = await readMail(await boxOf(access), id, { thread: related });
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
         },
-        inOrder: { standard, list: async (access, window) => listMail(await boxOf(access), window) },
+        inOrder: {
+          standard,
+          list: async (access, window) => listMail(await boxOf(access), window),
+          search: async (access, words) => searchInOrder(await boxOf(access), words),
+        },
       },
     },
     refused: (error) => {
@@ -483,13 +487,60 @@ async function inTurn<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[
  * syntax, quoted as one search.
  */
 export async function searchMail(box: Mailbox, words: string, top: number): Promise<MailSummary[]> {
+  const search = searchOf(words);
+  if (!search) return [];
+  // A few more than shown, since what's never read is left out.
+  const { value } = pageOf(await box.get(`/v1.0/me/messages?$search=${search}&$top=${Math.min(top * 3, listLength)}&$select=${summaryFields},${placingFields}`));
+  return (await keptOf(box, value)).kept.slice(0, top).map(({ message }) => summaryOf(message));
+}
+
+/** Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when nothing's left of them. */
+function searchOf(words: string): string | undefined {
   // Whole characters, so an emoji is never cut in half, which no address can carry.
   const search = Array.from(words.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()).slice(0, 255).join('');
-  if (!search) return [];
-  const quoted = `"${search.replace(/[\\"]/g, '\\$&')}"`;
-  // A few more than shown, since what's never read is left out.
-  const { value } = pageOf(await box.get(`/v1.0/me/messages?$search=${encodeURIComponent(quoted)}&$top=${Math.min(top * 3, listLength)}&$select=${summaryFields},${placingFields}`));
-  return (await keptOf(box, value)).kept.slice(0, top).map(({ message }) => summaryOf(message));
+  return search ? encodeURIComponent(`"${search.replace(/[\\"]/g, '\\$&')}"`) : undefined;
+}
+
+/** How many emails Graph's search of a mailbox gives at most, however many match. */
+export const searchGives = 1_000;
+
+/**
+ * Every email the mailbox's own search finds for some words, as the mailbox in order lists them,
+ * without what's never read, so one subject can be followed forward. Graph sorts what it finds by
+ * when each was sent, in an order it doesn't document, so the caller puts them in order. It gives
+ * a thousand at most, and Graph's own next link leads on, within the same bounds as the mailbox in
+ * order: when Homing stops before Graph gave all it found, or Graph gave as many as it gives, it says
+ * so, since more may match.
+ */
+export async function searchInOrder(box: Mailbox, words: string): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }> {
+  const search = searchOf(words);
+  if (!search) return { listed: [] };
+  let link: string | undefined = `/v1.0/me/messages?$search=${search}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
+  const listed: Listed[] = [];
+  const started = Date.now();
+  let given = 0;
+  for (let pages = 1; link; pages++) {
+    let page: ReturnType<typeof pageOf>;
+    try {
+      page = pageOf(await box.get(link));
+    } catch (error) {
+      if (error instanceof AskedEnough) return { listed, stopped: true };
+      throw error;
+    }
+    if (page.value.map(summaryOf).some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
+    given += page.value.length;
+    const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
+    listed.push(...kept.map(({ message, folder }) => listedOf(message, folder)));
+    if (stoppedAt) return { listed, stopped: true };
+    link = page.next;
+    if (link && (pages >= pagesAtMost || Date.now() - started > askingFor)) return { listed, stopped: true };
+  }
+  return given >= searchGives ? { listed, capped: searchGives } : { listed };
+}
+
+/** An email as the mailbox in order lists it: its envelope, with its To and Cc, its first words and its folder by name. */
+function listedOf(message: Record<string, unknown>, folder: string | null): Listed {
+  return { ...emailFound(summaryOf(message)), audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 }, where: folder };
 }
 
 /**
@@ -594,9 +645,7 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
     const summaries = page.value.map(summaryOf);
     if (summaries.some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
     const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-    for (const { message, folder } of kept) {
-      listed.push({ ...emailFound(summaryOf(message)), audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 }, where: folder });
-    }
+    for (const { message, folder } of kept) listed.push(listedOf(message, folder));
     if (stoppedAt) return stop(summaryOf(stoppedAt).at!);
     // What's left out still counts for where the list got to.
     last = summaries.at(-1)?.at ?? last;
