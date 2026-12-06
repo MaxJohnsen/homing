@@ -11,7 +11,8 @@
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
 // to follow, whose $skip counts items that aren't emails too, so only the
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
-// link too, and can't be combined with a filter or an order. Its
+// link too, and refuses a filter or an order beside it, which Graph documents
+// for neither, so Homing is sure to send neither. Its
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
@@ -447,7 +448,7 @@ export class MicrosoftStandIn {
     // As Graph: a page holds 1 to 1,000.
     if (!Number.isInteger(top) || top < 1 || top > 1000) return bad;
     if (search !== null) {
-      // As Graph: a search is one quoted string, and can't be combined with a filter or an order.
+      // A search is one quoted string; Graph documents no filter or order beside it, so none is taken.
       if (filter !== null || order !== null || !/^".*"$/s.test(search)) return bad;
       this.asked.searches++;
       const words = search.slice(1, -1).replace(/\\(.)/g, '$1');

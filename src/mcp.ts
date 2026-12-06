@@ -2405,7 +2405,10 @@ async function mailboxAction(broker: Broker, principal: AgentPrincipal, links: L
       if (listing.outcome === 'problem') return refused(describeListing(links, listing));
       // Where the mailbox is connected, and how to do the work, as it applies there.
       const where = listing.outcome === 'stretch' || listing.outcome === 'look'
-        ? await withPrincipal(broker.sql, principal, async (s) => ({ spaces: await listSpaces(s), skill: await learningSkill(s, listing.place.kind, listing.place.space) }))
+        ? await withPrincipal(broker.sql, principal, async (s) => ({
+            spaces: await listSpaces(s),
+            skill: listing.outcome === 'stretch' ? await learningSkill(s, listing.place.kind, listing.place.space) : undefined,
+          }))
         : undefined;
       return { content: [{ type: 'text', text: describeListing(links, listing, where) }] };
     }
@@ -2549,10 +2552,14 @@ function describeListing(
           : `The mailbox's own search finds nothing for ${about} ${since} up to now.`,
         more
           ? `${more} more that ${more === 1 ? 'matches' : 'match'} came after these and ${more === 1 ? "doesn't" : "don't"} fit in one answer: ` +
-            (listing.goOn ? `to see ${more === 1 ? 'it' : 'them'}, ask again with the same about and from ${listing.goOn}, which shows again what came that day, or ${narrower}.` : `${more === 1 ? 'it' : 'they'} came the same day as the first here, so asking from that day would show these again: ${narrower} to see ${more === 1 ? 'it' : 'them'}.`)
+            (listing.goOn ? `to see ${more === 1 ? 'it' : 'them'}, ask again with the same about and from ${listing.goOn}, which shows again what came that day, or ${narrower}.` : `${more === 1 ? 'it' : 'they'} came the same day as the first here, so asking from that day would show these again: ` +
+                `${listing.moreLines ? `ask again with more lines, up to ${linesAtMost}, or with fewer, narrower words` : narrower} to see ${more === 1 ? 'it' : 'them'}.`)
           : '',
         listing.capped ? `The mailbox's search gives ${listing.capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match, older or newer, than this lists: ${narrower} to be sure of the whole subject.` : '',
-        listing.stopped ? `Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists: ${narrower} to be sure of the whole subject.` : '',
+        listing.stopped
+          ? "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, and those missing may be older than the ones here. " +
+            'Ask again the same way first, since Homing then gets further; only if it says this again, ask with fewer, narrower words.'
+          : '',
       ].filter(Boolean).join(' '),
       neverReadSaid(links.connectors, place),
       ...(emails ? [entriesSaid(place, 'that match, from then up to now'), listing.text] : []),

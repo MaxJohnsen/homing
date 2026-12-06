@@ -1281,16 +1281,18 @@ describe('following one subject forward: mailbox.list with about is a look that 
 
   test('the place reached, the token and the stretch handed out stay as they were, and that stretch is confirmed as usual', async () => {
     const { place, session, ids, at } = await loan();
-    const first = await list(session, { begin: dayOf(at(800)), lines: 1 });
+    // Reading begins after the offer.
+    const first = await list(session, { begin: dayOf(at(650)), lines: 1 });
     const handed = stretchOf(first.text);
-    assert.deepEqual(handed.ids, [ids.offer]);
+    assert.deepEqual(handed.ids, [ids.signed]);
     const before = await readingOf(place);
 
-    // Without from, it looks from where reading began, whatever the place reached.
+    // Without from, it looks from where reading began, whatever the place reached, so not at the offer.
     const answer = await look(session, 'Fjordline');
     assert.ok(!answer.failed, answer.text);
-    assert.match(answer.text, new RegExp(`from where reading it began, ${dayOf(at(800))} up to now: 5 emails in 4 conversations, oldest first\\.`));
-    assert.deepEqual(stretchOf(answer.text).ids, [ids.offer, ids.dispute, ids.private, ids.paid]);
+    assert.match(answer.text, new RegExp(`from where reading it began, ${dayOf(at(650))} up to now: 4 emails in 3 conversations, oldest first\\.`));
+    assert.deepEqual(stretchOf(answer.text).ids, [ids.dispute, ids.private, ids.paid]);
+    assert.ok(!answer.text.includes(ids.offer));
     // A day with about doesn't begin reading again.
     assert.ok(!(await look(session, 'Fjordline', { from: dayOf(at(300)) })).failed);
     assert.deepEqual(await readingOf(place), before);
@@ -1301,16 +1303,18 @@ describe('following one subject forward: mailbox.list with about is a look that 
     assert.deepEqual(stretchOf(again.text), handed);
     const next = await list(session, { token: handed.token, lines: 1 });
     assert.match(next.text, /The stretch before is done, so the place reached moved to its end\./);
-    assert.deepEqual(stretchOf(next.text).ids, [ids.signed]);
+    assert.deepEqual(stretchOf(next.text).ids, [ids.lunch]);
     await session.close();
   });
 
-  test('before reading begins it looks from the oldest mail, and begins nothing', async () => {
-    const { place, session, ids } = await loan();
+  test('before reading begins it looks from the oldest mail, and begins nothing, with a day or without', async () => {
+    const { place, session, ids, at } = await loan();
     const answer = await look(session, 'Fjordline loan');
     assert.ok(!answer.failed, answer.text);
     assert.match(answer.text, /"Fjordline loan", from its oldest mail up to now: 5 emails in 4 conversations, oldest first\./);
     assert.deepEqual(stretchOf(answer.text).ids, [ids.offer, ids.dispute, ids.private, ids.paid]);
+    const since = await look(session, 'Fjordline loan', { from: dayOf(at(650)) });
+    assert.deepEqual(stretchOf(since.text).ids, [ids.dispute, ids.private, ids.paid]);
     assert.equal((await readingOf(place))?.reached ?? null, null);
     assert.match((await list(session)).text, /in order hasn't begun/);
     // Nothing found says so.
@@ -1345,7 +1349,7 @@ describe('following one subject forward: mailbox.list with about is a look that 
     await session.close();
   });
 
-  test('more than fit in one answer: the oldest, how many more, and the day to go on from; a day too full for one answer asks for narrower words', async () => {
+  test('more than fit in one answer: the oldest, how many more, and the day to go on from; a day too full for one answer asks for more lines or narrower words', async () => {
     const { account, session } = await world();
     const now = Date.now();
     const at = (days: number) => new Date(now - days * day);
@@ -1361,7 +1365,8 @@ describe('following one subject forward: mailbox.list with about is a look that 
     const busy = new Date(Math.floor(at(20).getTime() / day) * day + 8 * hour);
     for (let one = 0; one < 5; one++) microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Quay inspection ${one}`, html: '<p>Quay.</p>', at: new Date(busy.getTime() + one * hour) });
     const full = await look(session, 'Quay', { lines: 2 });
-    assert.match(full.text, /3 more that match came after these and don't fit in one answer: they came the same day as the first here, so asking from that day would show these again: ask again with fewer, narrower words to see them\./);
+    assert.match(full.text, /3 more that match came after these and don't fit in one answer: they came the same day as the first here, so asking from that day would show these again: ask again with more lines, up to 150, or with fewer, narrower words to see them\./);
+    assert.deepEqual(stretchOf((await look(session, 'Quay', { lines: 5 })).text).ids.length, 5);
     await session.close();
   });
 
@@ -1400,9 +1405,27 @@ describe('following one subject forward: mailbox.list with about is a look that 
     microsoft.shortPages(other.account, 2);
     const stopped = await look(other.session, 'Pier');
     assert.ok(!stopped.failed, stopped.text);
-    assert.match(stopped.text, new RegExp(`: ${2 * pagesAtMost} emails in ${2 * pagesAtMost} conversations, oldest first\\. Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists: ask again with fewer, narrower words to be sure of the whole subject\\.`));
+    assert.match(stopped.text, new RegExp(`: ${2 * pagesAtMost} emails in ${2 * pagesAtMost} conversations, oldest first\\. Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, and those missing may be older than the ones here\\. Ask again the same way first, since Homing then gets further; only if it says this again, ask with fewer, narrower words\\.`));
     await session.close();
     await other.session.close();
+  });
+
+  test('a look that ran out of requests placing emails in their folders gets further asked again the same way, since the folders are remembered', async () => {
+    const { account, session } = await world();
+    // Sixty matches, each in a folder of its own, so placing them all takes more requests than one look may make.
+    const ids: string[] = [];
+    for (let one = 0; one < 60; one++) {
+      ids.push(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Breakwater ${one}`, html: '<p>Breakwater.</p>', at: new Date(Date.now() - (80 - one) * day), folder: `Clients/Client ${one}` }));
+    }
+    const first = await look(session, 'Breakwater');
+    assert.ok(!first.failed, first.text);
+    assert.match(first.text, /Homing stopped before the mailbox's search gave all it found, .* those missing may be older than the ones here\. Ask again the same way first, since Homing then gets further/);
+    assert.ok(stretchOf(first.text).ids.length < ids.length);
+    let again = first;
+    for (let round = 0; round < 3 && /Homing stopped/.test(again.text); round++) again = await look(session, 'Breakwater');
+    assert.doesNotMatch(again.text, /Homing stopped/);
+    assert.deepEqual(stretchOf(again.text).ids, ids);
+    await session.close();
   });
 
   test('a mailbox that needs Ana, or a fault at Microsoft, answers as a stretch would, and moves nothing', async () => {

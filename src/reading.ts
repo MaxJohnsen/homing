@@ -74,8 +74,8 @@ export type Listing =
  * A look at one subject: what the place's own search finds for some words, from a day, or from
  * where reading began, or from its oldest mail, up to now, oldest first, in a stretch's entries. Of
  * what matched, how many more there are than fit in one answer, and the day the first of those
- * came, unless that's the day the first shown came, so asking from it would show these again; and
- * whether the search gave all it found.
+ * came, unless that's the day the first shown came, so asking from it would show these again, and
+ * then whether asking for more lines would show more; and whether the search gave all it found.
  */
 export interface Look {
   outcome: 'look';
@@ -87,6 +87,7 @@ export interface Look {
   conversations: number;
   more: number;
   goOn?: string;
+  moreLines?: boolean;
   capped?: number;
   stopped?: boolean;
   text: string;
@@ -267,7 +268,7 @@ async function lookAbout(
   const refused = (text: string): Listing => ({ outcome: 'refused', text: `${text} Nothing changed.` });
   if (input.token !== undefined) return refused('A look with about moves nothing, so it takes no token. Ask with about alone, or with from, the day to look from.');
   const about = oneLine(input.about);
-  if (!about) return refused('Give about as a few words for the subject, such as a name, a project or a subject line.');
+  if (!about) return refused('Give about as a few plain words for the subject, such as a name or a project.');
   const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
   if (typeof place === 'string') return { outcome: 'refused', text: place };
   const kind = kindOf(broker.connectors.get(place.connector), place.kind);
@@ -287,7 +288,8 @@ async function lookAbout(
   const matched = [...new Map(searched.listed.map((line) => [line.id, line])).values()]
     .filter((line) => line.at! <= now && (!from || line.at! >= from))
     .sort((a, b) => a.at!.getTime() - b.at!.getTime() || a.id.localeCompare(b.id));
-  let shown = matched.slice(0, Math.max(1, Math.min(Math.floor(input.lines ?? linesUsually), linesAtMost)));
+  const most = Math.max(1, Math.min(Math.floor(input.lines ?? linesUsually), linesAtMost));
+  let shown = matched.slice(0, most);
   const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, shown.flatMap((line) => line.conversation ?? [])));
   const framed = (some: Listed[]) => frame(place, grouped(some, held));
   let text = framed(shown);
@@ -305,6 +307,8 @@ async function lookAbout(
     conversations: new Set(shown.map((line) => line.conversation ?? line.id)).size,
     more: matched.length - shown.length,
     goOn: next && dayOfAt(next) > dayOfAt(shown[0].at!) ? dayOfAt(next) : undefined,
+    // Cut by the lines asked for, not by the size of one answer.
+    moreLines: most < linesAtMost && shown.length === most,
     capped: searched.capped,
     stopped: searched.stopped,
     text,
