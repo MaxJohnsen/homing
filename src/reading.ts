@@ -15,7 +15,7 @@ import { kindOf, type Broker } from './connections.ts';
 import type { Connectors, Listed } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
-import { listPlace, neverReadIn, oneLine, placesFor, type Place, type Problem } from './places.ts';
+import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, type Place, type Problem } from './places.ts';
 
 /** How many emails a stretch has unless the assistant asks for fewer or more, and the most it may ask for. */
 export const linesUsually = 100;
@@ -67,7 +67,31 @@ export type Listing =
   | { outcome: 'stretch'; place: Place; began: Date; from: Date; until: Date; token: string; lapses: Date; how: How; today: boolean; short: boolean; unlisted?: Unlisted; emails: number; conversations: number; text: string }
   | { outcome: 'nothing'; place: Place; began: Date; reached: Date; how: Exclude<How, 'again'>; today: boolean; unlisted?: Unlisted }
   | { outcome: 'refused'; text: string }
-  | { outcome: 'problem'; place: Place; problem: Problem; retryAfter?: number; reached: Date | null };
+  | { outcome: 'problem'; place: Place; problem: Problem; retryAfter?: number; reached: Date | null }
+  | Look;
+
+/**
+ * A look at one subject: what the place's own search finds for some words, from a day, or from
+ * where reading began, or from its oldest mail, up to now, oldest first, in a stretch's entries. Of
+ * what matched, how many more there are than fit in one answer, and the day the first of those
+ * came, unless that's the day the first shown came, so asking from it would show these again, and
+ * then whether asking for more lines would show more; and whether the search gave all it found.
+ */
+export interface Look {
+  outcome: 'look';
+  place: Place;
+  about: string;
+  from: Date | null;
+  given: boolean;
+  emails: number;
+  conversations: number;
+  more: number;
+  goOn?: string;
+  moreLines?: boolean;
+  capped?: number;
+  stopped?: boolean;
+  text: string;
+}
 
 /** A moment to the whole second before it. */
 const second = (at: Date) => new Date(Math.floor(at.getTime() / 1000) * 1000);
@@ -96,7 +120,7 @@ function cutOf(listed: Listed[], through: Date, most: number): Date {
   return listed.length && cut <= listed[0].at! ? new Date(second(listed[0].at!).getTime() + 1000) : cut;
 }
 
-/** A day the assistant gives to begin from, as YYYY-MM-DD, as the start of that day in UTC. */
+/** A day the assistant gives to begin from, or to look from, as YYYY-MM-DD, as the start of that day in UTC. */
 function dayOf(value: string): Date | undefined {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
   const at = new Date(`${value}T00:00:00Z`);
@@ -104,21 +128,34 @@ function dayOf(value: string): Date | undefined {
 }
 
 /**
- * The next stretch of the user's mailbox, oldest first, for their assistant. With a day, reading
- * begins there, or begins again. With the current token, the stretch it was given is done, and
- * the place reached moves to its end. Without either, the stretch handed out now comes again, or,
+ * The next stretch of the user's mailbox, oldest first, for their assistant. With a day to begin,
+ * reading begins there, or begins again, which nothing else does. With the current token, the
+ * stretch it was given is done, and the place reached moves to its end. Without either, the
+ * stretch handed out now comes again, or,
  * once it lapsed or when there's none, the stretch from the place reached. Homing lists the mailbox
  * before it changes anything, so a fault at the system loses no place. A stretch ends at an earlier
  * second when it would be too long to read in one answer, though never before its first, and of a
  * second that alone holds more than a stretch, it lists the first, saying how many more there are.
+ * With about, it's a look at one subject instead, which moves nothing, and from, the day it looks
+ * from, goes only with that, so a look asked for without it never begins reading again.
  */
 export async function listStretch(
   broker: Broker,
   principal: AgentPrincipal,
-  input: { mailbox?: string; from?: string; token?: string; lines?: number },
+  input: { mailbox?: string; begin?: string; from?: string; token?: string; lines?: number; about?: string },
   frame: Framing,
 ): Promise<Listing> {
-  if (input.from !== undefined && input.token !== undefined) return { outcome: 'refused', text: 'Give either a token or a day to begin from, not both. Nothing changed.' };
+  if (input.about !== undefined && input.begin !== undefined) {
+    return { outcome: 'refused', text: 'A look with about never begins reading, so it takes no begin: give about, and from, the day to look from, or begin alone to begin reading. Nothing changed.' };
+  }
+  if (input.about !== undefined) return lookAbout(broker, principal, { ...input, about: input.about }, frame);
+  if (input.from !== undefined) {
+    return {
+      outcome: 'refused',
+      text: 'from is the day a look at one subject starts, so it goes with about: give about too to look at mail about a subject from that day, or give begin instead to begin reading again from it. Nothing changed.',
+    };
+  }
+  if (input.begin !== undefined && input.token !== undefined) return { outcome: 'refused', text: 'Give either a token or a day to begin, not both. Nothing changed.' };
   const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
   if (typeof place === 'string') return { outcome: 'refused', text: place };
   const { began, reached, token: handed, stretchEnds, lapsesAt } = place;
@@ -127,16 +164,16 @@ export async function listStretch(
 
   let from: Date;
   let how: How;
-  if (input.from !== undefined) {
-    const day = dayOf(input.from);
-    if (!day) return { outcome: 'refused', text: `"${oneLine(input.from)}" isn't a day. Give the day to begin from as YYYY-MM-DD, such as 2025-01-01. Nothing changed.` };
+  if (input.begin !== undefined) {
+    const day = dayOf(input.begin);
+    if (!day) return { outcome: 'refused', text: `"${oneLine(input.begin)}" isn't a day. Give the day to begin from as YYYY-MM-DD, such as 2025-01-01. Nothing changed.` };
     if (day >= until) return { outcome: 'refused', text: 'That day hasn’t come yet, so there’s nothing to read from it. Nothing changed.' };
     from = day;
     how = began ? 'began again' : 'began';
   } else if (!began || !reached) {
     return {
       outcome: 'refused',
-      text: `Reading the user's mailbox ${oneLine(place.address)} in order hasn't begun. Ask the user how far back to read, then ask again with from, the day to begin from, as YYYY-MM-DD.`,
+      text: `Reading the user's mailbox ${oneLine(place.address)} in order hasn't begun. Ask the user how far back to read, then ask again with begin, the day to begin from, as YYYY-MM-DD.`,
     };
   } else if (input.token !== undefined) {
     if (!handed || handed !== input.token.trim().toLowerCase()) {
@@ -212,6 +249,70 @@ export async function listStretch(
   if (empty) return { outcome: 'nothing', place, began: startedAt, reached: cut, how: how as Exclude<How, 'again'>, today, unlisted };
   const conversations = new Set(shown.map((line) => line.conversation ?? line.id)).size;
   return { outcome: 'stretch', place, began: startedAt, from, until: cut, token: token!, lapses: lapses!, how, today, short, unlisted, emails: shown.length, conversations, text };
+}
+
+/**
+ * A look at one subject in the user's mailbox, so their assistant can follow it forward to how it
+ * ended: the emails its own search finds for the words, from the day given, or else from where
+ * reading began, or from its oldest mail, up to now, oldest first, one entry for each conversation,
+ * with what Homing already holds from it, as a stretch has them. It's only a look, whether or not
+ * reading has begun: it never begins reading, moves the place reached or hands out a stretch, and
+ * takes no token. Of more than fit in one answer, it shows the oldest and says how many more.
+ */
+async function lookAbout(
+  broker: Broker,
+  principal: AgentPrincipal,
+  input: { mailbox?: string; from?: string; token?: string; lines?: number; about: string },
+  frame: Framing,
+): Promise<Listing> {
+  const refused = (text: string): Listing => ({ outcome: 'refused', text: `${text} Nothing changed.` });
+  if (input.token !== undefined) return refused('A look with about moves nothing, so it takes no token. Ask with about alone, or with from, the day to look from.');
+  const about = oneLine(input.about);
+  if (!about) return refused('Give about as a few plain words for the subject, such as a name or a project.');
+  const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
+  if (typeof place === 'string') return { outcome: 'refused', text: place };
+  const kind = kindOf(broker.connectors.get(place.connector), place.kind);
+  if (!kind?.inOrder?.search) return refused(`Homing can't search the user's ${kind?.words.place ?? place.kind} ${oneLine(place.address)} to look at one subject.`);
+  const now = new Date();
+  let from = place.began;
+  if (input.from !== undefined) {
+    const day = dayOf(input.from);
+    if (!day) return refused(`"${oneLine(input.from)}" isn't a day. Give the day to look from as YYYY-MM-DD, such as 2025-01-01.`);
+    if (day >= now) return refused('That day hasn’t come yet, so there’s nothing to look at from it.');
+    from = day;
+  }
+
+  const searched = await searchInOrder(broker, principal, place, about);
+  if ('problem' in searched) return { outcome: 'problem', place, problem: searched.problem, retryAfter: searched.retryAfter, reached: place.reached };
+  // Each once, as the search may find one twice, in order, within the time looked at.
+  const matched = [...new Map(searched.listed.map((line) => [line.id, line])).values()]
+    .filter((line) => line.at! <= now && (!from || line.at! >= from))
+    .sort((a, b) => a.at!.getTime() - b.at!.getTime() || a.id.localeCompare(b.id));
+  const most = Math.max(1, Math.min(Math.floor(input.lines ?? linesUsually), linesAtMost));
+  let shown = matched.slice(0, most);
+  const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, shown.flatMap((line) => line.conversation ?? [])));
+  const framed = (some: Listed[]) => frame(place, grouped(some, held));
+  let text = framed(shown);
+  // Too long to read in one answer: fewer, the newest left out first.
+  while (text.length > charactersAtMost && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
+  const next = matched[shown.length]?.at;
+  const dayOfAt = (at: Date) => at.toISOString().slice(0, 10);
+  return {
+    outcome: 'look',
+    place,
+    about,
+    from,
+    given: input.from !== undefined,
+    emails: shown.length,
+    conversations: new Set(shown.map((line) => line.conversation ?? line.id)).size,
+    more: matched.length - shown.length,
+    goOn: next && dayOfAt(next) > dayOfAt(shown[0].at!) ? dayOfAt(next) : undefined,
+    // Cut by the lines asked for, not by the size of one answer.
+    moreLines: most < linesAtMost && shown.length === most,
+    capped: searched.capped,
+    stopped: searched.stopped,
+    text,
+  };
 }
 
 /** The emails grouped by conversation, in the order each first appears, with what Homing holds from each. */

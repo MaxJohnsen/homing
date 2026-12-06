@@ -229,7 +229,7 @@ test('what each item rested on is carried to the one that replaces them: that it
   assert.ok(lineOf((await claude.call('context', { request: 'Northwind tender pilot Bergen', space: `space:${acme}` })).text).endsWith(`, ${label})`));
 
   // Reading the mailbox again from then, each conversation shows the new item as already in Homing, and none of the old ones.
-  const stretch = (await claude.call('act', { action: 'mailbox.list', input: { from: new Date(Date.now() - 401 * day).toISOString().slice(0, 10), lines: 10 } })).text;
+  const stretch = (await claude.call('act', { action: 'mailbox.list', input: { begin: new Date(Date.now() - 401 * day).toISOString().slice(0, 10), lines: 10 } })).text;
   const blocks = stretch.split('\n## Conversation ').slice(1);
   assert.equal(blocks.length, 3, stretch);
   for (const block of blocks) {

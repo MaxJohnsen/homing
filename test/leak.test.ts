@@ -20,6 +20,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { placesFor, readFor } from '../src/places.ts';
+import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { exportSpace, manifestOf } from '../src/export.ts';
@@ -249,6 +250,13 @@ for (const [layer, sql] of [
         }, sql);
         const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({}) };
         assert.equal(await readFor(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, { connector: 'microsoft', place: target.connection.place, id: 'AAkALg' }), undefined);
+        // Nor lists it in order, or looks at one subject in it.
+        for (const input of [{ mailbox: target.connection.address, begin: '2026-01-01' }, { mailbox: target.connection.address, about: target.name }]) {
+          assert.deepEqual(await listStretch(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, input, () => ''), {
+            outcome: 'refused',
+            text: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.',
+          });
+        }
       }
       await assertUntouched();
     });

@@ -9,7 +9,7 @@
 
 import type { AgentPrincipal } from './assistants.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Audience, Connector, Connectors, Found, Item, Listed, NeverRead, Value, Words } from './connectors.ts';
+import type { Access, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
 
@@ -285,20 +285,40 @@ function asOwner<T>(broker: Broker, connector: Connector, principal: AgentPrinci
   return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent: principal.agent }, signal, fn);
 }
 
-/** How long listing one stretch of a place in order may take. */
+/** How long listing one stretch of a place in order, or searching it to follow a subject, may take. */
 const listTimeLimit = 40_000;
 
 /** What listing a place in order gave: its items and how far it got, or why it couldn't, with how long the system asked Homing to wait. */
 export type ListedIn = { listed: Listed[]; through: Date; partly?: boolean } | { problem: Problem; retryAfter?: number };
 
 /** Lists one of the person's places in order, from one moment until another, for their assistant, as searching and reading do. */
-export async function listPlace(broker: Broker, principal: AgentPrincipal, place: Place, window: { from: Date; until: Date; most: number }): Promise<ListedIn> {
+export function listPlace(broker: Broker, principal: AgentPrincipal, place: Place, window: { from: Date; until: Date; most: number }): Promise<ListedIn> {
+  return inOrder(broker, principal, place, 'list', (kind) => (access) => kind.list(access, window));
+}
+
+/** What the system's own search found in a place to list in order, and whether that's all, or why it couldn't search. */
+export type SearchedIn = { listed: Listed[]; capped?: number; stopped?: boolean } | { problem: Problem; retryAfter?: number };
+
+/** Everything the system's own search finds for some words in one of the person's places, as listing it in order gives it, for their assistant. */
+export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: Place, words: string): Promise<SearchedIn> {
+  return inOrder(broker, principal, place, 'search', ({ search }) => search && ((access) => search(access, words)));
+}
+
+/** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */
+async function inOrder<T>(
+  broker: Broker,
+  principal: AgentPrincipal,
+  place: Place,
+  operation: Use['operation'],
+  use: (kind: InOrder) => ((access: Access) => Promise<T>) | undefined,
+): Promise<T | { problem: Problem; retryAfter?: number }> {
   const connector = broker.connectors.get(place.connector);
-  const list = kindOf(connector, place.kind)?.inOrder?.list;
+  const kind = kindOf(connector, place.kind)?.inOrder;
+  const fn = kind && use(kind);
   if (place.status === 'needs attention') return { problem: 'needs attention' };
-  if (!connector?.ready || !list) return { problem: 'not set up' };
+  if (!connector?.ready || !fn) return { problem: 'not set up' };
   try {
-    return await asOwner(broker, connector, principal, place, 'list', AbortSignal.timeout(listTimeLimit), (access) => list(access, window));
+    return await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), fn);
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
