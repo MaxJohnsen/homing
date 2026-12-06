@@ -854,6 +854,13 @@ describe('an answer from Microsoft that Homing can’t read is no answer, and mo
       assert.deepEqual(await readingOf(place), before);
       microsoft.answerBadly(account, how, /\$search/);
       assert.match((await session.call('search', { query: 'Budget' })).text, /Microsoft didn't answer for the user's mailbox [^ ]+, so this leaves it out/);
+      // The translation of what a search found into immutable ids, for a search and a look.
+      microsoft.answerBadly(account, how, /translateExchangeIds/);
+      assert.match((await session.call('search', { query: 'Budget' })).text, /Microsoft didn't answer for the user's mailbox [^ ]+, so this leaves it out/);
+      const looked = await list(session, { about: 'Budget' });
+      assert.ok(looked.failed, looked.text);
+      assert.match(looked.text, /^Microsoft didn't answer for the user's mailbox [^ ]+\. Try again later\. Nothing moved: /);
+      assert.deepEqual(await readingOf(place), before);
       for (const only of [new RegExp(`messages/${ids[9]}`), /conversationId/]) {
         microsoft.answerBadly(account, how, only);
         const read = await session.call('read', { ref: `microsoft:${place}:${ids[9]}` });
@@ -910,8 +917,9 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
     const [first, found] = await asked(() => session.call('search', { query: 'Budget' }));
     microsoft.slow(account, 0);
     assert.ok(ids.slice(0, 5).every((id) => found.text.includes(id)) && !found.text.includes(ids[5]), found.text);
-    assert.equal(first, 1 + folderRequests);
-    assert.equal((await asked(() => session.call('search', { query: 'Budget' })))[0], 1);
+    // The search and the translation of its ids, and the folders.
+    assert.equal(first, 2 + folderRequests);
+    assert.equal((await asked(() => session.call('search', { query: 'Budget' })))[0], 2);
     await session.close();
   });
 
@@ -1279,6 +1287,40 @@ describe('following one subject forward: mailbox.list with about is a look that 
     await session.close();
   });
 
+  test('it cites each email by its immutable id: it reads once in its thread, after a move too, a source keeps it, and one Graph can’t translate is left out', async () => {
+    const { acme, account, place, session, ids, at, thread } = await loan();
+    // Graph's search gives ordinary ids, which change when an email moves; Homing translates each page's.
+    const [searches, translations] = [microsoft.asked.searches, microsoft.asked.translations];
+    const answer = await look(session, 'Fjordline', { from: dayOf(at(650)) });
+    assert.ok(!answer.failed, answer.text);
+    assert.equal(microsoft.asked.translations - translations, microsoft.asked.searches - searches);
+    assert.deepEqual(stretchOf(answer.text).ids, [ids.dispute, ids.private, ids.paid]);
+    assert.doesNotMatch(answer.text, /AAMk/);
+
+    microsoft.move(account, ids.dispute, 'Clients/Fjordline');
+    const read = await session.call('read', { ref: `microsoft:${place}:${ids.dispute}` });
+    assert.ok(!read.failed, read.text);
+    const lines = read.text.split('## Its thread, oldest first\n')[1].split('\n\n')[0].split('\n');
+    assert.deepEqual(lines.map((line) => /\(microsoft:[0-9a-f-]+:([A-Za-z0-9_=-]+)\)/.exec(line)?.[1]), [ids.signed, ids.dispute, ids.settled]);
+    assert.deepEqual(lines.filter((line) => line.endsWith(', this email')), [lines[1]]);
+
+    // Cited, the source keeps the immutable reference, and the next look shows what Homing holds from that conversation.
+    const saved = await session.call('remember', { space: `space:${acme}`, page: 'Fjordline loan', text: 'Fjordline disputes the loan rate.', sources: [{ reference: `microsoft:${place}:${ids.dispute}` }] });
+    assert.ok(!saved.failed, saved.text);
+    assert.deepEqual((await admin`select reference, conversation from sources where read_through is not null and conversation = ${thread}`).map((row) => row.reference), [`microsoft:${place}:${ids.dispute}`]);
+    const item = /item:[0-9a-f-]{36}/.exec(saved.text)![0];
+    const again = await look(session, 'Fjordline', { from: dayOf(at(650)) });
+    assert.ok(again.text.includes(`\nAlready in Homing from it: ${item} in Acme, on the page "Fjordline loan"`), again.text);
+
+    // One whose id Graph doesn't translate, as one deleted since the search, is left out, never cited by an id that changes.
+    microsoft.cantTranslate(ids.paid);
+    const without = await look(session, 'Fjordline', { from: dayOf(at(650)) });
+    assert.ok(!without.failed, without.text);
+    assert.deepEqual(stretchOf(without.text).ids, [ids.dispute, ids.private]);
+    assert.doesNotMatch(without.text, /AAMk/);
+    await session.close();
+  });
+
   test('the place reached, the token and the stretch handed out stay as they were, and that stretch is confirmed as usual', async () => {
     const { place, session, ids, at } = await loan();
     // Reading begins after the offer.
@@ -1390,10 +1432,12 @@ describe('following one subject forward: mailbox.list with about is a look that 
     const { account, session } = await world();
     const base = Date.now() - 1500 * day;
     for (let one = 0; one < 1001; one++) microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Ferry timetable ${one}`, html: '<p>Timetable.</p>', at: new Date(base + one * day) });
-    const asked = microsoft.asked.graph;
+    const [asked, searches, translations] = [microsoft.asked.graph, microsoft.asked.searches, microsoft.asked.translations];
     const capped = await look(session, 'Ferry');
     assert.ok(!capped.failed, capped.text);
+    // The pages of the search, each with the translation of its ids, and the folders, within the requests one use makes.
     assert.ok(microsoft.asked.graph - asked <= mostRequests, `${microsoft.asked.graph - asked} requests`);
+    assert.equal(microsoft.asked.translations - translations, microsoft.asked.searches - searches);
     assert.match(capped.text, /The mailbox's search gives 1,000 emails at most, and it gave that many, so more may match, older or newer, than this lists: ask again with fewer, narrower words to be sure of the whole subject\./);
     // Graph gave its newest thousand, so the oldest shown is the second delivered, and Homing puts them in order.
     assert.match(capped.text, /: 100 emails in 100 conversations, oldest first\. 900 more that match/);

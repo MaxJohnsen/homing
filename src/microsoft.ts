@@ -164,8 +164,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     vendor: 'Microsoft',
     ready: settings !== undefined,
     settings: 'Check MICROSOFT_CLIENT_ID, MICROSOFT_TENANT, and MICROSOFT_CERTIFICATE or MICROSOFT_CLIENT_SECRET, and the app registration. See docs/deployment.md.',
-    // Graph's ids, immutable ones included, are URL-safe base64.
-    ids: /^[A-Za-z0-9_=-]{1,1024}$/,
+    ids: graphIds,
     abilities: { 'Mail.Read': 'read mail' },
     auth: {
       callback: callbackPath,
@@ -310,6 +309,8 @@ export interface MailWithThread {
 
 /** Ids that stay the same when an email moves to another folder, so a reference to it keeps working. */
 const immutableIds = 'IdType="ImmutableId"';
+/** Graph's ids, immutable ones included, are URL-safe base64. */
+const graphIds = /^[A-Za-z0-9_=-]{1,1024}$/;
 const summaryFields = 'id,conversationId,subject,from,receivedDateTime,sentDateTime,bodyPreview';
 /** What the never-read list goes by: where an email is, and who it's from and to. */
 const placingFields = 'parentFolderId,isDraft,from,toRecipients,ccRecipients,bccRecipients';
@@ -340,6 +341,8 @@ class AskedEnough extends Error {}
 /** One use of the account's mailbox: Graph as its owner, within Homing's time limit, at most so many requests, what's never read there, and where its emails are. */
 interface Mailbox {
   get(path: string, prefer?: string[]): Promise<Record<string, unknown>>;
+  /** Asks Graph something that changes nothing, such as translating ids, with what to ask in a body. */
+  post(path: string, body: unknown): Promise<Record<string, unknown>>;
   never: NeverRead;
   /** Where an email is, its own folder's name first, or undefined when Homing can't tell. */
   where(message: Record<string, unknown>): Promise<Where | undefined>;
@@ -386,8 +389,12 @@ async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Ma
     if (++asked > mostRequests) throw new AskedEnough();
     return graph(settings, token, path, { prefer, signal: access.signal });
   };
+  const post = async (path: string, body: unknown) => {
+    if (++asked > mostRequests) throw new AskedEnough();
+    return graph(settings, token, path, { body, signal: access.signal });
+  };
   const never = access.neverRead ?? [];
-  return { get, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced) };
+  return { get, post, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced) };
 }
 
 /** Graph doesn't have it. */
@@ -490,8 +497,32 @@ export async function searchMail(box: Mailbox, words: string, top: number): Prom
   const search = searchOf(words);
   if (!search) return [];
   // A few more than shown, since what's never read is left out.
-  const { value } = pageOf(await box.get(`/v1.0/me/messages?$search=${search}&$top=${Math.min(top * 3, listLength)}&$select=${summaryFields},${placingFields}`));
+  const { value } = await searchPage(box, `/v1.0/me/messages?$search=${search}&$top=${Math.min(top * 3, listLength)}&$select=${summaryFields},${placingFields}`);
   return (await keptOf(box, value)).kept.slice(0, top).map(({ message }) => summaryOf(message));
+}
+
+/**
+ * A page of the mailbox's own search, each email with its immutable id, as everything else Homing
+ * reads gives it. Graph's search gives ordinary ids, which change when an email moves, whatever it's
+ * asked to prefer, so Homing asks for those and has Graph translate them, in one more request, before
+ * anything else sees them. A page holds far fewer than the 1,000 one translation takes. An email
+ * whose id doesn't translate, such as one deleted since, is left out, and so is one whose translation
+ * isn't an id. Anything else that isn't what Graph documents is no answer. How many emails Graph
+ * gave, the ones left out too, comes along.
+ */
+async function searchPage(box: Mailbox, link: string): Promise<{ value: Record<string, unknown>[]; next?: string; given: number }> {
+  const page = pageOf(await box.get(link, []));
+  if (!page.value.every((message) => typeof message.id === 'string' && message.id)) throw new MicrosoftUnreachable('Graph');
+  if (page.value.length === 0) return { ...page, given: 0 };
+  const inputIds = [...new Set(page.value.map((message) => message.id as string))];
+  const translated = pageOf(await box.post('/v1.0/me/translateExchangeIds', { inputIds, sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' }));
+  const immutable = new Map<string, string>();
+  for (const { sourceId, targetId } of translated.value) if (typeof sourceId === 'string' && typeof targetId === 'string' && graphIds.test(targetId)) immutable.set(sourceId, targetId);
+  const value = page.value.flatMap((message) => {
+    const id = immutable.get(message.id as string);
+    return id ? [{ ...message, id }] : [];
+  });
+  return { value, next: page.next, given: page.value.length };
 }
 
 /** Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when nothing's left of them. */
@@ -520,15 +551,15 @@ export async function searchInOrder(box: Mailbox, words: string): Promise<{ list
   const started = Date.now();
   let given = 0;
   for (let pages = 1; link; pages++) {
-    let page: ReturnType<typeof pageOf>;
+    let page: Awaited<ReturnType<typeof searchPage>>;
     try {
-      page = pageOf(await box.get(link));
+      page = await searchPage(box, link);
     } catch (error) {
       if (error instanceof AskedEnough) return { listed, stopped: true };
       throw error;
     }
-    if (page.value.map(summaryOf).some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
-    given += page.value.length;
+    if (page.value.map(summaryOf).some((summary) => !summary.at)) throw new MicrosoftUnreachable('Graph');
+    given += page.given;
     const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
     listed.push(...kept.map(({ message, folder }) => listedOf(message, folder)));
     if (stoppedAt) return { listed, stopped: true };
@@ -726,13 +757,14 @@ export function textOf(html: string): string {
 
 /**
  * Calls Microsoft Graph with the account's token, at a path, or at a link Graph gave, such as the
- * next page of a list, only when it's Graph's own, so the token never goes anywhere else.
+ * next page of a list, only when it's Graph's own, so the token never goes anywhere else. With a
+ * body, it posts that as JSON, only to ask something that changes nothing, such as translating ids.
  */
 async function graph(
   settings: MicrosoftSettings,
   access: string,
   path: string,
-  { prefer = [], signal }: { prefer?: string[]; signal?: AbortSignal } = {},
+  { prefer = [], body: asked, signal }: { prefer?: string[]; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
   if (!path.startsWith('/') && !path.startsWith(`${settings.graph}/`)) throw new MicrosoftRefused('graph_refused', 'foreign_link');
   let response: Response;
@@ -740,9 +772,11 @@ async function graph(
   try {
     const headers = new Headers({ authorization: `Bearer ${access}`, accept: 'application/json' });
     for (const preference of prefer) headers.append('prefer', preference);
+    if (asked !== undefined) headers.set('content-type', 'application/json');
     // The whole answer, within Homing's time limit and fifteen seconds.
     response = await fetch(path.startsWith('/') ? `${settings.graph}${path}` : path, {
       headers,
+      ...(asked !== undefined && { method: 'POST', body: JSON.stringify(asked) }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     });
     text = await response.text();

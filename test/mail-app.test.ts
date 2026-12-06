@@ -280,6 +280,37 @@ test('a source Homing read itself keeps who the email went to, and nothing else 
   await claude.close();
 });
 
+test('an email search finds is cited by its immutable id: it reads once in its thread, after a move too, a source keeps it, and one Graph can’t translate is left out', async () => {
+  const { ana, acme, account, place, gunnar, claude } = await world();
+  // Graph's search gives ordinary ids, which change when an email moves; Homing translates them.
+  const translations = microsoft.asked.translations;
+  const found = await claude.call('search', { query: 'Gunnar' });
+  assert.equal(microsoft.asked.translations, translations + 1);
+  const reference = `microsoft:${place}:${gunnar}`;
+  assert.ok(found.text.includes(`(${reference})`), found.text);
+  assert.doesNotMatch(found.text, /AAMk/);
+
+  microsoft.move(account, gunnar, 'archive');
+  const read = await claude.call('read', { ref: reference });
+  assert.ok(!read.failed, read.text);
+  const thread = read.text.split('## Its thread, oldest first\n')[1].split('\n\n')[0].split('\n');
+  assert.equal(thread.length, 2, read.text);
+  assert.deepEqual(thread.filter((line) => line.includes(reference)), [thread[1]]);
+  assert.ok(thread[1].endsWith(', this email'), thread[1]);
+
+  const saved = await claude.call('remember', { space: `space:${acme}`, text: 'The Northwind budget for 2027 is NOK 2 million', sources: [{ reference, excerpt: 'NOK 2 million' }] });
+  assert.ok(!saved.failed, saved.text);
+  assert.deepEqual((await admin`select reference from sources where private_to = ${ana.id} and read_through is not null`).map((row) => row.reference), [reference]);
+
+  // One whose id Graph doesn't translate, as one deleted since the search, is left out, never cited by an id that changes.
+  microsoft.cantTranslate(gunnar);
+  const again = await claude.call('search', { query: 'Northwind budget' });
+  const mail = again.text.slice(again.text.indexOf("## Email in the user's mailbox"));
+  assert.match(mail, /subject "Northwind budget" \(microsoft:/);
+  assert.ok(!mail.includes(gunnar) && !/AAMk/.test(mail), mail);
+  await claude.close();
+});
+
 test('an email moved to another folder keeps its reference', async () => {
   const { account, place, gunnar, claude } = await world();
   microsoft.move(account, gunnar, 'archive');

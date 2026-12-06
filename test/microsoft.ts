@@ -5,7 +5,10 @@
 // with an assertion signed by its certificate. It counts what it's asked.
 // Graph also keeps a mailbox for each account, with folders, which it
 // searches and reads as Outlook does, with ids that change when an email
-// moves, and immutable ones that don't, for whoever asks for those. It lists
+// moves, and immutable ones that don't, for whoever asks for those, except
+// that a search gives ordinary ids whatever it's asked for, and an email read by
+// its ordinary id gives that id back, as Graph did on a real mailbox. It
+// translates ordinary ids into immutable ones when asked. It lists
 // a mailbox's emails by when they arrived, and a conversation's, as Graph
 // documents it: in order only with a filter on the same field first, at most
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
@@ -16,7 +19,8 @@
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
-// documents. It's never asked to change anything, and counts it if it is.
+// documents. It's never asked to change anything, and counts it if it is:
+// translating ids changes nothing.
 
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
@@ -145,10 +149,10 @@ export class MicrosoftStandIn {
   readonly certificate = new X509Certificate(/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.exec(this.pem)![0]);
   /**
    * What it was asked: codes redeemed, refreshes, calls to Graph, and assertions it accepted, and of
-   * Graph, searches, emails read, pages of a mailbox by when its emails arrived, and anything that
-   * would change a mailbox, which it refuses.
+   * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
+   * and anything that would change a mailbox, which it refuses.
    */
-  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, changes: 0 };
+  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0 };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** Every token it handed out, so tests can look for them where they mustn't be. */
@@ -170,6 +174,8 @@ export class MicrosoftStandIn {
   private readonly slowness = new Map<string, number>();
   /** Accounts whose mailbox answers badly, how, and to which requests. */
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
+  /** Emails whose ids Graph doesn't translate, by their immutable ids, as for one deleted since a search found it. */
+  private readonly untranslatable = new Set<string>();
   /** How many milliseconds refreshing a sign-in takes. */
   private refreshDelay = 0;
   private server?: Server;
@@ -322,6 +328,11 @@ export class MicrosoftStandIn {
     else this.badly.delete(account.oid);
   }
 
+  /** Graph doesn't translate this email's ordinary id from now on, as for one deleted since a search found it. */
+  cantTranslate(id: string) {
+    this.untranslatable.add(id);
+  }
+
   /** The account's mailbox answers after this many milliseconds, or at once again with 0. */
   slow(account: Account, milliseconds: number) {
     this.slowness.set(account.oid, milliseconds);
@@ -343,12 +354,13 @@ export class MicrosoftStandIn {
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Homing only reads: anything else would change the mailbox.
-    if (method !== 'GET' && url.pathname.startsWith('/v1.0/')) {
+    // Homing only reads: anything else would change the mailbox, but translating ids changes nothing.
+    const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
+    if (method !== 'GET' && !translating && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
       return { status: 403, body: { error: { code: 'ErrorAccessDenied' } } };
     }
-    if (method === 'GET' && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
       const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
       const held = bearer ? this.accessTokens.get(bearer) : undefined;
@@ -365,11 +377,17 @@ export class MicrosoftStandIn {
         };
       }
       const folders = url.pathname.startsWith('/v1.0/me/mailFolders/');
-      if (folders || url.pathname.startsWith('/v1.0/me/messages')) {
-        if (folders && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
+      if (folders || translating || url.pathname.startsWith('/v1.0/me/messages')) {
+        if ((folders || translating) && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
         const delay = this.slowness.get(held.account.oid) ?? 0;
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-        const answer = folders ? this.folder(held.account, url) : this.mail(held.account, url, String(req.headers.prefer ?? ''));
+        let text = '';
+        if (translating) for await (const chunk of req) text += chunk;
+        const answer = translating
+          ? this.translate(held.account, String(req.headers['content-type'] ?? ''), text)
+          : folders
+            ? this.folder(held.account, url)
+            : this.mail(held.account, url, String(req.headers.prefer ?? ''));
         const bad = this.badly.get(held.account.oid);
         return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
@@ -390,11 +408,43 @@ export class MicrosoftStandIn {
     return { status: 200, body: Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name))) };
   }
 
+  /**
+   * Translates emails' ordinary ids into their immutable ones, as Graph's translateExchangeIds does:
+   * up to 1,000 at once, each with its translation, or the reason it has none. Homing asks only for
+   * that, and never with none.
+   */
+  private translate(account: Account, type: string, text: string): { status: number; body: unknown } {
+    const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
+    if (!/^application\/json\b/.test(type)) return { status: 415, body: { error: { code: 'UnsupportedMediaType' } } };
+    let asked: { inputIds?: unknown; sourceIdType?: unknown; targetIdType?: unknown };
+    try {
+      asked = JSON.parse(text);
+    } catch {
+      return bad;
+    }
+    const ids = asked.inputIds;
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 1000 || !ids.every((id) => typeof id === 'string')) return bad;
+    if (asked.sourceIdType !== 'restId' || asked.targetIdType !== 'restImmutableEntryId') return bad;
+    this.asked.translations++;
+    const mailbox = this.mailboxOf(account);
+    return {
+      status: 200,
+      body: {
+        value: ids.map((sourceId) => {
+          const email = mailbox.emails.find((one) => ordinaryId(one) === sourceId);
+          if (!email || this.untranslatable.has(email.id)) return { sourceId, errorDetails: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } };
+          return { sourceId, targetId: email.id };
+        }),
+      },
+    };
+  }
+
   /** Graph's messages, as far as Homing uses them: search, one email, its thread, its attachments' names, and the mailbox by when its emails arrived. */
   private mail(account: Account, url: URL, prefer: string): { status: number; body: unknown } {
     if (account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
     const mailbox = this.mailboxOf(account);
-    const immutable = /IdType="ImmutableId"/.test(prefer);
+    // As Graph on a real mailbox: a search gives ordinary ids, whatever it's asked for.
+    const immutable = /IdType="ImmutableId"/.test(prefer) && !url.searchParams.has('$search');
     const idOf = (email: Kept) => (immutable ? email.id : ordinaryId(email));
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
     const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
@@ -436,8 +486,10 @@ export class MicrosoftStandIn {
     const one = /^\/v1\.0\/me\/messages\/([^/]+)$/.exec(url.pathname);
     if (one) {
       this.asked.reads++;
-      const email = found(decodeURIComponent(one[1]));
-      return email ? { status: 200, body: fields(email) } : notFound;
+      const id = decodeURIComponent(one[1]);
+      const email = found(id);
+      // As Graph on a real mailbox: an email read by its ordinary id gives that id back, whatever it's asked for.
+      return email ? { status: 200, body: { ...fields(email), ...(id !== email.id && { id }) } } : notFound;
     }
     if (url.pathname !== '/v1.0/me/messages') return { status: 404, body: {} };
 
