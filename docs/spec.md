@@ -367,7 +367,7 @@ What the assistant learns stays on the person's private side, with its sources a
 
 ## 9. Context
 
-One `context` call gives an agent what it needs to start: the rules that apply, a map of the space, and what is relevant to the task.
+One `context` call gives an agent what it needs to start: the rules that apply, a map of the space, and what is relevant to the task. The map lists the space's pages, each with how many items it holds for the person: the current ones they can see, shared and their own.
 
 | Layer | Contents |
 |---|---|

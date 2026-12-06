@@ -715,10 +715,14 @@ async function joinedIn(s: Session, item: Pick<Item, 'id' | 'supersedes'>): Prom
   `;
 }
 
-/** The knowledge pages in a space that the viewer can see, most recently changed first. */
+/**
+ * The knowledge pages in a space that the viewer can see, most recently changed first, each with how
+ * many items it holds for them: the ones `readPage` shows, without its title.
+ */
 export async function listPages(s: Session, spaceId: string, options: { withArchived?: boolean } = {}) {
-  return s.tx<{ id: string; type: string | null; title: string | null; updatedAt: Date; archived: boolean }[]>`
-    select c.page_id as id, p.type, ${titleOf(s, s.tx`c.page_id`)} as title, max(c.updated_at) as updated_at, p.archived
+  return s.tx<{ id: string; type: string | null; title: string | null; updatedAt: Date; archived: boolean; items: number }[]>`
+    select c.page_id as id, p.type, ${titleOf(s, s.tx`c.page_id`)} as title, max(c.updated_at) as updated_at, p.archived,
+           count(*) filter (where c.kind not in ('title', 'removed') and not ${sharedAsCopy(s, 'c')})::int as items
     from content c
     join pages p on p.id = c.page_id
     where c.space_id = ${spaceId}::uuid and ${knowledge(s, 'p')} and ${options.withArchived ? s.tx`true` : s.tx`not p.archived`}

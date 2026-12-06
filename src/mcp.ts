@@ -1009,7 +1009,7 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
     ...(pages.length
       ? [
           ...(pages.length > shownPages ? [`The ${shownPages} most recently changed of ${pages.length}. Use \`search\` to find the others.`] : []),
-          ...pages.slice(0, shownPages).map((page) => `- ${page.title ?? 'Untitled'}${page.type ? ` (${page.type})` : ''}, ${ref('page', page.id)}`),
+          ...pages.slice(0, shownPages).map((page) => `- ${page.title ?? 'Untitled'}${page.type ? ` (${page.type})` : ''}, ${ref('page', page.id)}, ${page.items === 1 ? '1 item' : `${page.items} items`}`),
         ]
       : ['No pages yet.']),
     ...(shelved ? [`${shelved === 1 ? '1 archived page is' : `${shelved} archived pages are`} left out. \`search\` finds what's on them.`] : []),
