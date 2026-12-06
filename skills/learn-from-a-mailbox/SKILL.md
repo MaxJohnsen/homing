@@ -23,7 +23,7 @@ Write by subject, not by date. An item that tells what happened in a week is a d
 
 Before you write anything, get the map. Call `context` for the space where the mailbox is connected: it says whether reading has begun and how far it has reached. Read the reading log there. Before you first write in a space in a session, call `context` for it and read its overview and Open page. A new session knows nothing of the last one: this is how it learns what the user wants, where things go and what is already settled.
 
-Then, if the user asked you to tidy, see Tidying. If reading hasn't begun, this is the first time: see the next section. Otherwise ask for the next stretch.
+Then, if the user asked you to tidy, see Tidying. If reading hasn't begun, this is the first time: see the next section. Otherwise ask for the next stretch. Don't ask the user how to read: this skill and the log say it. Ask only when the log and the skill leave it open, and write their answer in the log.
 
 ## The first time
 
@@ -64,7 +64,7 @@ Read the far past for its story and for what still holds, and slow down as you c
 - For periods more than about a year back, take long stretches and go by the entries. Open what the story needs: how the relationship with a client began, what was agreed, what was decided and why, how a project ended.
 - Write little: the subject pages for what may still hold, and Course of things for the story. As you read on, add to the item for that period; don't start one for each stretch.
 - Something old that still governs today, such as a contract or a standing decision, gets full attention whatever its date. Age alone decides nothing.
-- From about a year before today, read thoroughly.
+- From about a year before today, read thoroughly. That is the same reading, in order, a month or so at a time, with subjects followed forward, not every email: skip only what nobody would look up, and keep what changed, what was promised and how each client and project is going, not only what was agreed and paid.
 
 ## How to write what you learn
 
