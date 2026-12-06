@@ -23,7 +23,7 @@ Write by subject, not by date. An item that tells what happened in a week is a d
 
 Before you write anything, get the map. Call `context` for the space where the mailbox is connected: it says whether reading has begun and how far it has reached. Read the reading log there. Before you first write in a space in a session, call `context` for it and read its overview and Open page. A new session knows nothing of the last one: this is how it learns what the user wants, where things go and what is already settled.
 
-Then, if the user asked you to tidy, see Tidying. If reading hasn't begun, this is the first time: see the next section. Otherwise ask for the next stretch.
+Then, if the user asked you to tidy, see Tidying. If reading hasn't begun, this is the first time: see the next section. Otherwise ask for the next stretch. Don't ask the user how to read: this skill and the log say it. Ask only when the log and the skill leave it open, and write their answer in the log.
 
 ## The first time
 
@@ -55,7 +55,7 @@ A log in another shape: fold it into these four before you go on.
    - Find the page for that subject in the space it belongs to, and read it before you write. Search what is known (`search` with `known`) when you aren't sure where it lives, in both languages if the user's mail is in two.
    - Write there, as described below. Cite the email by its reference every time, also when you only saw its entry: Homing reads it itself and shows with each conversation what it already holds from it. For what was agreed, an amount or a term, also give the words it rests on, exactly as `read` shows them.
 3. When a subject clearly matters, or the mail leaves a question about it you would otherwise carry, such as how a deal ended, whether a loan was repaid or when a move happened, **follow it forward to today** before you go on: `act` with `mailbox.list`, `about` with a few words for the subject, and `from` with the day you have reached. It lists that subject's conversations up to now, oldest first, and moves nothing. Read what carries the story, write the subject's page as it stands today with the turns that led there, and note in the log that you followed it.
-4. Tell Homing the stretch is done only when everything from it is written: the items, the overview of a space whose standing changed, and the log. Then take the next. Keep going: the far past goes quickly where little happens, several months in a sitting. Stop when the log says the user wants to, or a checkpoint is due, not at a number of stretches. When you stop, confirm the last stretch with `lines` set to 1, so the next sitting gets its stretch afresh.
+4. Tell Homing the stretch is done only when everything from it is written: the items, the overview of a space whose standing changed, and the log. Then take the next. Keep going: the far past goes quickly where little happens, several months in a sitting. In the last year a sitting is about a month. Stop when that is read, when the log says the user wants to, or when a checkpoint is due, not at a number of stretches. When you stop, confirm the last stretch with `lines` set to 1, so the next sitting gets its stretch afresh, and tell the user in a few lines what the sitting covered and which subjects you followed to today.
 
 ## When the mailbox goes back years
 
@@ -64,7 +64,7 @@ Read the far past for its story and for what still holds, and slow down as you c
 - For periods more than about a year back, take long stretches and go by the entries. Open what the story needs: how the relationship with a client began, what was agreed, what was decided and why, how a project ended.
 - Write little: the subject pages for what may still hold, and Course of things for the story. As you read on, add to the item for that period; don't start one for each stretch.
 - Something old that still governs today, such as a contract or a standing decision, gets full attention whatever its date. Age alone decides nothing.
-- From about a year before today, read thoroughly.
+- From about a year before today, read thoroughly. That is a sitting as described above, not opening every email: go through the conversations in order, skip what nobody would look up and what you already followed to today, open the ones that carry something to keep, and follow forward the subjects that matter. Keep more than for the far past: what changed, what was promised and how each client and project stands, as well as what was agreed and paid.
 
 ## How to write what you learn
 
@@ -83,7 +83,7 @@ Read the far past for its story and for what still holds, and slow down as you c
 
 ## Questions for the user
 
-Ask the user three kinds of things: who someone is to them, whether something deserves a space, and how they want the work done. Look in Homing first (`search` with `known`). How something turned out is not a question for the user: follow it forward in the mail, and if the mail doesn't say, put it on the Open page.
+Ask the user three kinds of things: who someone is to them, whether something deserves a space, and how they want the work done where this skill and the reading log don't say. Look in Homing first (`search` with `known`). How something turned out is not a question for the user: follow it forward in the mail, and if the mail doesn't say, put it on the Open page.
 
 Write the user's answers where they belong: on the subject's page or People, and the ones about the work in the reading log.
 
