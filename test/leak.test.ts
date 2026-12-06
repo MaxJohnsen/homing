@@ -147,6 +147,31 @@ for (const [layer, sql] of [
       }
     });
 
+    test('a colleague’s count of a shared page holds nothing private to someone else', async () => {
+      // Ana's client's page has one shared item, two of her own, and two more her assistant replaced
+      // with one. Cara, her colleague, has one of her own there.
+      const [ana, cara] = [await person('Ana'), await person('Cara')];
+      const { space, page } = await as({ ...ana, direct: true }, async (s) => {
+        const space = await createSpace(s, { name: 'Acme' });
+        await addMember(s, space, cara.id);
+        const page = await createPage(s, { spaceId: space, title: 'Acme plans', shared: true });
+        await writeItem(s, { pageId: page, body: 'Acme launches on 1 March', shared: true });
+        await writeItem(s, { pageId: page, body: 'Ana thinks the launch will slip' });
+        await writeItem(s, { pageId: page, body: 'Ana expects a raise in May' });
+        return { space, page };
+      });
+      await as({ person: ana.id, agent: 'Claude' }, async (s) => {
+        const old = [await writeItem(s, { pageId: page, body: 'Acme first set its launch for 1 February' }), await writeItem(s, { pageId: page, body: 'Acme moved its launch in January' })];
+        await foldItems(s, old.map((item) => item.id), { body: 'Acme moved its launch from 1 February to 1 March' });
+      });
+      await as(cara, (s) => writeItem(s, { pageId: page, body: 'Cara will be away in March' }));
+      const counted = (who: Person) => as(who, async (s) => (await listPages(s, space)).map((listed) => [listed.id, listed.items]), sql);
+      assert.deepEqual(await counted(ana), [[page, 4]]);
+      assert.deepEqual(await counted(cara), [[page, 2]]);
+      // And another client counts nothing there at all.
+      assert.deepEqual(await counted(beta.person), []);
+    });
+
     test('nobody finds another client’s knowledge in search', async () => {
       for (const { intruder, target } of attempts()) {
         const own = [intruder.space, intruder.person.personalSpaceId];
