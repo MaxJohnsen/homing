@@ -1354,6 +1354,106 @@ export async function search(
   return hits.map((hit) => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
 }
 
+/**
+ * About how many characters a snippet shows, how many of them come before the words it's about,
+ * and how many characters, as a reader counts them, a single word shows at most.
+ */
+const snippetLength = 280;
+const snippetLead = 80;
+const longestWord = 80;
+
+/**
+ * Each text as a snippet for the query: the words around where it matches, as search matched it,
+ * or else its first words, on one line. PostgreSQL marks the matches with the configuration and
+ * query search uses, and `snippetOf` cuts the text around those of the query's telling words, or
+ * any, when none of them matched.
+ */
+export async function snippets(s: Session, query: string, texts: string[]): Promise<string[]> {
+  const terms = await termsOf(s, query);
+  const telling = (await tellingWords(s, query)).toLowerCase().split(' ').filter(Boolean);
+  // Each match between the characters 1 and 2, which nothing else in the text is.
+  const clean = texts.map((text) => text.replace(/[\x01\x02]/g, ' '));
+  const marked = terms && texts.length
+    ? await s.tx<{ marked: string }[]>`
+        select ts_headline('simple', text, to_tsquery('simple', ${terms}), 'HighlightAll=true, StartSel=' || chr(1) || ', StopSel=' || chr(2)) as marked
+        from unnest(${clean}::text[]) with ordinality as t (text, n)
+        order by n
+      `
+    : [];
+  return clean.map((text, index) => snippetOf(marksOn(text, marked[index]?.marked ?? text), telling));
+}
+
+/**
+ * The text with the marks PostgreSQL put in its copy of it. Only the marks are taken from the copy,
+ * which leaves out a word of 2,048 bytes or more, such as a long link, so the text stays as written.
+ */
+function marksOn(text: string, marked: string): string {
+  let on = '';
+  let at = 0;
+  for (const character of marked) {
+    if (character === '\x01' || character === '\x02') {
+      on += character;
+      continue;
+    }
+    const next = text.indexOf(character, at);
+    if (next < 0) break;
+    on += text.slice(at, next + character.length);
+    at = next + character.length;
+  }
+  return on + text.slice(at);
+}
+
+const graphemes = new Intl.Segmenter();
+
+/**
+ * A text with its matches between the characters 1 and 2 as a snippet: on one line, about 280
+ * characters around the most different telling words it matches (any, when it matches none of
+ * them), from a little before the first of them, or else its first words, with an ellipsis where
+ * it's cut. It's cut where there's space, and a word longer than 80 characters, such as a long
+ * link, to 80 of them, around a match in it, so never inside a character. A shorter text is whole.
+ */
+export function snippetOf(marked: string, telling: string[] = []): string {
+  const tells = (match: string) => telling.some((word) => (word.length >= 4 ? match.startsWith(word) : match === word));
+  const words = [...marked.matchAll(/\S+/g)].map(([word]) => {
+    const found = [...word.matchAll(/\x01([^\x02]*)\x02/g)].map(([, match]) => match.normalize('NFC').toLowerCase());
+    return { text: shortened(word.replace(/[\x01\x02]/g, ''), word.indexOf('\x01')), found, tells: found.some(tells) };
+  });
+  const counts = words.some((word) => word.tells) ? (word: (typeof words)[number]) => word.tells : (word: (typeof words)[number]) => word.found.length > 0;
+  // Where each word starts on one line, and where the line would end after it.
+  const at = [0];
+  for (const word of words) at.push(at.at(-1)! + word.text.length + 1);
+  const span = (from: number, to: number) => at[to] - at[from] - 1;
+  const fit = (from: number, least: number) => {
+    let to = Math.max(least, from + 1);
+    while (to < words.length && span(from, to + 1) <= snippetLength) to++;
+    return to;
+  };
+  let best = { from: 0, to: fit(0, 0), count: 0 };
+  for (const [index, word] of words.entries()) {
+    if (!counts(word)) continue;
+    let from = index;
+    while (from > 0 && span(from - 1, index + 1) - word.text.length <= snippetLead) from--;
+    const to = fit(from, index + 1);
+    const count = new Set(words.slice(from, to).filter(counts).flatMap((one) => one.found)).size;
+    if (count > best.count) best = { from, to, count };
+  }
+  // Near the end, the room left goes before.
+  while (best.from > 0 && span(best.from - 1, best.to) <= snippetLength) best.from--;
+  const shown = words.slice(best.from, best.to).map((word) => word.text).join(' ');
+  return `${best.from > 0 ? '… ' : ''}${shown}${best.to < words.length ? ' …' : ''}`;
+}
+
+/** A word of at most 80 characters as a reader counts them, from a little before a match in it, with an ellipsis where it's cut. */
+function shortened(word: string, match: number): string {
+  if (word.length <= longestWord) return word;
+  const parts = [...graphemes.segment(word)];
+  if (parts.length <= longestWord) return word;
+  const at = match < 0 ? 0 : parts.findIndex((part) => part.index + part.segment.length > match);
+  const from = Math.max(0, Math.min(at - 20, parts.length - longestWord));
+  const to = from + longestWord;
+  return `${from > 0 ? '…' : ''}${parts.slice(from, to).map((part) => part.segment).join('')}${to < parts.length ? '…' : ''}`;
+}
+
 export function itemColumns(s: Session, table?: string) {
   if (!table) return s.tx`id, page_id, space_id, kind, path, private_to, body, written_by, agent, edit_agent, supersedes, folded_into, reaches_down, published_from, published_by, published_at, created_at, updated_at, imported`;
   const t = s.tx(table);

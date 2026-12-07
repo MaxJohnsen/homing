@@ -577,6 +577,27 @@ describe('saving from an email keeps what Homing read, on Ana’s private side',
     assert.match(english.excerpt!, /\nQuoted: as this email quotes an earlier one, which Homing didn’t read\n\nOn Mon, 19 Oct 2026, Ana Berg <ana@acme\.test> wrote: Northwind approves NOK 2 million for 2027\.$/);
   });
 
+  test('in search, a source from an email keeps who wrote it, when, and that it quotes an earlier one, however far in it matched', async () => {
+    const { acme, account, claude } = await world();
+    const earlier = 'Northwind approuve 2 millions NOK pour 2027, avec une revue en juin, une autre en septembre et un rapport final en décembre. '.repeat(3);
+    const id = microsoft.deliver(account, reply(
+      `<p>Non, pas cette année.</p><p></p><p>Le lun. 19 oct. 2026 à 09:14, Ana Berg &lt;ana@acme.test&gt; a écrit :</p><p>${earlier}Le fjordprosjektet starter i mars.</p>`,
+      '<p>Non, pas cette année.</p>',
+    ));
+    const [{ place }] = await admin<{ place: string }[]>`select p.id as place from places p join connections c on c.id = p.connection_id where c.account = ${account.oid}`;
+    const reference = `microsoft:${place}:${id}`;
+    const saved = await claude.call('remember', { space: `space:${acme}`, text: 'The fjord project starts in March', sources: [{ reference, excerpt: 'Le fjordprosjektet starter i mars.' }] });
+    assert.ok(!saved.failed, saved.text);
+    const [{ excerpt }] = await admin<{ excerpt: string }[]>`select excerpt from sources where reference = ${reference}`;
+    assert.ok(excerpt.indexOf('fjordprosjektet') > 280, excerpt);
+    const found = (await claude.call('search', { query: 'fjordprosjektet' })).text.split('\n').find((line) => line.startsWith(`- Source: ${reference}`))!;
+    assert.match(
+      found,
+      /an email Homing read in the user's mailbox, quoting an earlier one Homing didn’t read: "From: Gunnar Lie <gunnar@northwind\.test> Date: [^"]* UTC Subject: Budget Quoted: as this email quotes an earlier one, which Homing didn’t read …? ?.*Le fjordprosjektet starter i mars\." \(source:/,
+    );
+    await claude.close();
+  });
+
   test('without words, the source keeps only what its sender wrote, never what it quotes', async () => {
     const forward = '<p>---------- Forwarded message ---------</p><p>From: Gunnar Lie &lt;gunnar@northwind.test&gt;</p><p>Date: Mon, 19 Oct 2026</p><p></p><p>Northwind approves NOK 2 million for 2027.</p>';
     // Forwarded without a word, as Exchange tells it.
