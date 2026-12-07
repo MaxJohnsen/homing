@@ -227,9 +227,9 @@ export async function addSource(
   return source;
 }
 
-export async function readSource(s: Session, sourceId: string): Promise<Source | undefined> {
-  const [source] = await s.tx<Source[]>`
-    select ${sourceColumns(s)} from sources where id = ${sourceId}::uuid and ${visible(s, 'sources')}
+export async function readSource(s: Session, sourceId: string): Promise<(Source & { readFrom: string | null }) | undefined> {
+  const [source] = await s.tx<(Source & { readFrom: string | null })[]>`
+    select ${sourceColumns(s)}, ${readFrom(s, 'sources')} as read_from from sources where id = ${sourceId}::uuid and ${visible(s, 'sources')}
   `;
   return source;
 }

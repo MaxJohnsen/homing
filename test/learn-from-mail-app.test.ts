@@ -84,7 +84,7 @@ const itemOf = (answer: { text: string; failed: boolean }) => {
   return /item:([0-9a-f-]{36})/.exec(answer.text)![1];
 };
 /** The skill the mailbox's line in context points to, by its reference. */
-const learnFrom = (context: string) => /^The user's mailbox [^\n]* is connected to Homing: [^\n]* To learn from it, follow the skill learn-from-a-mailbox \((page:[0-9a-f-]{36})\)\.$/m.exec(context)?.[1];
+const learnFrom = (context: string) => /^The user's mailbox [^\n]* is connected to Homing: [^\n]* To learn from it, follow the skill learn-from-a-mailbox \((page:[0-9a-f-]{36})\)\.(?: |$)/m.exec(context)?.[1];
 
 test('a person with a mailbox finds Homing’s skill for learning from it on the mailbox’s line in context, and reads it whole; nobody else, and nothing else, gets it', async () => {
   const { cara, minus1, claude } = await world();

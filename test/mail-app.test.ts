@@ -13,7 +13,7 @@ import { accessToken, ConnectionUnusable } from '../src/connections.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { keepTidy, workFolder } from '../src/import.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { noEmail, splitQuoted } from '../src/mail.ts';
+import { splitQuoted } from '../src/mail.ts';
 import { placesFor, readFor, searchTimeLimit } from '../src/places.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { vault } from '../src/vault.ts';
@@ -104,6 +104,9 @@ async function world() {
   const [{ place }] = await admin<{ place: string }[]>`select id as place from places where connection_id = ${connection}`;
   return { ana, cara, acme, account, connection, place, gunnar, claude: await assistantOf(ana), carasClaude: await assistantOf(cara) };
 }
+
+/** The answer for a reference to nothing the person can read in their Microsoft places, whoever's it is: an email or an event alike. */
+const noEmail = 'There is no email or event with that reference that you can see.';
 
 const mailRefIn = (text: string) => /microsoft:[0-9a-f-]{36}:[A-Za-z0-9+/=_-]+/.exec(text)?.[0];
 
@@ -751,7 +754,7 @@ test('an email’s reference takes only what Graph’s ids are made of', async (
   const { place, gunnar, claude } = await world();
   for (const id of [`${gunnar.slice(0, 10)}/${gunnar.slice(10)}`, `${gunnar}+`]) {
     const read = await claude.call('read', { ref: `microsoft:${place}:${id}` });
-    assert.deepEqual(read, { failed: true, text: `"microsoft:${place}:${id}" isn't a reference. An email's looks like microsoft:…:…, as \`search\` gives it.` });
+    assert.deepEqual(read, { failed: true, text: `"microsoft:${place}:${id}" isn't a reference. An email or event's looks like microsoft:…:…, as \`search\` gives it.` });
   }
   await claude.close();
 });

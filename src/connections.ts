@@ -235,10 +235,10 @@ export async function accessToken(
   use?: Use,
   { renew = false, signal }: { renew?: boolean; signal?: AbortSignal } = {},
 ): Promise<string> {
-  const held = await withPrincipal(broker.sql, { person }, async (s): Promise<Outcome | { refresh: Uint8Array; provider: string }> => {
-    // Its connector only from a connection of theirs, which credentials_of hands out nothing for otherwise.
-    const [held] = await s.tx<{ status: Connection['status']; refreshToken: Uint8Array; accessToken: Uint8Array | null; accessExpiresAt: Date | null; provider: string }[]>`
-      select k.*, c.provider from credentials_of(${connectionId}::uuid) k join connections c on c.id = ${connectionId}::uuid
+  const held = await withPrincipal(broker.sql, { person }, async (s): Promise<Outcome | { refresh: Uint8Array; provider: string; scopes: string[] }> => {
+    // Its connector and what it granted only from a connection of theirs, which credentials_of hands out nothing for otherwise.
+    const [held] = await s.tx<{ status: Connection['status']; refreshToken: Uint8Array; accessToken: Uint8Array | null; accessExpiresAt: Date | null; provider: string; scopes: string[] }[]>`
+      select k.*, c.provider, c.scopes from credentials_of(${connectionId}::uuid) k join connections c on c.id = ${connectionId}::uuid
     `;
     if (!held) return { unusable: 'gone' };
     if (held.status === 'needs attention') return { unusable: 'needs attention' };
@@ -252,12 +252,12 @@ export async function accessToken(
         if (!(error instanceof SealBroken)) throw error;
       }
     }
-    return { refresh: held.refreshToken, provider: held.provider };
+    return { refresh: held.refreshToken, provider: held.provider, scopes: held.scopes };
   });
   if ('token' in held) return held.token;
   if ('unusable' in held) throw new ConnectionUnusable(held.unusable);
 
-  const outcome = await sharedRefresh(connectionId, () => refreshed(broker, person, connectionId, held.provider, held.refresh), signal);
+  const outcome = await sharedRefresh(connectionId, () => refreshed(broker, person, connectionId, held, held.refresh), signal);
   if ('unusable' in outcome) throw new ConnectionUnusable(outcome.unusable);
   try {
     if (use) await withPrincipal(broker.sql, { person }, (s) => recordUse(s, connectionId, use));
@@ -317,11 +317,12 @@ function sharedRefresh(connectionId: string, start: () => Promise<Outcome>, sign
 }
 
 /**
- * Refreshes a connection's sign-in, outside any transaction, and keeps the new tokens only while
- * the sealed refresh token is still the one used. Refused, it marks the connection as needing
- * attention on the same condition, so it never blames a sign-in that came after.
+ * Refreshes a connection's sign-in, outside any transaction, for exactly what the system granted it,
+ * and keeps the new tokens only while the sealed refresh token is still the one used. Refused, it
+ * marks the connection as needing attention on the same condition, so it never blames a sign-in that
+ * came after.
  */
-async function refreshed(broker: Broker, person: string, connectionId: string, provider: string, used: Uint8Array): Promise<Outcome> {
+async function refreshed(broker: Broker, person: string, connectionId: string, { provider, scopes }: { provider: string; scopes: string[] }, used: Uint8Array): Promise<Outcome> {
   const needsAttention = async (log: string): Promise<Outcome> => {
     let marked: boolean;
     try {
@@ -349,7 +350,7 @@ async function refreshed(broker: Broker, person: string, connectionId: string, p
   if (!connector?.ready) return { unusable: 'not set up' };
   let fresh: Tokens;
   try {
-    fresh = await connector.auth.refresh(kept);
+    fresh = await connector.auth.refresh(kept, scopes);
   } catch (error) {
     const meaning = connector.refused(error);
     if (meaning === 'sign in again') {
@@ -436,6 +437,14 @@ interface Attempt {
   nonce: string;
   /** Signing in again for one of their connections, which the same account has to come back for. */
   again?: { connection: string; tenant: string; account: string };
+  /** The permissions it asked the system for, and of them, those that let Homing act. */
+  scopes: string[];
+  acting: string[];
+  /**
+   * Whether the person asked to let Homing act with a connection that doesn't yet, so acting must
+   * all come back or nothing changes. Signing in again for one that acts takes what comes back.
+   */
+  insists: boolean;
 }
 
 const attemptKey = (state: string) => `homing-connect:${state}`;
@@ -444,20 +453,31 @@ const attemptMinutes = 10;
 /**
  * Starts connecting an account in a space, such as a Microsoft 365 mailbox: the address of the
  * system's sign-in page, for this attempt only, or undefined when the person can't open the space.
- * Signing in again for a connection of theirs suggests its account.
+ * Signing in again for a connection of theirs suggests its account. It asks for what connecting
+ * asks for, and for what lets Homing act too when the person asks for that, or signs in again for a
+ * connection that has it, so signing in again keeps it wherever the system still grants it.
  */
-export async function startConnecting(app: App, who: { person: string; session: string }, spaceId: string, connector: Connector, again?: string): Promise<URL | undefined> {
+export async function startConnecting(
+  app: App,
+  who: { person: string; session: string },
+  spaceId: string,
+  connector: Connector,
+  { again, act = false }: { again?: string; act?: boolean } = {},
+): Promise<URL | undefined> {
   const found = await withPrincipal(app.sql, { person: who.person }, async (s) => {
     if (!(await spaceView(s, spaceId))) return undefined;
     if (!again) return {};
-    const [connection] = await s.tx<{ id: string; tenant: string; account: string; address: string }[]>`
-      select id, tenant, account, address from connections
+    const [connection] = await s.tx<{ id: string; tenant: string; account: string; address: string; scopes: string[] }[]>`
+      select id, tenant, account, address, scopes from connections
       where id = ${again}::uuid and person_id = ${who.person}::uuid and provider = ${connector.id} and revoked_at is null
     `;
     return connection ? { again: connection } : {};
   });
   if (!found) return undefined;
   if (!connector.ready) throw new ConnectRefused(`${connector.name} isn’t set up on this Homing.`);
+  const acting = act || connector.acting?.some((scope) => found.again?.scopes.includes(scope)) ? (connector.acting ?? []) : [];
+  const scopes = [...new Set([...connector.auth.scopes, ...acting])];
+  const insists = act && acting.length > 0 && !acting.every((scope) => found.again?.scopes.includes(scope));
 
   const verifier = randomBytes(32).toString('base64url');
   const state = randomBytes(24).toString('base64url');
@@ -470,6 +490,9 @@ export async function startConnecting(app: App, who: { person: string; session: 
     verifier,
     nonce,
     again: found.again && { connection: found.again.id, tenant: found.again.tenant, account: found.again.account },
+    scopes,
+    acting,
+    insists,
   };
   // Attempts nobody came back from go once they've expired.
   await app.authPool.query(`delete from verification where identifier like 'homing-connect:%' and "expiresAt" < now()`);
@@ -484,6 +507,7 @@ export async function startConnecting(app: App, who: { person: string; session: 
     challenge: createHash('sha256').update(verifier).digest('base64url'),
     nonce,
     loginHint: found.again?.address,
+    scopes,
   });
 }
 
@@ -505,9 +529,14 @@ async function takeAttempt(app: App, state: string): Promise<Attempt | undefined
  * started, in this sign-in session, for this system, in the last ten minutes, and is used up. Then
  * Homing redeems the code with the attempt's PKCE verifier, and the connector checks what it must,
  * such as the ID token, and says who the account is and which places connecting adds, such as its
- * mailbox, once it can reach them. Homing keeps the connection, those places and the sealed
- * sign-in, in one transaction. The person lands back on the space's Connections, with what
- * happened; nothing the system said goes into the address.
+ * mailbox, once it can reach them. Of what the system granted, the connection keeps what the attempt
+ * asked for and what it held already, since a system such as Microsoft gives every permission the
+ * account ever allowed, and acting only whole: granted less of it, signing in again keeps reading, and
+ * letting Homing act for a connection that doesn't yet changes nothing. Otherwise Homing keeps the
+ * connection, its places by what it keeps, and the sealed sign-in, in one transaction: the places in
+ * the attempt's space, and a place of a kind the connection didn't reach yet, such as the calendar
+ * once acting is allowed, also in every other space where the connection is used. The person lands
+ * back on the space's Connections, with what happened; nothing the system said goes into the address.
  */
 export async function finishConnecting(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const go = (to: string) => {
@@ -528,27 +557,48 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
 
   const error = query.get('error');
   if (error) {
-    // The person said no on the system's page, or their organization hasn't allowed Homing.
+    // The person said no on the system's page, or their organization hasn't allowed Homing, or not to act.
     const declined = ['access_denied', 'consent_required', 'interaction_required'].includes(error);
     if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${error.replace(/[^\w.-]/g, '').slice(0, 60)})`);
-    return back(declined ? 'declined' : 'failed');
+    return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
   }
   const code = query.get('code');
   if (!code) return back('failed');
 
   try {
-    const grant = await connector.auth.redeem({ code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce });
+    const grant = await connector.auth.redeem({ code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes });
     // Signing in again with another account fixes nothing, and connects nothing new either.
     if (attempt.again && (grant.tenant !== attempt.again.tenant || grant.account !== attempt.again.account)) return back('another-account');
-    const account = await connector.auth.account(grant);
+    // Only what this attempt asked for, and what the account's connection holds already, as when it's connected in
+    // another space: so a plain sign-in never brings acting allowed before it was revoked, or by an organization for everyone.
+    const [held] = await withPrincipal(app.sql, { person: attempt.person }, (s) => s.tx<{ scopes: string[] }[]>`
+      select scopes from connections
+      where person_id = ${attempt.person}::uuid and provider = ${connector.id} and tenant = ${grant.tenant} and account = ${grant.account} and revoked_at is null
+    `);
+    const asked = grant.scopes.filter((scope) => attempt.scopes.includes(scope) || held?.scopes.includes(scope));
+    const acting = connector.acting ?? [];
+    const acts = acting.length > 0 && acting.every((scope) => asked.includes(scope));
+    // Asked to let Homing act, the system allowed less, such as when an organization approves apps first.
+    if (attempt.insists && !acts) return back('not-allowed');
+    // Acting is whole or not at all: granted less of it, as after part was withdrawn, the connection keeps reading.
+    const scopes = acts ? asked : asked.filter((scope) => !acting.includes(scope));
+    const account = await connector.auth.account({ ...grant, scopes });
     await withPrincipal(app.sql, { person: attempt.person, direct: true }, async (s) => {
       const [{ id }] = await s.tx<{ id: string }[]>`
         select connect_account(
-          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${account.name}, ${s.tx.array(grant.scopes)}::text[]
+          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${account.name}, ${s.tx.array(scopes)}::text[]
         ) as id
       `;
+      // Where the connection is used, in spaces the person can open, and the kinds it reaches already.
+      const used = await s.tx<{ spaceId: string; kind: string }[]>`
+        select distinct space_id, kind from places where connection_id = ${id}::uuid and removed_at is null
+      `;
+      const reached = new Set(used.map((place) => place.kind));
+      const elsewhere = [...new Set(used.map((place) => place.spaceId))].filter((space) => space !== attempt.space);
       for (const place of account.places) {
-        await s.tx`select add_place(${attempt.space}::uuid, ${id}::uuid, ${place.kind}, ${place.resource}, null)`;
+        for (const space of [attempt.space, ...(reached.has(place.kind) ? [] : elsewhere)]) {
+          await s.tx`select add_place(${space}::uuid, ${id}::uuid, ${place.kind}, ${place.resource}, null)`;
+        }
       }
       await keepTokens(s, app.vault, id, grant.tokens);
     });

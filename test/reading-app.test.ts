@@ -1334,7 +1334,7 @@ describe('following one subject forward: mailbox.list with about is a look that 
     } finally {
       console.warn = warn;
     }
-    const told = said.filter((line) => /didn’t translate the ids of emails a search found/.test(line));
+    const told = said.filter((line) => /didn’t translate the ids of emails or events a search found/.test(line));
     assert.equal(told.length, 1, said.join('\n'));
     for (const secret of [...Object.values(ids), 'Fjordline', 'Gunnar', 'AAMk']) assert.ok(!told[0].includes(secret), told[0]);
     await session.close();

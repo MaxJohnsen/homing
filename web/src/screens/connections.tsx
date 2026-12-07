@@ -7,14 +7,14 @@ import { dateOf, focusRing, Section, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import type { AccountConnectionData, ConnectedAccountsData, ConnectionData, ConnectionNotice, NeverReadData, NeverReadEntry, PlaceData, SpaceConnectionsData } from '@/lib/connections';
+import type { AccountConnectionData, ConnectedAccountsData, ConnectionNotice, NeverReadData, NeverReadEntry, PlaceData, SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
 /** What a space's Connections does. Each resolves to a message to show, or nothing when it worked. */
 export interface ConnectionActions {
-  /** Sends you to Microsoft's page to sign in, or to sign in again for a connection of yours. */
-  connect: (again?: string) => Promise<string | undefined>;
+  /** Sends you to Microsoft's page to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
+  connect: (again?: string, act?: boolean) => Promise<string | undefined>;
   /** Stops using something of yours in this space. The account stays connected. */
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
@@ -27,6 +27,7 @@ const deploymentGuide = 'https://github.com/MaxJohnsen/homing/blob/main/docs/dep
 const notices: Record<ConnectionNotice, { text: string; problem: boolean }> = {
   connected: { text: 'Connected. Only you see it.', problem: false },
   declined: { text: 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.', problem: true },
+  'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
   expired: { text: 'That sign-in expired, so nothing was connected. Try again.', problem: true },
   failed: { text: 'Microsoft didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.', problem: true },
   unreachable: { text: 'Homing couldn’t reach Microsoft, so nothing was connected. Try again in a moment.', problem: true },
@@ -52,7 +53,13 @@ export function Connections({ space, data, notice, actions }: { space: SpaceData
         {shown && (shown.problem ? <FieldError className="text-base">{shown.text}</FieldError> : <p role="status" className="text-base">{shown.text}</p>)}
         {data.places.length > 0 && (
           <ul className="flex flex-col gap-2">
-            {data.places.map((place) => <PlaceRow key={place.id} space={space} place={place} actions={actions} />)}
+            {data.places.map((place, index) => {
+              const first = data.places.findIndex((other) => other.connection.id === place.connection.id) === index;
+              // Acting is offered once for each account: beside a place that lost it, or else under its first.
+              const lost = data.places.some((other) => other.connection.id === place.connection.id && notAllowed(other));
+              const offer = first && !lost && place.connection.acting === false && place.connection.status === 'connected';
+              return <PlaceRow key={place.id} space={space} place={place} first={first} offer={offer} actions={actions} />;
+            })}
           </ul>
         )}
       </Section>
@@ -61,7 +68,15 @@ export function Connections({ space, data, notice, actions }: { space: SpaceData
   );
 }
 
-function PlaceRow({ space, place, actions }: { space: SpaceData; place: PlaceData; actions?: ConnectionActions }) {
+/** A place the service doesn't let Homing use any more, such as a calendar once acting was withdrawn, while its account still works. */
+const notAllowed = (place: PlaceData) => !place.allowed && place.connection.status === 'connected';
+
+/**
+ * A place of yours in the space, such as your mailbox or your calendar. The first of an account's
+ * says what Homing may do with it, and one of them offers to let Homing act: one that lost it, beside
+ * removing it, or else the first, with what that allows.
+ */
+function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; place: PlaceData; first: boolean; offer: boolean; actions?: ConnectionActions }) {
   const { connection } = place;
   const here = space.personal ? 'your personal space' : space.name;
   const [removing, setRemoving] = useState(false);
@@ -86,20 +101,34 @@ function PlaceRow({ space, place, actions }: { space: SpaceData; place: PlaceDat
             <OnlyYou />
           </div>
           <span className="text-sm text-pretty text-muted-foreground">
-            {whatItIs(connection)} Connected on {dateOf(connection.connectedAt)}.
+            {first ? `${whatItIs(place)} Connected on ${dateOf(connection.connectedAt)}.` : `${connection.service} ${place.kind}. Added on ${dateOf(place.addedAt)}.`}
             {place.reading && ` Your assistant has read it in order from ${dateOf(place.reading.began)} up to ${dateOf(place.reading.reached)}.`}
           </span>
         </div>
       </div>
+      {offer && actions && (
+        <div className="flex flex-col items-start gap-1.5">
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
+          <p className="text-sm text-pretty text-muted-foreground">
+            Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.
+          </p>
+        </div>
+      )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
       {connection.status === 'needs attention' && (
         <p className="text-sm text-destructive">Microsoft stopped letting Homing in, so it isn’t used until you sign in again.</p>
       )}
+      {notAllowed(place) && (
+        <p className="text-sm text-destructive">Microsoft no longer lets Homing act for you, so it isn’t used until you allow it again.</p>
+      )}
       {actions && !removing && (
         <div className="flex flex-wrap gap-2">
           {connection.status === 'needs attention' && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id))}>Sign in again</Button>
+          )}
+          {notAllowed(place) && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
           )}
           <Button ref={opener} variant="outline" size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} onClick={() => setRemoving(true)}>Remove from {here}</Button>
         </div>
@@ -107,7 +136,7 @@ function PlaceRow({ space, place, actions }: { space: SpaceData; place: PlaceDat
       {actions && removing && (
         <div role="group" aria-label={`Remove from ${here}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
           <p className="text-sm">
-            Homing stops using {connection.address} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you revoke it in{' '}
+            Homing stops using the {place.kind} of {connection.address} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you revoke it in{' '}
             <Link href="/account" className={cn('rounded-sm underline underline-offset-[3px]', focusRing)}>your account</Link>.
           </p>
           <div className="flex flex-wrap gap-2">
@@ -288,9 +317,12 @@ function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadD
   );
 }
 
-/** "Microsoft 365. Homing may read its mail." */
-function whatItIs(connection: ConnectionData): string {
-  return `${connection.service}.${connection.can.includes('read mail') ? ' Homing may read its mail.' : ''}`;
+/** "Microsoft 365 mailbox. Homing may read mail.", with everything Homing may do with the account. */
+function whatItIs(place: PlaceData): string {
+  const { service, can } = place.connection;
+  // What Homing may do has "and" in it, so the last joins with a comma too.
+  const may = can.length > 2 ? `${can.slice(0, -1).join(', ')}, and ${can.at(-1)}` : listed(can);
+  return `${service} ${place.kind}.${can.length ? ` Homing may ${may}.` : ''}`;
 }
 
 /** "Acme", "Acme and Beta", "Acme, Beta and your personal space". */
@@ -317,7 +349,7 @@ function Connect({ space, first, connect }: { space: SpaceData; first: boolean; 
     <Section
       title={first ? 'Connect your mailbox' : 'Connect another mailbox'}
       tone="raised"
-      description="Sign in on Microsoft’s own page, with a work or personal account. Homing may then read your mail. It can’t send, change or delete anything."
+      description="Sign in on Microsoft’s own page, with a work or personal account. Homing may then read your mail, and does more only once you let it act for you."
     >
       <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
         <span className="flex items-center gap-2 text-base font-semibold">

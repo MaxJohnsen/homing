@@ -6,7 +6,8 @@
 // a token and Homing's time limit. Everything it gives back is outside
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
-// assistant. Acting comes later, beside find and read.
+// assistant, and has actions, each with the permissions it needs, which
+// Homing checks before it asks the system anything.
 
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 
@@ -26,6 +27,11 @@ export interface Connector {
   ids: RegExp;
   /** What Homing may do through an account, by the permission the system granted, such as Mail.Read: "read mail". */
   abilities: Record<string, string>;
+  /**
+   * The permissions a person grants when they let Homing act for them, which connecting doesn't ask
+   * for: Homing asks for them together, on the system's own page, only when the person asks it to.
+   */
+  acting?: string[];
   /** How a person connects an account, on the system's own page. */
   auth: OAuth;
   /** What an account there can reach, by kind of place, such as a mailbox. */
@@ -41,22 +47,28 @@ export interface Connector {
  * What a refusal means for Homing. The account needs its owner to sign in again, such as after
  * withdrawing consent; a token was refused before it expired, so one new sign-in finds out whether
  * it still works; Homing's own settings are wrong, which nobody's connection is to blame for; the
- * system didn't answer, or not in time; or it simply refused.
+ * system didn't answer, or not in time; the account doesn't allow what was asked, such as a
+ * permission its owner withdrew; or it simply refused.
  */
-export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'refused';
+export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'refused';
 
 /** OAuth 2.0's authorization code flow with PKCE, on the system's own page. */
 export interface OAuth {
   /** Where the system sends the person back to, as its app registration has it. */
   callback: string;
-  /** The system's sign-in page, for this attempt only. */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string }): URL;
-  /** The account behind the code that came back, and its sign-in. */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string }): Promise<Grant>;
-  /** Who the account is, as the system names it, and the places connecting adds at once: the account's own, such as its mailbox. */
+  /** The permissions connecting asks for, such as reading mail. */
+  scopes: string[];
+  /** The system's sign-in page, for this attempt only, asking for these permissions. */
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[] }): URL;
+  /** The account behind the code that came back, and its sign-in, for the permissions the attempt asked for. */
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[] }): Promise<Grant>;
+  /**
+   * Who the account is, as the system names it, and the places connecting adds at once: the
+   * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.
+   */
   account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[] }>;
-  /** New tokens, with the refresh token Homing kept. */
-  refresh(kept: string): Promise<Tokens>;
+  /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
+  refresh(kept: string, scopes: string[]): Promise<Tokens>;
   /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
   notice?(error: unknown): string | undefined;
 }
@@ -83,10 +95,20 @@ export interface Grant {
 /** A kind of place an account reaches, such as a mailbox, and what Homing can do with it. */
 export interface PlaceKind {
   words: Words;
+  /** The permissions any use of it needs, such as reading a calendar, which Homing checks before it asks the system. */
+  needs?: string[];
   /** The places of this kind the account reaches, for the person to choose from. A kind without it is the account's own, which connecting adds. */
   discover?(access: Access): Promise<{ resource: string; name: string }[]>;
   /** Live search, newest first, where it makes sense. A kind without it is still read by reference. */
   search?(access: Access, words: string, limit: number): Promise<Found[]>;
+  /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
+  searchesIn?(tenant: string): boolean;
+  /**
+   * Another kind of the same account whose never-read list applies here too, such as a calendar
+   * following its mailbox's, so someone never read in one is never read in the other. The connector
+   * withholds by it wherever it reads the place.
+   */
+  withholdsAs?: string;
   /**
    * One item by its id, with what it's read with unless left out, or undefined when it isn't there
    * any more, or withheld when it's on the place's never-read list.
@@ -94,6 +116,18 @@ export interface PlaceKind {
   read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | undefined>;
   /** For a kind whose items can be read in the order they came, such as a mailbox by when each email arrived. */
   inOrder?: InOrder;
+  /** What else Homing does there, through `act`, by the action's name after the kind's, such as list for calendar.list. */
+  actions?: Record<string, Action>;
+}
+
+/**
+ * Something Homing does in a place for its owner's assistant, besides finding and reading: the
+ * permissions it needs, which Homing checks against what the system granted before it asks the
+ * system anything, and the work itself, whose input and answer are the action's own.
+ */
+export interface Action<Input = never, Output = unknown> {
+  needs: string[];
+  run(access: Access, input: Input): Promise<Output>;
 }
 
 /**
@@ -162,6 +196,8 @@ export interface Words {
   title: string;
   /** Who writes one: sender. */
   author?: string;
+  /** How a list says who made one, before their name, where it isn't From: Organized by. */
+  by?: string;
   /** What an item is read with, itself among them: thread. */
   related?: string;
   /** Why an item may not be there any more, besides being gone: or it moved to an archive. */
@@ -210,6 +246,8 @@ export interface Item {
   related: Envelope[];
   /** Whether there's more of that than Homing read, before what it read and after. */
   moreRelated: { earlier: boolean; later: boolean };
+  /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
+  withheld?: string;
   /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
   excerpt?(words?: string): string;
 }

@@ -202,7 +202,7 @@ test('Cara, in Acme with Ana, can’t choose Ana’s companies, read her invoice
     assert.equal(await readFor({ ...broker(), sql }, { person: cara.id, agent: 'Claude', clientId: 'claude' }, { connector: 'ledger', place, id: invoice }), undefined);
   }
   // A reference that names Ana's place with another system's prefix leads nowhere either, for Ana herself.
-  assert.deepEqual(await claude.call('read', { ref: `microsoft:${place}:${invoice}` }), { failed: true, text: 'There is no email with that reference that you can see.' });
+  assert.deepEqual(await claude.call('read', { ref: `microsoft:${place}:${invoice}` }), { failed: true, text: 'There is no email or event with that reference that you can see.' });
   await carasClaude.close();
   await claude.close();
 });

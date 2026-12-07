@@ -8,6 +8,8 @@ export interface ConnectionData {
   name: string | null;
   /** What Homing may do with it, such as "read mail". */
   can: string[];
+  /** Whether you let Homing act for you with it, or null where there's nothing more to allow. */
+  acting: boolean | null;
   status: 'connected' | 'needs attention';
   connectedAt: string;
   refreshedAt: string;
@@ -22,6 +24,8 @@ export interface PlaceData {
   /** The other spaces you use the same account in. */
   elsewhere: { id: string; name: string; personal: boolean }[];
   connection: ConnectionData;
+  /** Whether the service granted what Homing needs there, such as acting for a calendar. */
+  allowed: boolean;
   /** For a place your assistant reads in order, such as a mailbox: from when, and how far it has come, or null before it begins. */
   reading?: { began: string; reached: string } | null;
   /** What Homing never reads there, for anyone, or null for a place without the list. */
@@ -53,6 +57,6 @@ export interface ConnectedAccountsData {
 }
 
 /** What happened when you came back from signing in with Microsoft. */
-export type ConnectionNotice = 'connected' | 'declined' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account';
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account'];

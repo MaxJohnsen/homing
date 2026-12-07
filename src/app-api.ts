@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { abilitiesOf, ConnectRefused, connectionsOf, placesIn, removePlace, revokeConnection, startConnecting, type Connection } from './connections.ts';
+import { abilitiesOf, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, type Connection } from './connections.ts';
 import type { Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
@@ -14,7 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { entryName, neverReadIn, placesFor } from './places.ts';
+import { entryName, grants, neverReadIn, placesFor } from './places.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -983,6 +983,10 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // The person's own connections in the space, never anyone else's, and whether more can be connected here.
         const found = await read(async (s) => ((await spaceView(s, route.id)) ? placesIn(s, route.id) : undefined));
         if (!found) return answer(res, 404, noSpace);
+        // Each account's places together, in the order its connector has its kinds, such as its mailbox, then its calendar.
+        const accounts = [...new Set(found.map((place) => place.connection.id))];
+        const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
+        found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
         json(res, 200, {
           microsoft,
           // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
@@ -993,6 +997,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             addedAt: place.addedAt,
             elsewhere: place.elsewhere,
             connection: connectionData(app.connectors, place.connection),
+            // Whether the system granted what the place needs, such as the calendar after acting was dropped.
+            allowed: grants(place.connection, kindOf(app.connectors.get(place.connection.provider), place.kind)?.needs),
             // For a kind read in order, such as a mailbox: how far its reading has come, and what's never read there, folders by name.
             reading: place.began && { began: place.began, reached: place.reached },
             neverRead:
@@ -1028,7 +1034,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const body = await readJson(req);
         const again = typeof body.again === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.again) ? body.again.toLowerCase() : undefined;
         try {
-          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, again);
+          // Letting Homing act for them asks for more, on the system's own page, only when the person asks.
+          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true });
           if (!address) return answer(res, 404, noSpace);
           json(res, 200, { url: address.toString() });
         } catch (error) {
@@ -1172,8 +1179,11 @@ function authorOf(names: Map<string, string>, person: string, writtenBy: string 
 /** A connection as the app shows it to its owner: what it is, what Homing may do, and whether it works. Never its credentials. */
 function connectionData(connectors: Connectors, connection: Connection) {
   const { id, provider, address, name, status, connectedAt, refreshedAt } = connection;
-  const service = connectors.get(provider)?.name ?? provider;
-  return { id, service, address, name, can: abilitiesOf(connectors, connection), status, connectedAt, refreshedAt };
+  const connector = connectors.get(provider);
+  const service = connector?.name ?? provider;
+  // Whether Homing may act with it, or null where there's nothing more to allow.
+  const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
+  return { id, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
 }
 
 function answer(res: ServerResponse, status: number, body: unknown): true {

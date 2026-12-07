@@ -293,9 +293,9 @@ function memberActions(spaceId: string): MemberActions {
 /** Connecting something in a space on its own page, such as Microsoft's, and removing it, then showing the space's connections as they are now. */
 function connectionActions(spaceId: string): ConnectionActions {
   return {
-    connect: async (again) => {
+    connect: async (again, act) => {
       try {
-        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/microsoft`, again ? { again } : {});
+        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/microsoft`, { ...(again && { again }), ...(act && { act }) });
         location.assign(url);
       } catch (error) {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
