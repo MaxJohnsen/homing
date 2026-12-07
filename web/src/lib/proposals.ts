@@ -18,7 +18,7 @@ export interface ProposalData {
    * sharing an item or a task, archiving or reopening a page, or including another space's rules or
    * a skill, or no longer.
    */
-  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan';
+  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan' | 'send';
   kind: RuleKind;
   /** The new rule, or the rule's new wording. */
   text: string | null;
@@ -92,6 +92,43 @@ export interface ProposalData {
   } | null;
   /** Several related changes decided at once: each as it is now, and what they add up to. */
   plan?: PlanData | null;
+  /** An email to send from your mailbox: exactly what goes, and once you sent it, how that ended. */
+  send?: SendData | null;
+}
+
+/** Someone an email goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
+export interface Recipient {
+  name: string | null;
+  address: string | null;
+  outside: boolean;
+}
+
+/**
+ * An email waiting for you to send it, as the decision page and the card show it: what it is, the
+ * account it goes from, every recipient by address, its subject and text, the email it quotes and
+ * the attachments it takes along, where its draft opens, and how sending it ended.
+ */
+export interface SendData {
+  kind: 'new' | 'reply' | 'reply all' | 'forward';
+  from: string;
+  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
+  to: Recipient[];
+  cc: Recipient[];
+  bcc: Recipient[];
+  subject: string | null;
+  text: string;
+  quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
+  /** What it takes along, those shown in its text included: each by its name, if it has one. */
+  attachments: { name: string | null; inline: boolean }[];
+  link: string | null;
+  /** Once you sent it: still sending, sent, refused, or Homing can't tell. */
+  outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
+  endedAt: string | null;
+  /** Why it wasn't sent, or while it waits, why it can't be any more, such as that it was changed in Outlook. */
+  problem: string | null;
+  /** What sending it checks it against, so only what was shown is sent. */
+  shown: string;
 }
 
 /**
@@ -254,6 +291,7 @@ export function wantsTo(
   withPlace = true,
 ): string {
   const { assistant, action, kind, request } = proposal;
+  if (action === 'send') return `${assistant} wants to send an email`;
   if (action === 'plan') {
     // The changes in the space it creates, which isn't one of them, or all of them.
     const changes = proposal.plan?.steps.length ?? proposal.changes ?? 0;
@@ -309,6 +347,8 @@ export function requestedChange(request: Pick<RequestData, 'action' | 'kind' | '
   return request.action === 'add' ? 'add a rule' : `${request.action} a ${request.kind}`;
 }
 
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
 /** "1 change", "3 changes". */
 function count(n: number, thing: string): string {
   return `${n} ${thing}${n === 1 ? '' : 's'}`;
@@ -342,8 +382,10 @@ export function isGone(proposal: Pick<ProposalData, 'action' | 'rule' | 'publica
 }
 
 /** Whether the reader can only decline it: an email nobody uses Homing with, or including what they can't open. */
-export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan'>): boolean {
+export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send'>): boolean {
   if (proposal.member?.found === false) return true;
+  // A draft changed, deleted or sent in Outlook since is never sent from here.
+  if (proposal.send?.problem) return true;
   if (proposal.plan) return planBlocked(proposal.plan);
   return proposal.include?.open === false && !(proposal.action === 'exclude' && proposal.include.current);
 }
@@ -351,6 +393,7 @@ export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | '
 /** The buttons for deciding it, or for a request you haven't sent, for sending it. A plan's names how many it makes. */
 export function buttonsOf(action: ProposalData['action'], sending = false, member?: MemberChange, place?: string, changes = 0): { approve: string; reject: string } {
   if (sending) return { approve: 'Send request', reject: 'Don’t send' };
+  if (action === 'send') return { approve: 'Send', reject: 'Don’t send' };
   if (action === 'plan') return { approve: changes === 2 ? 'Approve both' : `Approve all ${changes}`, reject: 'Decline' };
   // The button names who will see it.
   if (action === 'publish' || action === 'task') return { approve: place ? `Share with ${place}` : 'Share', reject: 'Don’t share' };
@@ -396,7 +439,20 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const yours = Boolean(request?.yours);
   // Withdrawn by you or your assistant: it ended without being decided. Sharing ends when the page moves.
   if (state === 'withdrawn' && proposal.movedTo) return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy} moved its page to ${proposal.movedTo} before you decided it, so nothing was shared.` };
+  if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'}, so nothing was sent. It’s still in your Drafts.` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
+  if (action === 'send' && proposal.send) {
+    const { send } = proposal;
+    if (state === 'approved') {
+      if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: `It went from ${send.from}, and it’s in your Sent Items.` };
+      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? 'Microsoft didn’t send it')}. It’s still in your Drafts.` };
+      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: 'Look in your Sent Items in Outlook. Homing won’t send it again.' };
+      return { kind: 'sent', heading: 'Sending', detail: `Homing is sending it from ${send.from}.` };
+    }
+    if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. It’s still in your Drafts.' };
+    if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent. It’s still in your Drafts.' };
+    return undefined;
+  }
   if (action === 'plan' && proposal.plan) {
     const { plan } = proposal;
     if (state === 'approved') {

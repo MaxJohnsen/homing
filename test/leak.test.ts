@@ -75,7 +75,7 @@ interface Client {
   /** The space's task and one only the person has. */
   tasks: string[];
   /** Their work mailbox, connected in the client's space only for them, and its calendar, once they let Homing act. */
-  connection: { id: string; place: string; calendar: string; address: string; account: string };
+  connection: { id: string; place: string; calendar: string; address: string; account: string; send: string; use: string };
   /** A call to Homing's model for them, carrying the client's space. */
   modelCall: string;
 }
@@ -373,7 +373,9 @@ describe('straight against the database', () => {
         const people = await s.tx`select name from people`;
         const members = await s.tx`select distinct person_id from memberships`;
         const access = await s.tx`select distinct person_id from space_access`;
-        const proposals = await s.tx`select change ->> 'text' as text from proposals`;
+        const proposals = await s.tx`select change ->> 'text' as text from proposals where action <> 'send'`;
+        const sends = await s.tx`select change -> 'mail' ->> 'text' as text, place_id from proposals where action = 'send'`;
+        const done = await s.tx`select item, link from connection_uses where item is not null`;
         const tasks = await s.tx`select title from tasks order by created_at`;
         const connections = await s.tx`select address from connections`;
         const places = await s.tx`select space_id from places`;
@@ -402,7 +404,9 @@ describe('straight against the database', () => {
         assert.deepEqual(connections.map((row) => row.address), [connection.address]);
         // Their mailbox and its calendar.
         assert.deepEqual(places.map((row) => row.spaceId), [space, space]);
-        assert.deepEqual(uses.map((row) => row.connectionId), [connection.id]);
+        assert.deepEqual(uses.map((row) => row.connectionId), [connection.id, connection.id]);
+        assert.deepEqual(sends.map((row) => [row.text, row.placeId]), [[`Our price for ${connection.address} is 900.`, connection.place]]);
+        assert.deepEqual(done.map((row) => [row.item, row.link]), [[`AAkDraft${connection.address}`, `https://outlook.office365.com/owa/?ItemID=${connection.address}`]]);
         assert.deepEqual(read.map((row) => row.readThrough), [connection.id]);
         assert.deepEqual(audiences.map((row) => row.audience), [{ people: [{ name: person.name, address: connection.address }], more: 0 }]);
         assert.deepEqual(conversations.map((row) => row.conversation), [`AAQk${connection.address}`]);
@@ -493,6 +497,20 @@ describe('straight against the database', () => {
         await assert.rejects(as(principal, (s) => s.tx`update readings set never_read = '[]' where account = ${target.connection.account}`), refused);
         await assert.rejects(as(principal, (s) => s.tx`insert into readings (private_to, provider, tenant, account, kind, resource) values (${target.person.id}, 'microsoft', 't', ${target.connection.account}, 'mailbox', 'x')`), refused);
       }
+
+      // Nor propose sending from the other's mailbox, in either space, record how the other's send ended, or say what the other's use acted on.
+      for (const space of [target.space, intruder.space]) {
+        await assert.rejects(as({ ...me, agent: 'Claude' }, (s) => s.tx`
+          insert into proposals (space_id, private_to, action, place_id, change) values (${space}, ${me.id}, 'send', ${target.connection.place}, '{}')
+        `), refused);
+      }
+      for (const set of [{ outcome: 'sent' }, { result: 'Sent' }, { state: 'approved', outcome: 'sending' }]) {
+        for (const principal of [me, { ...me, direct: true as const }]) {
+          const changed = await as(principal, (s) => s.tx`update proposals set ${s.tx(set)} where id = ${target.connection.send} returning id`);
+          assert.equal(changed.length, 0);
+        }
+      }
+      assert.equal((await as(me, (s) => s.tx`update connection_uses set item = 'x', link = null where id = ${target.connection.use} returning id`)).length, 0);
 
       // Nor send the other client's space to Homing's model, settle the other's call, or turn
       // model processing on or off there, or see what anyone spent.
@@ -864,6 +882,18 @@ async function mailbox(who: { id: string }, space: string, address: string) {
       insert into connection_uses (connection_id, place_id, space_id, private_to, operation, agent)
       values (${connectionId}, ${placeId}, ${space}, ${who.id}, 'search', 'Claude')
     `;
+    // A draft Homing wrote there, recorded with the draft once Microsoft made it, which waits for them to send it.
+    const use = crypto.randomUUID();
+    await s.tx`
+      insert into connection_uses (id, connection_id, place_id, space_id, private_to, operation, agent)
+      values (${use}, ${connectionId}, ${placeId}, ${space}, ${who.id}, 'mail.reply', 'Claude')
+    `;
+    await s.tx`update connection_uses set item = ${`AAkDraft${address}`}, link = ${`https://outlook.office365.com/owa/?ItemID=${address}`} where id = ${use}`;
+    const [{ send }] = await s.tx<{ send: string }[]>`
+      insert into proposals (space_id, private_to, action, place_id, change)
+      values (${space}, ${who.id}, 'send', ${placeId}, ${s.tx.json({ mail: { kind: 'reply', draft: `AAkDraft${address}`, changeKey: 'CQ', from: address, to: [{ name: 'Gunnar', address: `gunnar@${address.split('@')[1]}` }], cc: [], bcc: [], subject: `RE: ${address} prices`, text: `Our price for ${address} is 900.`, quoting: null, attachments: [], link: null } })})
+      returning id as send
+    `;
     const [{ name }] = await s.tx<{ name: string }[]>`select name from people where id = ${who.id}::uuid`;
     await s.tx`
       insert into sources (space_id, private_to, reference, excerpt, read_through, audience, conversation)
@@ -873,7 +903,7 @@ async function mailbox(who: { id: string }, space: string, address: string) {
     const began = new Date(Math.floor((Date.now() - 30 * 24 * 60 * 60_000) / 1000) * 1000);
     await s.tx`select * from move_reading(${placeId}::uuid, true, ${began}, ${began}, ${crypto.randomUUID()}::uuid, ${new Date(began.getTime() + 60_000)}, null)`;
     await s.tx`select change_never_read(${placeId}::uuid, true, ${s.tx.json({ sender: `news@${address.split('@')[1]}` })}, '[{"standard": "junkemail"}]')`;
-    return { id: connectionId, place: placeId, calendar: calendarId, address, account };
+    return { id: connectionId, place: placeId, calendar: calendarId, address, account, send, use };
   });
 }
 
@@ -950,11 +980,13 @@ describe('through the app’s endpoints', () => {
       assert.deepEqual(spaces.map((space) => space.id).sort(), [intruder.space, intruder.personalSpaceId].sort());
       for (const space of [target.space, target.personalSpaceId]) assert.equal((await get(`/api/spaces/${space}`)).status, 404);
       const waiting = (await get('/api/waiting')).body.waiting as { id: string }[];
-      assert.deepEqual(waiting.map((item) => item.id), [intruder.proposal.id]);
-      assert.equal((await get(`/api/proposals/${target.proposal.id}`)).status, 404);
-      const decided = await browser.json(`/api/proposals/${target.proposal.id}/decide`, { approve: true });
-      assert.equal(decided.status, 404);
-      seen.push(decided.body);
+      assert.deepEqual(waiting.map((item) => item.id), [intruder.proposal.id, intruder.connection.send]);
+      for (const proposal of [target.proposal.id, target.connection.send]) {
+        assert.equal((await get(`/api/proposals/${proposal}`)).status, 404);
+        const decided = await browser.json(`/api/proposals/${proposal}/decide`, { approve: true, shown: 'CQ' });
+        assert.equal(decided.status, 404);
+        seen.push(decided.body);
+      }
       for (const space of [target.space, target.personalSpaceId]) {
         assert.equal((await get(`/api/spaces/${space}/rules`)).status, 404);
         assert.equal((await get(`/api/spaces/${space}/skills`)).status, 404);

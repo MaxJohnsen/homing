@@ -49,7 +49,7 @@ import {
 } from './knowledge.ts';
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
+import { decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, type FindAccount } from './people.ts';
 import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasksIn, type Task } from './tasks.ts';
@@ -58,7 +58,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { unknownTime, whenOf, type Agenda, type ShownEvent } from './calendar.ts';
 import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Value } from './connectors.ts';
-import { quotesEarlier } from './mail.ts';
+import { attachmentName, mailbox, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
@@ -70,7 +70,9 @@ import {
   actIn,
   grants,
   parseReference,
+  hides,
   placeName,
+  placeNamed,
   placesFor,
   placeToAct,
   problemText,
@@ -86,8 +88,10 @@ import {
   type FoundIn,
   type KeptSource,
   type Place,
+  type Problem,
   type Read,
 } from './places.ts';
+import { approveSend, settleSend } from './sending.ts';
 
 const instructions = `Homing holds the user's working context: their spaces, such as clients and projects, and what is known in each.
 
@@ -274,6 +278,55 @@ const calendarListInput = z.strictObject({
   until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe(`The last day, YYYY-MM-DD, in UTC: the same day or up to ${agendaDays - 1} days after from`),
 }).describe("For calendar.list: the user's agenda between two days, each event once on one line, without its text. It moves nothing, and `read` opens an event");
 
+/** Recipients by address alone, since a name can say anything: the user sees each address. */
+const recipientsOf = (who: string) => z.array(text().max(254)).max(50).describe(`${who}, each by email address alone, such as ben@beta.test`);
+/** What the user writes, as plain text, which goes exactly as written. */
+const mailText = () => text().max(50_000).describe('What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed');
+const asDraft = () =>
+  z.boolean().optional().describe("True to leave it in the user's Drafts in Outlook for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it");
+const emailRef = () => text().describe('The email, by its microsoft:… reference');
+
+const mailSendInput = z.strictObject({
+  mailbox: mailboxName(),
+  to: recipientsOf('Who it goes to').min(1),
+  cc: recipientsOf('Who gets a copy').optional(),
+  bcc: recipientsOf('Who gets a copy unseen').optional(),
+  subject: text().max(255).describe('Its subject, as plain text'),
+  text: mailText(),
+  draft: asDraft(),
+}).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you");
+
+const mailReplyInput = z.strictObject({
+  email: emailRef(),
+  all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
+  text: mailText(),
+  cc: recipientsOf('Who else gets a copy').optional(),
+  bcc: recipientsOf('Who else gets a copy unseen').optional(),
+  draft: asDraft(),
+}).describe('For mail.reply: a reply, written at once as a draft above the quoted thread. Only the user sends it, on a card');
+
+const mailForwardInput = z.strictObject({
+  email: emailRef(),
+  to: recipientsOf('Who it goes to').min(1),
+  cc: recipientsOf('Who gets a copy').optional(),
+  bcc: recipientsOf('Who gets a copy unseen').optional(),
+  text: mailText().optional(),
+  draft: asDraft(),
+}).describe('For mail.forward: the email with its attachments, written at once as a draft. Only the user sends it, on a card');
+
+const emailsRef = () => z.array(emailRef()).min(1).max(10).describe('1 to 10 emails, by their microsoft:… references');
+
+const mailMoveInput = z.strictObject({
+  emails: emailsRef(),
+  to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind. Never Drafts, Outbox or Junk Email; Homing makes no folders"),
+}).describe('For mail.move: files emails at once, as the user would');
+
+const mailMarkInput = z.strictObject({
+  emails: emailsRef(),
+  read: z.boolean().optional().describe('True for read, false for unread'),
+  flag: z.enum(['flagged', 'done', 'none']).optional().describe("The emails' flag: flagged, done, or none to clear it"),
+}).describe('For mail.mark: marks emails at once, as the user would');
+
 /** The input of one action of `act`, checked against that action's own fields. */
 function inputFor<T extends z.ZodType>(action: string, schema: T, input: unknown): z.infer<T> {
   const parsed = schema.safeParse(input);
@@ -370,7 +423,13 @@ export function mcpServer(
       inputSchema: z.object({ ref: text().describe('A reference, such as page:…') }),
       annotations: { readOnlyHint: true },
     },
-    ({ ref }) => (connectorOf(broker.connectors, ref) ? readConnected(broker, principal, links, ref) : answer((s) => read(s, links, ref))),
+    async ({ ref }) => {
+      if (connectorOf(broker.connectors, ref)) return readConnected(broker, principal, links, ref);
+      // An email the user approved sending, left unsettled, is settled first by checking, never by sending.
+      const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1];
+      if (proposal) await settleSend(broker, principal.person, proposal.toLowerCase()).catch((error: unknown) => console.error(error));
+      return answer((s) => read(s, links, ref));
+    },
   );
 
   server.registerTool(
@@ -502,9 +561,15 @@ export function mcpServer(
         'Only what the user decides alone goes in: a request to a space\'s admins goes on its own, and routine work, such as keeping knowledge or a space only the user will have, is done first, outside the plan. ' +
         'Nothing can be added to a plan: to revise one, withdraw it and propose it again.',
       inputSchema: z.object({
-        action: z.enum(['guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose', 'mailbox.list', 'mailbox.never_read', 'calendar.list']),
+        action: z.enum([
+          'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
+          'mailbox.list', 'mailbox.never_read', 'calendar.list', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
+        ]),
         // Anything else goes on to the action's own check, which says exactly what doesn't fit.
-        input: z.union([guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, exportInput, modelOffInput, withdrawInput, planInput, mailboxListInput, neverReadInput, calendarListInput, z.record(z.string(), z.unknown())]),
+        input: z.union([
+          guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
+          mailboxListInput, neverReadInput, calendarListInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput, z.record(z.string(), z.unknown()),
+        ]),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       ...(card && { _meta: { ui: { resourceUri: approvalCard }, [RESOURCE_URI_META_KEY]: approvalCard } }),
@@ -514,6 +579,9 @@ export function mcpServer(
       if (action === 'mailbox.list' || action === 'mailbox.never_read') return mailboxAction(broker, principal, links, action, input);
       // So is the calendar.
       if (action === 'calendar.list') return calendarAction(broker, principal, links, input);
+      // And mail is written and organized in the mailbox itself, as the user.
+      if (action === 'mail.send' || action === 'mail.reply' || action === 'mail.forward') return composeAction(broker, principal, links, action, input, card);
+      if (action === 'mail.move' || action === 'mail.mark') return organizeAction(broker, principal, links, action, input);
       return answer((s) => {
         switch (action) {
           case 'guidance.propose':
@@ -565,7 +633,10 @@ export function mcpServer(
         annotations: { readOnlyHint: true },
         _meta: onlyTheCard,
       },
-      async ({ proposal }) => cardAnswer(sql, principal, proposal, findAccount),
+      async ({ proposal }) => {
+        await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+        return cardAnswer(sql, principal, proposal, findAccount);
+      },
     );
 
     server.registerTool(
@@ -593,9 +664,14 @@ export function mcpServer(
       async ({ proposal, approve, shown, onlyHere, space, share }) => {
         try {
           // The person pressed the button, so it is their own decision, made in this assistant's card.
-          const decided = await withPrincipal(sql, { person: principal.person, direct: true }, (s) =>
-            decide(s, proposal, { approve, shown, onlyHere, space, share, findAccount, decidedIn: principal.agent }),
-          );
+          // Sending an email is approved as the person too, and sent outside any transaction.
+          const sent = approve ? await approveSend(broker, principal.person, proposal, { shown, decidedIn: principal.agent }) : 'not a send';
+          const decided =
+            sent !== 'not a send'
+              ? sent
+              : await withPrincipal(sql, { person: principal.person, direct: true }, (s) =>
+                  decide(s, proposal, { approve, shown, onlyHere, space, share, findAccount, decidedIn: principal.agent }),
+                );
           if (decided && notifier) await afterDecision(notifier, principal.person, decided);
           // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
           return cardAnswer(sql, principal, proposal, findAccount, decided);
@@ -2060,7 +2136,7 @@ async function renameSpaceFor(s: Session, links: Links, input: z.infer<typeof re
 }
 
 /** "Add a preference: "Write reports in Norwegian"", for an agent. */
-function describeProposal(proposal: Proposal): string {
+function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = {}): string {
   const { change } = proposal;
   if (proposal.action === 'plan') {
     const steps = (change.steps ?? []).map(describeStep);
@@ -2068,6 +2144,14 @@ function describeProposal(proposal: Proposal): string {
     return `A plan of ${total} changes, decided together: ${change.space ? `create a space called ${quote(change.space.name)} here, then in it: ` : ''}${steps.join('; ')}`;
   }
   if (proposal.action === 'add space') return `Create a space called ${quote(change.name!)}, ${change.who === 'just me' ? 'just for the user' : 'with others'}${change.closed ? ', closed' : ''}`;
+  if (proposal.action === 'send' && change.mail) {
+    const { mail } = change;
+    const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
+    const everyone = [...mail.to, ...mail.cc, ...mail.bcc];
+    const more = everyone.length - recipientsAtMost;
+    const who = more > 0 ? `${everyone.slice(0, recipientsAtMost).map(recipientLine).join(', ')} and ${more} more` : everyone.map(recipientLine).join(', ');
+    return `Send ${what} from ${plainLine(mail.from)} to ${who || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
+  }
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
   if (proposal.action === 'archive space') return 'Archive the space, and the spaces in it';
@@ -2100,11 +2184,12 @@ function describeProposal(proposal: Proposal): string {
 
 /**
  * A proposal in one line, as lists of them give it: a plan by how many changes of each kind it
- * makes, so a big one doesn't fill every answer while it waits, and any other as describeProposal
- * says it. read gives a plan whole.
+ * makes, and an email to send by its first few recipients, so a big one doesn't fill every answer
+ * while it waits, and any other as describeProposal says it. read gives each whole.
  */
 function inShort(proposal: Proposal): string {
   const { change } = proposal;
+  if (proposal.action === 'send') return describeProposal(proposal, { recipientsAtMost: 3 });
   if (proposal.action !== 'plan') return describeProposal(proposal);
   const steps = change.steps ?? [];
   const kinds = new Map<keyof typeof planKinds, number>();
@@ -2173,6 +2258,10 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
+  // An email whose draft changed in Outlook can only be declined.
+  if (proposal.state === 'open' && proposal.action === 'send' && proposal.result) {
+    return `It can't be sent: ${proposal.result} It waits for the user only to decline it, until ${day(proposal.expiresAt)}. Nothing has been sent.`;
+  }
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {
@@ -2181,12 +2270,14 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
   switch (proposal.state) {
     case 'open':
+      if (proposal.action === 'send') return `Waiting for the user to send it, until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has been sent; the draft is in their Drafts.`;
       return proposal.request
         ? `Waiting for the user to send this request to the space's admins, until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`
         : `Waiting for the user's approval until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`;
     case 'requested':
       return `Sent to the space's admins on ${day(proposal.requestedAt!)}. Waiting for one of them to decide, until ${day(proposal.expiresAt)}. Nothing has changed yet.`;
     case 'approved':
+      if (proposal.action === 'send') return sentSaid(proposal);
       if (proposal.action === 'change members') return `The user approved it on ${day(proposal.decidedAt!)}, and it applies now.`;
       if (proposal.action === 'publish' || proposal.action === 'share task') return `The user shared it on ${day(proposal.decidedAt!)}. Everyone in the space sees it now.`;
       if (proposal.action === 'share space') return `The user shared it on ${day(proposal.decidedAt!)}. It's out of their personal space now; add people with members.change.`;
@@ -2217,6 +2308,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       }
       return `${decider} approved it on ${day(proposal.decidedAt!)}, and it applies now. Call \`context\` for the rules as they are.`;
     case 'rejected':
+      if (proposal.action === 'send') return `The user decided not to send it, on ${day(proposal.decidedAt!)}. Nothing was sent, and the draft is still in their Drafts.`;
       if (proposal.action === 'publish' || proposal.action === 'share task') return `The user decided not to share it, on ${day(proposal.decidedAt!)}. Don't propose sharing it again unless they ask.`;
       if (proposal.action === 'archive space' || proposal.action === 'archive page') {
         return `The user kept it open, on ${day(proposal.decidedAt!)}. Nothing was archived. Don't suggest archiving it again unless they ask.`;
@@ -2234,12 +2326,28 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       if (moved) return `Withdrawn on ${day(proposal.decidedAt!)}, when ${proposal.decidedIn} moved its page to ${moved}, so nothing was shared. If the user still wants it shared, propose it where it is now.`;
       // A suggestion of the assistant's own that was withdrawn counts as turned down.
       const own = (proposal.action === 'add space' || proposal.action === 'archive space' || proposal.action === 'archive page') && !proposal.change.asked;
-      return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${day(proposal.decidedAt!)}, so it ended and nothing changed.${own ? " Don't suggest it again unless the user asks." : ''}`;
+      const unsent = proposal.action === 'send' ? ' Nothing was sent, and the draft is still in their Drafts.' : '';
+      return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${day(proposal.decidedAt!)}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
     }
     case 'expired':
       return proposal.action === 'add space'
         ? `Nobody decided it before ${day(proposal.expiresAt)}, so nothing was created.${proposal.change.asked ? '' : " Don't suggest it again unless the user asks."}`
-        : `Nobody decided it before ${day(proposal.expiresAt)}, so it expired and nothing changed.`;
+        : `Nobody decided it before ${day(proposal.expiresAt)}, so it expired and nothing changed.${proposal.action === 'send' ? ' Nothing was sent, and the draft is still in their Drafts.' : ''}`;
+  }
+}
+
+/** How sending an email the user approved ended, for an agent: never to be sent again. */
+function sentSaid(proposal: Proposal): string {
+  const approved = `The user approved sending it on ${day(proposal.decidedAt!)}`;
+  switch (proposal.outcome) {
+    case 'sent':
+      return `${approved}, and it was sent. The sent email is ${proposal.result}, which \`read\` opens.`;
+    case 'refused':
+      return `${approved}, but it wasn't sent: ${proposal.result}. The draft is still in their Drafts. Tell the user; don't write it again unless they ask.`;
+    case 'unknown':
+      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in their Sent Items in Outlook.`;
+    default:
+      return `${approved}, and Homing is sending it now. \`read\` it again in a few minutes to learn how it ended. Never write it again meanwhile.`;
   }
 }
 
@@ -2422,8 +2530,13 @@ async function connectedSources(broker: Broker, principal: AgentPrincipal, sourc
   return kept;
 }
 
-/** What `act` does in a place, by the action's name, as context says it after the place's name. */
-const actionsSaid: Record<string, string> = { 'calendar.list': 'gives its agenda between two days' };
+/** What `act` does in a kind of place, as context says it after the place's name, once the system allows every action there. */
+const actionsSaid: Record<string, string> = {
+  calendar: '`act` calendar.list gives its agenda between two days',
+  mailbox:
+    '`act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, ' +
+    'which the user sends only by approving it on a card, or leave it in their Drafts',
+};
 
 /**
  * What context says about the user's places, kind by kind: what Homing can do there, such as
@@ -2439,8 +2552,9 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const placeKind = kindOf(connector, these[0].kind);
     const words = wordsOf(connector, these[0].kind);
     const inOrder = Boolean(placeKind?.inOrder);
-    const actions = Object.keys(placeKind?.actions ?? {}).map((name) => `${these[0].kind}.${name}`).filter((name) => Object.hasOwn(actionsSaid, name));
     const working = these.filter((place) => place.status === 'connected' && grants(place, placeKind?.needs));
+    const needs = Object.values(placeKind?.actions ?? {}).flatMap((action) => action.needs);
+    const actions = Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : [];
     const one = working.length === 1;
     if (working.length) {
       // Where each is connected, for a kind read in order or acted in; how far reading in order has come; and how to learn from it, as it applies where it's connected.
@@ -2454,7 +2568,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
       const can = [
         ...(searched.length ? [`\`search\` ${where} also searches ${searched.length === working.length ? (one ? 'it' : 'them') : searched.map(placeName).join(' and ')} live`] : []),
         `\`read\` opens ${words.anItem} by its ${connector.id}:… reference`,
-        ...actions.map((name) => `\`act\` ${name} ${actionsSaid[name]}`),
+        ...actions,
       ];
       said.push(
         `The user's ${one ? words.place : words.places} ${working.map((place) => placeName(place) + connectedIn(spaces, place)).join(' and ')} ${one ? 'is' : 'are'} connected to Homing: ` +
@@ -2570,6 +2684,212 @@ async function calendarAction(broker: Broker, principal: AgentPrincipal, links: 
     console.error(error);
     return refused('Something went wrong in Homing. Tell the user, and try again later.');
   }
+}
+
+/** Why Homing writes no text with characters that hide or turn text around: the user would approve what they can't see. */
+const hiddenText =
+  'That text has characters that hide or turn text around, which would send something other than what the user sees. Write it again without them. Nothing was written.';
+
+/** A refused action's answer. */
+const refusedWith = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
+
+/** "a, b and c". */
+const listed = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ');
+
+/**
+ * The user's own mailbox an email's reference is in, for acting on that email. A reference to
+ * anyone else's, or to nothing, is refused the same way, so whether it exists is never told.
+ */
+async function mailboxOfEmail(broker: Broker, principal: AgentPrincipal, value: string): Promise<{ place: Place; id: string }> {
+  const ref = parseReference(broker.connectors, value);
+  const connector = connectorOf(broker.connectors, value);
+  if (!ref && connector) throw new Refused(`"${plainLine(value)}" isn't an email's reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
+  const place = ref && (await placeNamed(broker, principal, ref));
+  if (!ref || !place || place.kind !== 'mailbox') throw new Refused(noItem(mailbox));
+  if (place.removed) throw new Refused(capitalize(problemText(broker.connectors, place, 'removed', 'acting')));
+  return { place, id: ref.id };
+}
+
+/** Why acting in a place didn't happen, in a sentence for the assistant, with how long to wait when the system said. */
+function actingProblem(links: Links, place: Place, problem: Problem | 'never read' | 'not there', retryAfter?: number): string {
+  const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
+  const wait = retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
+  const never = problem === 'never read' ? ' Homing doesn’t reply to, forward, move or mark it. Nothing changed.' : '';
+  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connections(place.space)))}${never}${wait}`;
+}
+
+/** "Ben Ek" <ben@beta.test>, as a list of recipients says each. */
+const recipientLine = (party: Party) => (party.name && party.name !== party.address ? `${quoted(party.name)} <${plainLine(party.address ?? '')}>` : `<${plainLine(party.address ?? '')}>`);
+
+/**
+ * Writes an email in the user's mailbox at once, as a draft, as the user: a new one from the mailbox
+ * they name or their only one, or a reply or forward of an email by its reference. It's never sent
+ * here. Left as a draft for them, it's theirs to send in Outlook. Otherwise sending it waits for
+ * them, as a proposal they approve on the card or the page, which shows exactly what goes.
+ */
+async function composeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.send' | 'mail.reply' | 'mail.forward', input: unknown, card: boolean): Promise<CallToolResult> {
+  try {
+    const asked =
+      action === 'mail.send' ? { ...inputFor(action, mailSendInput, input), kind: 'new' as const }
+      : action === 'mail.reply' ? (({ all, ...reply }) => ({ ...reply, kind: all ? ('reply all' as const) : ('reply' as const), to: [] as string[] }))(inputFor(action, mailReplyInput, input))
+      : { ...inputFor(action, mailForwardInput, input), kind: 'forward' as const };
+    const text = (asked.text ?? '').replace(/\r\n?/g, '\n');
+    const subject = 'subject' in asked ? asked.subject : '';
+    if (hides(text) || hides(subject)) throw new Refused(hiddenText);
+    if (/[\n\t]/.test(subject)) throw new Refused('A subject is one line. Write it without line breaks. Nothing was written.');
+    const [to, cc, bcc] = [asked.to, asked.cc ?? [], asked.bcc ?? []].map((list) => list.map((address) => address.trim()));
+    const hiding = [...to, ...cc, ...bcc].find(hides);
+    if (hiding !== undefined) throw new Refused(`The address ${quoted(hiding)} has characters that hide or turn text around, so it wouldn't go where the user sees. Give each recipient by their plain address. Nothing was written.`);
+    const odd = [...to, ...cc, ...bcc].find((address) => !plainAddress.test(address));
+    if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each recipient by their address alone, such as ben@beta.test. Nothing was written.`);
+
+    let place: Place;
+    let compose: Compose;
+    if (asked.kind === 'new') {
+      const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'mailbox', 'send', asked.mailbox));
+      if ('refused' in found) return refusedWith(found.refused);
+      place = found;
+      compose = { kind: 'new', to, cc, bcc, subject, text };
+    } else {
+      const email = await mailboxOfEmail(broker, principal, asked.email);
+      place = email.place;
+      compose = asked.kind === 'forward' ? { kind: 'forward', email: email.id, to, cc, bcc, text } : { kind: asked.kind, email: email.id, cc, bcc, text };
+    }
+    const name = action.slice('mail.'.length);
+    const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
+    if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
+    if (acted.done === 'withheld') return refusedWith(actingProblem(links, place, 'never read'));
+    if (!acted.done) return refusedWith(actingProblem(links, place, 'not there'));
+    if ('hidden' in acted.done) {
+      return refusedWith(`${capitalize(listed(acted.done.hidden))} of that email ${acted.done.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so the user couldn't see what goes along. Homing doesn't forward it. Nothing was written.`);
+    }
+
+    const { draft, quoting } = acted.done;
+    const who = [
+      draft.to.length ? `to ${draft.to.map(recipientLine).join(', ')}` : '',
+      draft.cc.length ? `cc ${draft.cc.map(recipientLine).join(', ')}` : '',
+      draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
+    ].filter(Boolean).join(', ');
+    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(draft.attachments.map((attachment) => (attachment.name ? quoted(attachment.name) : attachmentName(attachment))))}` : ''}.`;
+    if (asked.draft) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${written} It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent. It's theirs to finish and send in Outlook: Homing never sends this draft.`,
+        }],
+      };
+    }
+    // What would go other than as the user sees it isn't offered to send; the draft stays theirs.
+    if (draft.hidden.length) {
+      return refusedWith(
+        `${written} But ${listed(draft.hidden)} on it ${draft.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so it wouldn't go as the user sees it, and Homing won't send it. ` +
+          `It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
+      );
+    }
+    const mail: OutgoingMail = {
+      kind: compose.kind,
+      draft: draft.id,
+      changeKey: draft.changeKey,
+      from: place.address,
+      personal: kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.personal(place.tenant) ?? false,
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      text,
+      quoting: quoting && { from: quoting.from, at: quoting.at?.toISOString() ?? null, subject: quoting.subject },
+      attachments: draft.attachments,
+      link: draft.link,
+    };
+    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, mail }));
+    const where = card
+      ? `Homing shows them the exact email in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
+      : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
+    const said =
+      `${written} Nothing has been sent: it waits for the user to send it (${ref('proposal', proposal.id)}). ${where}\n\n` +
+      "It's in their Drafts too. Only they can send it, so never say it was sent until `read` shows it was.";
+    return card
+      ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
+      : { content: [{ type: 'text', text: said }] };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message);
+    console.error(error);
+    return refusedWith('Something went wrong in Homing. Tell the user, and try again later.');
+  }
+}
+
+/**
+ * Files or marks emails in the user's mailbox at once, as the user, each by its reference, in turn,
+ * each recorded with the assistant and the email. One on the never-read list, or that isn't there,
+ * is left as it is, and says so.
+ */
+async function organizeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.move' | 'mail.mark', input: unknown): Promise<CallToolResult> {
+  try {
+    const asked = action === 'mail.move' ? inputFor(action, mailMoveInput, input) : inputFor(action, mailMarkInput, input);
+    let to: Destination | undefined;
+    if ('to' in asked) {
+      const named = asked.to.trim();
+      if (hides(named)) throw new Refused(hiddenText);
+      const known = (['archive', 'inbox', 'deleted'] as const).find((one) => one === named.toLowerCase());
+      const path = named.split('/').map((part) => part.trim()).filter(Boolean);
+      if (!known && path.length === 0) throw new Refused('Name where they go: archive, inbox, deleted, or a folder by its path, such as Clients/Northwind. Nothing changed.');
+      to = known ?? { path };
+    } else if (asked.read === undefined && !asked.flag) {
+      throw new Refused('Say what to mark: read, flag, or both. Nothing changed.');
+    }
+    const lines: string[] = [];
+    let done = 0;
+    for (const value of [...new Set(asked.emails.map((email) => email.trim()))]) {
+      let email: { place: Place; id: string };
+      try {
+        email = await mailboxOfEmail(broker, principal, value);
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        lines.push(`- ${plainLine(value)}: ${error.message}`);
+        continue;
+      }
+      const { place, id } = email;
+      const reference = referenceTo(place, id);
+      const acted = to
+        ? await actIn<{ email: string; to: Destination }, { folder: string } | { refused: string } | 'withheld' | undefined>(broker, principal, place, 'move', { email: id, to }, action)
+        : await actIn<{ email: string } & Marks, { marked: Marks } | 'withheld' | undefined>(broker, principal, place, 'mark', { email: id, read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined }, action);
+      if ('problem' in acted) {
+        lines.push(`- ${reference}: ${actingProblem(links, place, acted.problem, acted.retryAfter)}`);
+        continue;
+      }
+      const result = acted.done;
+      if (result === 'withheld' || result === undefined) {
+        lines.push(`- ${reference}: ${actingProblem(links, place, result ? 'never read' : 'not there')}`);
+        continue;
+      }
+      // A folder it can't go to is the same for all of them, so the rest stay where they are.
+      if ('refused' in result) {
+        lines.push(`- ${reference}: ${capitalize(result.refused)}, so it stays where it is, and so do the rest.`);
+        break;
+      }
+      done++;
+      lines.push(`- ${reference}: ${'folder' in result ? `moved to ${quoted(result.folder)}` : marksSaid(result.marked)}.`);
+    }
+    const text = [
+      done
+        ? `Done at once in the user's mailbox, as they would, and recorded for them with you as the assistant. Each email keeps its reference.`
+        : 'Nothing changed.',
+      ...lines,
+    ].join('\n');
+    return done ? { content: [{ type: 'text', text }] } : refusedWith(text);
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message);
+    console.error(error);
+    return refusedWith('Something went wrong in Homing. Tell the user, and try again later.');
+  }
+}
+
+/** "marked as read, and flagged". */
+function marksSaid(marks: Marks): string {
+  return [
+    marks.read !== undefined && `marked as ${marks.read ? 'read' : 'unread'}`,
+    marks.flag && { flagged: 'flagged', done: 'its flag marked done', none: 'its flag cleared' }[marks.flag],
+  ].filter(Boolean).join(', and ');
 }
 
 /** A day as the assistant gives it, YYYY-MM-DD, as the start of that day in UTC. */

@@ -832,3 +832,63 @@ export const sampleTasks = {
   ],
   done: [{ id: 't4', title: 'Draft the launch plan', description: null, due: '2026-10-10', shared: true, assignee: null, done: { at: '2026-10-12T10:00:00+02:00', by: { name: 'Cara Lund', you: false } }, agent: null }],
 };
+
+// Claude wrote Ana a reply to Gunnar, copied to Cara, for her to send from her work mailbox.
+export const sendProposal: ProposalData = {
+  id: 'send-1',
+  assistant: 'Claude',
+  spaceId: 'acme',
+  space: 'Acme',
+  personal: false,
+  within: null,
+  action: 'send',
+  kind: 'preference',
+  text: null,
+  rule: null,
+  shared: false,
+  onlyHere: false,
+  state: 'open',
+  alreadyApplies: [],
+  send: {
+    kind: 'reply all',
+    from: 'ana.berg@acme.no',
+    personal: false,
+    to: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.no', outside: true }],
+    cc: [{ name: 'Cara Lund', address: 'cara.lund@acme.no', outside: false }, { name: 'ben@beta.no', address: 'ben@beta.no', outside: true }],
+    bcc: [],
+    subject: 'RE: Northwind budget 2027',
+    text: 'Hi Gunnar,\n\nFriday works for us. We’ll keep the budget at NOK 2 million unless the board says otherwise.\n\nBest,\nAna',
+    quoting: { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.no' }, at: '2026-12-01T09:00:00Z', subject: 'Northwind budget 2027' },
+    attachments: [],
+    link: 'https://outlook.office365.com/owa/?ItemID=sample',
+    outcome: null,
+    endedAt: null,
+    problem: null,
+    shown: 'CQAAAB',
+  },
+};
+
+// The same, once Ana changed it in Outlook, and once she sent it.
+export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...sendProposal.send!, problem: 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' } };
+export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sendProposal.send!, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+export const forwardProposal: ProposalData = {
+  ...sendProposal,
+  send: { ...sendProposal.send!, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }, { name: null, inline: true }] },
+};
+
+// Ana's mailbox, after Claude filed, flagged and wrote for her, and she sent one.
+export const sampleDone: SpaceConnectionsData = {
+  ...sampleActing,
+  places: [
+    {
+      ...sampleActing.places[0],
+      done: [
+        { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
+        { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+        { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+        { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+      ],
+    },
+    sampleActing.places[1],
+  ],
+};

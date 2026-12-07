@@ -260,3 +260,116 @@ function addressLine(address: Party | null): string {
 
 /** Text as compared and kept: in one form of Unicode, without characters that hide or turn text around, with single spaces. */
 const flat = (value: string) => oneLine(value.normalize('NFC'));
+
+/**
+ * An email an assistant writes in the person's mailbox (spec §6): a new one, a reply to its sender
+ * or to everyone on it, or a forward, always as a draft first, by the email it answers or forwards.
+ * Its text is plain text, which goes as it is, HTML and all.
+ */
+export type Compose =
+  | { kind: 'new'; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string }
+  | { kind: 'reply' | 'reply all'; email: string; cc: string[]; bcc: string[]; text: string }
+  | { kind: 'forward'; email: string; to: string[]; cc: string[]; bcc: string[]; text: string };
+
+/** A draft Homing wrote in the mailbox, as the mailbox gives it back, never its text. */
+export interface Draft {
+  id: string;
+  /** What changes whenever the draft does, in the mailbox or anywhere else. */
+  changeKey: string;
+  to: Party[];
+  cc: Party[];
+  bcc: Party[];
+  subject: string | null;
+  /** The attachments a forward takes along, those shown in its text included. */
+  attachments: Attachment[];
+  /** Where it opens in the mailbox's own app, if it says. */
+  link: string | null;
+  /**
+   * What on it has characters that hide or turn text around, which are left out of what Homing
+   * shows of it, such as an address or an attachment's name, so the person couldn't see it as it goes.
+   */
+  hidden: string[];
+}
+
+/** An attachment an email takes along: its name, if it has one, and whether it's shown in the email's text, such as an image. */
+export interface Attachment {
+  name: string | null;
+  inline: boolean;
+}
+
+/** An attachment as Homing says it: its name, or without one, what it is. */
+export function attachmentName(attachment: Attachment): string {
+  return attachment.name ?? (attachment.inline ? 'an image in the text' : 'a file without a name');
+}
+
+/** The email a reply or forward quotes below its text: who it's from, when it came and its subject. */
+export type Quoting = { from: Party | null; at: Date | null; subject: string | null };
+
+/**
+ * What writing an email gave: the draft, and the email it quotes. Or, with nothing written, what on
+ * the email it would forward has characters that hide or turn text around, such as an attachment's name.
+ */
+export type Composed = { draft: Draft; quoting: Quoting | null } | { hidden: string[] };
+
+/**
+ * An email waiting to be sent, as a send proposal holds it: what it is, the draft and its change
+ * key when it was shown, the account it goes from and whether that's a personal one, its
+ * recipients and subject, the text the assistant wrote, the email it quotes, the attachments it
+ * takes along, and where the draft opens.
+ */
+export interface OutgoingMail {
+  kind: Compose['kind'];
+  draft: string;
+  changeKey: string;
+  from: string;
+  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
+  to: Party[];
+  cc: Party[];
+  bcc: Party[];
+  subject: string | null;
+  text: string;
+  quoting: { from: Party | null; at: string | null; subject: string | null } | null;
+  attachments: Attachment[];
+  link: string | null;
+}
+
+/** Where mail.move files an email: one of the folders every mailbox has, or one of the person's own by its path, such as Clients/Northwind. */
+export type Destination = 'archive' | 'inbox' | 'deleted' | { path: string[] };
+
+/** How mail.mark marks an email: read or unread, and its flag. */
+export interface Marks {
+  read?: boolean;
+  flag?: 'flagged' | 'done' | 'none';
+}
+
+/**
+ * Plain text as HTML that shows exactly that text: every character that means something in HTML
+ * escaped, a blank line between paragraphs and a line break as one, for where a system takes only
+ * HTML, such as the comment above a reply's quoted thread.
+ */
+export function htmlOfText(text: string): string {
+  const escaped = (line: string) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return text
+    .replace(/\r\n?/g, '\n')
+    .split(/\n{2,}/)
+    .map((paragraph) => `<p>${paragraph.split('\n').map(escaped).join('<br>')}</p>`)
+    .join('');
+}
+
+/** One plain address, nothing a mail program could read as a name and another address. */
+export const plainAddress = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+
+/**
+ * Whether an address is outside an account's organization: its own domain and the domains under
+ * it. A personal account belongs to none, so everyone but the account itself is outside, whatever
+ * their domain, as everyone on Outlook.com is.
+ */
+export function outside(address: string | null, account: string, personal = false): boolean {
+  const domainOf = (value: string) => value.slice(value.lastIndexOf('@') + 1).toLowerCase();
+  if (!address) return true;
+  if (personal) return address.toLowerCase() !== account.toLowerCase();
+  const own = domainOf(account);
+  const theirs = domainOf(address);
+  return theirs !== own && !theirs.endsWith(`.${own}`);
+}

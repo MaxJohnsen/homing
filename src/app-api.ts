@@ -1005,6 +1005,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
               neverReadIn(app.connectors, { connector: place.connection.provider, kind: place.kind, neverRead: place.neverRead })?.map((entry) =>
                 'standard' in entry ? { folder: entryName(app.connectors, { connector: place.connection.provider, kind: place.kind }, entry) } : entry,
               ) ?? null,
+            // What Homing did there for you lately.
+            done: place.done,
           })),
         });
         break;

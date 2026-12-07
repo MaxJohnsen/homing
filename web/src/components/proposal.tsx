@@ -2,14 +2,15 @@ import { ShareSpaceFields, type ShareChoice } from '@/components/share-space-fie
 import { FieldError } from '@/components/ui/field';
 import { CircleCheck, CircleSlash, Clock, Send } from 'lucide-react';
 import { cn } from 'cn';
+import { Fragment, type ReactNode } from 'react';
 import { AlreadyApplies } from '@/components/already-applies';
 import { OnlyYou } from '@/components/only-you';
 import { ProposedChange } from '@/components/proposed-change';
 import { RuleReach } from '@/components/rule-reach';
 import { parentOf, SpaceFields, type SpaceDraft } from '@/components/space-fields';
-import { Avatar, dateOf } from '@/components/screen';
+import { Avatar, dateOf, focusRing } from '@/components/screen';
 import { restsOn } from '@/lib/knowledge';
-import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type TaskShareData } from '@/lib/proposals';
+import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type Recipient, type SendData, type TaskShareData } from '@/lib/proposals';
 
 /**
  * The exact change an assistant proposed, as the decision page and the card show it: a new rule
@@ -44,6 +45,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
     );
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
+  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
   if (action === 'task') return proposal.task ? <TaskShareDetails place={placeOf(proposal)} task={proposal.task} /> : null;
@@ -103,6 +105,7 @@ export function SettledChange({ proposal }: { proposal: ProposalData }) {
     );
   }
   if (action === 'members') return member && <Who member={member} settled />;
+  if (action === 'send') return proposal.send && <EmailShown send={proposal.send} settled />;
   if (action === 'publish') return proposal.publication && <ProposedChange kind="preference" label={`On ${proposal.publication.page}`} text={proposal.publication.text} settled />;
   if (action === 'task') return proposal.task && <ProposedChange kind="preference" label="Task" text={proposal.task.title} settled />;
   if (action === 'archive' || action === 'convert') return <ProposedChange kind="preference" label="Space" text={proposal.space} settled />;
@@ -499,6 +502,105 @@ function Who({ member, settled = false }: { member: NonNullable<ProposalData['me
         {member.name && member.email && <span className="truncate text-sm text-muted-foreground">{member.email}</span>}
       </div>
     </div>
+  );
+}
+
+/**
+ * An email waiting for you to send it: who gets it, every one by their full address, since a name
+ * can say anything, those outside the account's organization marked, then exactly what they'll read, and
+ * that it's in your Drafts. One changed, deleted or sent in Outlook since says so, and can only be
+ * declined.
+ */
+function SendDetails({ send, assistant }: { send: SendData; assistant: string }) {
+  const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
+  return (
+    <>
+      <p className="text-base">{assistant} wrote it for you as {what}.</p>
+      <EmailShown send={send} />
+      {send.problem ? (
+        <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          It’s in your Drafts too.{' '}
+          {send.link && (
+            <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+              Open it in Outlook
+            </a>
+          )}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * An email as it would go, or went, greyed once it's decided: its recipients, then its subject and
+ * text, set apart, with what it quotes and takes along. Every name, address, subject and file name
+ * from outside is isolated, so none can turn the text around it.
+ */
+function EmailShown({ send, settled = false }: { send: SendData; settled?: boolean }) {
+  const lists = [['To', send.to], ['Cc', send.cc], ['Bcc', send.bcc]] as const;
+  const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
+  const { quoting } = send;
+  return (
+    <div className="flex flex-col gap-3">
+      <dl className="flex flex-col gap-2">
+        <div className="flex gap-3">
+          <dt className="w-10 shrink-0 text-sm text-muted-foreground">From</dt>
+          <dd className="min-w-0 text-base break-words"><bdi>{send.from}</bdi></dd>
+        </div>
+        {lists.filter(([, people]) => people.length > 0).map(([name, people]) => (
+          <div key={name} className="flex gap-3">
+            <dt className="w-10 shrink-0 text-sm text-muted-foreground">{name}</dt>
+            <dd className="min-w-0">
+              <ul className="flex flex-col gap-1">
+                {people.map((person, index) => <RecipientLine key={index} person={person} label={label} />)}
+              </ul>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
+        <figcaption className="text-sm text-muted-foreground">Subject</figcaption>
+        <p className="text-base font-semibold break-words">{send.subject ? <bdi>{send.subject}</bdi> : '(no subject)'}</p>
+        {send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>}
+        {quoting && (
+          <p className="mt-2 text-sm text-muted-foreground">
+            Below it, the thread it {send.kind === 'forward' ? 'forwards' : 'answers'}, starting with{' '}
+            {quoting.from ? <><bdi>{quoting.from.name ?? quoting.from.address}</bdi>’s email</> : 'the email'}
+            {quoting.at && ` of ${dateOf(quoting.at)}`}
+            {quoting.subject && <>, “<bdi>{quoting.subject}</bdi>”</>}.
+          </p>
+        )}
+        {send.attachments.length > 0 && (
+          <p className="text-sm text-muted-foreground">
+            It takes along {inList(send.attachments.map((attachment, index) => (attachment.name ? <bdi key={index}>{attachment.name}</bdi> : attachment.inline ? 'an image in the text' : 'a file without a name')))}.
+          </p>
+        )}
+      </figure>
+    </div>
+  );
+}
+
+/** "a, b and c", of parts that may be elements. */
+function inList(parts: ReactNode[]): ReactNode {
+  return parts.map((part, index) => (
+    <Fragment key={index}>
+      {index === 0 ? '' : index === parts.length - 1 ? ' and ' : ', '}
+      {part}
+    </Fragment>
+  ));
+}
+
+/** Someone an email goes to: their full address, with their name when it says more, each isolated, and a label when they're outside. */
+function RecipientLine({ person, label }: { person: Recipient; label: string }) {
+  const named = person.name && person.name !== person.address;
+  return (
+    <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-base break-words">
+      {named && <bdi>{person.name}</bdi>}
+      <span className={cn(named && 'text-muted-foreground')}>{named ? <>&lt;<bdi>{person.address}</bdi>&gt;</> : <bdi>{person.address}</bdi>}</span>
+      {person.outside && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-semibold whitespace-nowrap">{label}</span>}
+    </li>
   );
 }
 

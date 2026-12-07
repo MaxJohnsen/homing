@@ -14,8 +14,9 @@ import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObje
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import { calendar, eventFound, eventItem, shownOf, type Agenda, type Answer, type CalendarEvent, type ShownEvent, type Window } from './calendar.ts';
-import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Tokens } from './connectors.ts';
-import { emailFound, emailItem, mailbox, namesFolders, withheld, type Where } from './mail.ts';
+import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Tokens } from './connectors.ts';
+import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type Quoting, type Where } from './mail.ts';
+import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
 export interface MicrosoftSettings {
@@ -41,6 +42,9 @@ export const scopes = ['openid', 'profile', 'email', 'offline_access', 'User.Rea
  * writing drafts, sending what they approve, and reading and changing their calendar.
  */
 export const acting = ['Mail.ReadWrite', 'Mail.Send', 'Calendars.ReadWrite'];
+
+/** What writing an email and sending it once its owner approves needs. */
+const composing = ['Mail.ReadWrite', 'Mail.Send'];
 
 /** The directory of every personal Microsoft account, such as an Outlook.com one. */
 const personalAccounts = '9188040d-6c67-4c5b-b112-36a304b66dad';
@@ -227,6 +231,23 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words) => searchInOrder(await boxOf(access), words),
         },
+        // Writing drafts and organizing mail, at once, and sending what its owner approves.
+        actions: {
+          send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
+          reply: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
+          forward: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
+          move: { needs: ['Mail.ReadWrite'], run: async (access, input) => moveMail(await boxOf(access), input) } satisfies Action<{ email: string; to: Destination }, unknown>,
+          mark: { needs: ['Mail.ReadWrite'], run: async (access, input) => markMail(await boxOf(access), input) } satisfies Action<{ email: string } & Marks, unknown>,
+        },
+        sends: {
+          needs: composing,
+          personal: (tenant) => tenant.toLowerCase() === personalAccounts,
+          check: async (access, id) => checkDraft(await asking(set(), access), id),
+          send: async (access, id) => {
+            await (await asking(set(), access)).change('POST', `/v1.0/me/messages/${encodeURIComponent(id)}/send`);
+          },
+          refusal: sendRefusal,
+        } satisfies Sends,
       },
       calendar: {
         words: calendar,
@@ -397,6 +418,8 @@ interface Asking {
   get(path: string, prefer?: string[]): Promise<Record<string, unknown>>;
   /** Asks Graph something that changes nothing, such as translating ids or searching, with what to ask in a body. */
   post(path: string, body: unknown): Promise<Record<string, unknown>>;
+  /** Changes something in the account's own place, at a path of its own, with immutable ids. */
+  change(method: 'POST' | 'PATCH', path: string, body?: unknown): Promise<Record<string, unknown>>;
 }
 
 /** One use of the account's mailbox: what's never read there, and where its emails are. */
@@ -406,6 +429,8 @@ interface Mailbox extends Asking {
   where(message: Record<string, unknown>): Promise<Where | undefined>;
   /** Says, once, that Graph didn't translate ids a search found, and how. */
   untranslated(how: string): void;
+  /** Records the email an action acted on, once Graph did it. */
+  acted: Access['acted'];
 }
 
 /** One use of the account's calendar, with its mailbox's never-read list. */
@@ -460,13 +485,17 @@ async function asking(settings: MicrosoftSettings, access: Access): Promise<Aski
     if (++asked > mostRequests) throw new AskedEnough();
     return graph(settings, token, path, { body, signal: access.signal });
   };
-  return { get, post };
+  const change = async (method: 'POST' | 'PATCH', path: string, body?: unknown) => {
+    if (++asked > mostRequests) throw new AskedEnough();
+    return graph(settings, token, path, { change: method, body, prefer: [immutableIds], signal: access.signal });
+  };
+  return { get, post, change };
 }
 
 async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
-  const { get, post } = await asking(settings, access);
+  const { get, post, change } = await asking(settings, access);
   const never = access.neverRead ?? [];
-  return { get, post, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced), untranslated };
+  return { get, post, change, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced), untranslated, acted: access.acted };
 }
 
 /** Graph doesn't have it. */
@@ -779,6 +808,233 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
   return { listed, through: until };
 }
 
+/** What Homing reads of a draft it wrote: never its text. */
+const draftFields = 'id,changeKey,isDraft,parentFolderId,toRecipients,ccRecipients,bccRecipients,subject,webLink';
+
+/** How Homing asks for the attachments an email takes along: their names only, never the files. */
+const attachmentNames = '$expand=attachments($select=name,isInline)';
+
+/**
+ * An email an action is about, placed as reading places it, so one on the never-read list is
+ * withheld and nothing is done with it, whatever the action: who it's from, when it came and its
+ * subject, which a reply or forward quotes, without characters that hide or turn text around, and
+ * for a forward, the names of its attachments that have such characters. Undefined when it isn't in
+ * the mailbox. A draft counts as in Drafts, which the list starts with, so Homing never acts on one.
+ */
+async function toActOn(box: Mailbox, id: string, { attachments = false } = {}): Promise<(Quoting & { hidden: string[] }) | 'withheld' | undefined> {
+  let placing: Record<string, unknown>;
+  try {
+    placing = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,subject,receivedDateTime,sentDateTime,${placingFields}${attachments ? `&${attachmentNames}` : ''}`));
+  } catch (error) {
+    if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
+    throw error;
+  }
+  if ((await keptOf(box, [placing])).kept.length === 0) return 'withheld';
+  const { from, at, subject } = summaryOf(placing);
+  return { from, at, subject: subject && oneLine(subject), hidden: attachmentsOf(placing).hidden };
+}
+
+/** People as Graph takes recipients. */
+const recipients = (parties: Party[]) => parties.map(({ name, address }) => ({ emailAddress: { ...(name && { name }), address } }));
+const addressed = (addresses: string[]) => recipients(addresses.map((address) => ({ name: null, address })));
+
+/**
+ * Writes an email as a draft in the mailbox, never sending it: a new one, as plain text, or a reply
+ * or forward of an email that isn't on the never-read list, which Exchange makes with the thread
+ * quoted below the text. Exchange takes the text above it as HTML, so it goes escaped and reads as
+ * written. Those added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
+ * back its own draft, without its text: its change key, recipients, subject, link and, for a
+ * forward, the attachments it takes along. A forward of an email with an attachment whose name hides
+ * characters isn't written at all.
+ */
+async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withheld' | undefined> {
+  let quoting: Quoting | null = null;
+  let created: Record<string, unknown>;
+  if (input.kind === 'new') {
+    created = await box.change('POST', '/v1.0/me/messages', {
+      subject: input.subject,
+      body: { contentType: 'Text', content: input.text },
+      toRecipients: addressed(input.to),
+      ccRecipients: addressed(input.cc),
+      bccRecipients: addressed(input.bcc),
+    });
+  } else {
+    const found = await toActOn(box, input.email, { attachments: input.kind === 'forward' });
+    if (found === undefined || found === 'withheld') return found;
+    if (found.hidden.length) return { hidden: found.hidden };
+    quoting = { from: found.from, at: found.at, subject: found.subject };
+    const how = { reply: 'createReply', 'reply all': 'createReplyAll', forward: 'createForward' }[input.kind];
+    created = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(input.email)}/${how}`, {
+      comment: htmlOfText(input.text),
+      ...(input.kind === 'forward' && { toRecipients: addressed(input.to) }),
+    });
+  }
+  const id = created.id;
+  if (typeof id !== 'string' || !graphIds.test(id)) throw new MicrosoftUnreachable('Graph');
+  const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
+  if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
+    // Whoever the draft has stays exactly as Exchange gave them.
+    const already = (value: unknown) => (Array.isArray(value) ? value : []);
+    await box.change('PATCH', path, {
+      ccRecipients: [...already(created.ccRecipients), ...addressed(input.cc)],
+      bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
+    });
+  }
+  const draft = draftOf(await box.get(`${path}?$select=${draftFields}${input.kind === 'forward' ? `&${attachmentNames}` : ''}`));
+  await box.acted(draft.id, draft.link);
+  return { draft, quoting };
+}
+
+/**
+ * A draft as Graph gives it back, with its id and change key, or it's no answer. Names and its
+ * subject come without characters that hide or turn text around, as reading gives them, and an
+ * address or attachment name that has them is said, since it wouldn't go as shown.
+ */
+function draftOf(body: Record<string, unknown>): Draft {
+  if (typeof body.id !== 'string' || !graphIds.test(body.id) || typeof body.changeKey !== 'string' || !body.changeKey) throw new MicrosoftUnreachable('Graph');
+  const attachments = attachmentsOf(body);
+  const addresses = [body.toRecipients, body.ccRecipients, body.bccRecipients].flatMap((value) => (Array.isArray(value) ? value : []))
+    .map((recipient) => (recipient as { emailAddress?: { address?: unknown } } | null)?.emailAddress?.address)
+    .filter((address): address is string => typeof address === 'string' && hides(address))
+    .map((address) => `the address <${oneLine(address)}>`);
+  return {
+    id: body.id,
+    changeKey: body.changeKey,
+    to: addressesOf(body.toRecipients),
+    cc: addressesOf(body.ccRecipients),
+    bcc: addressesOf(body.bccRecipients),
+    subject: typeof body.subject === 'string' ? oneLine(body.subject) : null,
+    attachments: attachments.all,
+    link: outlookLink(body.webLink),
+    hidden: [...addresses, ...attachments.hidden],
+  };
+}
+
+/**
+ * The attachments an email takes along, as Graph gives them when asked, those shown in its text
+ * included: each by its name, without characters that hide or turn text around, or without a name,
+ * and the names that have such characters.
+ */
+function attachmentsOf(body: Record<string, unknown>): { all: Attachment[]; hidden: string[] } {
+  const given = Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; isInline?: unknown } | null)[]) : [];
+  const all: Attachment[] = [];
+  const hidden: string[] = [];
+  for (const one of given) {
+    const name = typeof one?.name === 'string' ? one.name.trim() : '';
+    if (hides(name)) hidden.push(`the attachment ${quoted(name)}`);
+    all.push({ name: oneLine(name) || null, inline: one?.isInline === true });
+  }
+  return { all, hidden };
+}
+
+/** A link Graph gave to an item in Outlook on the web, only when it's Outlook's own. */
+function outlookLink(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && /(^|\.)(outlook\.office\.com|outlook\.office365\.com|outlook\.live\.com)$/i.test(url.hostname) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The folders every mailbox has that mail.move files into, by their well-known names. */
+const destinations = { archive: 'archive', inbox: 'inbox', deleted: 'deleteditems' } as const;
+/** The folders Homing never moves an email into, by their well-known names: what's never sent, what's waiting to be, and junk. */
+const neverInto = ['drafts', 'outbox', 'junkemail'];
+
+/**
+ * The folder an email is filed into: one every mailbox has, or one of the person's own by its path
+ * from the top of the mailbox, each folder in it by its name. Never Drafts, Outbox or Junk Email, or
+ * a folder in them, and never one that isn't there, since Homing doesn't make folders.
+ */
+async function folderTo(box: Mailbox, to: Destination): Promise<{ id: string; name: string } | { refused: string }> {
+  if (typeof to === 'string') {
+    const folder = await box.get(`/v1.0/me/mailFolders/${destinations[to]}?$select=id,displayName,parentFolderId`).catch(gone);
+    if (!folder || typeof folder.id !== 'string') return { refused: `the mailbox has no ${to === 'deleted' ? 'Deleted Items' : to === 'archive' ? 'Archive' : 'Inbox'} folder` };
+    return { id: folder.id, name: folderIn(folder).name };
+  }
+  const shut = await Promise.all(neverInto.map((name) => box.get(`/v1.0/me/mailFolders/${name}?$select=id`).catch(gone)));
+  const closed = new Set(shut.flatMap((folder) => (typeof folder?.id === 'string' ? [folder.id] : [])));
+  let at = 'msgfolderroot';
+  let found = { id: '', name: '' };
+  for (const name of to.path) {
+    const filter = encodeURIComponent(`displayName eq '${name.replace(/'/g, "''")}'`);
+    const [folder] = pageOf(await box.get(`/v1.0/me/mailFolders/${encodeURIComponent(at)}/childFolders?$filter=${filter}&$select=id,displayName,parentFolderId`)).value;
+    if (!folder || typeof folder.id !== 'string') return { refused: `there's no folder ${quoted(to.path.join('/'))} in the mailbox, and Homing doesn't make folders` };
+    if (closed.has(folder.id)) return { refused: 'Homing never moves an email into Drafts, Outbox or Junk Email, or a folder in them' };
+    found = { id: folder.id, name: folderIn(folder).name };
+    at = folder.id;
+  }
+  return found;
+}
+
+/**
+ * Files an email that isn't on the never-read list into a folder, as its owner would. Its immutable
+ * id stays the same in the folder it goes to. The folder's name, or why it can't go there.
+ */
+async function moveMail(box: Mailbox, { email, to }: { email: string; to: Destination }): Promise<{ folder: string } | { refused: string } | 'withheld' | undefined> {
+  const found = await toActOn(box, email);
+  if (found === undefined || found === 'withheld') return found;
+  const folder = await folderTo(box, to);
+  if ('refused' in folder) return folder;
+  const moved = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(email)}/move`, { destinationId: folder.id });
+  await box.acted(typeof moved.id === 'string' && graphIds.test(moved.id) ? moved.id : email, outlookLink(moved.webLink));
+  return { folder: folder.name };
+}
+
+/** Marks an email that isn't on the never-read list as read or unread, and flags it, marks its flag done, or clears it. */
+async function markMail(box: Mailbox, { email, ...marks }: { email: string } & Marks): Promise<{ marked: Marks } | 'withheld' | undefined> {
+  const found = await toActOn(box, email);
+  if (found === undefined || found === 'withheld') return found;
+  const marked = await box.change('PATCH', `/v1.0/me/messages/${encodeURIComponent(email)}`, {
+    ...(marks.read !== undefined && { isRead: marks.read }),
+    ...(marks.flag && { flag: { flagStatus: { flagged: 'flagged', done: 'complete', none: 'notFlagged' }[marks.flag] } }),
+  });
+  await box.acted(email, outlookLink(marked.webLink));
+  return { marked: marks };
+}
+
+/**
+ * A draft as it is now, never its text: its change key, whether it's still a draft, and if so,
+ * whether it's in the Drafts folder, where it waits for nothing, rather than somewhere such as the
+ * Outbox, where it may be on its way. Undefined once it's gone.
+ */
+async function checkDraft(use: Asking, id: string): Promise<{ changeKey: string; draft: boolean; inDrafts: boolean } | undefined> {
+  const found = await use.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,changeKey,isDraft,parentFolderId`).catch(gone);
+  if (!found) return undefined;
+  if (typeof found.changeKey !== 'string' || typeof found.isDraft !== 'boolean') throw new MicrosoftUnreachable('Graph');
+  // Only the Drafts folder's own id counts; a folder Graph names another way is somewhere else.
+  const drafts = found.isDraft && typeof found.parentFolderId === 'string' ? await use.get('/v1.0/me/mailFolders/drafts?$select=id').catch(gone) : undefined;
+  return { changeKey: found.changeKey, draft: found.isDraft, inDrafts: typeof drafts?.id === 'string' && drafts.id === found.parentFolderId };
+}
+
+/**
+ * Why Graph refused to send a draft, in plain words, by its own code for why. Undefined when it
+ * didn't refuse, as when it didn't answer, so whether it sent is checked instead.
+ */
+function sendRefusal(error: unknown): string | undefined {
+  if (!(error instanceof MicrosoftRefused)) return undefined;
+  if (error.signInAgain) return 'the account needs its owner to sign in to Microsoft again';
+  switch (error.detail) {
+    case 'ErrorAccessDenied':
+      return 'Microsoft didn’t allow Homing to send from the account: the permission may have been withdrawn';
+    case 'ErrorItemNotFound':
+    case 'http_404':
+      return 'the draft was gone from Outlook';
+    case 'ErrorQuotaExceeded':
+    case 'ErrorSubmissionQuotaExceeded':
+    case 'ErrorMessageSubmissionBlocked':
+      return 'Microsoft doesn’t let the account send more mail for now';
+    case 'ErrorMessageSizeExceeded':
+      return 'it’s larger than Microsoft lets the account send';
+    case 'ErrorInvalidRecipients':
+      return 'Microsoft found a recipient it can’t send to';
+    default:
+      return `Microsoft refused it (${error.detail ?? error.code})`;
+  }
+}
+
 /** A page of a list as Graph documents it: its entries, each an object, and the link to the next, if there is one. Anything else is no answer. */
 function pageOf(body: Record<string, unknown>): { value: Record<string, unknown>[]; next?: string } {
   const { value, '@odata.nextLink': next } = body;
@@ -813,13 +1069,15 @@ function summaryOf(message: Record<string, unknown>): MailSummary {
   };
 }
 
+/** People as Graph gives them, each by name and address, without characters that hide or turn text around, as reading gives them. */
 function addressesOf(recipients: unknown): Party[] {
   if (!Array.isArray(recipients)) return [];
+  const plain = (value: unknown) => (typeof value === 'string' ? withoutHidden(value).trim() || null : null);
   return recipients.flatMap((recipient) => {
     const email = (recipient as { emailAddress?: { name?: unknown; address?: unknown } } | null)?.emailAddress;
     if (!email) return [];
-    const name = typeof email.name === 'string' && email.name.trim() ? email.name.trim() : null;
-    const address = typeof email.address === 'string' && email.address.trim() ? email.address.trim() : null;
+    const name = plain(email.name);
+    const address = plain(email.address);
     return name || address ? [{ name, address }] : [];
   });
 }
@@ -990,15 +1248,18 @@ export function textOf(html: string): string {
 /**
  * Calls Microsoft Graph with the account's token, at a path, or at a link Graph gave, such as the
  * next page of a list, only when it's Graph's own, so the token never goes anywhere else. With a
- * body, it posts that as JSON, only to ask something that changes nothing, such as translating ids.
+ * body, it posts that as JSON, to ask something that changes nothing, such as translating ids. A
+ * change, posted or patched, goes only to a path of the account's own, /v1.0/me/…, never to a link,
+ * and may be answered with nothing, as sending a draft is.
  */
 async function graph(
   settings: MicrosoftSettings,
   access: string,
   path: string,
-  { prefer = [], body: asked, signal }: { prefer?: string[]; body?: unknown; signal?: AbortSignal } = {},
+  { prefer = [], body: asked, change, signal }: { prefer?: string[]; body?: unknown; change?: 'POST' | 'PATCH'; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
   if (!path.startsWith('/') && !path.startsWith(`${settings.graph}/`)) throw new MicrosoftRefused('graph_refused', 'foreign_link');
+  if (change && !path.startsWith('/v1.0/me/')) throw new MicrosoftRefused('graph_refused', 'not_own');
   let response: Response;
   let text: string;
   try {
@@ -1008,7 +1269,7 @@ async function graph(
     // The whole answer, within Homing's time limit and fifteen seconds.
     response = await fetch(path.startsWith('/') ? `${settings.graph}${path}` : path, {
       headers,
-      ...(asked !== undefined && { method: 'POST', body: JSON.stringify(asked) }),
+      ...((asked !== undefined || change) && { method: change ?? 'POST', ...(asked !== undefined && { body: JSON.stringify(asked) }) }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     });
     text = await response.text();
@@ -1017,6 +1278,8 @@ async function graph(
   }
   const body = objectIn(text);
   if (response.ok) {
+    // A change Graph took without an answer, such as sending a draft.
+    if (change && !body && !text.trim()) return {};
     // An answer cut short, or anything but a JSON object, is no answer.
     if (!body) throw new MicrosoftUnreachable('Graph');
     return body;

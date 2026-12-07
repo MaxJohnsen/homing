@@ -8,7 +8,7 @@
 // in one space. What's particular to each system is its connector's
 // (connectors.ts); this is the same for all of them.
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fromNodeHeaders } from 'better-auth/node';
 import postgres from 'postgres';
@@ -46,7 +46,20 @@ export interface PlaceInSpace {
   began: Date | null;
   reached: Date | null;
   neverRead: NeverRead | null;
+  /** What Homing did there for the person lately, newest first: the action, the assistant it was for, when, and a link to what it acted on, if there is one. */
+  done: Done[];
 }
+
+/** Something Homing did in a place for its owner, as its record keeps it. */
+export interface Done {
+  operation: string;
+  agent: string | null;
+  at: Date;
+  link: string | null;
+}
+
+/** How many of what Homing did in a place its owner sees. */
+const doneShown = 20;
 
 /**
  * Places, p, with their connections, c, and the person's reading of each, r, which only they see:
@@ -107,6 +120,16 @@ export async function placesIn(s: Session, spaceId: string): Promise<PlaceInSpac
       and o.space_id <> ${spaceId}::uuid and o.space_id in (${accessibleSpaces(s)})
     order by o.added_at, o.id
   `;
+  // What Homing did in each, with the item it acted on, for the person alone.
+  const done = await s.tx<(Done & { placeId: string })[]>`
+    select place_id, operation, agent, at, link from (
+      select u.place_id, u.operation, u.agent, u.used_at as at, u.link, row_number() over (partition by u.place_id order by u.used_at desc) as n
+      from connection_uses u
+      where u.place_id in ${s.tx(rows.map((row) => row.id))} and u.private_to = ${person}::uuid and u.item is not null
+    ) lately
+    where n <= ${doneShown}
+    order by at desc
+  `;
   return rows.map((row) => ({
     id: row.id,
     kind: row.kind,
@@ -116,6 +139,7 @@ export async function placesIn(s: Session, spaceId: string): Promise<PlaceInSpac
     began: row.began,
     reached: row.reached,
     neverRead: row.neverRead,
+    done: done.filter((one) => one.placeId === row.id).map(({ operation, agent, at, link }) => ({ operation, agent, at, link })),
   }));
 }
 
@@ -196,8 +220,11 @@ export interface Broker {
 export interface Use {
   place: string;
   space: string;
-  /** What Homing did there: searched it, read something in it, or listed it in order. */
-  operation: 'search' | 'read' | 'list';
+  /**
+   * What Homing did there: searched it, read something in it, listed it in order, did an action of
+   * its kind's, by the action's name, such as mail.move, or sent a draft its owner approved.
+   */
+  operation: 'search' | 'read' | 'list' | 'send' | `${string}.${string}`;
   /** The assistant it's for, such as Claude. */
   agent?: string;
 }
@@ -269,12 +296,12 @@ export async function accessToken(
   return outcome.token;
 }
 
-async function recordUse(s: Session, connectionId: string, use: Use | undefined) {
+async function recordUse(s: Session, connectionId: string, use: (Use & { id?: string }) | undefined) {
   if (!use) return;
   const person = personOf(s.principal) ?? null;
   await s.tx`
-    insert into connection_uses (connection_id, place_id, space_id, private_to, operation, agent)
-    values (${connectionId}::uuid, ${use.place}::uuid, ${use.space}::uuid, ${person}::uuid, ${use.operation}, ${use.agent ?? null})
+    insert into connection_uses (id, connection_id, place_id, space_id, private_to, operation, agent)
+    values (${use.id ?? randomUUID()}::uuid, ${connectionId}::uuid, ${use.place}::uuid, ${use.space}::uuid, ${person}::uuid, ${use.operation}, ${use.agent ?? null})
   `;
 }
 
@@ -382,7 +409,8 @@ async function refreshed(broker: Broker, person: string, connectionId: string, {
  * Runs fn with access to the person's own connection: a token, taken when the connector asks for
  * it, after the use is recorded. When the system refuses a token before it expires, such as after
  * the person withdrew their consent, one new sign-in finds out whether it still works, and marks
- * the connection as needing attention if it doesn't.
+ * the connection as needing attention if it doesn't. What an action acted on is added to its use
+ * once the system did it.
  */
 export async function using<T>(
   broker: Broker,
@@ -393,6 +421,7 @@ export async function using<T>(
   signal: AbortSignal,
   fn: (access: Access) => Promise<T>,
 ): Promise<T> {
+  const recorded = use && { ...use, id: randomUUID() };
   const access = (renew: boolean): Access => {
     let token: Promise<string> | undefined;
     return {
@@ -401,7 +430,11 @@ export async function using<T>(
       signal,
       neverRead: place.neverRead,
       // The renewal is part of the same use, which is already recorded.
-      token: () => (token ??= accessToken(broker, person, place.connection, renew ? undefined : use, { renew, signal })),
+      token: () => (token ??= accessToken(broker, person, place.connection, renew ? undefined : recorded, { renew, signal })),
+      acted: async (item, link = null) => {
+        if (!recorded) return;
+        await withPrincipal(broker.sql, { person }, (s) => s.tx`update connection_uses set item = ${item}, link = ${link} where id = ${recorded.id}::uuid and item is null`);
+      },
     };
   };
   try {

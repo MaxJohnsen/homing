@@ -7,7 +7,8 @@
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
 // assistant, and has actions, each with the permissions it needs, which
-// Homing checks before it asks the system anything.
+// Homing checks before it asks the system anything. A kind whose items Homing
+// writes as drafts, such as a mailbox, says how to send one its owner approved.
 
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 
@@ -118,6 +119,8 @@ export interface PlaceKind {
   inOrder?: InOrder;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as list for calendar.list. */
   actions?: Record<string, Action>;
+  /** For a kind whose actions write drafts for its owner to send, such as a mailbox: sending one they approved. */
+  sends?: Sends;
 }
 
 /**
@@ -128,6 +131,27 @@ export interface PlaceKind {
 export interface Action<Input = never, Output = unknown> {
   needs: string[];
   run(access: Access, input: Input): Promise<Output>;
+}
+
+/**
+ * Sending a draft Homing wrote, once its owner approved it (spec §6): what it needs, which Homing
+ * checks before it asks the system anything, whether an account is a personal one, the draft as it
+ * is now, sending it, and why the system refused, in plain words. Homing never reads a draft's text.
+ */
+export interface Sends {
+  needs: string[];
+  /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside. */
+  personal(tenant: string): boolean;
+  /**
+   * The draft as it is now: its change key, whether it's still a draft or was sent, and whether a
+   * draft is where drafts wait, in the Drafts folder, rather than on its way, such as in the Outbox.
+   * Undefined once it's gone.
+   */
+  check(access: Access, id: string): Promise<{ changeKey: string; draft: boolean; inDrafts: boolean } | undefined>;
+  /** Sends the draft as it is, once, and resolves once the system took it. */
+  send(access: Access, id: string): Promise<void>;
+  /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
+  refusal(error: unknown): string | undefined;
 }
 
 /**
@@ -181,6 +205,8 @@ export interface Access {
   signal: AbortSignal;
   /** What's never read in the place, for a kind that has the list, which the connector withholds wherever it reads it. */
   neverRead?: NeverRead;
+  /** Records the item an action acted on there, once the system did it, and a link to it in the system's own app, if there is one. */
+  acted(item: string, link?: string | null): Promise<void>;
 }
 
 /** How Homing words a kind of place and what's in it, to people and assistants. */
