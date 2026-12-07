@@ -8,6 +8,8 @@ export interface ConnectionData {
   name: string | null;
   /** What Homing may do with it, such as "read mail". */
   can: string[];
+  /** Whether you let Homing act for you with it, or null where there's nothing more to allow. */
+  acting: boolean | null;
   status: 'connected' | 'needs attention';
   connectedAt: string;
   refreshedAt: string;
@@ -53,6 +55,6 @@ export interface ConnectedAccountsData {
 }
 
 /** What happened when you came back from signing in with Microsoft. */
-export type ConnectionNotice = 'connected' | 'declined' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account';
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account'];

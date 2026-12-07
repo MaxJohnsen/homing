@@ -74,6 +74,7 @@ export class Ledger {
       abilities: { 'invoices:read': 'read invoices' },
       auth: {
         callback: '/connections/ledger/callback',
+        scopes: ['invoices:read'],
         signIn: ({ redirectUri, state, challenge }) => {
           const url = new URL('https://ledger.test/authorize');
           url.search = new URLSearchParams({ redirect_uri: redirectUri, state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();

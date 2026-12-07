@@ -98,6 +98,7 @@ export const sampleConnection: ConnectionData = {
   address: 'ana.berg@acme.no',
   name: 'Ana Berg',
   can: ['read mail'],
+  acting: false,
   status: 'connected',
   connectedAt: '2026-10-24T09:30:00+02:00',
   refreshedAt: '2026-10-24T09:30:00+02:00',
@@ -110,6 +111,19 @@ export const sampleConnections: SpaceConnectionsData = {
     id: 'mailbox-acme', kind: 'mailbox', addedAt: '2026-10-24T09:30:00+02:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }], connection: sampleConnection,
     reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }],
   }],
+};
+
+// The same mailbox once Ana let Homing act for her, which brought her calendar.
+export const sampleActing: SpaceConnectionsData = {
+  ...sampleConnections,
+  places: [
+    { ...sampleConnections.places[0], connection: { ...sampleConnection, can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true } },
+    {
+      id: 'calendar-acme', kind: 'calendar', addedAt: '2026-11-02T14:05:00+01:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }],
+      connection: { ...sampleConnection, can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
+      reading: null, neverRead: null,
+    },
+  ],
 };
 
 export const sampleConnectedAccounts: ConnectedAccountsData = {

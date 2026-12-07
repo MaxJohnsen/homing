@@ -5,7 +5,7 @@
 // as finding places and framing, is in places.ts and mcp.ts.
 
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
-import { noItem, oneLine, SourceRefused, when } from './places.ts';
+import { oneLine, SourceRefused, when } from './places.ts';
 
 /** How Homing words a mailbox and the emails in it. */
 export const mailbox: Words = {
@@ -19,9 +19,6 @@ export const mailbox: Words = {
   related: 'thread',
   keeps: 'the sender, date, subject and the sentences with the words you quote from what its sender wrote',
 };
-
-/** The answer for a reference that names no email the person can read, whoever's it is. */
-export const noEmail = noItem(mailbox);
 
 /** An email, as its mailbox gives it: who it's from and to, its text, and its attachments by name. */
 export interface Email {
@@ -80,7 +77,12 @@ export function withheld(email: { parties: Party[]; where: Where | null }, never
     const listed = new Set(names.map((name) => name.toLowerCase()));
     if (never.some((entry) => ('standard' in entry ? standard.includes(entry.standard) : 'folder' in entry && listed.has(entry.folder.toLowerCase())))) return true;
   }
-  return email.parties.some(({ address }) => {
+  return neverReadSender(email.parties, never);
+}
+
+/** Whether any of these people is a sender on the never-read list, by address, or by domain, which covers its subdomains. */
+export function neverReadSender(parties: Party[], never: NeverRead): boolean {
+  return parties.some(({ address }) => {
     const at = address?.trim().toLowerCase();
     if (!at) return false;
     const domain = at.slice(at.lastIndexOf('@') + 1);

@@ -9,7 +9,7 @@
 
 import type { AgentPrincipal } from './assistants.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Value, Words } from './connectors.ts';
+import type { Access, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
 
@@ -27,6 +27,9 @@ export interface Place {
   name: string | null;
   address: string;
   status: 'connected' | 'needs attention';
+  /** What the system granted the connection, such as Mail.Read, and the account's directory there. */
+  scopes: string[];
+  tenant: string;
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
    * null before it begins; the stretch handed out now, its token, end and when the hand-out lapses;
@@ -42,7 +45,7 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
 
@@ -175,16 +178,33 @@ export function parseReference(connectors: Connectors, value: string): Reference
   return connector && id && connector.ids.exec(id)?.[0] === id ? { connector: connector.id, place: place.toLowerCase(), id } : undefined;
 }
 
-/** How a connector's items are worded where its kind of place isn't known: by its only kind, or plainly. */
+/**
+ * How a connector's items are worded where its kind of place isn't known: by its only kind, or by all
+ * of them, such as "an email or event", or plainly.
+ */
 export function wordsOf(connector: Connector | undefined, kind?: string): Words {
-  const kinds = connector ? Object.values(connector.kinds) : [];
-  return (kind === undefined ? undefined : kindOf(connector, kind)?.words) ?? (kinds.length === 1 ? kinds[0].words : plainWords);
+  const kinds = connector ? Object.values(connector.kinds).map((one) => one.words) : [];
+  const known = kind === undefined ? undefined : kindOf(connector, kind)?.words;
+  if (known || kinds.length === 1) return known ?? kinds[0];
+  if (kinds.length === 0) return plainWords;
+  const either = (field: 'place' | 'places' | 'item' | 'items') => kinds.map((words) => words[field]).join(' or ');
+  return { ...plainWords, place: either('place'), places: either('places'), item: either('item'), items: either('items'), anItem: `${kinds[0].anItem} or ${kinds.slice(1).map((words) => words.item).join(' or ')}` };
 }
 
 const plainWords: Words = { place: 'place', places: 'places', item: 'item', items: 'items', anItem: 'an item', title: 'title', keeps: 'its fields' };
 
-/** Why Homing couldn't search or read a place, for its owner only. */
-export type Problem = 'needs attention' | 'not set up' | 'slow' | 'unreachable' | 'refused' | 'failed';
+/**
+ * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
+ * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
+ * when its owner withdrew a permission.
+ */
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'refused' | 'failed';
+
+/** Whether the system granted a connection every permission something needs. */
+export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined) => (needs ?? []).every((scope) => place.scopes.includes(scope));
+
+/** Whether a place's kind is searched live, for the account it's in. */
+export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
 /** What searching one place found, or why it couldn't. */
 export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem: Problem };
@@ -199,10 +219,12 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
   const found = await Promise.all(
     places.map(async (place): Promise<FoundIn | undefined> => {
       const connector = broker.connectors.get(place.connector);
-      const search = kindOf(connector, place.kind)?.search;
-      if (!connector || !search) return undefined;
+      const kind = kindOf(connector, place.kind);
+      const search = kind?.search;
+      if (!connector || !search || !searchable(kind, place)) return undefined;
       if (place.status === 'needs attention') return { place, problem: 'needs attention' };
       if (!connector.ready) return { place, problem: 'not set up' };
+      if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
       const deadline = AbortSignal.timeout(searchTimeLimit);
       const work = asOwner(broker, connector, principal, place, 'search', deadline, (access) => search(access, query, shown));
       const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
@@ -239,6 +261,7 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
   const connector = broker.connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   if (!connector?.ready || !kind) return { place, problem: 'not set up' };
+  if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
     const deadline = AbortSignal.timeout(readTimeLimit);
     const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read(access, ref.id, { related }));
@@ -259,30 +282,46 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
 async function placeOf(s: Session, ref: Reference): Promise<(Place & { removed: boolean }) | undefined> {
   const person = personOf(s.principal);
   if (!person) return undefined;
-  const [named] = await s.tx<(Place & { removed: boolean; tenant: string; account: string })[]>`
-    select ${placeColumns(s)}, c.tenant, c.account, p.removed_at is not null or c.revoked_at is not null as removed
+  const [named] = await s.tx<(Place & { removed: boolean; account: string })[]>`
+    select ${placeColumns(s)}, c.account, p.removed_at is not null or c.revoked_at is not null as removed
     from ${placesWithReadings(s)}
     where p.id = ${ref.place}::uuid and p.private_to = ${person}::uuid and c.person_id = ${person}::uuid and c.provider = ${ref.connector}
       and p.space_id in (${accessibleSpaces(s)})
   `;
   if (!named) return undefined;
-  const { tenant, account, ...place } = named;
+  const { account, ...place } = named;
   if (!place.removed) return place;
   const [again] = await s.tx<Place[]>`
     select ${placeColumns(s)}
     from ${placesWithReadings(s)}
     where p.space_id = ${place.space}::uuid and p.private_to = ${person}::uuid and p.kind = ${place.kind} and p.resource = ${place.resource} and p.removed_at is null
-      and c.person_id = ${person}::uuid and c.revoked_at is null and c.provider = ${place.connector} and c.tenant = ${tenant} and c.account = ${account}
+      and c.person_id = ${person}::uuid and c.revoked_at is null and c.provider = ${place.connector} and c.tenant = ${place.tenant} and c.account = ${account}
     order by p.added_at desc
     limit 1
   `;
   return again ? { ...again, removed: false } : place;
 }
 
-/** Uses the place as its owner, recording the use, for the assistant it's for, with what's never read there. */
-function asOwner<T>(broker: Broker, connector: Connector, principal: AgentPrincipal, place: Place, operation: Use['operation'], signal: AbortSignal, fn: (access: Access) => Promise<T>): Promise<T> {
-  const neverRead = neverReadIn(broker.connectors, place);
+/**
+ * Uses the place as its owner, recording the use, for the assistant it's for, with what's never
+ * read there: its own list, or, for a kind that follows another's, such as a calendar its mailbox's,
+ * that one's, as it stands for the same account.
+ */
+async function asOwner<T>(broker: Broker, connector: Connector, principal: AgentPrincipal, place: Place, operation: Use['operation'], signal: AbortSignal, fn: (access: Access) => Promise<T>): Promise<T> {
+  const follows = kindOf(connector, place.kind)?.withholdsAs;
+  const neverRead = follows
+    ? neverReadIn(broker.connectors, { connector: place.connector, kind: follows, neverRead: await withPrincipal(broker.sql, principal, (s) => neverReadOf(s, place, follows)) })
+    : neverReadIn(broker.connectors, place);
   return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent: principal.agent }, signal, fn);
+}
+
+/** What's never read in the place of another kind of the same account and resource, such as its mailbox, as its owner left it, or null for as that kind starts it. */
+async function neverReadOf(s: Session, place: Place, kind: string): Promise<NeverRead | null> {
+  const [row] = await s.tx<{ neverRead: NeverRead | null }[]>`
+    select r.never_read from readings r join connections c on (c.provider, c.tenant, c.account) = (r.provider, r.tenant, r.account)
+    where c.id = ${place.connection}::uuid and r.private_to = ${personOf(s.principal) ?? null}::uuid and r.kind = ${kind} and r.resource = ${place.resource}
+  `;
+  return row?.neverRead ?? null;
 }
 
 /** How long listing one stretch of a place in order, or searching it to follow a subject, may take. */
@@ -317,8 +356,52 @@ async function inOrder<T>(
   const fn = kind && use(kind);
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector?.ready || !fn) return { problem: 'not set up' };
+  if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
   try {
     return await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), fn);
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
+  }
+}
+
+/**
+ * The user's place where an action of a kind is done, such as their calendar for calendar.list, by
+ * its address, or their only one. Without any, the space of a place of theirs where they'd allow it,
+ * through a connection to a system that has the kind, such as their mailbox's, if there is one.
+ */
+export async function placeToAct(s: Session, connectors: Connectors, kind: string, action: string, named: string | undefined): Promise<Place | { refused: string; allowIn?: Place }> {
+  const all = await placesFor(s);
+  const places = all.filter((place) => place.kind === kind && Object.hasOwn(kindOf(connectors.get(place.connector), kind)?.actions ?? {}, action));
+  const words = wordsOf([...connectors.values()].find((connector) => kindOf(connector, kind)), kind);
+  if (named !== undefined) {
+    const wanted = named.trim().toLowerCase();
+    const found = places.find((place) => place.address.toLowerCase() === wanted);
+    return found ?? { refused: `There is no ${words.place} with that address that you can see. Name it by its address, as \`context\` gives it.` };
+  }
+  if (places.length === 1) return places[0];
+  if (places.length > 1) return { refused: `The user has ${places.length} ${words.places} connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.` };
+  const allowIn = all.find((place) => kindOf(connectors.get(place.connector), kind) && connectors.get(place.connector)?.acting?.some((scope) => !place.scopes.includes(scope)));
+  return { refused: `The user has no ${words.place} connected to Homing.`, allowIn };
+}
+
+/** What an action gave, or why Homing couldn't do it, with how long the system asked Homing to wait. */
+export type Acted<T> = { done: T } | { problem: Problem; retryAfter?: number };
+
+/**
+ * Does one of a kind's actions in one of the person's places, for their assistant, as its owner,
+ * recording the use, within the time a stretch has: only once the system granted every permission it
+ * needs, which Homing checks before it asks the system anything.
+ */
+export async function actIn<I, O>(broker: Broker, principal: AgentPrincipal, place: Place, action: string, input: I, operation: Use['operation']): Promise<Acted<O>> {
+  const connector = broker.connectors.get(place.connector);
+  const actions = kindOf(connector, place.kind)?.actions ?? {};
+  const run = Object.hasOwn(actions, action) ? actions[action] : undefined;
+  if (place.status === 'needs attention') return { problem: 'needs attention' };
+  if (!connector?.ready || !run) return { problem: 'not set up' };
+  if (!grants(place, run.needs)) return { problem: 'not allowed' };
+  try {
+    return { done: await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
@@ -330,6 +413,7 @@ function problemOf(connector: Connector, place: Place, error: unknown): Problem 
   if (error instanceof Unanswered) return 'unreachable';
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
+  if (meaning === 'not allowed') return 'withdrawn';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
     return 'refused';
@@ -354,15 +438,24 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
   const vendor = connector?.vendor ?? place.connector;
   const box = `the user's ${words.place} ${placeName(place)}`;
   const left = doing === 'searching' ? ', so this leaves it out' : '';
+  const verb = { searching: 'search', reading: 'read', listing: 'list' }[doing];
+  // Letting Homing act asks for everything Homing may need there, on the system's own page.
+  const allow = connector?.acting?.length
+    ? `in Homing${signIn ? `, at ${signIn},` : ''} with Let Homing act for you`
+    : `in ${vendor}`;
   switch (problem) {
     case 'needs attention':
-      return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${{ searching: 'search', reading: 'read', listing: 'list' }[doing]} it.`;
+      return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${verb} it.`;
+    case 'not allowed':
+      return `${vendor} hasn't allowed Homing to ${verb} ${box}${left}, so nothing changed. The user allows it ${allow}.`;
+    case 'withdrawn':
+      return `${vendor} didn't let Homing ${verb} ${box}${left}, so nothing changed: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
     case 'never read':
       return `that ${words.item} is on the never-read list of ${box}.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':
-      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${kind?.search ? ' Search for it again.' : ''}`;
+      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
     case 'slow':

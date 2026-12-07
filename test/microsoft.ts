@@ -20,7 +20,16 @@
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
 // documents. It's never asked to change anything, and counts it if it is:
-// translating ids changes nothing.
+// translating ids and searching change nothing.
+//
+// Microsoft remembers what each account allowed Homing, and a sign-in gives
+// all of it, as Microsoft does once someone consented. A refresh that asks
+// for a permission never allowed is refused as missing consent (AADSTS65001).
+// Each token carries the permissions it was given, and Graph refuses a call
+// a token's permissions don't cover (403 ErrorAccessDenied). Graph also keeps
+// a calendar for each account, with single events and weekly series, which
+// it lists as its calendar view does, each occurrence on its own, reads by
+// id, and searches with the Search API, only in work and school accounts.
 
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
@@ -100,11 +109,49 @@ const wellKnown: [string, string, string][] = [
   ['junkemail', 'Junk Email', 'Søppelpost'], ['outbox', 'Outbox', 'Utboks'], ['archive', 'Archive', 'Arkiv'],
 ];
 
+/** An event, as someone puts it in an account's calendar. */
+export interface CalendarEntry {
+  subject: string;
+  start: Date;
+  end: Date;
+  /** All day: from the start of its first day until the start of the day after its last, in UTC. */
+  allDay?: boolean;
+  /** Its own time zone, as Outlook names it. W. Europe Standard Time by default. */
+  zone?: string;
+  where?: string;
+  organizer: { name: string; address: string };
+  attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none' }[];
+  /** The account's own answer: organizer by default when it organizes it, and otherwise not answered. */
+  answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded';
+  /** A Teams meeting, with its link. */
+  teams?: boolean;
+  private?: boolean;
+  /** Its text as HTML. */
+  html?: string;
+  /** A series, once a week this many times from its start. */
+  weekly?: number;
+}
+
+/** An event in a calendar, by its immutable id. */
+interface KeptEvent extends CalendarEntry {
+  id: string;
+}
+
+/** The directory of every personal Microsoft account. */
+const personalAccounts = '9188040d-6c67-4c5b-b112-36a304b66dad';
+
+/** Permissions that are about signing in, which Graph doesn't check. */
+const signingIn = new Set(['openid', 'profile', 'email', 'offline_access']);
+
 /** How Graph answers a request badly, with a 200 all the same. */
 export type Badly = 'cut short' | 'not JSON' | 'not what Graph documents';
 
 /** An email's ordinary id, which changes when it moves to another folder. */
 const ordinaryId = (email: Kept) => `AAMk${email.folder}-${email.id.slice(6)}`;
+/** An event's ordinary id. */
+const ordinaryEventId = (id: string) => `AAMkE-${id.slice(6)}`;
+/** A time as Graph gives an event's, in UTC. */
+const graphDateTime = (at: Date) => ({ dateTime: at.toISOString().replace(/\.\d+Z$/, '.0000000').replace('Z', ''), timeZone: 'UTC' });
 
 /** What the ID token says, which a test can change to see Homing refuse it. */
 export interface IdTokenClaims {
@@ -152,15 +199,22 @@ export class MicrosoftStandIn {
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
    * and anything that would change a mailbox, which it refuses.
    */
-  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0 };
+  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, eventSearches: 0, eventReads: 0, calendarViews: 0 };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
+  /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
+  lastRefresh?: string;
+  lastSignIn?: string;
   /** Every token it handed out, so tests can look for them where they mustn't be. */
   readonly issued: string[] = [];
   private readonly signing = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  private readonly codes = new Map<string, { account: Account; redirectUri: string; challenge: string; idToken: IdTokenClaims; scope: string; expiresAt: number; used: boolean }>();
+  private readonly codes = new Map<string, { account: Account; redirectUri: string; challenge: string; idToken: IdTokenClaims; expiresAt: number; used: boolean }>();
   private readonly refreshTokens = new Map<string, Account>();
-  private readonly accessTokens = new Map<string, { account: Account; expiresAt: number }>();
+  private readonly accessTokens = new Map<string, { account: Account; expiresAt: number; scopes: Set<string> }>();
+  /** What each account allowed Homing, by its object id, in the order it allowed it. */
+  private readonly consent = new Map<string, string[]>();
+  /** Each account's calendar, by its object id. */
+  private readonly calendars = new Map<string, KeptEvent[]>();
   /**
    * Accounts whose refresh tokens Microsoft refuses, with how: consent revoked or the sign-in
    * expired (invalid_grant), or their organization deleted or disabled Homing's enterprise app.
@@ -212,21 +266,24 @@ export class MicrosoftStandIn {
   }
 
   /**
-   * The person signs in on Microsoft's page at this address with an account, and allows Homing:
+   * The person signs in on Microsoft's page at this address with an account, and allows Homing what
+   * it asks for, or, with only, just those of it, as when their organization approves apps first:
    * where Microsoft sends their browser back to, with a code and the state.
    */
-  signIn(address: string, account: Account, { expired = false, idToken = {} }: { expired?: boolean; idToken?: Partial<IdTokenClaims> } = {}): string {
+  signIn(address: string, account: Account, { expired = false, idToken = {}, only }: { expired?: boolean; idToken?: Partial<IdTokenClaims>; only?: string[] } = {}): string {
     const asked = new URL(address).searchParams;
     if (asked.get('response_type') !== 'code' || asked.get('code_challenge_method') !== 'S256' || asked.get('client_id') !== this.clientId) {
       throw new Error(`Microsoft wouldn't sign in for ${address}`);
     }
+    this.lastSignIn = asked.get('scope')!;
+    const allowed = this.lastSignIn.split(' ').filter((scope) => !only || only.includes(scope));
+    this.consent.set(account.oid, [...new Set([...(this.consent.get(account.oid) ?? []), ...allowed])]);
     const code = randomBytes(24).toString('base64url');
     this.codes.set(code, {
       account,
       redirectUri: asked.get('redirect_uri')!,
       challenge: asked.get('code_challenge')!,
       idToken: { nonce: asked.get('nonce')!, audience: this.clientId, issuer: `${this.url}/${account.tenant}/v2.0`, tid: account.tenant, oid: account.oid, ...idToken },
-      scope: asked.get('scope')!,
       expiresAt: Date.now() + (expired ? -1000 : 10 * 60_000),
       used: false,
     });
@@ -251,6 +308,45 @@ export class MicrosoftStandIn {
   /** Microsoft takes the account's refresh tokens again. */
   allow(account: Account) {
     this.refusals.delete(account.oid);
+  }
+
+  /** What the account allowed Homing, as Microsoft remembers it. */
+  consented(account: Account): string[] {
+    return [...(this.consent.get(account.oid) ?? [])];
+  }
+
+  /** The account's owner, or their organization, withdraws some of what they allowed Homing, and Graph refuses it from then on, with tokens given before too. */
+  withdraw(account: Account, scopes: string[]) {
+    this.consent.set(account.oid, this.consented(account).filter((scope) => !scopes.includes(scope)));
+    for (const token of this.accessTokens.values()) if (token.account.oid === account.oid) for (const scope of scopes) token.scopes.delete(scope);
+  }
+
+  /** Someone puts an event in the account's calendar. Returns its immutable id; a series' occurrences have their own. */
+  schedule(account: Account, entry: CalendarEntry): string {
+    const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`;
+    this.calendarOf(account).push({ ...entry, id });
+    return id;
+  }
+
+  /** The immutable ids of a series' occurrences, in order. */
+  occurrences(account: Account, series: string): string[] {
+    return this.expanded(account).filter((event) => event.series === series).map((event) => event.id);
+  }
+
+  private calendarOf(account: Account): KeptEvent[] {
+    let calendar = this.calendars.get(account.oid);
+    if (!calendar) this.calendars.set(account.oid, (calendar = []));
+    return calendar;
+  }
+
+  /** Every event, each occurrence of a series on its own, with the series it's of. */
+  private expanded(account: Account): (KeptEvent & { series?: string })[] {
+    const week = 7 * 24 * 60 * 60 * 1000;
+    return this.calendarOf(account).flatMap((event) =>
+      event.weekly
+        ? Array.from({ length: event.weekly }, (_, n) => ({ ...event, id: `${event.id}Occ${n}`, start: new Date(event.start.getTime() + n * week), end: new Date(event.end.getTime() + n * week), weekly: undefined, series: event.id }))
+        : [event],
+    );
   }
 
   /** Someone sends the account an email, or it's in the account's mailbox already, such as one it sent. Returns its immutable id, as long as Graph's. */
@@ -354,17 +450,22 @@ export class MicrosoftStandIn {
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Homing only reads: anything else would change the mailbox, but translating ids changes nothing.
+    // Homing only reads: anything else would change the mailbox, but translating ids and searching change nothing.
     const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
-    if (method !== 'GET' && !translating && url.pathname.startsWith('/v1.0/')) {
+    const searching = method === 'POST' && url.pathname === '/v1.0/search/query';
+    if (method !== 'GET' && !translating && !searching && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
       return { status: 403, body: { error: { code: 'ErrorAccessDenied' } } };
     }
-    if ((method === 'GET' || translating) && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating || searching) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
       const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
       const held = bearer ? this.accessTokens.get(bearer) : undefined;
       if (!held || held.expiresAt < Date.now()) return { status: 401, body: { error: { code: 'InvalidAuthenticationToken' } } };
+      // Only what the token's permissions cover: the calendar takes Calendars.ReadWrite, the mailbox Mail.Read, and the account itself User.Read.
+      const calendarPath = searching || /^\/v1\.0\/me\/(events|calendarView|calendar)\b/.test(url.pathname);
+      const needs = url.pathname === '/v1.0/me' ? ['User.Read'] : calendarPath ? ['Calendars.ReadWrite'] : translating ? ['Mail.Read', 'Calendars.ReadWrite'] : ['Mail.Read'];
+      if (!needs.some((scope) => held.scopes.has(scope))) return { status: 403, body: { error: { code: 'ErrorAccessDenied', message: 'Access is denied. Check credentials and try again.' } } };
       if (url.pathname === '/v1.0/me') {
         return { status: 200, body: { id: held.account.oid, displayName: held.account.name, mail: held.account.address, userPrincipalName: held.account.address } };
       }
@@ -375,6 +476,13 @@ export class MicrosoftStandIn {
           body: { error: { code: outage.status === 429 ? 'TooManyRequests' : 'ServiceUnavailable' } },
           ...(outage.retryAfter !== undefined && { headers: { 'retry-after': String(outage.retryAfter) } }),
         };
+      }
+      if (calendarPath) {
+        let text = '';
+        if (searching) for await (const chunk of req) text += chunk;
+        const answer = searching ? this.searchEvents(held.account, text) : this.calendar(held.account, url, String(req.headers.prefer ?? ''));
+        const bad = this.badly.get(held.account.oid);
+        return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
       const folders = url.pathname.startsWith('/v1.0/me/mailFolders/');
       if (folders || translating || url.pathname.startsWith('/v1.0/me/messages')) {
@@ -433,9 +541,11 @@ export class MicrosoftStandIn {
         value: ids
           .map((sourceId) => {
             const email = mailbox.emails.find((one) => ordinaryId(one) === sourceId);
-            const how = email && this.untranslatable.get(email.id);
-            if (!email || how === 'not found') return { sourceId, errorDetails: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } };
-            return { sourceId, targetId: how === 'not an id' ? `${email.id}/` : email.id };
+            const event = this.calendarOf(account).find((one) => ordinaryEventId(one.id) === sourceId);
+            const id = email?.id ?? event?.id;
+            const how = id && this.untranslatable.get(id);
+            if (!id || how === 'not found') return { sourceId, errorDetails: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } };
+            return { sourceId, targetId: how === 'not an id' ? `${id}/` : id };
           })
           .reverse(),
       },
@@ -566,6 +676,88 @@ export class MicrosoftStandIn {
     return { status: 200, body: { value: page.map(fields), ...(at < items.length && { '@odata.nextLink': next.toString() }) } };
   }
 
+  /**
+   * The Search API, for events only, in work and school accounts: what matches every word in an
+   * event's subject, place, organizer or text, newest first, each series once, by ordinary id.
+   */
+  private searchEvents(account: Account, text: string): { status: number; body: unknown } {
+    const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
+    let asked: { requests?: { entityTypes?: unknown; query?: { queryString?: unknown }; from?: unknown; size?: unknown }[] };
+    try {
+      asked = JSON.parse(text);
+    } catch {
+      return bad;
+    }
+    const [request] = asked.requests ?? [];
+    if (asked.requests?.length !== 1 || JSON.stringify(request.entityTypes) !== '["event"]' || typeof request.query?.queryString !== 'string') return bad;
+    // As Graph: the Search API doesn't search a personal account's calendar.
+    if (account.tenant === personalAccounts) return bad;
+    this.asked.eventSearches++;
+    this.lastSearch = request.query.queryString;
+    const terms = request.query.queryString.toLowerCase().split(/\s+/).filter(Boolean);
+    const size = typeof request.size === 'number' ? request.size : 25;
+    const hits = this.calendarOf(account)
+      .filter((event) => {
+        const words = `${event.subject} ${event.where ?? ''} ${event.organizer.name} ${event.organizer.address} ${textOf(event.html ?? '')}`.toLowerCase();
+        return terms.every((term) => words.includes(term));
+      })
+      .sort((a, b) => b.start.getTime() - a.start.getTime())
+      .slice(0, size)
+      .map((event, rank) => ({ hitId: ordinaryEventId(event.id), rank: rank + 1, summary: event.subject, resource: { '@odata.type': '#microsoft.graph.event', subject: event.subject } }));
+    return { status: 200, body: { value: [{ searchTerms: terms, hitsContainers: [{ hits, total: hits.length, moreResultsAvailable: false }] }] } };
+  }
+
+  /** The calendar as Homing reads it: one event by its id, and the calendar view between two moments. */
+  private calendar(account: Account, url: URL, prefer: string): { status: number; body: unknown } {
+    const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const fields = (event: KeptEvent & { series?: string }, id = event.id): Record<string, unknown> => {
+      const organizes = event.organizer.address === account.address;
+      const all: Record<string, unknown> = {
+        id,
+        subject: event.subject,
+        start: graphDateTime(event.start),
+        end: graphDateTime(event.end),
+        isAllDay: event.allDay === true,
+        originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
+        location: { displayName: event.where ?? '' },
+        organizer: { emailAddress: event.organizer },
+        attendees: (event.attendees ?? []).map(({ answer, ...emailAddress }) => ({ type: 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
+        responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
+        sensitivity: event.private ? 'private' : 'normal',
+        isOnlineMeeting: event.teams === true,
+        onlineMeetingProvider: event.teams ? 'teamsForBusiness' : 'unknown',
+        onlineMeeting: event.teams ? { joinUrl: `https://teams.microsoft.com/l/meetup-join/${event.id.slice(-12)}` } : null,
+        bodyPreview: textOf(event.html ?? '').slice(0, 255),
+        body: content(event.html ?? ''),
+        type: event.series ? 'occurrence' : event.weekly ? 'seriesMaster' : 'singleInstance',
+        ...(event.series && { seriesMasterId: event.series }),
+      };
+      return Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+    };
+    const one = /^\/v1\.0\/me\/events\/([^/]+)$/.exec(url.pathname);
+    if (one) {
+      this.asked.eventReads++;
+      const id = decodeURIComponent(one[1]);
+      const event = [...this.calendarOf(account), ...this.expanded(account)].find((candidate) => candidate.id === id || ordinaryEventId(candidate.id) === id);
+      return event ? { status: 200, body: fields(event, id) } : { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
+    }
+    if (url.pathname !== '/v1.0/me/calendarView') return { status: 404, body: {} };
+    const [from, until] = [Date.parse(url.searchParams.get('startDateTime') ?? ''), Date.parse(url.searchParams.get('endDateTime') ?? '')];
+    const top = Number(url.searchParams.get('$top') ?? 10);
+    // As Graph: a calendar view needs both ends, and a page holds 1 to 1,000.
+    if (Number.isNaN(from) || Number.isNaN(until) || !Number.isInteger(top) || top < 1 || top > 1000) return { status: 400, body: { error: { code: 'ErrorInvalidParameter' } } };
+    this.asked.calendarViews++;
+    const within = this.expanded(account)
+      .filter((event) => event.end.getTime() > from && event.start.getTime() < until)
+      .sort((a, b) => a.start.getTime() - b.start.getTime() || a.id.localeCompare(b.id));
+    const skip = Number(url.searchParams.get('$skip') ?? 0);
+    const end = skip + Math.min(top, this.mailboxOf(account).pageCap ?? top);
+    const next = new URL(url);
+    next.searchParams.set('$skip', String(end));
+    return { status: 200, body: { value: within.slice(skip, end).map((event) => fields(event)), ...(end < within.length && { '@odata.nextLink': next.toString() }) } };
+  }
+
   private async token(url: URL, form: URLSearchParams): Promise<{ status: number; body: unknown }> {
     const refuse = (error: string, number: number) => ({ status: 400, body: { error, error_description: `AADSTS${number}: refused.`, error_codes: [number] } });
     // The app proves who it is with a fresh assertion signed by its certificate, for this endpoint.
@@ -590,24 +782,29 @@ export class MicrosoftStandIn {
       const verifier = form.get('code_verifier') ?? '';
       if (createHash('sha256').update(verifier).digest('base64url') !== code.challenge) return refuse('invalid_grant', 501481);
       code.used = true;
-      return { status: 200, body: await this.tokensFor(code.account, code.scope, code.idToken) };
+      // As Microsoft once someone consented: everything the account allowed Homing, what this sign-in asked for and before.
+      return { status: 200, body: await this.tokensFor(code.account, this.consented(code.account), code.idToken) };
     }
     if (form.get('grant_type') === 'refresh_token') {
       this.asked.refreshes++;
+      this.lastRefresh = form.get('scope') ?? '';
       if (this.refreshDelay) await new Promise((resolve) => setTimeout(resolve, this.refreshDelay));
       const account = this.refreshTokens.get(form.get('refresh_token') ?? '');
       if (!account) return refuse('invalid_grant', 9002313);
       const refusal = this.refusals.get(account.oid);
       if (refusal) return { ...refuse(refusal.error, refusal.number), status: refusal.error === 'invalid_client' ? 401 : 400 };
-      return { status: 200, body: await this.tokensFor(account, form.get('scope') ?? '') };
+      // Asking for a permission the account never allowed is refused as missing consent.
+      const asked = this.lastRefresh.split(' ').filter(Boolean);
+      if (asked.some((scope) => !signingIn.has(scope) && !this.consented(account).includes(scope))) return refuse('invalid_grant', 65001);
+      return { status: 200, body: await this.tokensFor(account, asked) };
     }
     return refuse('unsupported_grant_type', 70003);
   }
 
-  private async tokensFor(account: Account, scope: string, claims?: IdTokenClaims) {
+  private async tokensFor(account: Account, scopes: string[], claims?: IdTokenClaims) {
     const access = `access-${randomBytes(24).toString('base64url')}`;
     const refresh = `refresh-${randomBytes(24).toString('base64url')}`;
-    this.accessTokens.set(access, { account, expiresAt: Date.now() + 3600_000 });
+    this.accessTokens.set(access, { account, expiresAt: Date.now() + 3600_000, scopes: new Set(scopes) });
     this.refreshTokens.set(refresh, account);
     this.issued.push(access, refresh);
     const { nonce, audience, issuer, tid, oid } = claims ?? { audience: this.clientId, issuer: `${this.url}/${account.tenant}/v2.0`, tid: account.tenant, oid: account.oid };
@@ -619,7 +816,7 @@ export class MicrosoftStandIn {
       .setExpirationTime('1h')
       .sign(this.signing.privateKey);
     // Microsoft names Graph's permissions without Graph's address, and leaves offline_access out.
-    const granted = scope.split(' ').filter((name) => name !== 'offline_access').join(' ');
+    const granted = scopes.filter((name) => name !== 'offline_access').join(' ');
     return { token_type: 'Bearer', scope: granted, expires_in: 3599, access_token: access, refresh_token: refresh, id_token: idToken };
   }
 }

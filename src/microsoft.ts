@@ -1,17 +1,20 @@
 // Microsoft 365, the first system Homing connects to (spec §7), as a
 // connector (connectors.ts). A person signs in on Microsoft's own page and
 // allows Homing to read their mail; Homing then reads it as them, with
-// delegated permissions only. This is the sign-in itself, over plain HTTPS:
-// OAuth 2.0's authorization code flow with PKCE and OpenID Connect, Homing
-// proving it is its app registration with a certificate, or a client secret
-// where a self-hoster has no certificate. Then two calls to Microsoft Graph
-// confirm what was connected. Later, Graph searches and reads the person's
-// mail, when they ask for it. What's about email in general is in mail.ts.
+// delegated permissions only. Letting Homing act for them asks once more, on
+// the same page, and brings their calendar. This is the sign-in itself, over
+// plain HTTPS: OAuth 2.0's authorization code flow with PKCE and OpenID
+// Connect, Homing proving it is its app registration with a certificate, or a
+// client secret where a self-hoster has no certificate. Then two calls to
+// Microsoft Graph confirm what was connected. Later, Graph searches and reads
+// the person's mail and calendar, when they ask for it. What's about email in
+// general is in mail.ts, and about calendars in calendar.ts.
 
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
-import type { Access, Connector, Grant, Listed, NeverRead, Party, Tokens } from './connectors.ts';
+import { calendar, eventFound, eventItem, shownOf, type Agenda, type Answer, type CalendarEvent, type ShownEvent, type Window } from './calendar.ts';
+import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Tokens } from './connectors.ts';
 import { emailFound, emailItem, mailbox, namesFolders, withheld, type Where } from './mail.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
@@ -28,10 +31,19 @@ export interface MicrosoftSettings {
 }
 
 /**
- * What Homing asks for: signing in, staying signed in, the person's basic profile, and reading
- * their mail. Nothing more until a feature needs it.
+ * What connecting asks for: signing in, staying signed in, the person's basic profile, and reading
+ * their mail. Nothing more until the person lets Homing act for them.
  */
 export const scopes = ['openid', 'profile', 'email', 'offline_access', 'User.Read', 'Mail.Read'];
+
+/**
+ * What letting Homing act for them asks for, together, on Microsoft's page: organizing mail and
+ * writing drafts, sending what they approve, and reading and changing their calendar.
+ */
+export const acting = ['Mail.ReadWrite', 'Mail.Send', 'Calendars.ReadWrite'];
+
+/** The directory of every personal Microsoft account, such as an Outlook.com one. */
+const personalAccounts = '9188040d-6c67-4c5b-b112-36a304b66dad';
 
 /** Where Microsoft sends the person back to, the same on every Homing. */
 export const callbackPath = '/connections/microsoft/callback';
@@ -157,13 +169,14 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     if (!said) console.warn('microsoft: an email’s folder didn’t match its mailbox’s folders, so Homing withholds it. If this keeps happening, Graph’s ids for emails’ folders may not be its folders’ own. Said once.');
     said = true;
   };
-  // And, once, that Graph didn't translate the ids of emails a search found, saying how without ids or anything a person wrote.
+  // And, once, that Graph didn't translate the ids of what a search found, saying how without ids or anything a person wrote.
   let told = false;
   const untranslated = (how: string) => {
-    if (!told) console.warn(`microsoft: Graph didn’t translate the ids of emails a search found into immutable ones (${how}), so Homing left those emails out. Said once.`);
+    if (!told) console.warn(`microsoft: Graph didn’t translate the ids of emails or events a search found into immutable ones (${how}), so Homing left those out. Said once.`);
     told = true;
   };
   const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced, untranslated);
+  const calendarOf = async (access: Access): Promise<Calendar> => ({ ...(await asking(set(), access)), never: access.neverRead ?? [], untranslated });
   return {
     id: 'microsoft',
     name: 'Microsoft 365',
@@ -171,18 +184,27 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     ready: settings !== undefined,
     settings: 'Check MICROSOFT_CLIENT_ID, MICROSOFT_TENANT, and MICROSOFT_CERTIFICATE or MICROSOFT_CLIENT_SECRET, and the app registration. See docs/deployment.md.',
     ids: graphIds,
-    abilities: { 'Mail.Read': 'read mail' },
+    abilities: {
+      'Mail.Read': 'read mail',
+      'Mail.ReadWrite': 'organize mail and write drafts',
+      'Mail.Send': 'send mail and invitations you approve',
+      'Calendars.ReadWrite': 'read and change your calendar',
+    },
+    acting,
     auth: {
       callback: callbackPath,
+      scopes,
       signIn: (attempt) => signInAddress(set(), attempt),
       redeem: (answer) => redeem(set(), answer),
       account: async (grant) => {
         const account = await whoIs(set(), grant.tokens.access);
         const address = account.address ?? grant.username;
         if (!address) throw new MicrosoftRefused('no_address');
-        return { address, name: account.name, places: [{ kind: 'mailbox', resource: grant.account }] };
+        // The account's calendar, once the person let Homing act for them, which is what reaches it.
+        const calendarToo = grant.scopes.includes('Calendars.ReadWrite') ? [{ kind: 'calendar', resource: grant.account }] : [];
+        return { address, name: account.name, places: [{ kind: 'mailbox', resource: grant.account }, ...calendarToo] };
       },
-      refresh: (kept) => refresh(set(), kept),
+      refresh: (kept, granted) => refresh(set(), kept, granted),
       notice: (error) => {
         if (!(error instanceof MicrosoftRefused)) return undefined;
         // A code used before, or one that expired, as when the page is opened again.
@@ -206,6 +228,22 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           search: async (access, words) => searchInOrder(await boxOf(access), words),
         },
       },
+      calendar: {
+        words: calendar,
+        needs: ['Calendars.ReadWrite'],
+        // The Search API finds events only in work and school accounts.
+        search: async (access, words, limit) => (await searchEvents(await calendarOf(access), words, limit)).map(eventFound),
+        searchesIn: (tenant) => tenant.toLowerCase() !== personalAccounts,
+        // Someone never read in the account's mailbox is never read in its calendar either.
+        withholdsAs: 'mailbox',
+        read: async (access, id) => {
+          const event = await readEvent(await calendarOf(access), id);
+          return event && eventItem(event);
+        },
+        actions: {
+          list: { needs: ['Calendars.ReadWrite'], run: async (access, window) => listEvents(await calendarOf(access), window) } satisfies Action<Window, Agenda>,
+        },
+      },
     },
     refused: (error) => {
       if (error instanceof MicrosoftUnreachable) return 'try later';
@@ -214,24 +252,29 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
       if (error.homingItself) return 'homing settings';
       // Graph refused a token before it expired, such as after the person withdrew their consent.
       if (error.detail === 'InvalidAuthenticationToken') return 'renew';
+      // The account doesn't allow what was asked, such as a permission its owner withdrew.
+      if (error.detail === 'ErrorAccessDenied') return 'not allowed';
       return 'refused';
     },
   };
 }
 
 /**
- * Microsoft's sign-in page, asking the person to allow Homing what it needs. The state ties the
- * answer to this attempt, the PKCE challenge to the code it brings back, and the nonce to the
- * ID token.
+ * Microsoft's sign-in page, asking the person to allow Homing what it needs: what connecting asks
+ * for, unless the attempt asks for more. The state ties the answer to this attempt, the PKCE
+ * challenge to the code it brings back, and the nonce to the ID token.
  */
-export function signInAddress(settings: MicrosoftSettings, input: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string }): URL {
+export function signInAddress(
+  settings: MicrosoftSettings,
+  input: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes?: string[] },
+): URL {
   const url = new URL(`${settings.login}/${encodeURIComponent(settings.tenant)}/oauth2/v2.0/authorize`);
   url.search = new URLSearchParams({
     client_id: settings.clientId,
     response_type: 'code',
     redirect_uri: input.redirectUri,
     response_mode: 'query',
-    scope: scopes.join(' '),
+    scope: (input.scopes ?? scopes).join(' '),
     state: input.state,
     nonce: input.nonce,
     code_challenge: input.challenge,
@@ -249,13 +292,13 @@ export function signInAddress(settings: MicrosoftSettings, input: { redirectUri:
  * 3.1.3.7), and is checked for this app, this attempt's nonce, and its issuer. Microsoft refuses a
  * code used before, one that expired, or one without this attempt's PKCE verifier.
  */
-export async function redeem(settings: MicrosoftSettings, input: { code: string; verifier: string; redirectUri: string; nonce: string }): Promise<Grant> {
+export async function redeem(settings: MicrosoftSettings, input: { code: string; verifier: string; redirectUri: string; nonce: string; scopes?: string[] }): Promise<Grant> {
   const answer = await token(settings, {
     grant_type: 'authorization_code',
     code: input.code,
     redirect_uri: input.redirectUri,
     code_verifier: input.verifier,
-    scope: scopes.join(' '),
+    scope: (input.scopes ?? scopes).join(' '),
   });
   const tokens = tokensOf(answer);
   const claims = idTokenClaims(settings, answer.id_token, input.nonce);
@@ -265,9 +308,14 @@ export async function redeem(settings: MicrosoftSettings, input: { code: string;
   return { tenant: claims.tid, account: claims.oid, username: claims.username, scopes: granted, tokens };
 }
 
-/** New tokens for an account, with the one Homing kept. Microsoft gives a new refresh token each time. */
-export async function refresh(settings: MicrosoftSettings, refreshToken: string): Promise<Tokens> {
-  const answer = await token(settings, { grant_type: 'refresh_token', refresh_token: refreshToken, scope: scopes.join(' ') });
+/**
+ * New tokens for an account, with the one Homing kept, for exactly the permissions Microsoft granted
+ * it, and staying signed in: asking for one never granted would be refused as consent that's missing,
+ * which isn't the account's sign-in failing. Microsoft gives a new refresh token each time.
+ */
+export async function refresh(settings: MicrosoftSettings, refreshToken: string, granted: string[]): Promise<Tokens> {
+  const asked = granted.length ? ['offline_access', ...granted.filter((scope) => scope !== 'offline_access')] : scopes;
+  const answer = await token(settings, { grant_type: 'refresh_token', refresh_token: refreshToken, scope: asked.join(' ') });
   return tokensOf(answer, refreshToken);
 }
 
@@ -344,15 +392,25 @@ const askingFor = 25_000;
 /** One use of a mailbox has asked Graph as much as it may. */
 class AskedEnough extends Error {}
 
-/** One use of the account's mailbox: Graph as its owner, within Homing's time limit, at most so many requests, what's never read there, and where its emails are. */
-interface Mailbox {
+/** One use of a place of the account's: Graph as its owner, within Homing's time limit, at most so many requests. */
+interface Asking {
   get(path: string, prefer?: string[]): Promise<Record<string, unknown>>;
-  /** Asks Graph something that changes nothing, such as translating ids, with what to ask in a body. */
+  /** Asks Graph something that changes nothing, such as translating ids or searching, with what to ask in a body. */
   post(path: string, body: unknown): Promise<Record<string, unknown>>;
+}
+
+/** One use of the account's mailbox: what's never read there, and where its emails are. */
+interface Mailbox extends Asking {
   never: NeverRead;
   /** Where an email is, its own folder's name first, or undefined when Homing can't tell. */
   where(message: Record<string, unknown>): Promise<Where | undefined>;
   /** Says, once, that Graph didn't translate ids a search found, and how. */
+  untranslated(how: string): void;
+}
+
+/** One use of the account's calendar, with its mailbox's never-read list. */
+interface Calendar extends Asking {
+  never: NeverRead;
   untranslated(how: string): void;
 }
 
@@ -390,7 +448,8 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
   return known;
 }
 
-async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
+/** Graph as the place's owner, for one use, which asks at most so many times. */
+async function asking(settings: MicrosoftSettings, access: Access): Promise<Asking> {
   const token = await access.token();
   let asked = 0;
   const get = async (path: string, prefer: string[] = [immutableIds]) => {
@@ -401,6 +460,11 @@ async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Ma
     if (++asked > mostRequests) throw new AskedEnough();
     return graph(settings, token, path, { body, signal: access.signal });
   };
+  return { get, post };
+}
+
+async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
+  const { get, post } = await asking(settings, access);
   const never = access.neverRead ?? [];
   return { get, post, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced), untranslated };
 }
@@ -521,24 +585,35 @@ export async function searchMail(box: Mailbox, words: string, top: number): Prom
  */
 async function searchPage(box: Mailbox, link: string): Promise<{ value: Record<string, unknown>[]; next?: string; given: number }> {
   const page = pageOf(await box.get(link, []));
-  if (!page.value.every((message) => typeof message.id === 'string' && message.id)) throw new MicrosoftUnreachable('Graph');
-  if (page.value.length === 0) return { ...page, given: 0 };
-  const inputIds = [...new Set(page.value.map((message) => message.id as string))];
-  const translated = pageOf(await box.post('/v1.0/me/translateExchangeIds', { inputIds, sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' }));
-  const immutable = new Map<string, string>();
+  return { value: await immutable(box, page.value), next: page.next, given: page.value.length };
+}
+
+/**
+ * What a search found, each with its immutable id instead of its ordinary one, translated by Graph
+ * in one request, in Graph's answer by the id asked for. A page holds far fewer than the 1,000 one
+ * translation takes. One whose id doesn't translate, such as one deleted since, is left out, and so
+ * is one whose translation isn't an id, and Homing says so once. When none translates, it's no
+ * answer, never nothing found, and so is anything else that isn't what Graph documents.
+ */
+async function immutable(use: Asking & { untranslated(how: string): void }, found: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  if (!found.every((one) => typeof one.id === 'string' && one.id)) throw new MicrosoftUnreachable('Graph');
+  if (found.length === 0) return [];
+  const inputIds = [...new Set(found.map((one) => one.id as string))];
+  const translated = pageOf(await use.post('/v1.0/me/translateExchangeIds', { inputIds, sourceIdType: 'restId', targetIdType: 'restImmutableEntryId' }));
+  const ids = new Map<string, string>();
   let how: string | undefined;
   for (const { sourceId, targetId, errorDetails } of translated.value) {
-    if (typeof sourceId === 'string' && typeof targetId === 'string' && graphIds.test(targetId)) immutable.set(sourceId, targetId);
+    if (typeof sourceId === 'string' && typeof targetId === 'string' && graphIds.test(targetId)) ids.set(sourceId, targetId);
     // Graph's own code for why, with only what its codes are made of, or what was wrong with the translation.
     else how ??= typeof targetId === 'string' ? 'a translation that isn’t an id' : String((errorDetails as { code?: unknown } | null)?.code ?? 'no translation').replace(/[^\w.-]/g, '').slice(0, 60);
   }
-  const value = page.value.flatMap((message) => {
-    const id = immutable.get(message.id as string);
-    return id ? [{ ...message, id }] : [];
+  const value = found.flatMap((one) => {
+    const id = ids.get(one.id as string);
+    return id ? [{ ...one, id }] : [];
   });
-  if (value.length < page.value.length) box.untranslated(`${page.value.length - value.length} of ${page.value.length}: ${how ?? 'not in the answer'}`);
+  if (value.length < found.length) use.untranslated(`${found.length - value.length} of ${found.length}: ${how ?? 'not in the answer'}`);
   if (value.length === 0) throw new MicrosoftUnreachable('Graph');
-  return { value, next: page.next, given: page.value.length };
+  return value;
 }
 
 /** Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when nothing's left of them. */
@@ -749,6 +824,134 @@ function addressesOf(recipients: unknown): Party[] {
   });
 }
 
+/** What Homing reads of an event, never its text but where it's read, and when it is as Graph gives it in UTC. */
+const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,location,organizer,attendees,responseStatus,sensitivity,onlineMeeting,onlineMeetingProvider,bodyPreview';
+/** What the never-read list and privacy go by: who organizes it and who's invited, whether it's private, and when it is. */
+const eventPlacing = 'id,start,end,isAllDay,originalStartTimeZone,organizer,attendees,sensitivity';
+/** Times in UTC, whatever the calendar's own time zone. */
+const inUtc = 'outlook.timezone="UTC"';
+/** How many events a page of an agenda holds, and how many an agenda gives at most. */
+const eventPage = 100;
+export const eventsAtMost = 200;
+
+/**
+ * Searches the account's calendar with Microsoft's Search API, which finds events only in work and
+ * school accounts, in its own order, for at most a few, without what's withheld: an event with
+ * someone never read, or a private one, is left out, since even that it matches would say something
+ * of it. Graph gives ordinary ids, translated as a mailbox search's are, then reads each found event
+ * for who's on it, four at once. The words are the Search API's query language.
+ */
+export async function searchEvents(use: Calendar, words: string, top: number): Promise<ShownEvent[]> {
+  const queryString = Array.from(words.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()).slice(0, 255).join('');
+  if (!queryString) return [];
+  // A few more than shown, since what's withheld is left out.
+  const answer = await use.post('/v1.0/search/query', { requests: [{ entityTypes: ['event'], query: { queryString }, from: 0, size: Math.min(top * 3, listLength) }] });
+  const [found] = Array.isArray(answer.value) ? answer.value : [];
+  const containers = (found as { hitsContainers?: unknown } | undefined)?.hitsContainers;
+  if (!Array.isArray(containers)) throw new MicrosoftUnreachable('Graph');
+  const hits = containers.flatMap((container) => {
+    const listed = (container as { hits?: unknown } | null)?.hits;
+    return Array.isArray(listed) ? listed : [];
+  });
+  const ids = await immutable(use, hits.map((hit) => ({ id: (hit as { hitId?: unknown } | null)?.hitId })));
+  const events = await inTurn(ids, (one) => use.get(`/v1.0/me/events/${encodeURIComponent(one.id as string)}?$select=${eventFields}`, [immutableIds, inUtc]).then(eventIn, gone));
+  return events.flatMap((event) => (event ? [shownOf(eventOf(event), use.never)] : [])).filter((event) => event.shown === 'whole').slice(0, top);
+}
+
+/**
+ * Reads one event in the account's calendar by its immutable id, with its text, or undefined when
+ * it isn't there any more. One with someone never read shows only as busy and a private one only
+ * that it's private, and Homing doesn't ask for the text of either: who's on it comes first.
+ */
+export async function readEvent(use: Calendar, id: string): Promise<ShownEvent | undefined> {
+  const path = `/v1.0/me/events/${encodeURIComponent(id)}`;
+  try {
+    const placing = shownOf(eventOf(eventIn(await use.get(`${path}?$select=${eventPlacing}`, [immutableIds, inUtc]))), use.never);
+    if (placing.shown !== 'whole') return placing;
+    // Microsoft turns the HTML into text, so nothing in it is fetched or run.
+    return shownOf(eventOf(eventIn(await use.get(`${path}?$select=${eventFields},body`, [immutableIds, inUtc, 'outlook.body-content-type="text"']))), use.never);
+  } catch (error) {
+    if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * The account's agenda from one moment until another: Graph's calendar view, each occurrence of a
+ * series on its own, by when it starts, without anyone's text, following Graph's own next link.
+ * Each event once, at most so many, within the requests one use makes; when there are more than
+ * that, it says so. What's withheld shows only when it is.
+ */
+export async function listEvents(use: Calendar, { from, until }: Window): Promise<Agenda> {
+  const query = `startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$orderby=${encodeURIComponent('start/dateTime')}&$top=${eventPage}&$select=${eventFields}`;
+  let link: string | undefined = `/v1.0/me/calendarView?${query}`;
+  const events = new Map<string, ShownEvent>();
+  let more = false;
+  while (link) {
+    let page: ReturnType<typeof pageOf>;
+    try {
+      page = pageOf(await use.get(link, [immutableIds, inUtc]));
+    } catch (error) {
+      if (!(error instanceof AskedEnough)) throw error;
+      more = true;
+      break;
+    }
+    for (const entry of page.value) {
+      const event = eventOf(eventIn(entry));
+      // Every one an event, with when it starts, or it's no answer.
+      if (!event.start) throw new MicrosoftUnreachable('Graph');
+      if (!events.has(event.id)) events.set(event.id, shownOf(event, use.never));
+    }
+    link = page.next;
+    if (events.size >= eventsAtMost) {
+      more = events.size > eventsAtMost || link !== undefined;
+      break;
+    }
+  }
+  const ordered = [...events.values()].sort((a, b) => a.start!.getTime() - b.start!.getTime());
+  return { events: ordered.slice(0, eventsAtMost), more };
+}
+
+/** One event as Graph gives it, with its id, or it's no answer. */
+const eventIn = emailIn;
+
+/** An event as Graph gives it, with its times in UTC, as Homing asks for them. */
+function eventOf(body: Record<string, unknown>): CalendarEvent {
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const at = (value: unknown) => {
+    const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
+    if (typeof dateTime !== 'string' || timeZone !== 'UTC') return null;
+    const parsed = new Date(`${dateTime.replace(/Z$/, '')}Z`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  };
+  const answerOf = (value: unknown): Answer => {
+    const response = (value as { response?: unknown } | null)?.response;
+    return response === 'organizer' ? 'organizer' : response === 'accepted' ? 'accepted' : response === 'tentativelyAccepted' ? 'tentative' : response === 'declined' ? 'declined' : 'none';
+  };
+  const attendees = Array.isArray(body.attendees) ? body.attendees : [];
+  const join = (body.onlineMeeting as { joinUrl?: unknown } | null)?.joinUrl;
+  return {
+    id: String(body.id ?? ''),
+    subject: text(body.subject),
+    start: at(body.start),
+    end: at(body.end),
+    allDay: body.isAllDay === true,
+    zone: text(body.originalStartTimeZone),
+    where: text((body.location as { displayName?: unknown } | null)?.displayName),
+    organizer: addressesOf([body.organizer])[0] ?? null,
+    attendees: attendees.flatMap((attendee) => addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status) }))),
+    answer: answerOf(body.responseStatus),
+    join: typeof join === 'string' && /^https:\/\//.test(join) ? { link: join, teams: body.onlineMeetingProvider === 'teamsForBusiness' } : null,
+    text: (() => {
+      const { contentType, content } = (body.body ?? {}) as { contentType?: unknown; content?: unknown };
+      return typeof content !== 'string' ? null : contentType === 'html' ? textOf(content) : content;
+    })(),
+    preview: text(body.bodyPreview) ?? '',
+    // Outlook's private and confidential both keep an event from others who see the calendar.
+    private: body.sensitivity === 'private' || body.sensitivity === 'confidential',
+  };
+}
+
 /**
  * HTML as plain text, for an email Microsoft gives as HTML all the same: its words and line breaks,
  * without tags, scripts, styles or anything to fetch.
@@ -910,7 +1113,7 @@ function idTokenClaims(settings: MicrosoftSettings, idToken: unknown, nonce: str
 
 /** The permissions Microsoft granted, as Homing names them: Mail.Read rather than its Graph address. */
 function grantedScopes(scope: unknown): string[] {
-  const named = new Map(scopes.map((name) => [name.toLowerCase(), name]));
+  const named = new Map([...scopes, ...acting].map((name) => [name.toLowerCase(), name]));
   return String(scope ?? '')
     .split(/\s+/)
     .filter(Boolean)

@@ -49,13 +49,15 @@ Put them in `.env`, next to `compose.yaml`.
 
 ## Microsoft 365
 
-People connect their mailbox from a space's Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing reads mail as the person who connected it, nobody else's, and can't send, change or delete anything.
+People connect their mailbox from a space's Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
+
+That approval is enforced by Homing, not by Microsoft: once someone lets Homing act, Microsoft lets Homing's app registration organize, send and delete in their mailbox and change their calendar. Whoever controls your Homing's server, its secrets or its database could therefore send or delete as them. Keep operator access as tight as the mail itself.
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com), under App registrations, choose New registration.
    - **Name:** Homing, or what people know your Homing as. They see it on Microsoft's page.
    - **Supported account types:** "Accounts in any organizational directory and personal Microsoft accounts" lets anyone connect a work or personal account, and goes with `MICROSOFT_TENANT=common`. "Accounts in any organizational directory" takes work accounts only (`organizations`), and "this organizational directory only" your own organization's (its directory ID).
    - **Redirect URI:** platform Web, your `HOMING_URL` followed by `/connections/microsoft/callback`, such as `https://homing.example.com/connections/microsoft/callback`. A local install uses `http://localhost:4100/connections/microsoft/callback`.
-2. Under API permissions, add Microsoft Graph's delegated permissions `openid`, `profile`, `email`, `offline_access`, `User.Read` and `Mail.Read`, and no application permissions.
+2. Under API permissions, add Microsoft Graph's delegated permissions `openid`, `profile`, `email`, `offline_access`, `User.Read` and `Mail.Read`, which connecting asks for, and `Mail.ReadWrite`, `Mail.Send` and `Calendars.ReadWrite`, which Homing asks for together when someone lets it act for them. No application permissions.
 3. Make a certificate, and upload `certificate.pem` under Certificates & secrets. It holds no key. Keep `microsoft.pem` on the server alone, owned by user 1000, which Homing runs as in its container, and readable only by it.
 
    ```sh
@@ -88,10 +90,10 @@ Without these settings, a space's Connections tells whoever looks after Homing h
 
 An organization decides in its own Entra ID who may connect, under Enterprise applications, where Homing appears once someone there has signed in to it.
 
-- **Admin consent.** Many organizations let people allow only apps from verified publishers, so their admin approves Homing first, for everyone there. An admin connects their own mailbox and ticks "Consent on behalf of your organization" on Microsoft's page, or, under Enterprise applications, opens Homing and chooses Permissions, then "Grant admin consent".
+- **Admin consent.** Many organizations let people allow only apps from verified publishers, so their admin approves Homing first, for everyone there. An admin connects their own mailbox and ticks "Consent on behalf of your organization" on Microsoft's page, or, under Enterprise applications, opens Homing and chooses Permissions, then "Grant admin consent". An organization that granted admin consent before Homing could act grants it again for the three new permissions; until then, Microsoft turns people away when they let Homing act, and Homing tells them nothing changed.
 - **Assignment required.** To let only some people connect, open Homing under Enterprise applications, set "Assignment required?" to Yes in its Properties, and add those people or their groups under Users and groups. Microsoft turns everyone else away on its own page.
 
-Microsoft limits how often an app may ask about one mailbox, and how many requests it has open at once. Homing asks at most 40 times for one stretch of a mailbox in order, a search or an email, at most four at once, and when Microsoft says to wait, the assistant is told for how long; nothing is lost. Homing also reads a mailbox's folders, under the same `Mail.Read`, and remembers them in memory for ten minutes, so a folder renamed or moved in Outlook shows in Homing within that time.
+Microsoft limits how often an app may ask about one mailbox, and how many requests it has open at once. Homing asks at most 40 times for one stretch of a mailbox in order, a search or an email, at most four at once, and when Microsoft says to wait, the assistant is told for how long; nothing is lost. Homing also reads a mailbox's folders, under the same `Mail.Read`, and remembers them in memory for ten minutes, so a folder renamed or moved in Outlook shows in Homing within that time. A calendar's agenda takes at most 40 requests too, for at most 200 events, and a search of it uses Microsoft's Search API, which searches work and school accounts only.
 
 Revoking an account in Homing deletes Homing's sign-in for it. Someone who also wants to withdraw their consent on Microsoft's side does it at [My Apps](https://myapps.microsoft.com) for a work account, or at [account.live.com/consent/Manage](https://account.live.com/consent/Manage) for a personal one. An organization that deletes or disables Homing under its Enterprise applications, or withdraws its consent, stops it for everyone there: each of their connections needs attention the next time Homing uses it. If Microsoft instead refuses Homing itself, as with a certificate or secret it doesn't know, nobody's connection is marked: the log says which setting to check.
 
