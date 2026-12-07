@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { abilitiesOf, ConnectRefused, connectionsOf, placesIn, removePlace, revokeConnection, startConnecting, type Connection } from './connections.ts';
+import { abilitiesOf, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, type Connection } from './connections.ts';
 import type { Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
@@ -14,7 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { entryName, neverReadIn, placesFor } from './places.ts';
+import { entryName, grants, neverReadIn, placesFor } from './places.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -997,6 +997,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             addedAt: place.addedAt,
             elsewhere: place.elsewhere,
             connection: connectionData(app.connectors, place.connection),
+            // Whether the system granted what the place needs, such as the calendar after acting was dropped.
+            allowed: grants(place.connection, kindOf(app.connectors.get(place.connection.provider), place.kind)?.needs),
             // For a kind read in order, such as a mailbox: how far its reading has come, and what's never read there, folders by name.
             reading: place.began && { began: place.began, reached: place.reached },
             neverRead:

@@ -439,6 +439,8 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
   const box = `the user's ${words.place} ${placeName(place)}`;
   const left = doing === 'searching' ? ', so this leaves it out' : '';
   const verb = { searching: 'search', reading: 'read', listing: 'list' }[doing];
+  // What came of it: searching goes on without the place, and nothing else changed.
+  const outcome = left || ', so nothing changed';
   // Letting Homing act asks for everything Homing may need there, on the system's own page.
   const allow = connector?.acting?.length
     ? `in Homing${signIn ? `, at ${signIn},` : ''} with Let Homing act for you`
@@ -447,9 +449,9 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'needs attention':
       return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${verb} it.`;
     case 'not allowed':
-      return `${vendor} hasn't allowed Homing to ${verb} ${box}${left}, so nothing changed. The user allows it ${allow}.`;
+      return `${vendor} hasn't allowed Homing to ${verb} ${box}${outcome}. The user allows it ${allow}.`;
     case 'withdrawn':
-      return `${vendor} didn't let Homing ${verb} ${box}${left}, so nothing changed: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
+      return `${vendor} didn't let Homing ${verb} ${box}${outcome}: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
     case 'never read':
       return `that ${words.item} is on the never-read list of ${box}.`;
     case 'removed':

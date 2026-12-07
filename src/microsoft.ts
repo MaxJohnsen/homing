@@ -880,7 +880,8 @@ export async function readEvent(use: Calendar, id: string): Promise<ShownEvent |
  * The account's agenda from one moment until another: Graph's calendar view, each occurrence of a
  * series on its own, by when it starts, without anyone's text, following Graph's own next link.
  * Each event once, at most so many, within the requests one use makes; when there are more than
- * that, it says so. What's withheld shows only when it is.
+ * that, it says so. What's withheld shows only when it is, and one whose time Homing can't read
+ * comes last.
  */
 export async function listEvents(use: Calendar, { from, until }: Window): Promise<Agenda> {
   const query = `startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$orderby=${encodeURIComponent('start/dateTime')}&$top=${eventPage}&$select=${eventFields}`;
@@ -897,9 +898,10 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
       break;
     }
     for (const entry of page.value) {
+      // Every one an event, or it's no answer. One whose time Homing can't read is still one, shown last.
       const event = eventOf(eventIn(entry));
-      // Every one an event, with when it starts, or it's no answer.
-      if (!event.start) throw new MicrosoftUnreachable('Graph');
+      // Graph gives an all-day event by its own time zone's midnights, so one on a day just outside comes too.
+      if (event.allDay && event.start && event.end && (event.end <= from || event.start >= until)) continue;
       if (!events.has(event.id)) events.set(event.id, shownOf(event, use.never));
     }
     link = page.next;
@@ -908,21 +910,32 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
       break;
     }
   }
-  const ordered = [...events.values()].sort((a, b) => a.start!.getTime() - b.start!.getTime());
+  const startOf = (event: ShownEvent) => event.start?.getTime() ?? Number.MAX_SAFE_INTEGER;
+  const ordered = [...events.values()].sort((a, b) => startOf(a) - startOf(b));
   return { events: ordered.slice(0, eventsAtMost), more };
 }
 
 /** One event as Graph gives it, with its id, or it's no answer. */
 const eventIn = emailIn;
 
-/** An event as Graph gives it, with its times in UTC, as Homing asks for them. */
+/** A day, in milliseconds. */
+const dayLength = 24 * 60 * 60 * 1000;
+
+/**
+ * An event as Graph gives it, with its times in UTC, as Homing asks for them, or none where a time
+ * isn't one or comes in another zone. Graph gives an all-day event's days as midnight in its own time
+ * zone, such as 2027-01-07T23:00Z for 8 January in W. Europe, so its days are the nearest midnights
+ * in UTC, which holds for every zone within twelve hours of it.
+ */
 function eventOf(body: Record<string, unknown>): CalendarEvent {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const allDay = body.isAllDay === true;
   const at = (value: unknown) => {
     const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
     if (typeof dateTime !== 'string' || timeZone !== 'UTC') return null;
     const parsed = new Date(`${dateTime.replace(/Z$/, '')}Z`);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+    if (Number.isNaN(parsed.getTime())) return null;
+    return allDay ? new Date(Math.round(parsed.getTime() / dayLength) * dayLength) : parsed;
   };
   const answerOf = (value: unknown): Answer => {
     const response = (value as { response?: unknown } | null)?.response;
@@ -935,7 +948,7 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     subject: text(body.subject),
     start: at(body.start),
     end: at(body.end),
-    allDay: body.isAllDay === true,
+    allDay,
     zone: text(body.originalStartTimeZone),
     where: text((body.location as { displayName?: unknown } | null)?.displayName),
     organizer: addressesOf([body.organizer])[0] ?? null,

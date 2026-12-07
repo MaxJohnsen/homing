@@ -103,13 +103,16 @@ export function daysOf(event: Pick<CalendarEvent, 'start' | 'end'>): string {
   return last > first ? `${first} to ${last}` : first;
 }
 
+/** What Homing says of an event whose time it couldn't read, as when the calendar gave it in another zone. */
+export const unknownTime = "at a time Homing couldn't read";
+
 /**
  * When an event is, as Homing says it: in UTC to the minute, with its own time zone, or all day:
  * "2026-12-08 08:00 to 09:00 UTC (its own time zone: W. Europe Standard Time)", "all day on 2026-12-08".
  */
 export function whenOf(event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'>): string {
+  if (!event.start) return unknownTime;
   if (event.allDay) return `all day ${daysOf(event).includes(' to ') ? 'from' : 'on'} ${daysOf(event)}`;
-  if (!event.start) return 'at an unknown time';
   const start = when(event.start).replace(' UTC', '');
   const end = event.end ? when(event.end).replace(' UTC', '') : undefined;
   const to = end === undefined ? '' : end.slice(0, 10) === start.slice(0, 10) ? ` to ${end.slice(11)}` : ` to ${end}`;

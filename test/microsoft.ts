@@ -29,7 +29,9 @@
 // a token's permissions don't cover (403 ErrorAccessDenied). Graph also keeps
 // a calendar for each account, with single events and weekly series, which
 // it lists as its calendar view does, each occurrence on its own, reads by
-// id, and searches with the Search API, only in work and school accounts.
+// id, and searches with the Search API, only in work and school accounts. It
+// gives an all-day event from midnight to midnight in its own time zone, as
+// Graph does, and can give an event's times badly.
 
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
@@ -114,7 +116,11 @@ export interface CalendarEntry {
   subject: string;
   start: Date;
   end: Date;
-  /** All day: from the start of its first day until the start of the day after its last, in UTC. */
+  /**
+   * All day: from the start of its first day until the start of the day after its last, given in
+   * UTC. Graph keeps it as midnight in its own time zone, so it gives 2027-01-07T23:00Z for 8 January
+   * in W. Europe, as it does.
+   */
   allDay?: boolean;
   /** Its own time zone, as Outlook names it. W. Europe Standard Time by default. */
   zone?: string;
@@ -130,6 +136,8 @@ export interface CalendarEntry {
   html?: string;
   /** A series, once a week this many times from its start. */
   weekly?: number;
+  /** Graph gives its times badly: what isn't a time, or a time in another zone than asked for. */
+  badTime?: 'not a time' | 'another zone';
 }
 
 /** An event in a calendar, by its immutable id. */
@@ -152,6 +160,23 @@ const ordinaryId = (email: Kept) => `AAMk${email.folder}-${email.id.slice(6)}`;
 const ordinaryEventId = (id: string) => `AAMkE-${id.slice(6)}`;
 /** A time as Graph gives an event's, in UTC. */
 const graphDateTime = (at: Date) => ({ dateTime: at.toISOString().replace(/\.\d+Z$/, '.0000000').replace('Z', ''), timeZone: 'UTC' });
+
+/** Outlook's names for the time zones tests use, as IANA names them. */
+const zones: Record<string, string> = { 'W. Europe Standard Time': 'Europe/Berlin', 'Pacific Standard Time': 'America/Los_Angeles', 'Tokyo Standard Time': 'Asia/Tokyo', UTC: 'UTC' };
+
+/** The start of a day, given at midnight in UTC, at midnight in a time zone instead, as a moment. */
+function midnightIn(day: Date, zone: string): Date {
+  const named = new Intl.DateTimeFormat('en-US', { timeZone: zones[zone] ?? 'UTC', timeZoneName: 'longOffset' }).formatToParts(day).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
+  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
+  const offset = sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+  return new Date(day.getTime() - offset * 60_000);
+}
+
+/** When an event is, as Graph keeps it: an all-day one from midnight to midnight in its own time zone. */
+const timesOf = (event: CalendarEntry) => {
+  const zone = event.zone ?? 'W. Europe Standard Time';
+  return event.allDay ? { start: midnightIn(event.start, zone), end: midnightIn(event.end, zone) } : { start: event.start, end: event.end };
+};
 
 /** What the ID token says, which a test can change to see Homing refuse it. */
 export interface IdTokenClaims {
@@ -313,6 +338,11 @@ export class MicrosoftStandIn {
   /** What the account allowed Homing, as Microsoft remembers it. */
   consented(account: Account): string[] {
     return [...(this.consent.get(account.oid) ?? [])];
+  }
+
+  /** The account's organization allows Homing these for everyone in it, as an admin's consent does, so a sign-in gives them unasked. */
+  allowForEveryone(account: Account, scopes: string[]) {
+    this.consent.set(account.oid, [...new Set([...this.consented(account), ...scopes])]);
   }
 
   /** The account's owner, or their organization, withdraws some of what they allowed Homing, and Graph refuses it from then on, with tokens given before too. */
@@ -716,8 +746,12 @@ export class MicrosoftStandIn {
       const all: Record<string, unknown> = {
         id,
         subject: event.subject,
-        start: graphDateTime(event.start),
-        end: graphDateTime(event.end),
+        ...(() => {
+          const { start, end } = timesOf(event);
+          if (event.badTime === 'not a time') return { start: { dateTime: 'soon', timeZone: 'UTC' }, end: { dateTime: 'later', timeZone: 'UTC' } };
+          if (event.badTime === 'another zone') return { start: { ...graphDateTime(start), timeZone: 'Pacific Standard Time' }, end: { ...graphDateTime(end), timeZone: 'Pacific Standard Time' } };
+          return { start: graphDateTime(start), end: graphDateTime(end) };
+        })(),
         isAllDay: event.allDay === true,
         originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
         location: { displayName: event.where ?? '' },
@@ -749,8 +783,8 @@ export class MicrosoftStandIn {
     if (Number.isNaN(from) || Number.isNaN(until) || !Number.isInteger(top) || top < 1 || top > 1000) return { status: 400, body: { error: { code: 'ErrorInvalidParameter' } } };
     this.asked.calendarViews++;
     const within = this.expanded(account)
-      .filter((event) => event.end.getTime() > from && event.start.getTime() < until)
-      .sort((a, b) => a.start.getTime() - b.start.getTime() || a.id.localeCompare(b.id));
+      .filter((event) => timesOf(event).end.getTime() > from && timesOf(event).start.getTime() < until)
+      .sort((a, b) => timesOf(a).start.getTime() - timesOf(b).start.getTime() || a.id.localeCompare(b.id));
     const skip = Number(url.searchParams.get('$skip') ?? 0);
     const end = skip + Math.min(top, this.mailboxOf(account).pageCap ?? top);
     const next = new URL(url);

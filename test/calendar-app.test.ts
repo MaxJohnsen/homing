@@ -81,7 +81,7 @@ async function letAct(who: Member, space: string, connection: string, account: A
 /** What someone's space's Connections lists, as the app gets it. */
 async function listed(who: Member, space: string) {
   const answer = await who.browser.json(`/api/spaces/${space}/connections`);
-  return answer.body.places as { id: string; kind: string; connection: { id: string; can: string[]; acting: boolean | null } }[];
+  return answer.body.places as { id: string; kind: string; allowed: boolean; connection: { id: string; can: string[]; acting: boolean | null } }[];
 }
 
 async function assistantOf(who: Member): Promise<Session> {
@@ -221,6 +221,79 @@ describe('letting Homing act for you', () => {
     // Connecting the account in another space brings both.
     await connect(ana, beta, account);
     assert.deepEqual((await listed(ana, beta)).map((place) => place.kind), ['mailbox', 'calendar']);
+  });
+
+  test('a calendar removed from a space stays removed when she signs in again, while its mailbox stays there', async () => {
+    const ana = await member(homing.url, 'Ana');
+    const [acme, kitchen] = await as(ana, async (s) => [await createSpace(s, { name: 'Acme' }), await createSpace(s, { name: 'Kitchen' })]);
+    const account = work('Ana');
+    const connection = await connect(ana, acme, account);
+    await connect(ana, kitchen, account);
+    await letAct(ana, acme, connection, account);
+    const inKitchen = await listed(ana, kitchen);
+    assert.deepEqual(inKitchen.map((place) => place.kind), ['mailbox', 'calendar']);
+    assert.equal((await ana.browser.json(`/api/places/${inKitchen[1].id}/remove`, {})).status, 200);
+
+    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: connection }), account)), `/spaces/${acme}/connections?connection=connected`);
+    assert.deepEqual((await listed(ana, kitchen)).map((place) => place.kind), ['mailbox']);
+    assert.deepEqual((await listed(ana, acme)).map((place) => place.kind), ['mailbox', 'calendar']);
+  });
+
+  test('connecting only to read keeps reading only, whatever Microsoft was allowed before or for everyone', async () => {
+    const { ana, cara, acme, account, connection, claude, carasClaude } = await world();
+    const reads = scopes.filter((scope) => scope !== 'offline_access').sort();
+    // Ana revokes the account and connects it again to read. Microsoft still gives everything she once allowed.
+    assert.equal((await ana.browser.json(`/api/connections/${connection}/revoke`, {})).status, 200);
+    const again = await connect(ana, acme, account);
+    assert.ok(microsoft.consented(account).includes('Calendars.ReadWrite'));
+    const [{ scopes: kept }] = await admin<{ scopes: string[] }[]>`select scopes from connections where id = ${again}`;
+    assert.deepEqual([...kept].sort(), reads);
+    assert.deepEqual((await listed(ana, acme)).map((place) => [place.kind, place.connection.acting]), [['mailbox', false]]);
+
+    // Cara's organization allowed Homing everything for everyone; she connects only to read, and that's all Homing keeps.
+    const hers = { ...work('Cara'), tenant: account.tenant };
+    microsoft.allowForEveryone(hers, [...scopes, ...acting]);
+    const caras = await connect(cara, acme, hers);
+    const [{ scopes: given }] = await admin<{ scopes: string[] }[]>`select scopes from connections where id = ${caras}`;
+    assert.deepEqual([...given].sort(), reads);
+    assert.deepEqual((await listed(cara, acme)).map((place) => [place.kind, place.connection.acting]), [['mailbox', false]]);
+    await Promise.all([claude.close(), carasClaude.close()]);
+  });
+
+  test('signing in again after Microsoft stopped letting Homing act keeps reading, and her calendar waits until she allows acting again', async () => {
+    const { ana, acme, account, connection, claude, carasClaude } = await world();
+    const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ microsoft: microsoft.settings() }) };
+    // Her organization withdraws sending; the next refresh asks for it, so the connection needs her.
+    microsoft.withdraw(account, ['Mail.Send']);
+    await assert.rejects(accessToken(broker, ana.id, connection, undefined, { renew: true }));
+    assert.equal((await admin<{ status: string }[]>`select status from connections where id = ${connection}`)[0].status, 'needs attention');
+
+    // Signing in again asks for acting too, and Microsoft gives only reading: she's connected again, reading only.
+    const again = await start(ana, acme, { again: connection });
+    assert.equal(new URL(again).searchParams.get('scope'), everything);
+    assert.equal(await back(ana, microsoft.signIn(again, account, { only: scopes })), `/spaces/${acme}/connections?connection=connected`);
+    const [kept] = await admin<{ status: string; scopes: string[] }[]>`select status, scopes from connections where id = ${connection}`;
+    assert.equal(kept.status, 'connected');
+    assert.deepEqual([...kept.scopes].sort(), scopes.filter((scope) => scope !== 'offline_access').sort());
+    const places = await listed(ana, acme);
+    assert.deepEqual(places.map((place) => [place.kind, place.connection.acting, place.allowed]), [['mailbox', false, true], ['calendar', false, false]]);
+
+    // Her mail is read as before.
+    const email = microsoft.deliver(account, { from: { name: 'Ben Ek', address: 'ben@beta.test' }, to: [{ name: account.name, address: account.address }], subject: 'Quarterly figures', html: '<p>Here they are.</p>', at: at('2027-01-05T09:00:00') });
+    const read = await claude.call('read', { ref: `microsoft:${places[0].id}:${email}` });
+    assert.ok(!read.failed && read.text.includes('"Quarterly figures"'), read.text);
+    // Her calendar is refused before Microsoft is asked, saying where she allows acting again.
+    const asked = microsoft.asked.graph;
+    const tried = await claude.call('act', { action: 'calendar.list', input: week });
+    assert.deepEqual(tried, { failed: true, text: `Microsoft hasn't allowed Homing to list the user's calendar ${account.address}, so nothing changed. The user allows it in Homing, at ${link}, with Let Homing act for you.` });
+    assert.equal(microsoft.asked.graph, asked);
+
+    // Allowing it again brings acting back, and her calendar into use.
+    await letAct(ana, acme, connection, account);
+    assert.deepEqual((await listed(ana, acme)).map((place) => [place.kind, place.connection.acting, place.allowed]), [['mailbox', true, true], ['calendar', true, true]]);
+    assert.ok(!(await claude.call('act', { action: 'calendar.list', input: week })).failed);
+    await Promise.all([claude.close(), carasClaude.close()]);
   });
 });
 
@@ -445,6 +518,57 @@ describe('what context says Homing can do in each place, and where Ana allows ac
     assert.equal(microsoft.asked.graph, asked);
     await Promise.all([claude.close(), carasClaude.close()]);
   });
+});
+
+test('act and search are refused before Microsoft is asked when the connection lacks the permission they need', async () => {
+  const { acme, account, connection, claude, carasClaude } = await world();
+  const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+  await admin`update connections set scopes = array_remove(scopes, 'Calendars.ReadWrite') where id = ${connection}`;
+  const asked = microsoft.asked.graph;
+  const tried = await claude.call('act', { action: 'calendar.list', input: week });
+  assert.deepEqual(tried, { failed: true, text: `Microsoft hasn't allowed Homing to list the user's calendar ${account.address}, so nothing changed. The user allows it in Homing, at ${link}, with Let Homing act for you.` });
+  assert.equal(microsoft.asked.graph, asked);
+  // Searching goes on without it, and says so.
+  const searches = microsoft.asked.eventSearches;
+  const found = await claude.call('search', { query: 'Northwind budget' });
+  assert.ok(found.text.includes(`Microsoft hasn't allowed Homing to search the user's calendar ${account.address}, so this leaves it out. The user allows it in Homing, at ${link}, with Let Homing act for you.`), found.text);
+  assert.equal(microsoft.asked.eventSearches, searches);
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('an all-day event is on its own days whatever its time zone, and one whose time Homing can’t read is still shown', async () => {
+  const account = work('Ana');
+  const { calendar, events, claude, carasClaude } = await world({ account });
+  const organizer = { name: account.name, address: account.address };
+  const allDay = (day: string, zone: string, subject: string) => {
+    const start = at(`${day}T00:00:00`);
+    return microsoft.schedule(account, { subject, start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000), allDay: true, zone, organizer });
+  };
+  // Graph gives these as 08:00 on the 5th, 15:00 on the 5th and 23:00 on the 10th, in UTC.
+  const seattle = allDay('2027-01-05', 'Pacific Standard Time', 'Seattle trip');
+  const tokyo = allDay('2027-01-06', 'Tokyo Standard Time', 'Tokyo holiday');
+  allDay('2027-01-11', 'W. Europe Standard Time', 'The Monday after');
+  const garbled = microsoft.schedule(account, { subject: 'Garbled planning', start: at('2027-01-06T09:00:00'), end: at('2027-01-06T10:00:00'), organizer, badTime: 'not a time' });
+  const pacific = microsoft.schedule(account, { subject: 'Garbled standup', start: at('2027-01-07T09:00:00'), end: at('2027-01-07T09:15:00'), organizer, badTime: 'another zone' });
+
+  const agenda = await claude.call('act', { action: 'calendar.list', input: week });
+  assert.ok(!agenda.failed, agenda.text);
+  const lines = agenda.text.split('\n').filter((line) => line.startsWith('- '));
+  const lineOf = (id: string) => lines.find((line) => line.endsWith(`id ${id}`));
+  assert.match(lineOf(seattle) ?? '', /^- all day on 2027-01-05: "Seattle trip"/);
+  assert.match(lineOf(tokyo) ?? '', /^- all day on 2027-01-06: "Tokyo holiday"/);
+  assert.match(lineOf(events.offsite) ?? '', /^- all day from 2027-01-08 to 2027-01-09: "Team offsite"/);
+  assert.ok(!agenda.text.includes('The Monday after'), agenda.text);
+  // Those whose time can't be read come last, each with its id, and the rest are there.
+  assert.deepEqual(lines.slice(-2).map((line) => line.split(': "')[0]), ["- at a time Homing couldn't read", "- at a time Homing couldn't read"]);
+  assert.deepEqual(lines.slice(-2).map((line) => line.split(', id ')[1]).sort(), [garbled, pacific].sort());
+  assert.ok(agenda.text.includes('"Northwind budget review"'));
+
+  // Read, an all-day event says its day; searched, one whose time can't be read is found all the same.
+  assert.match((await claude.call('read', { ref: `microsoft:${calendar}:${tokyo}` })).text, /^All day: "2027-01-06"$/m);
+  const found = await claude.call('search', { query: 'Garbled planning' });
+  assert.ok(found.text.includes(`- Organized by "Ana Berg" <${account.address}>, at a time Homing couldn't read, subject "Garbled planning" (microsoft:${calendar}:${garbled})`), found.text);
+  await Promise.all([claude.close(), carasClaude.close()]);
 });
 
 describe('Cara and her assistant, in Acme with Ana, get nothing of Ana’s calendar and learn nothing of it', () => {

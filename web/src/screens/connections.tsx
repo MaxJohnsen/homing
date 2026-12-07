@@ -53,9 +53,13 @@ export function Connections({ space, data, notice, actions }: { space: SpaceData
         {shown && (shown.problem ? <FieldError className="text-base">{shown.text}</FieldError> : <p role="status" className="text-base">{shown.text}</p>)}
         {data.places.length > 0 && (
           <ul className="flex flex-col gap-2">
-            {data.places.map((place, index) => (
-              <PlaceRow key={place.id} space={space} place={place} first={data.places.findIndex((other) => other.connection.id === place.connection.id) === index} actions={actions} />
-            ))}
+            {data.places.map((place, index) => {
+              const first = data.places.findIndex((other) => other.connection.id === place.connection.id) === index;
+              // Acting is offered once for each account: beside a place that lost it, or else under its first.
+              const lost = data.places.some((other) => other.connection.id === place.connection.id && notAllowed(other));
+              const offer = first && !lost && place.connection.acting === false && place.connection.status === 'connected';
+              return <PlaceRow key={place.id} space={space} place={place} first={first} offer={offer} actions={actions} />;
+            })}
           </ul>
         )}
       </Section>
@@ -64,8 +68,15 @@ export function Connections({ space, data, notice, actions }: { space: SpaceData
   );
 }
 
-/** A place of yours in the space, such as your mailbox or your calendar. The first of an account's says what Homing may do with it, and offers to let Homing act. */
-function PlaceRow({ space, place, first, actions }: { space: SpaceData; place: PlaceData; first: boolean; actions?: ConnectionActions }) {
+/** A place the service doesn't let Homing use any more, such as a calendar once acting was withdrawn, while its account still works. */
+const notAllowed = (place: PlaceData) => !place.allowed && place.connection.status === 'connected';
+
+/**
+ * A place of yours in the space, such as your mailbox or your calendar. The first of an account's
+ * says what Homing may do with it, and one of them offers to let Homing act: one that lost it, beside
+ * removing it, or else the first, with what that allows.
+ */
+function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; place: PlaceData; first: boolean; offer: boolean; actions?: ConnectionActions }) {
   const { connection } = place;
   const here = space.personal ? 'your personal space' : space.name;
   const [removing, setRemoving] = useState(false);
@@ -95,7 +106,7 @@ function PlaceRow({ space, place, first, actions }: { space: SpaceData; place: P
           </span>
         </div>
       </div>
-      {first && connection.acting === false && connection.status === 'connected' && actions && (
+      {offer && actions && (
         <div className="flex flex-col items-start gap-1.5">
           <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
           <p className="text-sm text-pretty text-muted-foreground">
@@ -108,10 +119,16 @@ function PlaceRow({ space, place, first, actions }: { space: SpaceData; place: P
       {connection.status === 'needs attention' && (
         <p className="text-sm text-destructive">Microsoft stopped letting Homing in, so it isn’t used until you sign in again.</p>
       )}
+      {notAllowed(place) && (
+        <p className="text-sm text-destructive">Microsoft no longer lets Homing act for you, so it isn’t used until you allow it again.</p>
+      )}
       {actions && !removing && (
         <div className="flex flex-wrap gap-2">
           {connection.status === 'needs attention' && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id))}>Sign in again</Button>
+          )}
+          {notAllowed(place) && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
           )}
           <Button ref={opener} variant="outline" size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} onClick={() => setRemoving(true)}>Remove from {here}</Button>
         </div>

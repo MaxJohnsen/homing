@@ -437,9 +437,14 @@ interface Attempt {
   nonce: string;
   /** Signing in again for one of their connections, which the same account has to come back for. */
   again?: { connection: string; tenant: string; account: string };
-  /** The permissions it asked the system for, and of them, those that let Homing act, which must all come back. */
+  /** The permissions it asked the system for, and of them, those that let Homing act. */
   scopes: string[];
   acting: string[];
+  /**
+   * Whether the person asked to let Homing act with a connection that doesn't yet, so acting must
+   * all come back or nothing changes. Signing in again for one that acts takes what comes back.
+   */
+  insists: boolean;
 }
 
 const attemptKey = (state: string) => `homing-connect:${state}`;
@@ -450,7 +455,7 @@ const attemptMinutes = 10;
  * system's sign-in page, for this attempt only, or undefined when the person can't open the space.
  * Signing in again for a connection of theirs suggests its account. It asks for what connecting
  * asks for, and for what lets Homing act too when the person asks for that, or signs in again for a
- * connection that has it, so signing in again never takes it away.
+ * connection that has it, so signing in again keeps it wherever the system still grants it.
  */
 export async function startConnecting(
   app: App,
@@ -472,6 +477,7 @@ export async function startConnecting(
   if (!connector.ready) throw new ConnectRefused(`${connector.name} isn’t set up on this Homing.`);
   const acting = act || connector.acting?.some((scope) => found.again?.scopes.includes(scope)) ? (connector.acting ?? []) : [];
   const scopes = [...new Set([...connector.auth.scopes, ...acting])];
+  const insists = act && acting.length > 0 && !acting.every((scope) => found.again?.scopes.includes(scope));
 
   const verifier = randomBytes(32).toString('base64url');
   const state = randomBytes(24).toString('base64url');
@@ -486,6 +492,7 @@ export async function startConnecting(
     again: found.again && { connection: found.again.id, tenant: found.again.tenant, account: found.again.account },
     scopes,
     acting,
+    insists,
   };
   // Attempts nobody came back from go once they've expired.
   await app.authPool.query(`delete from verification where identifier like 'homing-connect:%' and "expiresAt" < now()`);
@@ -522,12 +529,14 @@ async function takeAttempt(app: App, state: string): Promise<Attempt | undefined
  * started, in this sign-in session, for this system, in the last ten minutes, and is used up. Then
  * Homing redeems the code with the attempt's PKCE verifier, and the connector checks what it must,
  * such as the ID token, and says who the account is and which places connecting adds, such as its
- * mailbox, once it can reach them. When the attempt asked to let Homing act, and the system didn't
- * grant all of that, nothing changes. Otherwise Homing keeps the connection, those places and the
- * sealed sign-in, in one transaction: the places in the attempt's space, and a place of a kind the
- * connection didn't reach yet, such as the calendar once acting is allowed, also in every other space
- * where the connection is used. The person lands back on the space's Connections, with what
- * happened; nothing the system said goes into the address.
+ * mailbox, once it can reach them. Of what the system granted, the connection keeps what the attempt
+ * asked for and what it held already, since a system such as Microsoft gives every permission the
+ * account ever allowed, and acting only whole: granted less of it, signing in again keeps reading, and
+ * letting Homing act for a connection that doesn't yet changes nothing. Otherwise Homing keeps the
+ * connection, its places by what it keeps, and the sealed sign-in, in one transaction: the places in
+ * the attempt's space, and a place of a kind the connection didn't reach yet, such as the calendar
+ * once acting is allowed, also in every other space where the connection is used. The person lands
+ * back on the space's Connections, with what happened; nothing the system said goes into the address.
  */
 export async function finishConnecting(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const go = (to: string) => {
@@ -551,7 +560,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     // The person said no on the system's page, or their organization hasn't allowed Homing, or not to act.
     const declined = ['access_denied', 'consent_required', 'interaction_required'].includes(error);
     if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${error.replace(/[^\w.-]/g, '').slice(0, 60)})`);
-    return back(!declined ? 'failed' : attempt.acting.length ? 'not-allowed' : 'declined');
+    return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
   }
   const code = query.get('code');
   if (!code) return back('failed');
@@ -560,13 +569,24 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     const grant = await connector.auth.redeem({ code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes });
     // Signing in again with another account fixes nothing, and connects nothing new either.
     if (attempt.again && (grant.tenant !== attempt.again.tenant || grant.account !== attempt.again.account)) return back('another-account');
+    // Only what this attempt asked for, and what the account's connection holds already, as when it's connected in
+    // another space: so a plain sign-in never brings acting allowed before it was revoked, or by an organization for everyone.
+    const [held] = await withPrincipal(app.sql, { person: attempt.person }, (s) => s.tx<{ scopes: string[] }[]>`
+      select scopes from connections
+      where person_id = ${attempt.person}::uuid and provider = ${connector.id} and tenant = ${grant.tenant} and account = ${grant.account} and revoked_at is null
+    `);
+    const asked = grant.scopes.filter((scope) => attempt.scopes.includes(scope) || held?.scopes.includes(scope));
+    const acting = connector.acting ?? [];
+    const acts = acting.length > 0 && acting.every((scope) => asked.includes(scope));
     // Asked to let Homing act, the system allowed less, such as when an organization approves apps first.
-    if (!attempt.acting.every((scope) => grant.scopes.includes(scope))) return back('not-allowed');
-    const account = await connector.auth.account(grant);
+    if (attempt.insists && !acts) return back('not-allowed');
+    // Acting is whole or not at all: granted less of it, as after part was withdrawn, the connection keeps reading.
+    const scopes = acts ? asked : asked.filter((scope) => !acting.includes(scope));
+    const account = await connector.auth.account({ ...grant, scopes });
     await withPrincipal(app.sql, { person: attempt.person, direct: true }, async (s) => {
       const [{ id }] = await s.tx<{ id: string }[]>`
         select connect_account(
-          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${account.name}, ${s.tx.array(grant.scopes)}::text[]
+          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${account.name}, ${s.tx.array(scopes)}::text[]
         ) as id
       `;
       // Where the connection is used, in spaces the person can open, and the kinds it reaches already.
