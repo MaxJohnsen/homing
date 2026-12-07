@@ -1354,6 +1354,64 @@ export async function search(
   return hits.map((hit) => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
 }
 
+/** About how many characters a snippet shows, and how many of them come before the words it's about. */
+const snippetLength = 280;
+const snippetLead = 80;
+
+/**
+ * Each text as a snippet for the query: the words around where it matches, as search matched it,
+ * or else its first words, on one line. PostgreSQL marks the matches with the configuration and
+ * query search uses, and `snippetOf` cuts the text around them.
+ */
+export async function snippets(s: Session, query: string, texts: string[]): Promise<string[]> {
+  const terms = await termsOf(s, query);
+  // Each match between the characters 1 and 2, which nothing else in the text is.
+  const marked = terms && texts.length
+    ? await s.tx<{ marked: string }[]>`
+        select ts_headline('simple', translate(text, chr(1) || chr(2), '  '), to_tsquery('simple', ${terms}),
+                           'HighlightAll=true, StartSel=' || chr(1) || ', StopSel=' || chr(2)) as marked
+        from unnest(${texts}::text[]) with ordinality as t (text, n)
+        order by n
+      `
+    : [];
+  return texts.map((text, index) => snippetOf(marked[index]?.marked ?? text));
+}
+
+/**
+ * A text with its matches between the characters 1 and 2 as a snippet: on one line, about 280
+ * characters around the most different words it matches, from a little before the first of them,
+ * or else its first words, with an ellipsis where it's cut. It's cut only where there's space, so
+ * never inside a word or a character. A shorter text is whole.
+ */
+export function snippetOf(marked: string): string {
+  const words = [...marked.matchAll(/\S+/g)].map(([word]) => ({
+    text: word.replace(/[\x01\x02]/g, ''),
+    found: [...word.matchAll(/\x01([^\x02]*)\x02/g)].map(([, match]) => match.toLowerCase()),
+  }));
+  // Where each word starts on one line, and where the line would end after it.
+  const at = [0];
+  for (const word of words) at.push(at.at(-1)! + word.text.length + 1);
+  const span = (from: number, to: number) => at[to] - at[from] - 1;
+  const fit = (from: number, least: number) => {
+    let to = Math.max(least, from + 1);
+    while (to < words.length && span(from, to + 1) <= snippetLength) to++;
+    return to;
+  };
+  let best = { from: 0, to: fit(0, 0), count: 0 };
+  for (const [index, word] of words.entries()) {
+    if (!word.found.length) continue;
+    let from = index;
+    while (from > 0 && span(from - 1, index + 1) - word.text.length <= snippetLead) from--;
+    const to = fit(from, index + 1);
+    const count = new Set(words.slice(from, to).flatMap((one) => one.found)).size;
+    if (count > best.count) best = { from, to, count };
+  }
+  // Near the end, the room left goes before.
+  while (best.from > 0 && span(best.from - 1, best.to) <= snippetLength) best.from--;
+  const shown = words.slice(best.from, best.to).map((word) => word.text).join(' ');
+  return `${best.from > 0 ? '… ' : ''}${shown}${best.to < words.length ? ' …' : ''}`;
+}
+
 export function itemColumns(s: Session, table?: string) {
   if (!table) return s.tx`id, page_id, space_id, kind, path, private_to, body, written_by, agent, edit_agent, supersedes, folded_into, reaches_down, published_from, published_by, published_at, created_at, updated_at, imported`;
   const t = s.tx(table);

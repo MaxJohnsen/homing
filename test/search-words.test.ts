@@ -60,7 +60,7 @@ test('search puts the note with an identifier written the same way first', async
     ['E42', 'Error E42 means the card reader is offline.'],
     ['rom 101', 'Møtet med Kari er i rom 101.'],
   ]) {
-    const [first] = (await claude.call('search', { query })).text.split('\n');
+    const [, first] = (await claude.call('search', { query })).text.split('\n');
     assert.ok(first.includes(`: ${note} (item:`), `"${query}" finds ${first} first`);
   }
   // A version is one word in a note, so other versions with the same digits don't match it.

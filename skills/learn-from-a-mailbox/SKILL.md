@@ -97,7 +97,7 @@ Apply what they say: correct the pages, create the spaces they agree to, and mov
 
 Tidy when reading first reaches the newest mail, and whenever the user asks you to. You wrote earlier mail without knowing how things turned out; now you know more. Go a space at a time, with the user there, and note in the reading log which spaces are done, so the next session carries on from there.
 
-1. Read the whole space. A page too long to come back whole: take it by subject, with `search` and `known` in that space.
+1. Read the whole space. A page too long to come back whole: take it by subject. `search` with `known` in that space finds its items in short, and `read` gives each whole.
 2. Make a page for each subject someone would look up, and write its first item as how it stands now. Open and cite the emails that carry its terms, especially where what you wrote cites nothing: find them with `search`, or with `mailbox.list` and `about`.
 3. Settle what later mail settled: replace what changed with how it stands now, and say what it was. Settle what is on Open, or leave it there.
 4. Say what has ended, with its date: a client that left, a company sold or closed, a person who moved on.

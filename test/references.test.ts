@@ -200,7 +200,7 @@ test('a space is found by a page in it or by its exact name, and a name two spac
   assert.match(byPage.text, /^# Website relaunch/);
   const personal = await claude.call('remember', { space: 'Personal', text: 'Ana prefers mornings for calls' });
   assert.ok(!personal.failed, personal.text);
-  assert.equal((await claude.call('search', { query: 'mornings', space: `space:${ana.personalSpaceId}` })).text.split('\n').length, 1);
+  assert.equal((await claude.call('search', { query: 'mornings', space: `space:${ana.personalSpaceId}` })).text.split('\n').filter((line) => line.startsWith('- ')).length, 1);
   assert.match((await claude.call('act', { action: 'space.create', input: { name: 'Pilot', who: 'with others', in: 'Fjord Bank', closed: true } })).text, /^Created Pilot .+ In Fjord Bank\./);
 
   // Two of Ana's spaces called Pilot now: she's asked which.
@@ -398,7 +398,7 @@ test('context without a space shows what matched, with its space, and the skills
   assert.match(text, /^You are Ana\. Choose the space this is about, or ask the user, and call `context` again with it for the rules that apply there\./);
   assert.match(text, new RegExp(`## Spaces that fit\\n(- .*\\n)*- Northwind \\(space:${northwind}\\)`));
   assert.match(text, new RegExp(`## Spaces that fit\\n(- .*\\n)*- Fjord Bank \\(space:${fjord}\\)`));
-  assert.match(text, /## Relevant to the request\n- Contract: Fjord Bank wants a status report every month \(item:[0-9a-f-]+, in Fjord Bank, written by Ana\)/);
+  assert.match(text, /## Relevant to the request\nEach match shows the words around what matched\. `read` gives the whole of any of them\.\n- Contract: Fjord Bank wants a status report every month \(item:[0-9a-f-]+, in Fjord Bank, written by Ana\)/);
   assert.match(text, /## Skills that fit\n.+\n- status-report: The status report a client gets every other Friday\. \(page:[0-9a-f-]+, in Northwind\)/);
   // Ben's skill and space never show, though they match too.
   assert.doesNotMatch(text, /Beta|beta-report/);
@@ -416,7 +416,7 @@ test('context without a space says so when nothing of the user’s matches, and 
   }
   // Of "website" and "live", only "live" is in the relaunch's knowledge: too little to pick it. With "relaunch" as well, it's picked.
   const one = (await claude.call('context', { request: 'Is the website live?' })).text;
-  assert.match(one, new RegExp(`## Spaces that fit\\n- Website relaunch \\(space:${relaunch}\\)\\n\\n## Relevant to the request\\n(- .*\\n)*- Go-live: The relaunch goes live on 1 March 2027 \\(item:${golive.id}, in Website relaunch, private\\)`));
+  assert.match(one, new RegExp(`## Spaces that fit\\n- Website relaunch \\(space:${relaunch}\\)\\n\\n## Relevant to the request\\nEach match shows the words around what matched\\. \`read\` gives the whole of any of them\\.\\n(- .*\\n)*- Go-live: The relaunch goes live on 1 March 2027 \\(item:${golive.id}, in Website relaunch, private\\)`));
   assert.match((await claude.call('context', { request: 'When does the relaunch go live?' })).text, /^Picked Website relaunch, because it is the only space with matching knowledge or skills\./);
   await claude.close();
 });
