@@ -128,7 +128,7 @@ test('the kitchen story: a new space, what goes in it, Jonas and a rule, approve
   assert.doesNotMatch(JSON.stringify((await jonas.browser.json(`/api/pages/${page.id}`)).body), /Our price for the full kitchen/);
 
   assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /The user approved it on .+, and every change applies now\./);
-  assert.match((await claude.call('context', { request: 'kitchen', space: `space:${kitchen}` })).text, new RegExp(`## Ended lately\\n.+\\n- A plan of 5 changes.+\\(proposal:${id}\\): The user approved it`));
+  assert.match((await claude.call('context', { request: 'kitchen', space: `space:${kitchen}` })).text, new RegExp(`## Ended lately\\n.+\\n- A plan of 5 changes, decided together, which \`read\` shows in full: share 2 items, share 1 task, add 1 person and add 1 requirement \\(proposal:${id}\\): The user approved it`));
   assert.equal((await decide(ana, id, shown.plan.shown)).status, 409, 'once');
 });
 
@@ -417,6 +417,46 @@ test('a plan’s changes take spaces, rules and limits as their own actions do, 
   assert.ok(!proposed.failed, proposed.text);
   const found = (await claude.call('search', { query: 'windows' })).text;
   assert.match(found, new RegExp(`- Waiting for the user: A plan of 2 changes, decided together, which \`read\` shows in full: add 1 person and add 1 preference \\(proposal:${proposalOf(proposed.text)}, in Kitchen\\)`));
+});
+
+test('a rule is never proposed twice: not one the space has, nor one already waiting to be added, alone or in a plan', async () => {
+  const { ana, home, act, plan } = await people();
+  const propose = (text: string, shared = true) => act('guidance.propose', { space: `space:${home}`, change: 'add', kind: 'preference', text, shared });
+  const waiting = async () => (await admin`select count(*)::int as n from proposals where space_id = ${home} and state = 'open'`)[0].n;
+
+  // A rule waiting alone is refused as a step of a plan.
+  const alone = await propose('Close the cellar door.');
+  assert.ok(!alone.failed, alone.text);
+  const inPlan = await plan({
+    space: `space:${home}`,
+    changes: [
+      { action: 'members.change', input: { person: 'Jonas', change: 'add' } },
+      { action: 'guidance.propose', input: { change: 'add', kind: 'preference', text: 'Close the cellar door.', shared: true } },
+    ],
+  });
+  assert.ok(inPlan.failed);
+  assert.match(inPlan.text, new RegExp(`Change 2: That rule already waits for the user's approval in proposal:${proposalOf(alone.text)}; nothing changed\\.`));
+
+  // A plan waits with the attic rule, and the same rule alone, however it's spaced or capitalized, is refused.
+  const planned = await plan({
+    space: `space:${home}`,
+    changes: ['Lock the attic window at night.', 'Air the attic every morning.'].map((text) => ({ action: 'guidance.propose', input: { change: 'add', kind: 'requirement', text, shared: true } })),
+  });
+  assert.ok(!planned.failed, planned.text);
+  const before = await waiting();
+  const again = await propose('  lock the attic  window at night. ');
+  assert.ok(again.failed);
+  assert.equal(again.text, `That rule already waits for the user's approval in proposal:${proposalOf(planned.text)}; nothing changed.`);
+  assert.equal(await waiting(), before);
+
+  // Nor one the space has, shared, or on the user's side for a rule only for them. One only theirs can still be proposed for everyone.
+  const [hallway, plants] = await as({ ...ana, direct: true }, async (s) => [
+    await addRule(s, { spaceId: home, kind: 'preference', body: 'Keep the hallway clear.', shared: true }),
+    await addRule(s, { spaceId: home, kind: 'preference', body: 'Water the plants on Sundays.', shared: false }),
+  ]);
+  for (const shared of [true, false]) assert.equal((await propose('Keep the hallway clear.', shared)).text, `That rule is already in Home (item:${hallway.id}); nothing changed.`);
+  assert.equal((await propose('Water the plants on Sundays.', false)).text, `That rule is already in Home (item:${plants.id}); nothing changed.`);
+  assert.ok(!(await propose('Water the plants on Sundays.')).failed);
 });
 
 test('a plan waits in one line wherever it’s listed, however many changes it has, and read shows each', async () => {
