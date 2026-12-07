@@ -98,14 +98,21 @@ export function homingSkill(pageId: string): SkillFolder | undefined {
 /** The skill that says how to learn from a kind of place, by the kind: one of Homing's own. */
 const learningSkills = new Map([['mailbox', 'learn-from-a-mailbox']]);
 
+/** Homing's own skills offered to everyone, wherever they are, as a skill in their personal space is. */
+const everywhere = ['onboard-a-project'];
+
 /**
- * The skill that says how to learn from a kind of place, as it applies in the place's space: one
- * the person has with its name, which replaces Homing's as it would any skill, or else Homing's.
+ * One of Homing's own skills, by its name, as it applies in a space: one the person has with its
+ * name, which replaces Homing's as it would any skill, or else Homing's.
  */
+async function homingSkillIn(s: Session, name: string, spaceId: string): Promise<{ name: string; pageId: string } | undefined> {
+  return (await skillsFor(s, spaceId)).find((skill) => skill.name === name) ?? homingSkills.find((skill) => skill.name === name);
+}
+
+/** The skill that says how to learn from a kind of place, as it applies in the place's space. */
 export async function learningSkill(s: Session, kind: string, spaceId: string): Promise<{ name: string; pageId: string } | undefined> {
   const name = learningSkills.get(kind);
-  if (!name) return undefined;
-  return (await skillsFor(s, spaceId)).find((skill) => skill.name === name) ?? homingSkills.find((skill) => skill.name === name);
+  return name ? homingSkillIn(s, name, spaceId) : undefined;
 }
 
 /**
@@ -131,14 +138,22 @@ export async function offeredSkill(s: Session, pageId: string): Promise<SkillFol
 }
 
 /**
- * Homing's own skills that are offered to the person, as context offers them: the one that says how
- * to learn from a kind of place, where one of its kind is connected and working, unless a skill of
- * theirs with its name applies there instead.
+ * Homing's own skills that are offered to the person, each in the spaces it's offered in, unless a
+ * skill of theirs with its name applies there instead: the one that says how to learn from a kind of
+ * place, as context offers it, where one of its kind is connected and working, and the ones offered
+ * everywhere, in their personal space, since what applies there applies everywhere.
  */
 async function offeredHomingSkills(s: Session): Promise<SkillFolder[]> {
+  const personal = (await listSpaces(s)).find((space) => space.privateTo !== null && space.parentId === null);
+  const where = [
+    ...(await placesFor(s))
+      .filter((place) => place.status === 'connected' && learningSkills.has(place.kind))
+      .map((place) => ({ name: learningSkills.get(place.kind)!, spaceId: place.space })),
+    ...(personal ? everywhere.map((name) => ({ name, spaceId: personal.id })) : []),
+  ];
   const offered = new Set<string>();
-  for (const place of await placesFor(s)) {
-    const skill = place.status === 'connected' ? await learningSkill(s, place.kind, place.space) : undefined;
+  for (const { name, spaceId } of where) {
+    const skill = await homingSkillIn(s, name, spaceId);
     if (skill && homingSkill(skill.pageId)) offered.add(skill.pageId);
   }
   return homingSkills.filter((skill) => offered.has(skill.pageId));

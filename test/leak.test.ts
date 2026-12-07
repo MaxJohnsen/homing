@@ -294,8 +294,8 @@ for (const [layer, sql] of [
           assert.equal((await skillsFor(s, target.space)).length, 0);
           assert.deepEqual((await skillsFor(s, intruder.space)).map((skill) => skill.pageId), [intruder.skill.pageId]);
           assert.equal(await readPage(s, target.skill.pageId), undefined);
-          // Nor as a skill of their assistant's own: theirs, and Homing's for their mailbox.
-          assert.deepEqual((await offeredSkills(s)).map((skill) => skill.name), [intruder.skill.name, 'learn-from-a-mailbox']);
+          // Nor as a skill of their assistant's own: theirs, Homing's for their mailbox, and Homing's that everyone gets.
+          assert.deepEqual((await offeredSkills(s)).map((skill) => skill.name), [intruder.skill.name, 'learn-from-a-mailbox', 'onboard-a-project']);
           assert.equal(await offeredSkill(s, target.skill.pageId), undefined);
           const found = await search(s, target.skill.name.replaceAll('-', ' '));
           assert.ok(found.every((hit) => hit.spaceId === intruder.space || hit.spaceId === intruder.person.personalSpaceId));
@@ -1228,10 +1228,11 @@ describe('through an include', () => {
   test('nor as a skill of his assistant’s own', async () => {
     // Ben's Claude is connected already, so it's his other assistant.
     const [anas, bens] = [await withSkills(homing, ana), await withSkills(homing, ben, assistants.chatgpt)];
-    // Ana gets Acme's skill once, though it applies in Acme and in the lounge.
-    assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri), [`skill://${invoice}/acme-invoice/SKILL.md`]);
+    // Ana gets Acme's skill once, though it applies in Acme and in the lounge, and each gets Homing's that everyone gets.
+    const homings = (await bens.skills.list()).skills.map((skill) => skill.uri);
+    assert.deepEqual(homings.map((address) => address.split('/')[3]), ['onboard-a-project']);
+    assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri), [`skill://${invoice}/acme-invoice/SKILL.md`, ...homings]);
     const seen: unknown[] = [await bens.skills.list()];
-    assert.deepEqual((seen[0] as { skills: unknown[] }).skills, []);
     const address = `skill://${invoice}/acme-invoice/SKILL.md`;
     const answers = await skillAnswers(bens, address);
     assert.deepEqual(answers, await unknownSkillAnswers(bens, address));
@@ -1341,7 +1342,11 @@ describe('through the skills an assistant gets', () => {
     const learning = listings[2].skills.find((skill) => skill.frontmatter.name === 'learn-from-a-mailbox')!;
     const learn = { pageId: pageOf(learning.uri), name: 'learn-from-a-mailbox' };
     sessions[2].theirs.push(learn);
-    const all = [status, pricing, diary, minutes, budget, learn];
+    // And Homing's skill for onboarding a project, which everyone gets.
+    const onboarding = listings[0].skills.find((skill) => skill.frontmatter.name === 'onboard-a-project')!;
+    const onboard = { pageId: pageOf(onboarding.uri), name: 'onboard-a-project' };
+    for (const session of sessions) session.theirs.push(onboard);
+    const all = [status, pricing, diary, minutes, budget, learn, onboard];
 
     for (const [n, { who, chat, theirs }] of sessions.entries()) {
       assert.deepEqual(listings[n].skills.map((skill) => skill.uri).sort(), theirs.map((skill) => `skill://${skill.pageId}/${skill.name}/SKILL.md`).sort(), who.name);
