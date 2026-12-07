@@ -274,6 +274,26 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
 }
 
 /**
+ * The person's own place a reference names, as reading finds it, for their assistant to act on what
+ * it names, or undefined when it names no place of theirs, whoever's it is.
+ */
+export function placeNamed(broker: Broker, principal: AgentPrincipal, ref: Reference): Promise<(Place & { removed: boolean }) | undefined> {
+  return withPrincipal(broker.sql, principal, (s) => placeOf(s, ref));
+}
+
+/** One of the person's own places by its id, whether or not it's still in use, or undefined when it isn't theirs. */
+export async function placeById(s: Session, placeId: string): Promise<(Place & { removed: boolean }) | undefined> {
+  const person = personOf(s.principal);
+  if (!person) return undefined;
+  const [place] = await s.tx<(Place & { removed: boolean })[]>`
+    select ${placeColumns(s)}, p.removed_at is not null or c.revoked_at is not null as removed
+    from ${placesWithReadings(s)}
+    where p.id = ${placeId}::uuid and p.private_to = ${person}::uuid and c.person_id = ${person}::uuid
+  `;
+  return place;
+}
+
+/**
  * One of the person's own places, in a space they can open, through a connection of the
  * reference's connector, whether or not it's still in use. Once it's gone, their place for the
  * same account, kind and resource in the same space stands for it, if they connected it there
@@ -307,12 +327,21 @@ async function placeOf(s: Session, ref: Reference): Promise<(Place & { removed: 
  * read there: its own list, or, for a kind that follows another's, such as a calendar its mailbox's,
  * that one's, as it stands for the same account.
  */
-async function asOwner<T>(broker: Broker, connector: Connector, principal: AgentPrincipal, place: Place, operation: Use['operation'], signal: AbortSignal, fn: (access: Access) => Promise<T>): Promise<T> {
+export async function asOwner<T>(
+  broker: Broker,
+  connector: Connector,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  operation: Use['operation'],
+  signal: AbortSignal,
+  fn: (access: Access) => Promise<T>,
+  agent = principal.agent,
+): Promise<T> {
   const follows = kindOf(connector, place.kind)?.withholdsAs;
   const neverRead = follows
     ? neverReadIn(broker.connectors, { connector: place.connector, kind: follows, neverRead: await withPrincipal(broker.sql, principal, (s) => neverReadOf(s, place, follows)) })
     : neverReadIn(broker.connectors, place);
-  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent: principal.agent }, signal, fn);
+  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent }, signal, fn);
 }
 
 /** What's never read in the place of another kind of the same account and resource, such as its mailbox, as its owner left it, or null for as that kind starts it. */
@@ -408,7 +437,7 @@ export async function actIn<I, O>(broker: Broker, principal: AgentPrincipal, pla
   }
 }
 
-function problemOf(connector: Connector, place: Place, error: unknown): Problem | 'gone' {
+export function problemOf(connector: Connector, place: Place, error: unknown): Problem | 'gone' {
   if (error instanceof ConnectionUnusable) return error.reason;
   if (error instanceof Unanswered) return 'unreachable';
   const meaning = connector.refused(error);
@@ -431,14 +460,14 @@ export function noItem(words: Words): string {
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
  * they sign in again when that's what it needs. Only ever said about the person's own place.
  */
-export function problemText(connectors: Connectors, place: Place, problem: Problem | 'removed' | 'not there' | 'never read', doing: 'searching' | 'reading' | 'listing', signIn?: string): string {
+export function problemText(connectors: Connectors, place: Place, problem: Problem | 'removed' | 'not there' | 'never read', doing: 'searching' | 'reading' | 'listing' | 'acting', signIn?: string): string {
   const connector = connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   const words = wordsOf(connector, place.kind);
   const vendor = connector?.vendor ?? place.connector;
   const box = `the user's ${words.place} ${placeName(place)}`;
   const left = doing === 'searching' ? ', so this leaves it out' : '';
-  const verb = { searching: 'search', reading: 'read', listing: 'list' }[doing];
+  const verb = { searching: 'search', reading: 'read', listing: 'list', acting: 'act in' }[doing];
   // What came of it: searching goes on without the place, and nothing else changed.
   const outcome = left || ', so nothing changed';
   // Letting Homing act asks for everything Homing may need there, on the system's own page.
@@ -465,9 +494,9 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
     case 'refused':
-      return `${vendor} refused ${doing} ${box}${left}. Tell the user if it keeps happening.`;
+      return `${vendor} refused ${doing === 'acting' ? 'what Homing asked of' : doing} ${box}${left}. Tell the user if it keeps happening.`;
     case 'failed':
-      return `something went wrong ${doing} ${box}${left}. Try again later.`;
+      return `something went wrong ${doing === 'acting' ? 'in' : doing} ${box}${left}. Try again later.`;
   }
 }
 
@@ -541,6 +570,11 @@ function plainValue(value: Value): string {
  * beyond the sixteen emoji use; and the Hangul fillers that show as nothing.
  */
 const hiding = /(?![\u200c\u200d])\p{Cf}|[\u{e0100}-\u{e01ef}\u115f\u1160\u3164\uffa0]/gu;
+
+/** Whether text has characters that hide or turn text around, or control characters other than line breaks and tabs. */
+export function hides(text: string): boolean {
+  return text.replace(/\r\n/g, '\n') !== withoutHidden(text.replace(/\r\n/g, '\n'));
+}
 
 /** Outside text without characters that hide or turn text around, keeping its lines. */
 export function withoutHidden(text: string): string {

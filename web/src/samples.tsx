@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { changedSendProposal, forwardProposal, sampleDone, sendProposal, sentProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -105,6 +105,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/spaces/connections/empty': { label: 'A space with nothing connected yet', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/personal': { label: 'Your personal space’s connections', render: () => <InApp spaceId="personal"><Space space={sampleSpace.personal} view="connections"><Connections space={sampleSpace.personal} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/needs-you': { label: 'A connection that needs you to sign in again', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [{ ...sampleConnections.places[0], connection: { ...sampleConnection, status: 'needs attention' } }] }} actions={sampleConnectionActions} /></Space></InApp> },
+  '/spaces/connections/done': { label: 'A mailbox with what Homing did for you lately', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleDone} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/acting': { label: 'A mailbox you let Homing act with, and its calendar', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/acting-lost': { label: 'A calendar Microsoft no longer lets Homing use', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActingLost} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/not-allowed': { label: 'Back from Microsoft, not allowed to act', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleConnections} notice="not-allowed" actions={sampleConnectionActions} /></Space></InApp> },
@@ -162,6 +163,10 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/personal': { label: 'Confirm a rule in your personal space', render: () => <SampleConfirm proposal={personalProposal} /> },
   '/confirm/change': { label: 'Confirm changing a rule', render: () => <SampleConfirm proposal={changeProposal} /> },
   '/confirm/remove': { label: 'Confirm removing a rule', render: () => <SampleConfirm proposal={removeProposal} /> },
+  '/confirm/send': { label: 'Confirm sending a reply Claude wrote', render: () => <SampleConfirm proposal={sendProposal} /> },
+  '/confirm/send/forward': { label: 'Confirm sending a forward, with what it takes along', render: () => <SampleConfirm proposal={forwardProposal} /> },
+  '/confirm/send/changed': { label: 'A draft changed in Outlook, which can only be declined', render: () => <SampleConfirm proposal={changedSendProposal} /> },
+  '/confirm/send/sent': { label: 'An email sent', render: () => <SampleConfirm proposal={sentProposal} /> },
   '/confirm/changed': { label: 'Confirm: the rule changed meanwhile', render: () => <SampleConfirm proposal={changeProposal} message="This rule changed after you opened this page. Check the change again." /> },
   '/confirm/added': { label: 'Rule added', render: () => <SampleConfirm proposal={{ ...proposal, state: 'approved' }} /> },
   '/confirm/declined': { label: 'Rule not added', render: () => <SampleConfirm proposal={{ ...proposal, state: 'rejected' }} /> },

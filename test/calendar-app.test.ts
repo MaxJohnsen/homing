@@ -493,7 +493,13 @@ describe('what context says Homing can do in each place, and where Ana allows ac
       context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.list gives its agenda between two days.`),
       context,
     );
-    assert.ok(context.includes(`The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and \`read\` opens an email by its microsoft:… reference.`), context);
+    assert.ok(
+      context.includes(
+        `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, \`read\` opens an email by its microsoft:… reference, ` +
+          'and `act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, which the user sends only by approving it on a card, or leave it in their Drafts.',
+      ),
+      context,
+    );
     assert.doesNotMatch(context, /Homing can't act/);
     await Promise.all([claude.close(), carasClaude.close()]);
   });

@@ -19,8 +19,17 @@
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
-// documents. It's never asked to change anything, and counts it if it is:
-// translating ids and searching change nothing.
+// documents. It counts every change it's asked for: translating ids and
+// searching change nothing.
+//
+// A mailbox can be written to, with Mail.ReadWrite: a draft, made as plain
+// text, or as a reply, reply to all or forward, which quotes the thread below
+// the comment above it and takes that comment as HTML, as Exchange does;
+// changes to an email's recipients, read state and flag; and moves. Every
+// change gives an email a new change key, as its owner's changes in Outlook
+// do. Sending a draft, with Mail.Send, moves it to Sent Items with the same
+// immutable id, no longer a draft, delivers it once to each recipient, and
+// answers 202 with nothing, unless its answer is lost on the way back.
 //
 // Microsoft remembers what each account allowed Homing, and a sign-in gives
 // all of it, as Microsoft does once someone consented. A refresh that asks
@@ -79,13 +88,27 @@ export interface Email {
   folder?: string;
   /** A draft, not sent. */
   draft?: boolean;
+  /** Read already. */
+  read?: boolean;
 }
 
-/** An email in a mailbox: its immutable id, and the folder it's in, by its id, which its ordinary id depends on. */
-interface Kept extends Email {
+/** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, what changes whenever it does, and its flag. */
+export interface Kept extends Email {
   id: string;
   folder: string;
   conversation: string;
+  changeKey: string;
+  flag?: 'flagged' | 'complete' | 'notFlagged';
+}
+
+/** An email as it reached someone, once sent: who sent it, its recipients, subject, text as HTML and attachments. */
+export interface Delivered {
+  from: { name: string; address: string };
+  to: { name?: string; address: string }[];
+  cc: { name?: string; address: string }[];
+  subject: string;
+  html: string;
+  attachments: string[];
 }
 
 /** A folder in a mailbox: its name, the folder it's in, and the well-known name of one Outlook makes. */
@@ -201,6 +224,9 @@ export function makeCertificate(): string {
   }
 }
 
+/** A new change key, as Exchange gives an email each time it changes. */
+const changeKey = () => `CQAAAB${randomBytes(9).toString('base64url')}`;
+
 /** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles. */
 function textOf(html: string): string {
   return html
@@ -224,7 +250,7 @@ export class MicrosoftStandIn {
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
    * and anything that would change a mailbox, which it refuses.
    */
-  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, eventSearches: 0, eventReads: 0, calendarViews: 0 };
+  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0 };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
@@ -257,13 +283,24 @@ export class MicrosoftStandIn {
   private readonly untranslatable = new Map<string, 'not found' | 'not an id'>();
   /** How many milliseconds refreshing a sign-in takes. */
   private refreshDelay = 0;
+  /** Accounts by their address, so an email sent to one reaches its inbox. */
+  private readonly addresses = new Map<string, Account>();
+  /** Every email sent, as each recipient got it, by their address. */
+  private readonly deliveries = new Map<string, Delivered[]>();
+  /** Whether the answer to Homing's next send is lost on the way back, after the email went. */
+  private loseSendAnswer = false;
+  /** Accounts whose sends Graph refuses, with its code for why. */
+  private readonly sendRefusals = new Map<string, string>();
   private server?: Server;
   url!: string;
 
   async start(): Promise<this> {
     this.server = createServer((req, res) => {
       void this.handle(req.method ?? 'GET', new URL(req.url ?? '/', this.url), req).then(
-        ({ status, body, headers, badly }) => {
+        ({ status, body, headers, badly, lost }) => {
+          // Done, and the connection dropped before the answer.
+          if (lost) return res.destroy();
+          if (body === undefined) return res.writeHead(status).end();
           const text = JSON.stringify(badly === 'not what Graph documents' ? { value: {} } : body);
           if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
           if (badly !== 'cut short') return res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(text);
@@ -301,6 +338,7 @@ export class MicrosoftStandIn {
       throw new Error(`Microsoft wouldn't sign in for ${address}`);
     }
     this.lastSignIn = asked.get('scope')!;
+    this.addresses.set(account.address.toLowerCase(), account);
     const allowed = this.lastSignIn.split(' ').filter((scope) => !only || only.includes(scope));
     this.consent.set(account.oid, [...new Set([...(this.consent.get(account.oid) ?? []), ...allowed])]);
     const code = randomBytes(24).toString('base64url');
@@ -383,8 +421,64 @@ export class MicrosoftStandIn {
   deliver(account: Account, email: Email): string {
     const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A${randomBytes(24).toString('base64url')}=`;
     const mailbox = this.mailboxOf(account);
-    mailbox.emails.push({ ...email, id, folder: this.folderOf(mailbox, email.folder ?? 'inbox').id, conversation: email.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=` });
+    mailbox.emails.push({ ...email, id, folder: this.folderOf(mailbox, email.folder ?? 'inbox').id, conversation: email.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=`, changeKey: changeKey() });
     return id;
+  }
+
+  /** An email in the account's mailbox as it is now, with the name of the folder it's in, or undefined once it's gone. */
+  email(account: Account, id: string): (Kept & { folderName: string; wellKnown?: string }) | undefined {
+    const mailbox = this.mailboxOf(account);
+    const email = mailbox.emails.find((kept) => kept.id === id);
+    const folder = email && mailbox.folders.find((one) => one.id === email.folder);
+    return email && { ...email, folderName: folder?.name ?? '', wellKnown: folder?.wellKnown };
+  }
+
+  /** The account's owner changes an email in Outlook, such as a draft's text, which gives it a new change key. */
+  editInOutlook(account: Account, id: string, html = '<p>Edited in Outlook.</p>') {
+    const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
+    if (email) Object.assign(email, { html, changeKey: changeKey() });
+  }
+
+  /** The account's owner deletes an email in Outlook, for good. */
+  deleteInOutlook(account: Account, id: string) {
+    const mailbox = this.mailboxOf(account);
+    mailbox.emails = mailbox.emails.filter((kept) => kept.id !== id);
+  }
+
+  /** The account's owner sends a draft from Outlook. */
+  sendFromOutlook(account: Account, id: string) {
+    const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
+    if (email) this.sent(account, email);
+  }
+
+  /** The answer to Homing's next send is lost on the way back, after the email went. */
+  loseAnswerAfterSending() {
+    this.loseSendAnswer = true;
+  }
+
+  /** Graph refuses the account's sends with its code for why, such as ErrorSubmissionQuotaExceeded, or takes them again without one. */
+  refuseSending(account: Account, code?: string) {
+    if (code) this.sendRefusals.set(account.oid, code);
+    else this.sendRefusals.delete(account.oid);
+  }
+
+  /** What reached an address, once for each time it was sent. */
+  deliveredTo(address: string): Delivered[] {
+    return [...(this.deliveries.get(address.toLowerCase()) ?? [])];
+  }
+
+  /** Sends a draft: to Sent Items, with the same immutable id, no longer a draft, and to each recipient once. */
+  private sent(account: Account, email: Kept) {
+    const mailbox = this.mailboxOf(account);
+    Object.assign(email, { draft: false, folder: this.folderOf(mailbox, 'sentitems').id, at: new Date(), changeKey: changeKey() });
+    const from = { name: account.name, address: account.address };
+    for (const recipient of [...(email.to ?? []), ...(email.cc ?? []), ...(email.bcc ?? [])]) {
+      const address = recipient.address.toLowerCase();
+      const delivered: Delivered = { from, to: email.to ?? [], cc: email.cc ?? [], subject: email.subject, html: email.html, attachments: (email.attachments ?? []).map((attachment) => attachment.name) };
+      this.deliveries.set(address, [...(this.deliveries.get(address) ?? []), delivered]);
+      const them = this.addresses.get(address);
+      if (them) this.deliver(them, { from, to: email.to, cc: email.cc, subject: email.subject, html: email.html, at: new Date(), conversation: email.conversation, attachments: email.attachments });
+    }
   }
 
   /** The account's owner moves an email to another folder, by its well-known name or its path, which changes its ordinary id but not its immutable one. */
@@ -416,6 +510,7 @@ export class MicrosoftStandIn {
 
   private mailboxOf(account: Account): Mailbox {
     let mailbox = this.mailboxes.get(account.oid);
+    this.addresses.set(account.address.toLowerCase(), account);
     if (!mailbox) {
       const root: Folder = { id: `AAMkF${randomBytes(9).toString('base64url')}`, name: 'Top of Information Store', parent: `AAMkF${randomBytes(9).toString('base64url')}`, wellKnown: 'msgfolderroot' };
       const named = (english: string, norwegian: string) => (account.language === 'nb' ? norwegian : english);
@@ -474,27 +569,38 @@ export class MicrosoftStandIn {
     for (const token of this.accessTokens.values()) token.expiresAt = Date.now() - 1000;
   }
 
-  private async handle(method: string, url: URL, req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; headers?: Record<string, string>; badly?: Badly }> {
+  private async handle(method: string, url: URL, req: import('node:http').IncomingMessage): Promise<{ status: number; body: unknown; headers?: Record<string, string>; badly?: Badly; lost?: boolean }> {
     if (method === 'POST' && /^\/[\w.-]+\/oauth2\/v2\.0\/token$/.test(url.pathname)) {
       let text = '';
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Homing only reads: anything else would change the mailbox, but translating ids and searching change nothing.
+    // Translating ids and searching change nothing; any other post, or a patch, changes the mailbox, and is counted.
     const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
     const searching = method === 'POST' && url.pathname === '/v1.0/search/query';
-    if (method !== 'GET' && !translating && !searching && url.pathname.startsWith('/v1.0/')) {
+    const writing = (method === 'POST' || method === 'PATCH') && !translating && !searching;
+    if (method !== 'GET' && !translating && !searching && !writing && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
-      return { status: 403, body: { error: { code: 'ErrorAccessDenied' } } };
+      return { status: 405, body: { error: { code: 'ErrorInvalidRequest' } } };
     }
-    if ((method === 'GET' || translating || searching) && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating || searching || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
+      if (writing) this.asked.changes++;
       const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
       const held = bearer ? this.accessTokens.get(bearer) : undefined;
       if (!held || held.expiresAt < Date.now()) return { status: 401, body: { error: { code: 'InvalidAuthenticationToken' } } };
-      // Only what the token's permissions cover: the calendar takes Calendars.ReadWrite, the mailbox Mail.Read, and the account itself User.Read.
+      // Only what the token's permissions cover: the calendar takes Calendars.ReadWrite, reading the mailbox Mail.Read or Mail.ReadWrite,
+      // changing it Mail.ReadWrite, sending Mail.Send, and the account itself User.Read.
       const calendarPath = searching || /^\/v1\.0\/me\/(events|calendarView|calendar)\b/.test(url.pathname);
-      const needs = url.pathname === '/v1.0/me' ? ['User.Read'] : calendarPath ? ['Calendars.ReadWrite'] : translating ? ['Mail.Read', 'Calendars.ReadWrite'] : ['Mail.Read'];
+      const needs = url.pathname === '/v1.0/me'
+        ? ['User.Read']
+        : calendarPath
+          ? ['Calendars.ReadWrite']
+          : translating
+            ? ['Mail.Read', 'Mail.ReadWrite', 'Calendars.ReadWrite']
+            : writing
+              ? [/\/send$/.test(url.pathname) ? 'Mail.Send' : 'Mail.ReadWrite']
+              : ['Mail.Read', 'Mail.ReadWrite'];
       if (!needs.some((scope) => held.scopes.has(scope))) return { status: 403, body: { error: { code: 'ErrorAccessDenied', message: 'Access is denied. Check credentials and try again.' } } };
       if (url.pathname === '/v1.0/me') {
         return { status: 200, body: { id: held.account.oid, displayName: held.account.name, mail: held.account.address, userPrincipalName: held.account.address } };
@@ -520,12 +626,14 @@ export class MicrosoftStandIn {
         const delay = this.slowness.get(held.account.oid) ?? 0;
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
         let text = '';
-        if (translating) for await (const chunk of req) text += chunk;
+        if (translating || writing) for await (const chunk of req) text += chunk;
+        const prefer = [req.headers.prefer ?? ''].flat().join(', ');
+        if (writing) return this.write(held.account, method, url, text, prefer);
         const answer = translating
           ? this.translate(held.account, String(req.headers['content-type'] ?? ''), text)
           : folders
             ? this.folder(held.account, url)
-            : this.mail(held.account, url, String(req.headers.prefer ?? ''));
+            : this.mail(held.account, url, prefer);
         const bad = this.badly.get(held.account.oid);
         return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
@@ -533,9 +641,20 @@ export class MicrosoftStandIn {
     return { status: 404, body: {} };
   }
 
-  /** A folder, by its id or its well-known name: its name and the folder it's in. */
+  /** A folder, by its id or its well-known name: its name and the folder it's in. Or the folders in one, by name, as a filter on displayName finds them. */
   private folder(account: Account, url: URL): { status: number; body: unknown } {
     const mailbox = this.mailboxOf(account);
+    const children = /^\/v1\.0\/me\/mailFolders\/([^/]+)\/childFolders$/.exec(url.pathname);
+    if (children) {
+      const parentNamed = decodeURIComponent(children[1]);
+      const parent = mailbox.folders.find((one) => one.id === parentNamed || one.wellKnown === parentNamed);
+      if (!parent) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+      const named = /^displayName eq '((?:[^']|'')*)'$/.exec(url.searchParams.get('$filter') ?? '')?.[1].replace(/''/g, "'");
+      if (named === undefined) return { status: 400, body: { error: { code: 'BadRequest' } } };
+      // As Exchange, whatever its case.
+      const found = mailbox.folders.filter((one) => one.parent === parent.id && one.name.toLowerCase() === named.toLowerCase());
+      return { status: 200, body: { value: found.map((one) => ({ id: one.id, displayName: one.name, parentFolderId: one.parent })) } };
+    }
     const path = /^\/v1\.0\/me\/mailFolders\/([^/]+)$/.exec(url.pathname);
     const named = path && decodeURIComponent(path[1]);
     const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
@@ -588,35 +707,13 @@ export class MicrosoftStandIn {
     const mailbox = this.mailboxOf(account);
     // As Graph on a real mailbox: a search gives ordinary ids, whatever it's asked for.
     const immutable = /IdType="ImmutableId"/.test(prefer) && !url.searchParams.has('$search');
-    const idOf = (email: Kept) => (immutable ? email.id : ordinaryId(email));
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
-    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
-    const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
-    const fields = (email: Kept): Record<string, unknown> => {
-      const all: Record<string, unknown> = {
-        id: idOf(email),
-        conversationId: email.conversation,
-        subject: email.subject,
-        from: { emailAddress: email.from },
-        toRecipients: (email.to ?? []).map((emailAddress) => ({ emailAddress })),
-        ccRecipients: (email.cc ?? []).map((emailAddress) => ({ emailAddress })),
-        bccRecipients: (email.bcc ?? []).map((emailAddress) => ({ emailAddress })),
-        receivedDateTime: email.at.toISOString().replace(/\.\d+Z$/, 'Z'),
-        sentDateTime: email.at.toISOString().replace(/\.\d+Z$/, 'Z'),
-        // Its first 255 characters as text, line breaks and all, as Graph previews an email.
-        bodyPreview: textOf(email.html).replace(/\n/g, '\r\n').slice(0, 255),
-        hasAttachments: (email.attachments ?? []).some((attachment) => !attachment.inline),
-        parentFolderId: account.otherFolderIds ? `AAkF${email.folder}` : email.folder,
-        isDraft: email.draft === true || email.folder === drafts.id,
-        // Microsoft gives the text when asked to, and the HTML otherwise.
-        body: content(email.html),
-        ...(email.unique !== null && { uniqueBody: content(email.unique ?? email.html) }),
-      };
-      return Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
-    };
+    const expand = url.searchParams.get('$expand');
+    const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expand?.startsWith('attachments') ?? false });
     const found = (id: string) => mailbox.emails.find((email) => email.id === id || ordinaryId(email) === id);
     const notFound = { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
+    if (expand !== null && expand !== 'attachments($select=name,isInline)') return bad;
 
     const attachments = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments$/.exec(url.pathname);
     if (attachments) {
@@ -634,6 +731,47 @@ export class MicrosoftStandIn {
       // As Graph on a real mailbox: an email read by its ordinary id gives that id back, whatever it's asked for.
       return email ? { status: 200, body: { ...fields(email), ...(id !== email.id && { id }) } } : notFound;
     }
+    return this.list(account, url, fields);
+  }
+
+  /** An email as Graph gives it, with the fields selected, or all of them, its attachments' names when they're expanded, and its id as asked for. */
+  private fieldsOf(account: Account, email: Kept, { immutable, prefer, select = [], attachments = false }: { immutable: boolean; prefer: string; select?: string[]; attachments?: boolean }): Record<string, unknown> {
+    const mailbox = this.mailboxOf(account);
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
+    {
+      const all: Record<string, unknown> = {
+        id: immutable ? email.id : ordinaryId(email),
+        conversationId: email.conversation,
+        subject: email.subject,
+        from: { emailAddress: email.from },
+        toRecipients: (email.to ?? []).map((emailAddress) => ({ emailAddress })),
+        ccRecipients: (email.cc ?? []).map((emailAddress) => ({ emailAddress })),
+        bccRecipients: (email.bcc ?? []).map((emailAddress) => ({ emailAddress })),
+        receivedDateTime: email.at.toISOString().replace(/\.\d+Z$/, 'Z'),
+        sentDateTime: email.at.toISOString().replace(/\.\d+Z$/, 'Z'),
+        // Its first 255 characters as text, line breaks and all, as Graph previews an email.
+        bodyPreview: textOf(email.html).replace(/\n/g, '\r\n').slice(0, 255),
+        hasAttachments: (email.attachments ?? []).some((attachment) => !attachment.inline),
+        parentFolderId: account.otherFolderIds ? `AAkF${email.folder}` : email.folder,
+        isDraft: email.draft === true || email.folder === drafts.id,
+        // Microsoft gives the text when asked to, and the HTML otherwise.
+        body: content(email.html),
+        ...(email.unique !== null && { uniqueBody: content(email.unique ?? email.html) }),
+        changeKey: email.changeKey,
+        isRead: email.read ?? false,
+        flag: { flagStatus: email.flag ?? 'notFlagged' },
+        webLink: `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(email.id)}&exvsurl=1&viewmodel=ReadMessageItem`,
+      };
+      const chosen = Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+      return attachments ? { ...chosen, attachments: (email.attachments ?? []).map((attachment) => ({ name: attachment.name, isInline: attachment.inline ?? false })) } : chosen;
+    }
+  }
+
+  /** A search of the mailbox, or its emails by when they arrived, as Graph lists them. */
+  private list(account: Account, url: URL, fields: (email: Kept) => Record<string, unknown>): { status: number; body: unknown } {
+    const mailbox = this.mailboxOf(account);
+    const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
     if (url.pathname !== '/v1.0/me/messages') return { status: 404, body: {} };
 
     const search = url.searchParams.get('$search');
@@ -704,6 +842,105 @@ export class MicrosoftStandIn {
     const next = new URL(url);
     next.searchParams.set('$skip', String(at));
     return { status: 200, body: { value: page.map(fields), ...(at < items.length && { '@odata.nextLink': next.toString() }) } };
+  }
+
+  /**
+   * Changes to a mailbox, as Graph makes them, each giving the email a new change key: a new draft as
+   * plain text, a reply, reply to all or forward, which quotes the thread below its comment and takes
+   * that comment as HTML, as Exchange does, a change to recipients, read state or flag, a move to a
+   * folder, and sending a draft, which answers with nothing.
+   */
+  private write(account: Account, method: string, url: URL, text: string, prefer: string): { status: number; body: unknown; lost?: boolean } {
+    const mailbox = this.mailboxOf(account);
+    const bad = { status: 400, body: { error: { code: 'ErrorInvalidRequest' } } };
+    const notFound = { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
+    let asked: Record<string, unknown> = {};
+    if (text) {
+      try {
+        asked = JSON.parse(text);
+      } catch {
+        return bad;
+      }
+    }
+    const immutable = /IdType="ImmutableId"/.test(prefer);
+    const message = (email: Kept, status = 200) => ({ status, body: this.fieldsOf(account, email, { immutable, prefer }) });
+    const people = (value: unknown) =>
+      (Array.isArray(value) ? value : []).map((recipient) => {
+        const { name, address } = (recipient as { emailAddress?: { name?: string; address?: string } }).emailAddress ?? {};
+        return { name: name ?? address ?? '', address: address ?? '' };
+      });
+    const found = (id: string) => mailbox.emails.find((email) => email.id === id || ordinaryId(email) === id);
+    const newDraft = (draft: Omit<Kept, 'id' | 'folder' | 'changeKey' | 'conversation'> & { conversation?: string }) => {
+      const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A${randomBytes(24).toString('base64url')}=`;
+      const kept: Kept = { ...draft, id, folder: this.folderOf(mailbox, 'drafts').id, conversation: draft.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=`, changeKey: changeKey(), draft: true };
+      mailbox.emails.push(kept);
+      return kept;
+    };
+    const escaped = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const me = { name: account.name, address: account.address };
+    const notMe = (who: { address: string }) => who.address.toLowerCase() !== account.address.toLowerCase();
+
+    if (method === 'POST' && url.pathname === '/v1.0/me/messages') {
+      const body = asked.body as { contentType?: string; content?: string } | undefined;
+      if (typeof asked.subject !== 'string' || typeof body?.content !== 'string') return bad;
+      // A text body is kept as text, which reads back as exactly what was written.
+      const html = body.contentType?.toLowerCase() === 'text' ? `<p>${escaped(body.content).replace(/\n/g, '<br>')}</p>` : body.content;
+      return message(newDraft({ from: me, to: people(asked.toRecipients), cc: people(asked.ccRecipients), bcc: people(asked.bccRecipients), subject: asked.subject, html, at: new Date() }), 201);
+    }
+    const acting = /^\/v1\.0\/me\/messages\/([^/]+)(?:\/(createReply|createReplyAll|createForward|move|send))?$/.exec(url.pathname);
+    const email = acting && found(decodeURIComponent(acting[1]));
+    if (!acting) return { status: 404, body: {} };
+    if (!email) return notFound;
+    const how = acting[2];
+    if (method === 'PATCH' && !how) {
+      // Only what Homing changes: recipients, read state and flag.
+      if (Object.keys(asked).some((field) => !['ccRecipients', 'bccRecipients', 'isRead', 'flag'].includes(field))) return bad;
+      if ('ccRecipients' in asked) email.cc = people(asked.ccRecipients);
+      if ('bccRecipients' in asked) email.bcc = people(asked.bccRecipients);
+      if (typeof asked.isRead === 'boolean') email.read = asked.isRead;
+      const status = (asked.flag as { flagStatus?: unknown } | undefined)?.flagStatus;
+      if (status !== undefined) {
+        if (status !== 'flagged' && status !== 'complete' && status !== 'notFlagged') return bad;
+        email.flag = status;
+      }
+      email.changeKey = changeKey();
+      return message(email);
+    }
+    if (method !== 'POST' || !how) return bad;
+    if (how === 'move') {
+      const folder = mailbox.folders.find((one) => one.id === asked.destinationId || one.wellKnown === asked.destinationId);
+      if (!folder) return notFound;
+      Object.assign(email, { folder: folder.id, changeKey: changeKey() });
+      return message(email, 201);
+    }
+    if (how === 'send') {
+      if (!email.draft && email.folder !== this.folderOf(mailbox, 'drafts').id) return { status: 400, body: { error: { code: 'ErrorInvalidOperation' } } };
+      const refusal = this.sendRefusals.get(account.oid);
+      if (refusal) return { status: 403, body: { error: { code: refusal } } };
+      this.asked.sends++;
+      this.sent(account, email);
+      const lost = this.loseSendAnswer;
+      this.loseSendAnswer = false;
+      return { status: 202, body: undefined, lost };
+    }
+    // A reply or forward: Exchange takes the comment as HTML, and quotes the thread below it.
+    if (typeof asked.comment !== 'string') return bad;
+    const quoted =
+      `<hr><div><b>From:</b> ${escaped(email.from.name)} &lt;${escaped(email.from.address)}&gt;<br><b>Sent:</b> ${email.at.toUTCString()}<br><b>Subject:</b> ${escaped(email.subject)}</div>` +
+      email.html;
+    const forward = how === 'createForward';
+    const all = how === 'createReplyAll';
+    const draft = newDraft({
+      from: me,
+      to: forward ? people(asked.toRecipients) : [email.from, ...(all ? (email.to ?? []) : [])].filter(notMe),
+      cc: all ? (email.cc ?? []).filter(notMe) : [],
+      subject: `${forward ? 'FW' : 'RE'}: ${email.subject}`,
+      html: `${asked.comment}${quoted}`,
+      at: new Date(),
+      conversation: email.conversation,
+      attachments: forward ? email.attachments : undefined,
+    });
+    return message(draft, 201);
   }
 
   /**

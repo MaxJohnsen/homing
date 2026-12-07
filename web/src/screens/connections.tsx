@@ -3,11 +3,11 @@ import { cn } from 'cn';
 import { Check, Copy, Lock, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
 import { MicrosoftLogo } from '@/components/provider-logos';
-import { dateOf, focusRing, Section, wrapsLabel } from '@/components/screen';
+import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import type { AccountConnectionData, ConnectedAccountsData, ConnectionNotice, NeverReadData, NeverReadEntry, PlaceData, SpaceConnectionsData } from '@/lib/connections';
+import type { AccountConnectionData, ConnectedAccountsData, ConnectionNotice, DoneData, NeverReadData, NeverReadEntry, PlaceData, SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -116,6 +116,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
+      {place.done && place.done.length > 0 && <DoneLately place={place} done={place.done} />}
       {connection.status === 'needs attention' && (
         <p className="text-sm text-destructive">Microsoft stopped letting Homing in, so it isn’t used until you sign in again.</p>
       )}
@@ -313,6 +314,43 @@ function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadD
         </div>
       )}
       {problem && <FieldError>{problem}</FieldError>}
+    </div>
+  );
+}
+
+/** What each action Homing does in a place is, after who did it: "moved an email". */
+const doneSaid: Record<string, string> = {
+  'mail.move': 'moved an email',
+  'mail.mark': 'marked an email',
+  'mail.send': 'wrote an email as a draft',
+  'mail.reply': 'wrote a reply as a draft',
+  'mail.forward': 'wrote a forward as a draft',
+};
+
+/**
+ * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
+ * it opens in the service's own app. An email you approved sending says it was sent.
+ */
+function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
+  const id = `done-${place.id}`;
+  return (
+    <div role="group" aria-labelledby={id} className="flex flex-col gap-2 rounded-lg bg-muted p-3">
+      <span id={id} className="text-sm font-semibold">Done for you lately</span>
+      <ul className="flex flex-col gap-1.5 text-sm">
+        {done.map((one, index) => (
+          <li key={index} className="flex flex-wrap items-baseline gap-x-2">
+            <span>
+              {one.operation === 'send' ? `Sent an email ${one.agent ?? 'your assistant'} wrote, once you approved it` : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
+              <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
+            </span>
+            {one.link && (
+              <a href={one.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+                Open in Outlook
+              </a>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

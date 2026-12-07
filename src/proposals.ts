@@ -3,12 +3,14 @@ import { AccessDenied, personOf, type Session } from './db.ts';
 import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused, includesNotOpen, removeInclude, removeRule, rulesFor, rulesIncludedFrom, type Included, type Rule, type RuleKind } from './guidance.ts';
 import { archivePage, archivesSeen, current, itemColumns, publicationOf, publishItem, readPage, termsOf, visible, type Publication } from './knowledge.ts';
 import { readSkill } from './skills.ts';
+import { outside, type OutgoingMail } from './mail.ts';
+import type { Party } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
 
-export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan';
+export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send';
 
 /**
  * A change of who is in a space: about someone the user shares a space with, by their id, or about
@@ -58,7 +60,17 @@ export interface Proposal {
    * everyone and whether it's a space's rules or a skill, but never what it points to. A share
    * that ended when its page moved keeps the space the page moved to.
    */
-  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
+  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
+  /** For an email to send, the place its draft is in. */
+  placeId: string | null;
+  /**
+   * For an email to send, once it's approved: whether it's sending, sent, refused, or Homing can't
+   * tell, and when that was known. Its result is the sent email's reference, or why it was refused,
+   * or, while it waits, why it can't be sent any more, such as that it was changed in Outlook.
+   */
+  outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
+  outcomeAt: Date | null;
+  result: string | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -242,6 +254,14 @@ export interface Place {
   /** For a shared space: how many people have it, as its Members shows them, and whether people above it they can't open have it too. */
   people?: number;
   above?: boolean;
+}
+
+/**
+ * Proposes sending an email its draft holds, in the place the draft is in, for the person to
+ * approve (spec §6). Never a request: only they send from their own mailbox.
+ */
+export async function proposeSend(s: Session, input: { spaceId: string; placeId: string; mail: OutgoingMail }): Promise<Proposal> {
+  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change: { mail: input.mail }, request: false, reason: null });
 }
 
 /** Why a proposal can't be decided as asked. Nothing changed. */
@@ -1345,7 +1365,8 @@ export async function searchProposals(s: Session, query: string, options: { spac
   const within = options.spaceId ? s.tx`and space_id in (select space_subtree(${options.spaceId}::uuid))` : s.tx``;
   // Someone has only a few waiting, so their words are matched as they are, without an index.
   const words = s.tx`to_tsvector('simple', concat_ws(' ',
-    change->>'text', change->>'name', change->>'personName', change->>'email', reason,
+    change->>'text', change->>'name', change->>'personName', change->>'email', reason, change->'mail'->>'subject', change->'mail'->>'text',
+    (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', '[]')) person),
     (select c.body from content c where c.id = proposals.item_id and ${visible(s, 'c')}),
     (select t.title from tasks t where t.id = proposals.task_id and ${visible(s, 't')}),
     (select t.body from content t where t.page_id = proposals.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
@@ -1462,7 +1483,7 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     select p.id, p.space_id, s.name as space, s.private_to is not null and s.parent_id is null as personal,
            case when above.private_to is not null and above.parent_id is null then 'your personal space' else above.name end as within,
            p.action, coalesce(p.change->>'kind', rule.kind, 'preference') as kind,
-           coalesce(p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
+           coalesce(p.change->'mail'->>'subject', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
                     (select t.body from content t where t.page_id = p.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
                     case when p.action in ('archive space', 'share space') then s.name end, included.name) as text,
            included.kind as included, p.agent, case when p.action = 'plan' then jsonb_array_length(p.change->'steps') end as changes,
@@ -1608,6 +1629,8 @@ export async function decide(
     throw new Undecidable('decided', 'You sent this request, so one of the space’s admins decides it.');
   }
 
+  // An email is sent only by approving it as sending.ts does, never as part of another decision.
+  if (proposal.action === 'send' && decision.approve) throw new Undecidable('changed', 'Send it from its own card or page.');
   const state = decision.approve ? (sending ? 'requested' : 'approved') : 'rejected';
   // The decision is recorded as the person, while they can see it, in the transaction that makes the
   // change: nothing is made without it.
@@ -1804,7 +1827,7 @@ export function publicationData(publication: Publication, audience: { people: nu
 export const shortAction = {
   'add rule': 'add', 'change rule': 'change', 'remove rule': 'remove', 'add space': 'space', 'change members': 'members', publish: 'publish', 'share task': 'task',
   'archive space': 'archive', 'share space': 'convert', 'archive page': 'archive page', 'reopen page': 'reopen page',
-  'add include': 'include', 'remove include': 'exclude', plan: 'plan',
+  'add include': 'include', 'remove include': 'exclude', plan: 'plan', send: 'send',
 } as const;
 
 /** What the decision page and the card show: the exact change, where, and what already applies there. */
@@ -1884,6 +1907,8 @@ export function proposalData(proposal: ProposalView) {
           why: proposal.reason,
         }
       : null,
+    // An email to send: exactly what goes, from which account, who's outside its domain, and how it ended.
+    send: proposal.action === 'send' && proposal.change.mail ? sendData(proposal, proposal.change.mail) : null,
     // Including another space's rules or a skill, or no longer: what it brings in for the reader, as it is now.
     include: proposal.include,
     included: proposal.change.what ?? null,
@@ -1916,14 +1941,42 @@ export function proposalData(proposal: ProposalView) {
   };
 }
 
+/**
+ * An email to send as its card and page show it: what it is, the account it goes from, every
+ * recipient by address, marked when they're outside the account's domain, its subject and text, what
+ * it quotes and takes along, where its draft opens, and once approved, how it ended. While it waits,
+ * why it can't be sent any more, if it can't, and what approving checks it against.
+ */
+function sendData(proposal: Proposal, mail: OutgoingMail) {
+  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from) }));
+  return {
+    kind: mail.kind,
+    from: mail.from,
+    to: people(mail.to),
+    cc: people(mail.cc),
+    bcc: people(mail.bcc),
+    subject: mail.subject,
+    text: mail.text,
+    quoting: mail.quoting,
+    attachments: mail.attachments,
+    link: mail.link,
+    outcome: proposal.outcome,
+    endedAt: proposal.outcomeAt,
+    // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
+    problem: proposal.outcome === 'sent' ? null : proposal.result,
+    shown: mail.changeKey,
+  };
+}
+
 async function insertProposal(
   s: Session,
-  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string },
+  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string; placeId?: string },
 ): Promise<Proposal> {
   const [inserted] = await s.tx<Proposal[]>`
-    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, change, request, reason)
+    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, request, reason)
     values (${proposal.spaceId}::uuid, ${personOf(s.principal)!}::uuid, ${proposal.action},
-            ${proposal.itemId}::uuid, ${proposal.taskId ?? null}::uuid, ${proposal.pageId ?? null}::uuid, ${proposal.includeId ?? null}::uuid, ${s.tx.json(proposal.change)}, ${proposal.request}, ${proposal.reason})
+            ${proposal.itemId}::uuid, ${proposal.taskId ?? null}::uuid, ${proposal.pageId ?? null}::uuid, ${proposal.includeId ?? null}::uuid, ${proposal.placeId ?? null}::uuid,
+            ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason})
     returning ${columns(s)}
   `;
   return inserted;
@@ -1954,7 +2007,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, change, agent, request, reason,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.
     (
       select jsonb_strip_nulls(jsonb_build_object('space', x.space_included, 'skill', x.skill_included)) from (

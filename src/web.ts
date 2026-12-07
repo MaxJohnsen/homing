@@ -15,6 +15,7 @@ import type { Connectors } from './connectors.ts';
 import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
 import { decide, proposalData, readProposal, Undecidable, withdraw } from './proposals.ts';
+import { approveSend, settleSend } from './sending.ts';
 import { accountFinder } from './people.ts';
 import { SpaceRefused, type Who } from './spaces.ts';
 import type { Vault } from './vault.ts';
@@ -198,6 +199,8 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const missing = { message: 'There’s nothing for you to decide here.' };
 
     if (req.method === 'GET') {
+      // An email they approved sending, left unsettled, is settled first by checking, never by sending.
+      await settleSend(app, person, id).catch((error: unknown) => console.error(error));
       // Signed in, the person deciding sees whether an email has an account (spec §1, #31).
       const found = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
       return found ? json(res, 200, { person: session.user.name, proposal: proposalData(found) }) : json(res, 404, missing);
@@ -206,8 +209,9 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const body = await readJson(req);
     if (typeof body.approve !== 'boolean') return json(res, 400, { message: 'Approve or reject it.' });
     try {
-      // Deciding is a person acting directly, never their assistant.
-      const decided = await withPrincipal(app.sql, { person, direct: true }, (s) =>
+      // Deciding is a person acting directly, never their assistant. Sending an email is sent outside any transaction.
+      const sent = body.approve === true ? await approveSend(app, person, id, { shown: typeof body.shown === 'string' ? body.shown : undefined }) : 'not a send';
+      const decided = sent !== 'not a send' ? sent : await withPrincipal(app.sql, { person, direct: true }, (s) =>
         decide(s, id, {
           approve: body.approve as boolean,
           shown: typeof body.shown === 'string' ? body.shown : undefined,

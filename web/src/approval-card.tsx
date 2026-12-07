@@ -17,6 +17,14 @@ const archiveStatus = { ...status, approved: 'Archived', rejected: 'Kept open' }
 const reopenStatus = { ...status, approved: 'Reopened', rejected: 'Kept archived' };
 const planStatus = { ...status, rejected: 'Declined' };
 
+/** Where sending an email stands, in a word or two. */
+function sendStatus(proposal: ProposalData): string {
+  if (proposal.state === 'expired') return 'Expired';
+  if (proposal.state === 'withdrawn') return 'Withdrawn';
+  if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
+  return proposal.send?.outcome === 'sending' ? 'Sending' : proposal.send?.outcome === 'unknown' ? 'Unclear' : 'Sent';
+}
+
 /** "Add Cara Lund to Acme?": a change of members as the card asks it. */
 function memberQuestion(proposal: ProposalData, member: NonNullable<ProposalData['member']>): string {
   const who = member.name ?? member.email ?? 'them';
@@ -99,7 +107,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
     <section aria-label={proposal || !initialMessage ? 'Approve a change' : 'Homing'} className="flex flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground sm:p-5">
       <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
         <Wordmark className="text-sm text-foreground" />
-        {proposal && <span>{outcome ? (proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
+        {proposal && <span>{outcome ? (proposal.action === 'send' ? sendStatus(proposal) : proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
       </div>
 
       {!proposal ? (
@@ -108,7 +116,9 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
       ) : !outcome ? (
         <>
           <p className="text-base font-semibold">
-            {proposal.action === 'plan' && proposal.plan
+            {proposal.action === 'send' && proposal.send
+              ? `Send this email from ${proposal.send.from}?`
+              : proposal.action === 'plan' && proposal.plan
               ? proposal.plan.create
                 ? `Create ${proposal.plan.create.name} in ${placeOf(proposal)} and make ${proposal.plan.steps.length === 1 ? 'this change' : `these ${proposal.plan.steps.length} changes`} in it?`
                 : `Make these ${proposal.plan.steps.length} changes in ${placeOf(proposal)}?`

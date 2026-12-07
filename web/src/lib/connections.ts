@@ -30,6 +30,19 @@ export interface PlaceData {
   reading?: { began: string; reached: string } | null;
   /** What Homing never reads there, for anyone, or null for a place without the list. */
   neverRead?: NeverReadData | null;
+  /** What Homing did there for you lately, newest first. */
+  done?: DoneData[];
+}
+
+/**
+ * Something Homing did in a place for you: the action, such as mail.move, or send for an email you
+ * approved, the assistant it was for, when, and a link to it in the service's own app, if there is one.
+ */
+export interface DoneData {
+  operation: string;
+  agent: string | null;
+  at: string;
+  link: string | null;
 }
 
 /** One entry of what's never read: a sender, by an address or a domain, or a folder, by name. */
