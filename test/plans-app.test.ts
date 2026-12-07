@@ -100,7 +100,8 @@ test('the kitchen story: a new space, what goes in it, Jonas and a rule, approve
   assert.equal(await seenBy(jonas, kitchen), null);
   const [row] = await admin`select private_to from content where id = ${quote}`;
   assert.equal(row.privateTo, ana.id);
-  assert.match((await claude.call('context', { request: 'kitchen', space: `space:${kitchen}` })).text, /## Waiting for approval\n.+\n- A plan of 5 changes, decided together: share item:.+; share item:.+; share task:.+; add Jonas; add a requirement \(shared\): "Get every quote in writing\."/);
+  assert.match((await claude.call('context', { request: 'kitchen', space: `space:${kitchen}` })).text, new RegExp(`## Waiting for approval\\n.+\\n- A plan of 5 changes, decided together, which \`read\` shows in full: share 2 items, share 1 task, add 1 person and add 1 requirement \\(proposal:${id}, approve at `));
+  assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /^A plan of 5 changes, decided together: share item:.+; share item:.+; share task:.+; add Jonas; add a requirement \(shared\): "Get every quote in writing\."/);
   const waiting = (await ana.browser.json('/api/waiting')).body.waiting as { id: string; action: string; changes: number }[];
   assert.deepEqual(waiting.map((item) => [item.id, item.action, item.changes]), [[id, 'plan', 5]]);
 
@@ -415,7 +416,34 @@ test('a plan’s changes take spaces, rules and limits as their own actions do, 
   const proposed = await plan({ space: 'Kitchen', changes: [{ action: 'members.change', input: { space: 'Kitchen', person: 'Cara', change: 'add' } }, rule] });
   assert.ok(!proposed.failed, proposed.text);
   const found = (await claude.call('search', { query: 'windows' })).text;
-  assert.match(found, new RegExp(`- Waiting for the user: A plan of 2 changes, decided together: add Cara; add a preference \\(shared\\): "Close the windows when you leave\\." \\(proposal:${proposalOf(proposed.text)}, in Kitchen\\)`));
+  assert.match(found, new RegExp(`- Waiting for the user: A plan of 2 changes, decided together, which \`read\` shows in full: add 1 person and add 1 preference \\(proposal:${proposalOf(proposed.text)}, in Kitchen\\)`));
+});
+
+test('a plan waits in one line wherever it’s listed, however many changes it has, and read shows each', async () => {
+  const { home, claude, plan } = await people();
+  const rooms = ['kitchen', 'hallway', 'bathroom', 'bedroom', 'attic', 'cellar', 'garage', 'garden', 'porch', 'study'];
+  const texts = rooms.flatMap((room) => [`Air the ${room} every morning.`, `Lock the ${room} window at night.`]);
+  const proposed = await plan({
+    space: `space:${home}`,
+    changes: texts.map((text, n) => ({ action: 'guidance.propose', input: { change: 'add', kind: n < 18 ? 'requirement' : 'preference', text, shared: true } })),
+  });
+  assert.ok(!proposed.failed, proposed.text);
+  const id = proposalOf(proposed.text);
+  const line = `A plan of 20 changes, decided together, which \`read\` shows in full: add 18 requirements and add 2 preferences`;
+
+  // In the space's context, under Waiting for approval, with nothing of it among what's relevant to the request.
+  const here = (await claude.call('context', { request: 'Air the kitchen and lock the window', space: `space:${home}` })).text;
+  assert.ok(here.includes(`\n## Waiting for approval\n`) && here.includes(`\n- ${line} (proposal:${id}, approve at `), here);
+  // Without a space, among what matched, and in search.
+  const anywhere = (await claude.call('context', { request: 'Lock the attic window' })).text;
+  assert.ok(anywhere.includes(`\n- Waiting for the user: ${line} (proposal:${id}, in Home)`), anywhere);
+  const found = (await claude.call('search', { query: 'attic window' })).text;
+  assert.ok(found.includes(`- Waiting for the user: ${line} (proposal:${id}, in Home)`), found);
+  for (const text of [here, anywhere, found]) assert.ok(texts.every((rule) => !text.includes(rule)), text);
+
+  // read shows every change.
+  const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
+  assert.ok(texts.every((rule) => read.includes(`(shared): "${rule}"`)), read);
 });
 
 test('what someone added will see counts the rules included there, and never looks up what they can open elsewhere', async () => {

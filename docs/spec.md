@@ -408,6 +408,7 @@ More about the tools:
 - `remember` can change part of an item, such as one section of a long document, without sending the rest. It names each exact passage to replace and what it becomes, and the edits are made in order, all or none, only where updating or replacing the whole item is allowed. A passage that isn't there, or is there more than once, is refused, saying which, so the agent reads the item again or includes the text around it.
 - `remember` replaces several items on one page with one when it names all of them, under the rules in §3.
 - `act` returns one of three outcomes: done, waiting for approval (with a form or a link), or blocked. Approval is never a tool.
+- Where `context` and `search` list proposals, each is one line, and a plan says only how many changes of which kinds it makes, so a big one doesn't fill every answer while it waits. `read` shows a proposal whole.
 - What a person does only in Homing, such as downloading a space's export, `act` answers with the link to it.
 - Connecting a system can start in conversation, such as "connect my work mailbox to Acme and learn from the last year". The assistant prepares it, and the person finishes it: signing in on the system's own page, and deciding any sharing in Homing (§6). An assistant never approves more access for itself.
 - Every write can, and should, cite its sources.
