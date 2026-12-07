@@ -1,11 +1,13 @@
 // A calendar in general, for any connector with one (spec §7, §10): how
 // Homing words a calendar, what it reads of an event as an item, who could see
-// it, what it withholds and what a source keeps of one. What's Microsoft's own,
-// such as Graph, stays in microsoft.ts, and how an agenda reads to an
-// assistant is in mcp.ts.
+// it, what it withholds and what a source keeps of one, and what Homing does in
+// it for the person: what goes at once and what waits for them, since others
+// get it (spec §6). What's Microsoft's own, such as Graph, stays in
+// microsoft.ts, and how an agenda reads to an assistant is in mcp.ts.
 
+import { createHash } from 'node:crypto';
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
-import { neverReadSender } from './mail.ts';
+import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused, when } from './places.ts';
 
 /** How Homing words a calendar and the events in it. */
@@ -36,7 +38,8 @@ export interface CalendarEvent {
   zone: string | null;
   where: string | null;
   organizer: Party | null;
-  attendees: (Party & { answer: Answer })[];
+  /** Who's invited, with their answers, and whether each is only optional. */
+  attendees: (Party & { answer: Answer; optional?: boolean })[];
   /** The account's own answer, or that it organizes it. */
   answer: Answer;
   /** Its online meeting's link, and whether it's a Teams meeting. */
@@ -47,6 +50,10 @@ export interface CalendarEvent {
   preview: string;
   /** Whether its owner marked it private. */
   private: boolean;
+  /** Whether it's a whole series rather than one event or one occurrence of one. */
+  series: boolean;
+  /** Where it opens in the calendar's own app, if it says. */
+  link: string | null;
 }
 
 /**
@@ -63,8 +70,8 @@ export type ShownEvent = CalendarEvent & { shown: 'whole' | 'private' | 'busy' }
 export function shownOf(event: CalendarEvent, never: NeverRead): ShownEvent {
   const busy = neverReadSender([event.organizer, ...event.attendees].filter((party) => party !== null), never);
   if (!busy && !event.private) return { ...event, shown: 'whole' };
-  const { id, start, end, allDay, zone } = event;
-  return { id, start, end, allDay, zone, subject: null, where: null, organizer: null, attendees: [], answer: 'none', join: null, text: null, preview: '', private: !busy, shown: busy ? 'busy' : 'private' };
+  const { id, start, end, allDay, zone, series } = event;
+  return { id, start, end, allDay, zone, series, subject: null, where: null, organizer: null, attendees: [], answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
 }
 
 /** From one moment until another, such as the days of an agenda. */
@@ -193,4 +200,152 @@ function partyLine(someone: Party | null): string {
   const name = someone.name && oneLine(someone.name);
   const at = someone.address && oneLine(someone.address);
   return name && at && name !== at ? `${name} <${at}>` : (name || at || 'unknown');
+}
+
+/** A day, in milliseconds. */
+const dayLength = 24 * 60 * 60 * 1000;
+
+/** How the person shows in their calendar while an event is on. */
+export type ShowAs = 'free' | 'tentative' | 'busy' | 'oof' | 'workingElsewhere';
+
+/**
+ * What an assistant asks to make or change in an event, each part left out staying as it is: its
+ * subject; when it is, from one moment until another, in UTC, or all day, from midnight to midnight in
+ * its own time zone; its own time zone, by its IANA name; where; its text, as plain text; whether it
+ * has a Teams link; who's invited, by address alone, which replaces everyone invited before; and how
+ * the person shows meanwhile.
+ */
+export interface EventChange {
+  subject?: string;
+  start?: string;
+  end?: string;
+  allDay?: boolean;
+  zone?: string;
+  where?: string;
+  text?: string;
+  teams?: boolean;
+  attendees?: string[];
+  optional?: string[];
+  showAs?: ShowAs;
+}
+
+/** How someone answers an invitation through Homing. */
+export type Reply = 'accept' | 'tentative' | 'decline';
+
+/**
+ * Something Homing does in a calendar for its owner, as it goes at once or as a send proposal holds
+ * it, for them to approve: a new event, an invitation once anyone is invited; a change to one; its
+ * cancellation; or an answer to an invitation. It holds the account it goes from, the event by its id
+ * once there is one, what approving checks it against (for a new event, the id Homing makes it with
+ * once, and otherwise the event as it was shown), the event as it will be, everyone it reaches, the
+ * text that goes with it, what changes, the answer, and where it opens.
+ */
+export interface OutgoingEvent {
+  what: 'invitation' | 'update' | 'cancellation' | 'answer';
+  from: string;
+  /** A personal account, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
+  event: string | null;
+  shown: string;
+  subject: string | null;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  zone: string | null;
+  where: string | null;
+  teams: boolean;
+  organizer: Party | null;
+  attendees: Party[];
+  optional: Party[];
+  text: string;
+  change: EventChange | null;
+  answer: Reply | null;
+  link: string | null;
+}
+
+/**
+ * What approving a change to an event checks it against: the event as it was shown, by what others
+ * see of it, so a change made in the calendar meanwhile is never overwritten. Its attendees' answers
+ * and the person's own aren't part of it, since they come in all the time.
+ */
+export function fingerprintOf(event: CalendarEvent): string {
+  const shown = [
+    event.subject, event.start?.toISOString() ?? null, event.end?.toISOString() ?? null, event.allDay, event.where,
+    event.organizer?.address?.toLowerCase() ?? null, event.attendees.map((attendee) => `${attendee.optional ? '?' : ''}${attendee.address?.toLowerCase() ?? ''}`).sort(), Boolean(event.join?.teams),
+  ];
+  return createHash('sha256').update(JSON.stringify(shown)).digest('base64url').slice(0, 22);
+}
+
+/**
+ * Whether what Homing does in a calendar reaches anyone but its owner, so it waits for them to
+ * approve it (spec §6): an event anyone is or was invited to, and an answer that declines, says
+ * something, or goes to an organizer outside the account's own domain, since even an accept tells them
+ * the address is real, and for a personal account, anyone else is outside. What only the person gets happens at once.
+ */
+export function reachesOthers(outgoing: OutgoingEvent, before: Pick<CalendarEvent, 'attendees'> | null): boolean {
+  if (outgoing.what === 'answer') return outgoing.answer === 'decline' || outgoing.text.trim() !== '' || outside(outgoing.organizer?.address ?? null, outgoing.from, outgoing.personal);
+  return outgoing.attendees.length + outgoing.optional.length + (before?.attendees.length ?? 0) > 0;
+}
+
+/** Whether a new event's start has passed, so an invitation can't be approved any more. */
+export const startPassed = (outgoing: Pick<OutgoingEvent, 'what' | 'start'>) => outgoing.what === 'invitation' && outgoing.start !== null && Date.parse(outgoing.start) <= Date.now();
+
+/** How many minutes a time zone, by its IANA name, is ahead of UTC at a moment. */
+export function offsetIn(zone: string, at: Date): number {
+  const named = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' }).formatToParts(at).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
+  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
+  return sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+}
+
+/** Whether a time zone is one by its IANA name, such as Europe/Oslo. */
+export function isZone(zone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/.test(zone);
+  } catch {
+    return false;
+  }
+}
+
+/** The moment a day, YYYY-MM-DD, begins in a time zone. */
+export function midnightIn(day: string, zone: string): Date {
+  const utc = new Date(`${day}T00:00:00Z`);
+  // Twice, since the offset at midnight there may differ from the one at midnight in UTC.
+  const first = new Date(utc.getTime() - offsetIn(zone, utc) * 60_000);
+  return new Date(utc.getTime() - offsetIn(zone, first) * 60_000);
+}
+
+/** A moment as its wall time in a time zone, YYYY-MM-DDTHH:MM:SS, as a calendar takes it with the zone beside it. */
+export function wallTime(at: Date, zone: string): string {
+  return new Date(at.getTime() + offsetIn(zone, at) * 60_000).toISOString().slice(0, 19);
+}
+
+/**
+ * Whether an event now has what a change asked of it, so Homing knows the change was made when the
+ * system didn't answer: its subject, when it is, where, its Teams link and who's invited.
+ */
+export function hasChange(event: CalendarEvent, change: EventChange): boolean {
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((one) => b.includes(one));
+  // An all-day event's days are read as the nearest midnights in UTC.
+  const at = (value: string) => (event.allDay ? Math.round(Date.parse(value) / dayLength) * dayLength : Date.parse(value));
+  const invited = (optional: boolean) => event.attendees.filter((attendee) => Boolean(attendee.optional) === optional).map((attendee) => attendee.address?.toLowerCase() ?? '');
+  return (
+    (change.subject === undefined || event.subject === (change.subject.trim() || null)) &&
+    (change.start === undefined || event.start?.getTime() === at(change.start)) &&
+    (change.end === undefined || event.end?.getTime() === at(change.end)) &&
+    (change.where === undefined || (event.where ?? '') === change.where.trim()) &&
+    (change.teams === undefined || Boolean(event.join?.teams) === change.teams) &&
+    (change.attendees === undefined || same(invited(false), change.attendees.map((one) => one.toLowerCase()))) &&
+    (change.optional === undefined || same(invited(true), change.optional.map((one) => one.toLowerCase())))
+  );
+}
+
+/**
+ * Someone's free and busy times, as their calendar's system gives them to the person's account: when
+ * they're busy, tentatively so, away or working elsewhere, by address, or null when it couldn't tell,
+ * as for an address outside the organization.
+ */
+export interface Schedule {
+  address: string;
+  busy: { status: 'busy' | 'tentative' | 'away' | 'elsewhere'; start: Date; end: Date }[] | null;
 }

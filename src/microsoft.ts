@@ -13,9 +13,12 @@
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
-import { calendar, eventFound, eventItem, shownOf, type Agenda, type Answer, type CalendarEvent, type ShownEvent, type Window } from './calendar.ts';
-import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Tokens } from './connectors.ts';
-import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type Quoting, type Where } from './mail.ts';
+import {
+  calendar, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
+  type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent, type Window,
+} from './calendar.ts';
+import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
+import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
@@ -180,7 +183,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     told = true;
   };
   const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced, untranslated);
-  const calendarOf = async (access: Access): Promise<Calendar> => ({ ...(await asking(set(), access)), never: access.neverRead ?? [], untranslated });
+  const calendarOf = async (access: Access): Promise<Calendar> => ({ ...(await asking(set(), access)), never: access.neverRead ?? [], untranslated, acted: access.acted });
   return {
     id: 'microsoft',
     name: 'Microsoft 365',
@@ -242,12 +245,27 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         sends: {
           needs: composing,
           personal: (tenant) => tenant.toLowerCase() === personalAccounts,
-          check: async (access, id) => checkDraft(await asking(set(), access), id),
-          send: async (access, id) => {
-            await (await asking(set(), access)).change('POST', `/v1.0/me/messages/${encodeURIComponent(id)}/send`);
+          check: async (access, mail, assistant) => {
+            const now = await checkDraft(await asking(set(), access), mail.draft);
+            if (!now) return 'It was deleted in Outlook, so there’s nothing to send.';
+            if (!now.draft) return 'It was sent from Outlook already, so Homing won’t send it again.';
+            if (now.changeKey !== mail.changeKey) return `It was changed in Outlook after ${assistant} wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.`;
+            return undefined;
+          },
+          send: async (access, mail) => {
+            await (await asking(set(), access)).change('POST', `/v1.0/me/messages/${encodeURIComponent(mail.draft)}/send`);
+            // The sent copy keeps the draft's immutable id.
+            return { id: mail.draft, link: null };
+          },
+          went: async (access, mail) => {
+            const now = await checkDraft(await asking(set(), access), mail.draft);
+            if (!now) return undefined;
+            if (!now.draft) return { id: mail.draft, link: null };
+            // A draft still where drafts wait wasn't sent; one elsewhere, such as in the Outbox, may still go.
+            return { waiting: now.inDrafts ? 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' : null };
           },
           refusal: sendRefusal,
-        } satisfies Sends,
+        } satisfies Sends<OutgoingMail>,
       },
       calendar: {
         words: calendar,
@@ -263,7 +281,25 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         },
         actions: {
           list: { needs: ['Calendars.ReadWrite'], run: async (access, window) => listEvents(await calendarOf(access), window) } satisfies Action<Window, Agenda>,
+          free: { needs: ['Calendars.ReadWrite'], run: async (access, asked) => freeBusy(await calendarOf(access), asked) } satisfies Action<{ people: string[] } & Window, Schedule[]>,
+          // The event an action is about, as Homing shows it, and what it checks a change against.
+          event: { needs: ['Calendars.ReadWrite'], run: async (access, id) => eventToActOn(await calendarOf(access), id) } satisfies Action<string, unknown>,
+          // What only the person gets, done at once: their own event, a change to it, deleting it, or an answer only they decide.
+          create: { needs: ['Calendars.ReadWrite'], run: async (access, held) => actAtOnce(await calendarOf(access), held) } satisfies Action<OutgoingEvent, Sent>,
+          update: { needs: ['Calendars.ReadWrite'], run: async (access, held) => actAtOnce(await calendarOf(access), held) } satisfies Action<OutgoingEvent, Sent>,
+          cancel: { needs: ['Calendars.ReadWrite'], run: async (access, held) => actAtOnce(await calendarOf(access), held) } satisfies Action<OutgoingEvent, Sent>,
+          respond: { needs: ['Calendars.ReadWrite'], run: async (access, held) => actAtOnce(await calendarOf(access), held) } satisfies Action<OutgoingEvent, Sent>,
         },
+        // What others get, once its owner approved it.
+        sends: {
+          needs: ['Calendars.ReadWrite'],
+          // Free and busy times, and Teams links, are only for an organization's accounts.
+          personal: (tenant) => tenant.toLowerCase() === personalAccounts,
+          check: async (access, held, assistant) => checkEvent(await calendarOf(access), held, assistant),
+          send: async (access, held) => sendEvent(await calendarOf(access), held),
+          went: async (access, held) => wentEvent(await calendarOf(access), held),
+          refusal: eventRefusal,
+        } satisfies Sends<OutgoingEvent>,
       },
     },
     refused: (error) => {
@@ -419,7 +455,7 @@ interface Asking {
   /** Asks Graph something that changes nothing, such as translating ids or searching, with what to ask in a body. */
   post(path: string, body: unknown): Promise<Record<string, unknown>>;
   /** Changes something in the account's own place, at a path of its own, with immutable ids. */
-  change(method: 'POST' | 'PATCH', path: string, body?: unknown): Promise<Record<string, unknown>>;
+  change(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<Record<string, unknown>>;
 }
 
 /** One use of the account's mailbox: what's never read there, and where its emails are. */
@@ -437,6 +473,8 @@ interface Mailbox extends Asking {
 interface Calendar extends Asking {
   never: NeverRead;
   untranslated(how: string): void;
+  /** Records the event an action acted on, once Graph did it. */
+  acted: Access['acted'];
 }
 
 /** A mailbox's folder, as Graph gives it: its name, the folder it's in, and the well-known name of one the never-read list starts with. */
@@ -485,7 +523,7 @@ async function asking(settings: MicrosoftSettings, access: Access): Promise<Aski
     if (++asked > mostRequests) throw new AskedEnough();
     return graph(settings, token, path, { body, signal: access.signal });
   };
-  const change = async (method: 'POST' | 'PATCH', path: string, body?: unknown) => {
+  const change = async (method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown) => {
     if (++asked > mostRequests) throw new AskedEnough();
     return graph(settings, token, path, { change: method, body, prefer: [immutableIds], signal: access.signal });
   };
@@ -1083,9 +1121,9 @@ function addressesOf(recipients: unknown): Party[] {
 }
 
 /** What Homing reads of an event, never its text but where it's read, and when it is as Graph gives it in UTC. */
-const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,location,organizer,attendees,responseStatus,sensitivity,onlineMeeting,onlineMeetingProvider,bodyPreview';
+const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,location,organizer,attendees,responseStatus,sensitivity,onlineMeeting,onlineMeetingProvider,bodyPreview,type,webLink';
 /** What the never-read list and privacy go by: who organizes it and who's invited, whether it's private, and when it is. */
-const eventPlacing = 'id,start,end,isAllDay,originalStartTimeZone,organizer,attendees,sensitivity';
+const eventPlacing = 'id,start,end,isAllDay,originalStartTimeZone,organizer,attendees,sensitivity,type';
 /** Times in UTC, whatever the calendar's own time zone. */
 const inUtc = 'outlook.timezone="UTC"';
 /** How many events a page of an agenda holds, and how many an agenda gives at most. */
@@ -1176,6 +1214,221 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
 /** One event as Graph gives it, with its id, or it's no answer. */
 const eventIn = emailIn;
 
+/**
+ * The IANA time zones Graph documents beside Windows' own names, one for each, which creating and
+ * changing an event take (https://learn.microsoft.com/graph/api/resources/datetimetimezone). Graph says
+ * those may not take every zone, so Homing names only these, or UTC.
+ */
+const graphZones = [
+  'Etc/GMT+12', 'Etc/GMT+11', 'Pacific/Honolulu', 'America/Anchorage', 'America/Santa_Isabel', 'America/Los_Angeles', 'America/Phoenix', 'America/Chihuahua', 'America/Denver',
+  'America/Guatemala', 'America/Chicago', 'America/Mexico_City', 'America/Regina', 'America/Bogota', 'America/New_York', 'America/Indiana/Indianapolis', 'America/Caracas',
+  'America/Asuncion', 'America/Halifax', 'America/Cuiaba', 'America/La_Paz', 'America/Santiago', 'America/St_Johns', 'America/Sao_Paulo', 'America/Argentina/Buenos_Aires',
+  'America/Cayenne', 'America/Godthab', 'America/Montevideo', 'America/Bahia', 'Etc/GMT+2', 'Atlantic/Azores', 'Atlantic/Cape_Verde', 'Africa/Casablanca', 'Etc/GMT',
+  'Europe/London', 'Atlantic/Reykjavik', 'Europe/Berlin', 'Europe/Budapest', 'Europe/Paris', 'Europe/Warsaw', 'Africa/Lagos', 'Africa/Windhoek', 'Europe/Bucharest',
+  'Asia/Beirut', 'Africa/Cairo', 'Asia/Damascus', 'Africa/Johannesburg', 'Europe/Kyiv', 'Europe/Istanbul', 'Asia/Jerusalem', 'Asia/Amman', 'Asia/Baghdad',
+  'Europe/Kaliningrad', 'Asia/Riyadh', 'Africa/Nairobi', 'Asia/Tehran', 'Asia/Dubai', 'Asia/Baku', 'Europe/Moscow', 'Indian/Mauritius', 'Asia/Tbilisi', 'Asia/Yerevan',
+  'Asia/Kabul', 'Asia/Karachi', 'Asia/Kolkata', 'Asia/Colombo', 'Asia/Kathmandu', 'Asia/Dhaka', 'Asia/Yekaterinburg', 'Asia/Bangkok', 'Asia/Novosibirsk', 'Asia/Shanghai',
+  'Asia/Krasnoyarsk', 'Asia/Singapore', 'Australia/Perth', 'Asia/Taipei', 'Asia/Ulaanbaatar', 'Asia/Irkutsk', 'Asia/Tokyo', 'Asia/Seoul', 'Australia/Adelaide',
+  'Australia/Darwin', 'Australia/Brisbane', 'Australia/Sydney', 'Pacific/Port_Moresby', 'Australia/Hobart', 'Asia/Yakutsk', 'Pacific/Guadalcanal', 'Asia/Vladivostok',
+  'Pacific/Auckland', 'Etc/GMT-12', 'Pacific/Fiji', 'Asia/Magadan', 'Pacific/Tongatapu', 'Pacific/Apia', 'Pacific/Kiritimati',
+].filter(isZone);
+
+/**
+ * The time zone Homing names to Graph for an event in a zone: the zone itself where Graph documents
+ * it, and otherwise one Graph documents that's as far from UTC at the event's start and end, so its
+ * times and days are the same: first one that's so in winter and summer too, such as Europe/Berlin
+ * for Europe/Oslo, then any. UTC without one.
+ */
+export function graphZone(zone: string | undefined, start: Date, end: Date): string {
+  if (!zone) return 'UTC';
+  if (graphZones.includes(zone)) return zone;
+  const year = start.getUTCFullYear();
+  const always = [start, end, new Date(Date.UTC(year, 0, 15)), new Date(Date.UTC(year, 6, 15))];
+  const same = (other: string, moments: Date[]) => moments.every((at) => offsetIn(other, at) === offsetIn(zone, at));
+  return graphZones.find((other) => same(other, always)) ?? graphZones.find((other) => same(other, [start, end])) ?? 'UTC';
+}
+
+/**
+ * An event as Graph takes it, made or changed: what the change says, each part left out staying as
+ * it is. Its times as their wall time in its own zone, or in UTC, its text as plain text, which goes
+ * as written, everyone invited by address alone, and a Teams link as Graph makes one.
+ */
+function eventBody(change: EventChange): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (change.subject !== undefined) body.subject = change.subject;
+  if (change.start !== undefined && change.end !== undefined) {
+    const [start, end] = [new Date(change.start), new Date(change.end)];
+    const zone = graphZone(change.zone, start, end);
+    body.start = { dateTime: wallTime(start, zone === 'UTC' ? 'UTC' : zone), timeZone: zone };
+    body.end = { dateTime: wallTime(end, zone === 'UTC' ? 'UTC' : zone), timeZone: zone };
+    body.isAllDay = change.allDay === true;
+  }
+  if (change.where !== undefined) body.location = { displayName: change.where };
+  if (change.text !== undefined) body.body = { contentType: 'text', content: change.text };
+  if (change.teams !== undefined) Object.assign(body, { isOnlineMeeting: change.teams }, change.teams && { onlineMeetingProvider: 'teamsForBusiness' });
+  if (change.attendees !== undefined || change.optional !== undefined) {
+    const invited = (addresses: string[] | undefined, type: 'required' | 'optional') => (addresses ?? []).map((address) => ({ emailAddress: { address }, type }));
+    body.attendees = [...invited(change.attendees, 'required'), ...invited(change.optional, 'optional')];
+  }
+  if (change.showAs !== undefined) body.showAs = change.showAs;
+  return body;
+}
+
+const eventPath = (id: string) => `/v1.0/me/events/${encodeURIComponent(id)}`;
+
+/** An event as it is now, read for acting on it, without its text, or undefined when it isn't there. */
+async function eventNow(use: Calendar, id: string): Promise<CalendarEvent | undefined> {
+  try {
+    return eventOf(eventIn(await use.get(`${eventPath(id)}?$select=${eventFields}`, [immutableIds, inUtc])));
+  } catch (error) {
+    if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * The event an action is about, as Homing shows it, so one withheld shows only when it is and nothing
+ * is done with it, and what approving a change to it checks against. Undefined when it isn't there.
+ */
+async function eventToActOn(use: Calendar, id: string): Promise<{ event: ShownEvent; shown: string } | undefined> {
+  const event = await eventNow(use, id);
+  return event && { event: shownOf(event, use.never), shown: fingerprintOf(event) };
+}
+
+/**
+ * Makes, changes, cancels or answers an event, once: a new one with the id Homing made it with, which
+ * Graph also takes as a promise to make it once; a change; a cancellation, which tells those invited,
+ * or, for an event nobody's invited to, deleting it, which Outlook keeps in Deleted Items; or an
+ * answer, which goes to its organizer.
+ */
+async function sendEvent(use: Calendar, held: OutgoingEvent): Promise<Sent> {
+  if (held.what === 'invitation') {
+    const made = await use.change('POST', '/v1.0/me/events', { ...eventBody(held.change ?? {}), transactionId: held.shown });
+    if (typeof made.id !== 'string' || !graphIds.test(made.id)) throw new MicrosoftUnreachable('Graph');
+    return { id: made.id, link: outlookLink(made.webLink) };
+  }
+  const id = held.event ?? '';
+  if (!graphIds.test(id)) throw new MicrosoftRefused('graph_refused', 'ErrorInvalidIdMalformed');
+  if (held.what === 'update') {
+    const changed = await use.change('PATCH', eventPath(id), eventBody(held.change ?? {}));
+    return { id, link: outlookLink(changed.webLink) ?? held.link };
+  }
+  if (held.what === 'cancellation') {
+    if (held.attendees.length + held.optional.length > 0) await use.change('POST', `${eventPath(id)}/cancel`, { comment: held.text });
+    else await use.change('DELETE', eventPath(id));
+    return { id, link: null };
+  }
+  const how = { accept: 'accept', tentative: 'tentativelyAccept', decline: 'decline' }[held.answer ?? 'accept'];
+  await use.change('POST', `${eventPath(id)}/${how}`, { comment: held.text, sendResponse: true });
+  return { id, link: held.link };
+}
+
+/**
+ * Whether what Homing sent shows in the calendar, by looking, never by sending again: a new event by
+ * the id Homing made it with, in a calendar view around when it is; a change once the event has it;
+ * a cancellation once the event's gone; an answer once it's the person's. Undefined when Homing can't
+ * tell, as when the event it changed or answered is gone.
+ */
+async function wentEvent(use: Calendar, held: OutgoingEvent): Promise<Sent | { waiting: string | null } | undefined> {
+  // Not there an hour after it was approved, it wasn't done.
+  const notYet = { waiting: 'it still didn’t show in your calendar an hour after you approved it, so Homing counts it as not sent' };
+  if (held.what === 'invitation') {
+    if (!held.start || !held.end) return undefined;
+    const [from, until] = [new Date(Date.parse(held.start) - 60_000), new Date(Date.parse(held.end) + 60_000)];
+    const { value } = pageOf(await use.get(`/v1.0/me/calendarView?startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$top=${eventPage}&$select=id,transactionId,webLink`, [immutableIds, inUtc]));
+    const made = value.find((event) => event.transactionId === held.shown && typeof event.id === 'string' && graphIds.test(event.id));
+    return made ? { id: made.id as string, link: outlookLink(made.webLink) } : notYet;
+  }
+  const id = held.event ?? '';
+  const now = await eventNow(use, id);
+  if (!now) return held.what === 'cancellation' || held.answer === 'decline' ? { id, link: null } : undefined;
+  if (held.what === 'update') return hasChange(now, held.change ?? {}) ? { id, link: now.link } : notYet;
+  if (held.what === 'cancellation') return notYet;
+  const answered: Record<string, Answer> = { accept: 'accepted', tentative: 'tentative', decline: 'declined' };
+  return now.answer === answered[held.answer ?? 'accept'] ? { id, link: now.link } : notYet;
+}
+
+/**
+ * Why what waits can't go as it was shown, in plain words for the person: an invitation whose start
+ * passed, or an event that's gone, withheld now, or changed since in what others see of it.
+ */
+async function checkEvent(use: Calendar, held: OutgoingEvent, assistant: string): Promise<string | undefined> {
+  if (held.what === 'invitation') return startPassed(held) ? 'Its start passed before you approved it, so Homing didn’t make it, and nobody was invited.' : undefined;
+  const now = await eventNow(use, held.event ?? '');
+  if (!now) return 'It isn’t in your calendar any more, so nothing was sent.';
+  if (shownOf(now, use.never).shown !== 'whole') return 'It’s private now, or organized by or with someone on your never-read list, so Homing won’t change or answer it. Nothing was sent.';
+  if (fingerprintOf(now) !== held.shown) return `It changed in Outlook after ${assistant} proposed this, so Homing won’t send it. Ask ${assistant} again if you still want it.`;
+  return undefined;
+}
+
+/** Why Graph refused a change to the calendar, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
+function eventRefusal(error: unknown): string | undefined {
+  if (!(error instanceof MicrosoftRefused)) return undefined;
+  if (error.signInAgain) return 'the account needs its owner to sign in to Microsoft again';
+  switch (error.detail) {
+    case 'ErrorAccessDenied':
+      return 'Microsoft didn’t allow Homing to change the calendar: the permission may have been withdrawn';
+    case 'ErrorItemNotFound':
+    case 'http_404':
+      return 'the event was gone from the calendar';
+    case 'ErrorInvalidRecipients':
+      return 'Microsoft found someone invited it can’t send to';
+    default:
+      return `Microsoft refused it (${error.detail ?? error.code})`;
+  }
+}
+
+/**
+ * Does at once, as one use, what only the person gets: makes, changes or deletes their own event, or
+ * answers an invitation only they decide. When Graph didn't answer, it looks once whether it was done,
+ * never doing it again. Records the event it acted on.
+ */
+async function actAtOnce(use: Calendar, held: OutgoingEvent): Promise<Sent> {
+  let done: Sent;
+  try {
+    done = await sendEvent(use, held);
+  } catch (error) {
+    if (!(error instanceof MicrosoftUnreachable)) throw error;
+    const went = await wentEvent(use, held).catch(() => undefined);
+    if (!went || 'waiting' in went) throw error;
+    done = went;
+  }
+  await use.acted(done.id, done.link);
+  return done;
+}
+
+/**
+ * The free and busy times of up to 20 people, as their organization's calendars give them to the
+ * account, in UTC: when each is busy, tentatively, away or working elsewhere, never what or where,
+ * even when Graph gives that. Someone it can't tell about, such as an address outside the
+ * organization, has none.
+ */
+async function freeBusy(use: Calendar, { people, from, until }: { people: string[] } & Window): Promise<Schedule[]> {
+  const answer = await use.post('/v1.0/me/calendar/getSchedule', {
+    schedules: people,
+    startTime: { dateTime: wallTime(from, 'UTC'), timeZone: 'UTC' },
+    endTime: { dateTime: wallTime(until, 'UTC'), timeZone: 'UTC' },
+    availabilityViewInterval: 30,
+  });
+  if (!Array.isArray(answer.value)) throw new MicrosoftUnreachable('Graph');
+  const statuses: Record<string, NonNullable<Schedule['busy']>[number]['status']> = { busy: 'busy', tentative: 'tentative', oof: 'away', workingElsewhere: 'elsewhere' };
+  const at = (value: unknown) => {
+    const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
+    const parsed = typeof dateTime === 'string' && (timeZone === 'UTC' || timeZone === undefined) ? new Date(`${dateTime.replace(/Z$/, '')}Z`) : null;
+    return parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
+  };
+  return people.map((address) => {
+    const found = (answer.value as Record<string, unknown>[]).find((one) => typeof one?.scheduleId === 'string' && one.scheduleId.toLowerCase() === address.toLowerCase());
+    if (!found || found.error || !Array.isArray(found.scheduleItems)) return { address, busy: null };
+    const busy = (found.scheduleItems as Record<string, unknown>[]).flatMap((item) => {
+      const status = typeof item?.status === 'string' ? statuses[item.status] : undefined;
+      const [start, end] = [at(item?.start), at(item?.end)];
+      return status && start && end ? [{ status, start, end }] : [];
+    });
+    return { address, busy: busy.sort((a, b) => a.start.getTime() - b.start.getTime()) };
+  });
+}
+
 /** A day, in milliseconds. */
 const dayLength = 24 * 60 * 60 * 1000;
 
@@ -1210,7 +1463,9 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     zone: text(body.originalStartTimeZone),
     where: text((body.location as { displayName?: unknown } | null)?.displayName),
     organizer: addressesOf([body.organizer])[0] ?? null,
-    attendees: attendees.flatMap((attendee) => addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status) }))),
+    attendees: attendees.flatMap((attendee) =>
+      addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status), ...((attendee as { type?: unknown }).type === 'optional' && { optional: true }) })),
+    ),
     answer: answerOf(body.responseStatus),
     join: typeof join === 'string' && /^https:\/\//.test(join) ? { link: join, teams: body.onlineMeetingProvider === 'teamsForBusiness' } : null,
     text: (() => {
@@ -1220,6 +1475,8 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     preview: text(body.bodyPreview) ?? '',
     // Outlook's private and confidential both keep an event from others who see the calendar.
     private: body.sensitivity === 'private' || body.sensitivity === 'confidential',
+    series: body.type === 'seriesMaster',
+    link: outlookLink(body.webLink),
   };
 }
 
@@ -1249,14 +1506,14 @@ export function textOf(html: string): string {
  * Calls Microsoft Graph with the account's token, at a path, or at a link Graph gave, such as the
  * next page of a list, only when it's Graph's own, so the token never goes anywhere else. With a
  * body, it posts that as JSON, to ask something that changes nothing, such as translating ids. A
- * change, posted or patched, goes only to a path of the account's own, /v1.0/me/…, never to a link,
- * and may be answered with nothing, as sending a draft is.
+ * change, posted, patched or deleted, goes only to a path of the account's own, /v1.0/me/…, never to
+ * a link, and may be answered with nothing, as sending a draft is.
  */
 async function graph(
   settings: MicrosoftSettings,
   access: string,
   path: string,
-  { prefer = [], body: asked, change, signal }: { prefer?: string[]; body?: unknown; change?: 'POST' | 'PATCH'; signal?: AbortSignal } = {},
+  { prefer = [], body: asked, change, signal }: { prefer?: string[]; body?: unknown; change?: 'POST' | 'PATCH' | 'DELETE'; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
   if (!path.startsWith('/') && !path.startsWith(`${settings.graph}/`)) throw new MicrosoftRefused('graph_refused', 'foreign_link');
   if (change && !path.startsWith('/v1.0/me/')) throw new MicrosoftRefused('graph_refused', 'not_own');

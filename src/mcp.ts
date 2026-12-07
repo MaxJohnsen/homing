@@ -56,9 +56,9 @@ import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasks
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { unknownTime, whenOf, type Agenda, type ShownEvent } from './calendar.ts';
-import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Value } from './connectors.ts';
-import { attachmentName, mailbox, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { calendar, isZone, midnightIn, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
+import { attachmentName, mailbox, outside, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
@@ -321,6 +321,53 @@ const mailMoveInput = z.strictObject({
   to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind. Never Drafts, Outbox or Junk Email; Homing makes no folders"),
 }).describe('For mail.move: files emails at once, as the user would');
 
+const calendarName = () => text().max(320).optional().describe("The calendar's address, as `context` gives it. Leave it out when the user has one");
+const eventRef = () => text().describe('The event, by its microsoft:… reference');
+/** A moment as an assistant gives it: an ISO time with its offset, so it's never read in the wrong zone. */
+const moment = (what: string) =>
+  z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/).describe(`${what}, an ISO time with its offset, such as 2027-01-05T10:00:00+01:00`);
+/** The most days an all-day event takes, an event lasts, and free and busy times cover at once. */
+const eventDays = 14;
+const freeDays = 14;
+
+/** What makes or changes an event, every part optional, as calendar.update takes them. */
+const eventFields = {
+  subject: text().max(255).optional().describe('Its subject, as plain text'),
+  start: moment('When it starts').optional(),
+  end: moment('When it ends').optional(),
+  day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('For all day instead of start and end: its first day, YYYY-MM-DD'),
+  days: z.number().int().min(1).max(eventDays).optional().describe('For all day: how many days, 1 if left out'),
+  timeZone: text().max(64).optional().describe("Its own time zone by IANA name, such as Europe/Oslo, usually the user's; needed for all day"),
+  where: text().max(255).optional().describe('Where, as plain text'),
+  text: text().max(20_000).optional().describe('What it says to those invited, as plain text, which goes exactly as written'),
+  teams: z.boolean().optional().describe('True for a Teams link, false for none; work accounts only'),
+  attendees: recipientsOf("Who's invited, replacing everyone invited before").optional(),
+  optional: recipientsOf("Who's invited as optional, replacing those before").optional(),
+  showAs: z.enum(['free', 'tentative', 'busy', 'oof', 'workingElsewhere']).optional().describe('How the user shows meanwhile'),
+};
+
+const calendarCreateInput = z.strictObject({ calendar: calendarName(), ...eventFields, subject: text().max(255).describe('Its subject, as plain text') })
+  .describe("For calendar.create: one event, never a series. One nobody's invited to is made at once; an invitation waits for the user to send it on a card");
+
+const calendarUpdateInput = z.strictObject({ event: eventRef(), ...eventFields })
+  .describe("For calendar.update: changes one event or one occurrence the user organizes. Without anyone invited it's done at once; otherwise it waits for the user on a card");
+
+const calendarCancelInput = z.strictObject({ event: eventRef(), text: text().max(5_000).optional().describe('A message to those invited, as plain text') })
+  .describe("For calendar.cancel: an event of the user's own nobody's invited to is deleted at once; a meeting they organize is cancelled for everyone once they approve it on a card");
+
+const calendarRespondInput = z.strictObject({
+  event: eventRef(),
+  answer: z.enum(['accept', 'tentative', 'decline']),
+  text: text().max(5_000).optional().describe('A message to its organizer, as plain text'),
+}).describe("For calendar.respond: answers an invitation. Accepting one from the user's own organization without a message is done at once; the rest waits for the user on a card");
+
+const calendarFreeInput = z.strictObject({
+  calendar: calendarName(),
+  people: z.array(text().max(254)).min(1).max(20).describe('1 to 20 people, by email address alone'),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('The first day, YYYY-MM-DD, in UTC'),
+  until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe(`The last day, YYYY-MM-DD, in UTC: up to ${freeDays - 1} days after from`),
+}).describe('For calendar.free: when people in the user\'s organization are busy, never what or where. Work accounts only');
+
 const mailMarkInput = z.strictObject({
   emails: emailsRef(),
   read: z.boolean().optional().describe('True for read, false for unread'),
@@ -564,11 +611,13 @@ export function mcpServer(
         action: z.enum([
           'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
           'mailbox.list', 'mailbox.never_read', 'calendar.list', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
+          'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond',
         ]),
         // Anything else goes on to the action's own check, which says exactly what doesn't fit.
         input: z.union([
           guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
-          mailboxListInput, neverReadInput, calendarListInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput, z.record(z.string(), z.unknown()),
+          mailboxListInput, neverReadInput, calendarListInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput,
+          calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, z.record(z.string(), z.unknown()),
         ]),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -582,6 +631,9 @@ export function mcpServer(
       // And mail is written and organized in the mailbox itself, as the user.
       if (action === 'mail.send' || action === 'mail.reply' || action === 'mail.forward') return composeAction(broker, principal, links, action, input, card);
       if (action === 'mail.move' || action === 'mail.mark') return organizeAction(broker, principal, links, action, input);
+      // And events are made, changed, cancelled and answered in the calendar itself.
+      if (action === 'calendar.free') return freeAction(broker, principal, links, input);
+      if (action === 'calendar.create' || action === 'calendar.update' || action === 'calendar.cancel' || action === 'calendar.respond') return eventAction(broker, principal, links, action, input, card);
       return answer((s) => {
         switch (action) {
           case 'guidance.propose':
@@ -2148,9 +2200,15 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
     const { mail } = change;
     const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
     const everyone = [...mail.to, ...mail.cc, ...mail.bcc];
-    const more = everyone.length - recipientsAtMost;
-    const who = more > 0 ? `${everyone.slice(0, recipientsAtMost).map(recipientLine).join(', ')} and ${more} more` : everyone.map(recipientLine).join(', ');
-    return `Send ${what} from ${plainLine(mail.from)} to ${who || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
+    return `Send ${what} from ${plainLine(mail.from)} to ${peopleLine(everyone, recipientsAtMost) || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
+  }
+  if (proposal.action === 'send' && change.event) {
+    const { event } = change;
+    const who = peopleLine([...event.attendees, ...event.optional], recipientsAtMost);
+    const when = whenOf(timesOf(event));
+    if (event.what === 'answer') return `Send the user's answer, ${answerSaid[event.answer ?? 'accept']}, to ${event.organizer ? recipientLine(event.organizer) : 'its organizer'}, for ${quoted(event.subject ?? '')}, ${when}${event.text ? ', with a message' : ''}`;
+    const what = { invitation: 'an invitation', update: 'a change', cancellation: 'a cancellation' }[event.what];
+    return `Send ${what} from ${plainLine(event.from)} to ${who || 'nobody'}, for ${quoted(event.subject ?? '')}, ${when}`;
   }
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
@@ -2270,7 +2328,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
   switch (proposal.state) {
     case 'open':
-      if (proposal.action === 'send') return `Waiting for the user to send it, until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has been sent; the draft is in their Drafts.`;
+      if (proposal.action === 'send') return `Waiting for the user to send it, until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has been sent${proposal.change.mail ? '; the draft is in their Drafts' : ''}.`;
       return proposal.request
         ? `Waiting for the user to send this request to the space's admins, until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`
         : `Waiting for the user's approval until ${day(proposal.expiresAt)}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`;
@@ -2308,7 +2366,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       }
       return `${decider} approved it on ${day(proposal.decidedAt!)}, and it applies now. Call \`context\` for the rules as they are.`;
     case 'rejected':
-      if (proposal.action === 'send') return `The user decided not to send it, on ${day(proposal.decidedAt!)}. Nothing was sent, and the draft is still in their Drafts.`;
+      if (proposal.action === 'send') return `The user decided not to send it, on ${day(proposal.decidedAt!)}.${unsentSaid(proposal)}`;
       if (proposal.action === 'publish' || proposal.action === 'share task') return `The user decided not to share it, on ${day(proposal.decidedAt!)}. Don't propose sharing it again unless they ask.`;
       if (proposal.action === 'archive space' || proposal.action === 'archive page') {
         return `The user kept it open, on ${day(proposal.decidedAt!)}. Nothing was archived. Don't suggest archiving it again unless they ask.`;
@@ -2326,26 +2384,39 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       if (moved) return `Withdrawn on ${day(proposal.decidedAt!)}, when ${proposal.decidedIn} moved its page to ${moved}, so nothing was shared. If the user still wants it shared, propose it where it is now.`;
       // A suggestion of the assistant's own that was withdrawn counts as turned down.
       const own = (proposal.action === 'add space' || proposal.action === 'archive space' || proposal.action === 'archive page') && !proposal.change.asked;
-      const unsent = proposal.action === 'send' ? ' Nothing was sent, and the draft is still in their Drafts.' : '';
+      const unsent = proposal.action === 'send' ? unsentSaid(proposal) : '';
       return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${day(proposal.decidedAt!)}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
     }
     case 'expired':
       return proposal.action === 'add space'
         ? `Nobody decided it before ${day(proposal.expiresAt)}, so nothing was created.${proposal.change.asked ? '' : " Don't suggest it again unless the user asks."}`
-        : `Nobody decided it before ${day(proposal.expiresAt)}, so it expired and nothing changed.${proposal.action === 'send' ? ' Nothing was sent, and the draft is still in their Drafts.' : ''}`;
+        : `Nobody decided it before ${day(proposal.expiresAt)}, so it expired and nothing changed.${proposal.action === 'send' ? unsentSaid(proposal) : ''}`;
   }
 }
 
-/** How sending an email the user approved ended, for an agent: never to be sent again. */
+/** That nothing was sent, and for an email, that its draft is still there. */
+const unsentSaid = (proposal: Proposal) => (proposal.change.mail ? ' Nothing was sent, and the draft is still in their Drafts.' : ' Nothing was sent.');
+
+/** What went once it was sent, for an agent: the sent email, or the event it made, changed, cancelled or answered. */
+function wentSaid(proposal: Proposal): string {
+  const event = proposal.change.event;
+  if (!event) return `it was sent. The sent email is ${proposal.result}, which \`read\` opens.`;
+  if (event.what === 'invitation') return `the event was made and the invitations sent. The event is ${proposal.result}, which \`read\` opens.`;
+  if (event.what === 'update') return `the change was made and sent to those invited. The event is ${proposal.result}, which \`read\` opens.`;
+  if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
+  return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer. The event is ${proposal.result}, which \`read\` opens.`;
+}
+
+/** How sending what the user approved ended, for an agent: never to be sent again. */
 function sentSaid(proposal: Proposal): string {
   const approved = `The user approved sending it on ${day(proposal.decidedAt!)}`;
   switch (proposal.outcome) {
     case 'sent':
-      return `${approved}, and it was sent. The sent email is ${proposal.result}, which \`read\` opens.`;
+      return `${approved}, and ${wentSaid(proposal)}`;
     case 'refused':
-      return `${approved}, but it wasn't sent: ${proposal.result}. The draft is still in their Drafts. Tell the user; don't write it again unless they ask.`;
+      return `${approved}, but it wasn't sent: ${proposal.result}.${proposal.change.mail ? " The draft is still in their Drafts. Tell the user; don't write it again unless they ask." : " Tell the user; don't propose it again unless they ask."}`;
     case 'unknown':
-      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in their Sent Items in Outlook.`;
+      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in ${proposal.change.mail ? 'their Sent Items' : 'their calendar'} in Outlook.`;
     default:
       return `${approved}, and Homing is sending it now. \`read\` it again in a few minutes to learn how it ended. Never write it again meanwhile.`;
   }
@@ -2532,7 +2603,10 @@ async function connectedSources(broker: Broker, principal: AgentPrincipal, sourc
 
 /** What `act` does in a kind of place, as context says it after the place's name, once the system allows every action there. */
 const actionsSaid: Record<string, string> = {
-  calendar: '`act` calendar.list gives its agenda between two days',
+  calendar:
+    "`act` calendar.list gives its agenda between two days; calendar.free shows when people in the user's organization are busy; " +
+    'calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: ' +
+    'what only the user gets happens at once, and what others get waits for the user to send it on a card',
   mailbox:
     '`act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, ' +
     'which the user sends only by approving it on a card, or leave it in their Drafts',
@@ -2697,18 +2771,22 @@ const refusedWith = (text: string): CallToolResult => ({ isError: true, content:
 const listed = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ');
 
 /**
- * The user's own mailbox an email's reference is in, for acting on that email. A reference to
- * anyone else's, or to nothing, is refused the same way, so whether it exists is never told.
+ * The user's own place of a kind an item's reference is in, such as the mailbox an email is in, for
+ * acting on it. A reference to anyone else's, or to nothing, is refused the same way, so whether it
+ * exists is never told.
  */
-async function mailboxOfEmail(broker: Broker, principal: AgentPrincipal, value: string): Promise<{ place: Place; id: string }> {
+async function placeOfItem(broker: Broker, principal: AgentPrincipal, value: string, kind: string, words: Words): Promise<{ place: Place; id: string }> {
   const ref = parseReference(broker.connectors, value);
   const connector = connectorOf(broker.connectors, value);
-  if (!ref && connector) throw new Refused(`"${plainLine(value)}" isn't an email's reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
+  if (!ref && connector) throw new Refused(`"${plainLine(value)}" isn't ${words.anItem}'s reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
   const place = ref && (await placeNamed(broker, principal, ref));
-  if (!ref || !place || place.kind !== 'mailbox') throw new Refused(noItem(mailbox));
+  if (!ref || !place || place.kind !== kind) throw new Refused(noItem(words));
   if (place.removed) throw new Refused(capitalize(problemText(broker.connectors, place, 'removed', 'acting')));
   return { place, id: ref.id };
 }
+
+/** The user's own mailbox an email's reference is in. */
+const mailboxOfEmail = (broker: Broker, principal: AgentPrincipal, value: string) => placeOfItem(broker, principal, value, 'mailbox', mailbox);
 
 /** Why acting in a place didn't happen, in a sentence for the assistant, with how long to wait when the system said. */
 function actingProblem(links: Links, place: Place, problem: Problem | 'never read' | 'not there', retryAfter?: number): string {
@@ -2716,6 +2794,12 @@ function actingProblem(links: Links, place: Place, problem: Problem | 'never rea
   const wait = retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
   const never = problem === 'never read' ? ' Homing doesn’t reply to, forward, move or mark it. Nothing changed.' : '';
   return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connections(place.space)))}${never}${wait}`;
+}
+
+/** People as a list of recipients says them, the first so many and how many more. */
+function peopleLine(people: Party[], atMost = Infinity): string {
+  const more = people.length - atMost;
+  return more > 0 ? `${people.slice(0, atMost).map(recipientLine).join(', ')} and ${more} more` : people.map(recipientLine).join(', ');
 }
 
 /** "Ben Ek" <ben@beta.test>, as a list of recipients says each. */
@@ -2890,6 +2974,303 @@ function marksSaid(marks: Marks): string {
     marks.read !== undefined && `marked as ${marks.read ? 'read' : 'unread'}`,
     marks.flag && { flagged: 'flagged', done: 'its flag marked done', none: 'its flag cleared' }[marks.flag],
   ].filter(Boolean).join(', and ');
+}
+
+/** An answer to an invitation, as Homing says it. */
+const answerSaid: Record<NonNullable<OutgoingEvent['answer']>, string> = { accept: 'accepting', tentative: 'tentatively accepting', decline: 'declining' };
+
+/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, the nearest midnights in UTC, as Homing reads them. */
+const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'zone'>) => {
+  const at = (value: string | null) => (value === null ? null : new Date(event.allDay ? Math.round(Date.parse(value) / dayLength) * dayLength : Date.parse(value)));
+  return { start: at(event.start), end: at(event.end), allDay: event.allDay, zone: event.zone };
+};
+
+/** Where the user lets Homing act, when a place to act in isn't there yet. */
+async function calendarToAct(broker: Broker, principal: AgentPrincipal, links: Links, action: string, named: string | undefined): Promise<Place> {
+  const place = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'calendar', action, named));
+  if ('refused' in place) {
+    throw new Refused(
+      place.allowIn
+        ? `${place.refused} Homing reaches it once the user lets Homing act for them: in Homing, at ${links.connections(place.allowIn.space)}, with Let Homing act for you. Nothing changed.`
+        : place.refused,
+    );
+  }
+  return place;
+}
+
+/** Whether a place is in a personal account, which belongs to no organization. */
+const personalIn = (links: Links, place: Place) => kindOf(links.connectors.get(place.connector), place.kind)?.sends?.personal(place.tenant) ?? false;
+
+/** Whether a calendar is an organization's, which has Teams links and others' free and busy times, or refuses saying so, before anything is asked of its system. */
+function organizationOnly(links: Links, place: Place, what: string) {
+  const connector = links.connectors.get(place.connector);
+  if (personalIn(links, place)) {
+    throw new Refused(`${capitalize(what)} only work in a work or school account, and the user's calendar ${placeName(place)} is a personal one. Nothing was asked of ${connector?.vendor ?? place.connector}.`);
+  }
+}
+
+/** Busy times as an assistant reads them, at most so many for each person. */
+const busyShown = 100;
+const busySaid = { busy: 'busy', tentative: 'tentative', away: 'away', elsewhere: 'working elsewhere' } as const;
+
+/**
+ * When people in the user's organization are busy between two days, in UTC, as their calendars give
+ * them to the user's account, for finding a time: never what or where, even when Microsoft gives it.
+ * Only for an organization's calendar, which is refused before Microsoft is asked otherwise.
+ */
+async function freeAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown): Promise<CallToolResult> {
+  try {
+    const asked = inputFor('calendar.free', calendarFreeInput, input);
+    const people = [...new Set(asked.people.map((address) => address.trim().toLowerCase()))];
+    const odd = people.find((address) => hides(address) || !plainAddress.test(address));
+    if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each person by their address alone, such as cara@acme.test.`);
+    const [from, last] = [dayOf(asked.from), dayOf(asked.until)];
+    if (!from || !last) throw new Refused(`"${plainLine(!from ? asked.from : asked.until)}" isn't a day. Give days as YYYY-MM-DD, such as 2026-12-07.`);
+    if (last < from) throw new Refused('until comes before from. Give the first day as from and the last as until.');
+    const days = Math.round((last.getTime() - from.getTime()) / dayLength) + 1;
+    if (days > freeDays) throw new Refused(`That's ${days} days, and free and busy times cover at most ${freeDays} at once. Ask for fewer days at a time.`);
+    const place = await calendarToAct(broker, principal, links, 'free', asked.calendar);
+    organizationOnly(links, place, 'free and busy times');
+    const window = { people, from, until: new Date(last.getTime() + dayLength) };
+    const acted = await actIn<typeof window, Schedule[]>(broker, principal, place, 'free', window, 'calendar.free');
+    if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
+    const [first, end] = [day(from), day(last)];
+    const lines = acted.done.map(({ address, busy }) => {
+      if (busy === null) return `- <${plainLine(address)}>: Microsoft couldn't tell, as for someone outside the user's organization.`;
+      if (busy.length === 0) return `- <${plainLine(address)}>: free throughout.`;
+      const shown = busy.slice(0, busyShown).map((one) => `${busySaid[one.status]} ${whenOf({ start: one.start, end: one.end, allDay: false, zone: null }).replace(' UTC', '')}`);
+      return `- <${plainLine(address)}>: ${shown.join('; ')}${busy.length > busyShown ? `; and ${busy.length - busyShown} more, which this leaves out` : ''}.`;
+    });
+    return {
+      content: [{
+        type: 'text',
+        text: [
+          `# When they're busy, ${first === end ? `on ${first}` : `from ${first} to ${end}`}, in UTC`,
+          `As their calendars in the user's organization show them to the user's account ${placeName(place)}: when each is busy, never what or where. ` +
+            'Between those times each is free, though perhaps outside their working hours. Make an invitation with calendar.create, which waits for the user to send it.',
+          '',
+          ...lines,
+        ].join('\n'),
+      }],
+    };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message);
+    console.error(error);
+    return refusedWith('Something went wrong in Homing. Tell the user, and try again later.');
+  }
+}
+
+/** When an event is, from what an assistant gave: from one moment until another, or all day in its own time zone. Undefined when it gave nothing. */
+function timingOf(asked: { start?: string; end?: string; day?: string; days?: number; timeZone?: string }): Pick<EventChange, 'start' | 'end' | 'allDay' | 'zone'> | undefined {
+  const zone = asked.timeZone?.trim();
+  if (zone !== undefined && !isZone(zone)) throw new Refused(`"${plainLine(zone)}" isn't a time zone. Give one by its IANA name, such as Europe/Oslo. Nothing changed.`);
+  if (asked.day !== undefined) {
+    if (asked.start !== undefined || asked.end !== undefined) throw new Refused('Give either start and end, or day for all day, not both. Nothing changed.');
+    if (!zone) throw new Refused("An all-day event needs its time zone, since a day starts at another moment in each: give the user's as timeZone, such as Europe/Oslo. Nothing changed.");
+    const first = dayOf(asked.day);
+    if (!first) throw new Refused(`"${plainLine(asked.day)}" isn't a day. Give it as YYYY-MM-DD. Nothing changed.`);
+    const after = day(new Date(first.getTime() + (asked.days ?? 1) * dayLength));
+    return { start: midnightIn(asked.day, zone).toISOString(), end: midnightIn(after, zone).toISOString(), allDay: true, zone };
+  }
+  if (asked.start === undefined && asked.end === undefined) {
+    if (asked.days !== undefined || zone !== undefined) throw new Refused('days and timeZone go with when it is: give start and end, or day. Nothing changed.');
+    return undefined;
+  }
+  if (asked.start === undefined || asked.end === undefined) throw new Refused('Give both start and end. Nothing changed.');
+  const [start, end] = [new Date(asked.start), new Date(asked.end)];
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new Refused('start or end isn\'t a time. Give each as an ISO time with its offset, such as 2027-01-05T10:00:00+01:00. Nothing changed.');
+  if (end <= start) throw new Refused('end comes before start. Nothing changed.');
+  if (end.getTime() - start.getTime() > eventDays * dayLength) throw new Refused(`An event lasts at most ${eventDays} days through Homing. Nothing changed.`);
+  return { start: start.toISOString(), end: end.toISOString(), allDay: false, ...(zone && { zone }) };
+}
+
+/** The people an assistant invites, by address alone, or refuses one that isn't. */
+function invitedOf(addresses: string[] | undefined): string[] | undefined {
+  if (addresses === undefined) return undefined;
+  const all = [...new Set(addresses.map((address) => address.trim()))];
+  const hiding = all.find(hides);
+  if (hiding !== undefined) throw new Refused(`The address ${quoted(hiding)} has characters that hide or turn text around, so it wouldn't go where the user sees. Give each person by their plain address. Nothing changed.`);
+  const odd = all.find((address) => !plainAddress.test(address));
+  if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each person by their address alone, such as ben@beta.test. Nothing changed.`);
+  return all;
+}
+
+const byAddress = (addresses: string[]): Party[] => addresses.map((address) => ({ name: null, address }));
+
+/**
+ * Makes, changes, cancels or answers an event in the user's calendar, as the user (spec §6). What
+ * only they get happens at once and is recorded: their own event nobody's invited to, a change to it,
+ * deleting it, or accepting an invitation from someone in their own organization without a message.
+ * What others get waits for them, as a send proposal they approve on the card or the page, which shows
+ * exactly what goes: an invitation, a change or cancellation of a meeting, and any other answer. A
+ * withheld event, a whole series, and anyone else's event are never acted on.
+ */
+async function eventAction(
+  broker: Broker,
+  principal: AgentPrincipal,
+  links: Links,
+  action: 'calendar.create' | 'calendar.update' | 'calendar.cancel' | 'calendar.respond',
+  input: unknown,
+  card: boolean,
+): Promise<CallToolResult> {
+  try {
+    const asked =
+      action === 'calendar.create' ? inputFor(action, calendarCreateInput, input)
+      : action === 'calendar.update' ? inputFor(action, calendarUpdateInput, input)
+      : action === 'calendar.cancel' ? inputFor(action, calendarCancelInput, input)
+      : inputFor(action, calendarRespondInput, input);
+    const fields = asked as z.infer<typeof calendarUpdateInput> & { answer?: 'accept' | 'tentative' | 'decline' };
+    const said = (fields.text ?? '').replace(/\r\n?/g, '\n');
+    if ([said, fields.subject ?? '', fields.where ?? ''].some(hides)) throw new Refused(hiddenText);
+    if (/[\n\t]/.test(`${fields.subject ?? ''}${fields.where ?? ''}`)) throw new Refused('A subject and where it is are one line each. Write them without line breaks. Nothing changed.');
+    const timing = action === 'calendar.create' || action === 'calendar.update' ? timingOf(fields) : undefined;
+    if (action === 'calendar.create' && !timing) throw new Refused('Say when it is: start and end, or day for all day. Nothing changed.');
+    const [attendees, optional] = [invitedOf(fields.attendees), invitedOf(fields.optional)];
+    const name = action.slice('calendar.'.length);
+
+    let held: OutgoingEvent;
+    let place: Place;
+    let before: CalendarEvent | null = null;
+    if (action === 'calendar.create') {
+      place = await calendarToAct(broker, principal, links, 'create', (asked as z.infer<typeof calendarCreateInput>).calendar);
+      if (fields.teams) organizationOnly(links, place, 'Teams links');
+      held = {
+        what: 'invitation',
+        from: place.address,
+        personal: personalIn(links, place),
+        event: null,
+        // Graph makes an event with this id once, and Homing finds it by it.
+        shown: crypto.randomUUID(),
+        subject: fields.subject ?? null,
+        start: timing!.start!,
+        end: timing!.end!,
+        allDay: timing!.allDay === true,
+        zone: timing!.zone ?? null,
+        where: fields.where ?? null,
+        teams: fields.teams === true,
+        organizer: { name: null, address: place.address },
+        attendees: byAddress(attendees ?? []),
+        optional: byAddress(optional ?? []),
+        text: said,
+        change: { subject: fields.subject, ...timing, where: fields.where, text: fields.text === undefined ? undefined : said, teams: fields.teams, attendees, optional, showAs: fields.showAs },
+        answer: null,
+        link: null,
+      };
+    } else {
+      const item = await placeOfItem(broker, principal, (asked as { event: string }).event, 'calendar', calendar);
+      place = item.place;
+      if (fields.teams) organizationOnly(links, place, 'Teams links');
+      const found = await actIn<string, { event: ShownEvent; shown: string } | undefined>(broker, principal, place, 'event', item.id, 'read');
+      if ('problem' in found) return refusedWith(actingProblem(links, place, found.problem, found.retryAfter));
+      if (!found.done) return refusedWith(actingProblem(links, place, 'not there'));
+      const { event, shown } = found.done;
+      if (event.shown !== 'whole') {
+        return refusedWith(
+          `That event is ${event.shown === 'private' ? 'private' : "organized by or with someone on the never-read list of the user's mailbox"}, so Homing doesn't change, cancel or answer it. The user can, in Outlook. Nothing changed.`,
+        );
+      }
+      if (event.series) return refusedWith('That is a whole series, and Homing changes, cancels or answers one event or one occurrence at a time: give an occurrence by its reference, as calendar.list gives it. Nothing changed.');
+      const organizes = event.answer === 'organizer';
+      if (action === 'calendar.respond' && organizes) return refusedWith('The user organizes that event, so there is no invitation to answer. Nothing changed.');
+      if (action === 'calendar.cancel' && !organizes) return refusedWith('The user is invited to that event, not its organizer, so only its organizer cancels it. Answer it with calendar.respond instead, such as declining. Nothing changed.');
+      if (action === 'calendar.update' && !organizes) return refusedWith('Only its organizer changes that event, and the user is invited to it. Answer it with calendar.respond instead. Nothing changed.');
+      before = event;
+      const invited = (onlyOptional: boolean) => event.attendees.filter((one) => Boolean(one.optional) === onlyOptional).map(({ name, address }) => ({ name, address }));
+      const common = {
+        from: place.address,
+        personal: personalIn(links, place),
+        event: event.id,
+        shown,
+        subject: event.subject,
+        start: event.start?.toISOString() ?? null,
+        end: event.end?.toISOString() ?? null,
+        allDay: event.allDay,
+        zone: event.zone,
+        where: event.where,
+        teams: Boolean(event.join?.teams),
+        organizer: event.organizer,
+        attendees: invited(false),
+        optional: invited(true),
+        text: said,
+        change: null,
+        answer: null,
+        link: event.link,
+      };
+      if (action === 'calendar.update') {
+        const change: EventChange = Object.fromEntries(
+          Object.entries({
+            subject: fields.subject,
+            ...timing,
+            where: fields.where,
+            text: fields.text === undefined ? undefined : said,
+            teams: fields.teams,
+            // Everyone invited is one list: the part left out stays as it is.
+            ...((attendees || optional) && { attendees: attendees ?? invited(false).map((one) => one.address ?? ''), optional: optional ?? invited(true).map((one) => one.address ?? '') }),
+            showAs: fields.showAs,
+          }).filter(([, value]) => value !== undefined),
+        );
+        if (Object.keys(change).length === 0) return refusedWith('Say what to change: any of subject, start and end or day, timeZone, where, text, teams, attendees, optional and showAs. Nothing changed.');
+        held = {
+          ...common,
+          what: 'update',
+          subject: change.subject ?? common.subject,
+          ...(timing && { start: timing.start!, end: timing.end!, allDay: timing.allDay === true, zone: timing.zone ?? null }),
+          where: change.where ?? common.where,
+          teams: change.teams ?? common.teams,
+          attendees: change.attendees ? byAddress(change.attendees) : common.attendees,
+          optional: change.optional ? byAddress(change.optional) : common.optional,
+          change,
+        };
+      } else if (action === 'calendar.cancel') {
+        held = { ...common, what: 'cancellation' };
+      } else {
+        // An answer goes to its organizer alone.
+        held = { ...common, what: 'answer', attendees: [], optional: [], answer: fields.answer ?? 'accept' };
+      }
+    }
+
+    if (!reachesOthers(held, before)) return await ownChange(broker, principal, links, place, name, held, action);
+
+    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, event: held }));
+    const thing = { invitation: 'The invitation', update: 'The change', cancellation: 'The cancellation', answer: 'The answer' }[held.what];
+    const where = card
+      ? `Homing shows them exactly what goes in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
+      : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
+    const text =
+      `${thing} waits for the user to send it, since others get it (${ref('proposal', proposal.id)}): ${describeProposal(proposal)}. Nothing has been sent, and nothing in the calendar changed. ${where}\n\n` +
+      'Only they can send it, so never say it was sent until `read` shows it was.';
+    return card
+      ? { content: [{ type: 'text', text }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: text } }
+      : { content: [{ type: 'text', text }] };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message);
+    console.error(error);
+    return refusedWith('Something went wrong in Homing. Tell the user, and try again later.');
+  }
+}
+
+/**
+ * Does at once what only the user gets, as the user, recorded with the assistant and the event. When
+ * Microsoft didn't answer and Homing can't tell whether it was done, it says so, so the assistant
+ * looks before asking again.
+ */
+async function ownChange(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, name: string, held: OutgoingEvent, action: string): Promise<CallToolResult> {
+  const acted = await actIn<OutgoingEvent, Sent>(broker, principal, place, name, held, action as `${string}.${string}`);
+  if ('problem' in acted) {
+    if (acted.problem === 'unreachable') {
+      const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
+      return refusedWith(`${vendor} didn't answer for the user's calendar ${placeName(place)}, so Homing can't tell whether it was done. Look with calendar.list or \`read\` before asking again.`);
+    }
+    return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
+  }
+  const reference = referenceTo(place, acted.done.id);
+  const event = `${quoted(held.subject ?? '')}, ${whenOf(timesOf(held))}`;
+  const done =
+    held.what === 'invitation' ? `Made ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody. It's ${reference}.`
+    : held.what === 'update' ? `Changed ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody. It's ${reference}.`
+    : held.what === 'cancellation' ? `Deleted ${event} at once from the user's calendar ${placeName(place)}; Outlook keeps it in Deleted Items. Nobody was invited, so nobody was told.`
+    : `Answered at once, ${answerSaid[held.answer ?? 'accept']} ${event}: its organizer, ${held.organizer ? recipientLine(held.organizer) : 'in the user\'s organization'}, was told. It's ${reference}.`;
+  return { content: [{ type: 'text', text: `${done} Recorded for the user with you as the assistant.` }] };
 }
 
 /** A day as the assistant gives it, YYYY-MM-DD, as the start of that day in UTC. */

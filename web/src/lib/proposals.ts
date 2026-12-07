@@ -92,15 +92,32 @@ export interface ProposalData {
   } | null;
   /** Several related changes decided at once: each as it is now, and what they add up to. */
   plan?: PlanData | null;
-  /** An email to send from your mailbox: exactly what goes, and once you sent it, how that ended. */
+  /** Something to send from one of your places, an email or what goes from your calendar: exactly what goes, and once you sent it, how that ended. */
   send?: SendData | null;
 }
 
-/** Someone an email goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
+/** Someone an email or an invitation goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
 export interface Recipient {
   name: string | null;
   address: string | null;
   outside: boolean;
+}
+
+/** How sending what waits ended, once you sent it, and what sending it checks it against. */
+interface Sending {
+  /** Once you sent it: still sending, sent, refused, or Homing can't tell. */
+  outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
+  endedAt: string | null;
+  /** Why it wasn't sent, or while it waits, why it can't be any more, such as that it was changed in Outlook. */
+  problem: string | null;
+  /** What sending it checks it against, so only what was shown is sent. */
+  shown: string;
+  /** The account it goes from. */
+  from: string;
+  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
+  /** Where it opens in Outlook. */
+  link: string | null;
 }
 
 /**
@@ -108,11 +125,9 @@ export interface Recipient {
  * account it goes from, every recipient by address, its subject and text, the email it quotes and
  * the attachments it takes along, where its draft opens, and how sending it ended.
  */
-export interface SendData {
+export interface EmailSendData extends Sending {
+  what: 'email';
   kind: 'new' | 'reply' | 'reply all' | 'forward';
-  from: string;
-  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
-  personal: boolean;
   to: Recipient[];
   cc: Recipient[];
   bcc: Recipient[];
@@ -121,15 +136,37 @@ export interface SendData {
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along, those shown in its text included: each by its name, if it has one. */
   attachments: { name: string | null; inline: boolean }[];
-  link: string | null;
-  /** Once you sent it: still sending, sent, refused, or Homing can't tell. */
-  outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
-  endedAt: string | null;
-  /** Why it wasn't sent, or while it waits, why it can't be any more, such as that it was changed in Outlook. */
-  problem: string | null;
-  /** What sending it checks it against, so only what was shown is sent. */
-  shown: string;
 }
+
+/**
+ * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
+ * you organize, or your answer to one. The event as it will be, when in UTC, shown in your own time
+ * zone, where, whether it has a Teams link, its organizer, everyone it reaches by address, the text
+ * that goes with it, what a change changes, and your answer.
+ */
+export interface EventSendData extends Sending {
+  what: 'invitation' | 'update' | 'cancellation' | 'answer';
+  subject: string | null;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  /** Its own time zone, as the calendar names it. */
+  zone: string | null;
+  where: string | null;
+  teams: boolean;
+  organizer: Recipient | null;
+  attendees: Recipient[];
+  optional: Recipient[];
+  text: string;
+  /** For a change: what it changes. */
+  changes: ('subject' | 'time' | 'where' | 'teams' | 'invited' | 'text')[];
+  answer: 'accept' | 'tentative' | 'decline' | null;
+}
+
+export type SendData = EmailSendData | EventSendData;
+
+/** What waits to be sent, as Home and the heading name it. */
+export const sendsSaid: Record<SendData['what'], string> = { email: 'an email', invitation: 'an invitation', update: 'a change to a meeting', cancellation: 'a cancellation', answer: 'an answer' };
 
 /**
  * A plan, as the decision page and the card show it: the space it creates, if it does, each change
@@ -261,6 +298,8 @@ export interface WaitingData extends Pick<ProposalData, 'id' | 'assistant' | 'sp
   spaceId: string;
   /** For a plan: how many changes it makes in its space. The text is the space it creates, if it creates one. */
   changes?: number | null;
+  /** For something to send: what it is. The text is its subject. */
+  sends?: SendData['what'] | null;
   /** For a space: whether you asked for it. */
   asked?: boolean;
   /** For a change of members: what changes. The text is who, by name or email. */
@@ -287,11 +326,13 @@ export function wantsTo(
     text?: string | null;
     plan?: Pick<PlanData, 'create' | 'steps'> | null;
     changes?: number | null;
+    sends?: SendData['what'] | null;
+    send?: Pick<SendData, 'what'> | null;
   },
   withPlace = true,
 ): string {
   const { assistant, action, kind, request } = proposal;
-  if (action === 'send') return `${assistant} wants to send an email`;
+  if (action === 'send') return `${assistant} wants to send ${sendsSaid[proposal.send?.what ?? proposal.sends ?? 'email']}`;
   if (action === 'plan') {
     // The changes in the space it creates, which isn't one of them, or all of them.
     const changes = proposal.plan?.steps.length ?? proposal.changes ?? 0;
@@ -439,18 +480,27 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const yours = Boolean(request?.yours);
   // Withdrawn by you or your assistant: it ended without being decided. Sharing ends when the page moves.
   if (state === 'withdrawn' && proposal.movedTo) return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy} moved its page to ${proposal.movedTo} before you decided it, so nothing was shared.` };
-  if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'}, so nothing was sent. It’s still in your Drafts.` };
+  // What's left once nothing was sent: an email's draft; nothing in the calendar changed.
+  const left = proposal.send?.what === 'email' ? ' It’s still in your Drafts.' : proposal.send ? ' Nothing in your calendar changed.' : '';
+  if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'}, so nothing was sent.${left}` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
   if (action === 'send' && proposal.send) {
     const { send } = proposal;
+    const went: Record<SendData['what'], string> = {
+      email: `It went from ${send.from}, and it’s in your Sent Items.`,
+      invitation: 'It’s in your calendar, and everyone invited got the invitation.',
+      update: 'Your calendar has the change, and everyone invited got it.',
+      cancellation: 'It’s gone from your calendar, and everyone invited was told.',
+      answer: 'Your answer went to its organizer.',
+    };
     if (state === 'approved') {
-      if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: `It went from ${send.from}, and it’s in your Sent Items.` };
-      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? 'Microsoft didn’t send it')}. It’s still in your Drafts.` };
-      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: 'Look in your Sent Items in Outlook. Homing won’t send it again.' };
+      if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: went[send.what] };
+      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? 'Microsoft didn’t send it')}.${left}` };
+      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in your ${send.what === 'email' ? 'Sent Items' : 'calendar'} in Outlook. Homing won’t send it again.` };
       return { kind: 'sent', heading: 'Sending', detail: `Homing is sending it from ${send.from}.` };
     }
-    if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. It’s still in your Drafts.' };
-    if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent. It’s still in your Drafts.' };
+    if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: `Nothing was sent.${left}` };
+    if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: `Nothing was sent.${left}` };
     return undefined;
   }
   if (action === 'plan' && proposal.plan) {

@@ -1,6 +1,6 @@
 import { firstChoice, shareButton, shareOf, type ShareChoice } from '@/components/share-space-fields';
 import { useState } from 'react';
-import { OutcomeIcon, ProposalDetails, SettledChange } from '@/components/proposal';
+import { OutcomeIcon, ProposalDetails, SendQuestion, SettledChange } from '@/components/proposal';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { cn } from 'cn';
@@ -62,7 +62,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
         {!outcome ? (
           <>
             <div className="flex flex-col gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight text-balance">{proposal.send ? <>Send this email from <bdi>{proposal.send.from}</bdi>?</> : wantsTo(proposal)}</h1>
+              <h1 className="text-2xl font-semibold tracking-tight text-balance">{proposal.send ? <SendQuestion send={proposal.send} /> : wantsTo(proposal)}</h1>
               {(request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why) && (
                 <p className="text-base text-muted-foreground">“{request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why}”</p>
               )}
@@ -102,7 +102,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
                   : `Only you can approve this, and ${assistant} can’t do it for you. Approving makes every change at once, and none if one can’t be made then. To change something, ask ${assistant} to revise it.`
                 : action === 'send'
                 ? proposal.send?.problem
-                  ? 'Homing sends only what you saw, so it can’t send this. Send it from Outlook if you still want it to go.'
+                  ? `Homing sends only what you saw, so it can’t send this. ${proposal.send.what === 'email' ? 'Send it from Outlook' : `Ask ${assistant} again`} if you still want it to go.`
                   : `Only you can send it, and ${assistant} can’t do it for you. It goes once, exactly as shown.`
                 : action === 'members' || action === 'archive'
                 ? `Only you can approve this. ${assistant} can’t do it for you.`

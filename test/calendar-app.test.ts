@@ -344,7 +344,7 @@ test('a personal account’s calendar is read and listed, not searched', async (
   const { acme, events, calendar, claude, carasClaude } = await world({ account });
   const context = (await claude.call('context', { request: 'My week', space: `space:${acme}` })).text;
   assert.ok(
-    context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.list gives its agenda between two days. \`search\` doesn't reach it.`),
+    context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.list gives its agenda between two days; calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card. \`search\` doesn't reach it.`),
     context,
   );
   const searches = microsoft.asked.eventSearches;
@@ -490,7 +490,7 @@ describe('what context says Homing can do in each place, and where Ana allows ac
     const { acme, account, claude, carasClaude } = await world();
     const context = (await claude.call('context', { request: 'My week', space: `space:${acme}` })).text;
     assert.ok(
-      context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.list gives its agenda between two days.`),
+      context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.list gives its agenda between two days; calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card.`),
       context,
     );
     assert.ok(

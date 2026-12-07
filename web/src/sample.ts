@@ -3,7 +3,7 @@ import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
-import type { ProposalData, RequestData, WaitingData } from '@/lib/proposals';
+import type { EmailSendData, EventSendData, ProposalData, RequestData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
 import type { SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
@@ -850,6 +850,7 @@ export const sendProposal: ProposalData = {
   state: 'open',
   alreadyApplies: [],
   send: {
+    what: 'email',
     kind: 'reply all',
     from: 'ana.berg@acme.no',
     personal: false,
@@ -868,12 +869,14 @@ export const sendProposal: ProposalData = {
   },
 };
 
+const sampleEmail = sendProposal.send as EmailSendData;
+
 // The same, once Ana changed it in Outlook, and once she sent it.
-export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...sendProposal.send!, problem: 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' } };
-export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sendProposal.send!, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...sampleEmail, problem: 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' } };
+export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
 export const forwardProposal: ProposalData = {
   ...sendProposal,
-  send: { ...sendProposal.send!, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }, { name: null, inline: true }] },
+  send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }, { name: null, inline: true }] },
 };
 
 // Ana's mailbox, after Claude filed, flagged and wrote for her, and she sent one.
@@ -889,6 +892,70 @@ export const sampleDone: SpaceConnectionsData = {
         { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
       ],
     },
-    sampleActing.places[1],
+    {
+      ...sampleActing.places[1],
+      done: [
+        { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+        { operation: 'calendar.respond', agent: 'Claude', at: '2026-12-07T15:02:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+        { operation: 'calendar.create', agent: 'Claude', at: '2026-12-07T14:40:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+      ],
+    },
   ],
+};
+
+// Claude proposed a Teams meeting with Ben, outside Acme, and Cara, for Ana to send from her calendar.
+const sampleInvitation: EventSendData = {
+  what: 'invitation',
+  from: 'ana.berg@acme.no',
+  personal: false,
+  subject: 'Workshop planning',
+  start: '2027-01-12T09:00:00Z',
+  end: '2027-01-12T10:00:00Z',
+  allDay: false,
+  zone: 'Europe/Oslo',
+  where: 'Meeting room 4',
+  teams: true,
+  organizer: { name: null, address: 'ana.berg@acme.no', outside: false },
+  attendees: [{ name: null, address: 'ben@beta.no', outside: true }, { name: null, address: 'cara.lund@acme.no', outside: false }],
+  optional: [{ name: null, address: 'gunnar@northwind.no', outside: true }],
+  text: 'Hi both,\n\nLet’s plan the January workshop: agenda, who presents, and the room.\n\nAna',
+  changes: [],
+  answer: null,
+  link: null,
+  outcome: null,
+  endedAt: null,
+  problem: null,
+  shown: 'f3a1c2d4',
+};
+export const invitationProposal: ProposalData = { ...sendProposal, id: 'send-2', send: sampleInvitation };
+export const passedInvitationProposal: ProposalData = { ...invitationProposal, send: { ...sampleInvitation, problem: 'Its start passed before you approved it, so Homing didn’t make it, and nobody was invited.' } };
+export const sentInvitationProposal: ProposalData = { ...invitationProposal, state: 'approved', send: { ...sampleInvitation, outcome: 'sent', endedAt: '2026-12-07T15:10:00+01:00' } };
+export const declineProposal: ProposalData = {
+  ...sendProposal,
+  id: 'send-3',
+  send: {
+    ...sampleInvitation,
+    what: 'answer',
+    subject: 'Northwind budget review',
+    start: '2027-01-05T10:00:00Z',
+    end: '2027-01-05T11:00:00Z',
+    where: 'Northwind, floor 3',
+    teams: false,
+    organizer: { name: 'Gunnar Lie', address: 'gunnar@northwind.no', outside: true },
+    attendees: [],
+    optional: [],
+    text: 'Sorry Gunnar, I’m away that week. Cara will join for Acme.',
+    answer: 'decline',
+    link: 'https://outlook.office365.com/calendar/item/sample',
+  },
+};
+export const updateProposal: ProposalData = {
+  ...invitationProposal,
+  id: 'send-4',
+  send: { ...sampleInvitation, what: 'update', start: '2027-01-12T13:00:00Z', end: '2027-01-12T14:00:00Z', text: '', changes: ['time'], link: 'https://outlook.office365.com/calendar/item/sample' },
+};
+export const cancelProposal: ProposalData = {
+  ...invitationProposal,
+  id: 'send-5',
+  send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
 };

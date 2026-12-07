@@ -10,7 +10,7 @@ import { RuleReach } from '@/components/rule-reach';
 import { parentOf, SpaceFields, type SpaceDraft } from '@/components/space-fields';
 import { Avatar, dateOf, focusRing } from '@/components/screen';
 import { restsOn } from '@/lib/knowledge';
-import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type Recipient, type SendData, type TaskShareData } from '@/lib/proposals';
+import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type SendData, type TaskShareData } from '@/lib/proposals';
 
 /**
  * The exact change an assistant proposed, as the decision page and the card show it: a new rule
@@ -45,7 +45,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
     );
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
-  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : null;
+  if (action === 'send') return proposal.send ? (proposal.send.what === 'email' ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : <EventSendDetails send={proposal.send} assistant={proposal.assistant} />) : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
   if (action === 'task') return proposal.task ? <TaskShareDetails place={placeOf(proposal)} task={proposal.task} /> : null;
@@ -105,7 +105,7 @@ export function SettledChange({ proposal }: { proposal: ProposalData }) {
     );
   }
   if (action === 'members') return member && <Who member={member} settled />;
-  if (action === 'send') return proposal.send && <EmailShown send={proposal.send} settled />;
+  if (action === 'send') return proposal.send && (proposal.send.what === 'email' ? <EmailShown send={proposal.send} settled /> : <EventShown send={proposal.send} settled />);
   if (action === 'publish') return proposal.publication && <ProposedChange kind="preference" label={`On ${proposal.publication.page}`} text={proposal.publication.text} settled />;
   if (action === 'task') return proposal.task && <ProposedChange kind="preference" label="Task" text={proposal.task.title} settled />;
   if (action === 'archive' || action === 'convert') return <ProposedChange kind="preference" label="Space" text={proposal.space} settled />;
@@ -511,7 +511,7 @@ function Who({ member, settled = false }: { member: NonNullable<ProposalData['me
  * that it's in your Drafts. One changed, deleted or sent in Outlook since says so, and can only be
  * declined.
  */
-function SendDetails({ send, assistant }: { send: SendData; assistant: string }) {
+function SendDetails({ send, assistant }: { send: EmailSendData; assistant: string }) {
   const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
   return (
     <>
@@ -538,7 +538,7 @@ function SendDetails({ send, assistant }: { send: SendData; assistant: string })
  * text, set apart, with what it quotes and takes along. Every name, address, subject and file name
  * from outside is isolated, so none can turn the text around it.
  */
-function EmailShown({ send, settled = false }: { send: SendData; settled?: boolean }) {
+function EmailShown({ send, settled = false }: { send: EmailSendData; settled?: boolean }) {
   const lists = [['To', send.to], ['Cc', send.cc], ['Bcc', send.bcc]] as const;
   const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
   const { quoting } = send;
@@ -590,6 +590,116 @@ function inList(parts: ReactNode[]): ReactNode {
       {part}
     </Fragment>
   ));
+}
+
+/**
+ * The question a decision asks about what waits to be sent, every address and name in it isolated:
+ * "Send this email from ana.berg@acme.no?", "Decline this invitation from Gunnar Lie?"
+ */
+export function SendQuestion({ send }: { send: SendData }) {
+  if (send.what === 'email') return <>Send this email from <bdi>{send.from}</bdi>?</>;
+  if (send.what === 'invitation') return <>Send this invitation from <bdi>{send.from}</bdi>?</>;
+  if (send.what === 'update') return <>Send this change to everyone invited?</>;
+  if (send.what === 'cancellation') return <>Send this cancellation to everyone invited?</>;
+  const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
+  return <>{answer} this invitation from <bdi>{send.organizer?.name ?? send.organizer?.address ?? 'its organizer'}</bdi>?</>;
+}
+
+/** What a change to a meeting changes, as the page says it. */
+const changesSaid: Record<EventSendData['changes'][number], string> = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' };
+
+/**
+ * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
+ * you organize, or your answer to an invitation. Then the event as it will be, everyone it reaches by
+ * full address, those outside the account's organization marked, and the text that goes with it. One that
+ * changed in Outlook since, or whose start passed, says so and can only be declined.
+ */
+function EventSendDetails({ send, assistant }: { send: EventSendData; assistant: string }) {
+  const changes = send.changes.map((change) => changesSaid[change]);
+  const what =
+    send.what === 'invitation' ? 'an invitation to a new meeting'
+    : send.what === 'update' ? `a change to a meeting you organize${changes.length ? `: it changes ${changes.length === 1 ? changes[0] : `${changes.slice(0, -1).join(', ')} and ${changes.at(-1)}`}` : ''}`
+    : send.what === 'cancellation' ? 'cancelling a meeting you organize'
+    : 'your answer to an invitation';
+  return (
+    <>
+      <p className="text-base">{assistant} prepared it for you as {what}.</p>
+      <EventShown send={send} />
+      {send.problem ? (
+        <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
+      ) : (
+        send.link && (
+          <p className="text-sm text-muted-foreground">
+            <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+              Open it in Outlook
+            </a>
+          </p>
+        )
+      )}
+    </>
+  );
+}
+
+const dayAndTime = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const timeAndZone = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+const wholeDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+
+/**
+ * When an event is, in your own time zone: "Tue, Jan 5, 10:00 AM – 11:00 AM GMT+1", or for one all day,
+ * its days as its calendar has them: "Fri, Jan 8, 2027 – Sun, Jan 10, 2027".
+ */
+export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay'>): string {
+  if (!event.start) return 'At a time Homing couldn’t read';
+  const [start, end] = [new Date(event.start), event.end ? new Date(event.end) : null];
+  if (event.allDay) {
+    // Its days are the nearest midnights in UTC, as Homing reads them.
+    const dayLength = 24 * 60 * 60 * 1000;
+    const first = new Date(Math.round(start.getTime() / dayLength) * dayLength);
+    const last = end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
+    return last > first ? `${wholeDay.format(first)} – ${wholeDay.format(last)}, all day` : `${wholeDay.format(first)}, all day`;
+  }
+  if (!end) return dayAndTime.format(start);
+  const sameDay = start.toDateString() === end.toDateString();
+  return sameDay ? `${dayAndTime.format(start)} – ${timeAndZone.format(end)}` : `${dayAndTime.format(start)} – ${dayAndTime.format(end)} ${timeAndZone.formatToParts(end).find((part) => part.type === 'timeZoneName')?.value ?? ''}`.trim();
+}
+
+/**
+ * An event as it would go, or went, greyed once it's decided: when, where, its Teams link and who it
+ * reaches, then its subject and the text that goes with it, set apart. Every name, address, subject
+ * and place from outside is isolated, so none can turn the text around it.
+ */
+function EventShown({ send, settled = false }: { send: EventSendData; settled?: boolean }) {
+  const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
+  const row = (label: string, value: ReactNode) => (
+    <div key={label} className="flex gap-3">
+      <dt className="w-16 shrink-0 text-sm text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-base break-words">{value}</dd>
+    </div>
+  );
+  const people = (list: Recipient[]) => (
+    <ul className="flex flex-col gap-1">
+      {list.map((person, index) => <RecipientLine key={index} person={person} label={label} />)}
+    </ul>
+  );
+  return (
+    <div className="flex flex-col gap-3">
+      <dl className="flex flex-col gap-2">
+        {row('From', <bdi>{send.from}</bdi>)}
+        {send.what === 'answer' && send.organizer && row('To', people([send.organizer]))}
+        {row('When', eventWhen(send))}
+        {send.where && row('Where', <bdi>{send.where}</bdi>)}
+        {row('Teams', send.teams ? 'With a Teams link' : 'No Teams link')}
+        {send.attendees.length > 0 && row(send.what === 'invitation' ? 'To' : 'Invited', people(send.attendees))}
+        {send.optional.length > 0 && row('Optional', people(send.optional))}
+      </dl>
+      <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
+        <figcaption className="text-sm text-muted-foreground">Subject</figcaption>
+        <p className="text-base font-semibold break-words">{send.subject ? <bdi>{send.subject}</bdi> : '(no subject)'}</p>
+        {send.text && <p className="mt-2 text-sm text-muted-foreground">{send.what === 'answer' ? 'Your message to its organizer' : send.what === 'cancellation' ? 'Your message to everyone invited' : 'Its text'}</p>}
+        {send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>}
+      </figure>
+    </div>
+  );
 }
 
 /** Someone an email goes to: their full address, with their name when it says more, each isolated, and a label when they're outside. */

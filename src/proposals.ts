@@ -4,6 +4,7 @@ import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused,
 import { archivePage, archivesSeen, current, itemColumns, publicationOf, publishItem, readPage, termsOf, visible, type Publication } from './knowledge.ts';
 import { readSkill } from './skills.ts';
 import { outside, type OutgoingMail } from './mail.ts';
+import type { OutgoingEvent } from './calendar.ts';
 import type { Party } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
@@ -60,12 +61,12 @@ export interface Proposal {
    * everyone and whether it's a space's rules or a skill, but never what it points to. A share
    * that ended when its page moved keeps the space the page moved to.
    */
-  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
-  /** For an email to send, the place its draft is in. */
+  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
+  /** For something to send, the place it goes from: the mailbox an email's draft is in, or a calendar. */
   placeId: string | null;
   /**
-   * For an email to send, once it's approved: whether it's sending, sent, refused, or Homing can't
-   * tell, and when that was known. Its result is the sent email's reference, or why it was refused,
+   * For something to send, once it's approved: whether it's sending, sent, refused, or Homing can't
+   * tell, and when that was known. Its result is the reference of what it sent or changed, or why it was refused,
    * or, while it waits, why it can't be sent any more, such as that it was changed in Outlook.
    */
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
@@ -257,11 +258,13 @@ export interface Place {
 }
 
 /**
- * Proposes sending an email its draft holds, in the place the draft is in, for the person to
- * approve (spec §6). Never a request: only they send from their own mailbox.
+ * Proposes sending what others would get from one of the person's places, for them to approve (spec
+ * §6): an email its draft holds, in the mailbox the draft is in, or an invitation, a change or
+ * cancellation, or an answer, from their calendar. Never a request: only they send from their own places.
  */
-export async function proposeSend(s: Session, input: { spaceId: string; placeId: string; mail: OutgoingMail }): Promise<Proposal> {
-  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change: { mail: input.mail }, request: false, reason: null });
+export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent })): Promise<Proposal> {
+  const change = 'mail' in input ? { mail: input.mail } : { event: input.event };
+  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
 }
 
 /** Why a proposal can't be decided as asked. Nothing changed. */
@@ -1366,7 +1369,8 @@ export async function searchProposals(s: Session, query: string, options: { spac
   // Someone has only a few waiting, so their words are matched as they are, without an index.
   const words = s.tx`to_tsvector('simple', concat_ws(' ',
     change->>'text', change->>'name', change->>'personName', change->>'email', reason, change->'mail'->>'subject', change->'mail'->>'text',
-    (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', '[]')) person),
+    change->'event'->>'subject', change->'event'->>'text',
+    (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', change->'event'->'attendees', '[]')) person),
     (select c.body from content c where c.id = proposals.item_id and ${visible(s, 'c')}),
     (select t.title from tasks t where t.id = proposals.task_id and ${visible(s, 't')}),
     (select t.body from content t where t.page_id = proposals.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
@@ -1465,6 +1469,8 @@ export interface Waiting {
   included: 'rules' | 'skill' | null;
   /** For a plan: how many changes it makes in its space. The text is the space it creates, if it creates one. */
   changes: number | null;
+  /** For something to send: what it is, an email, or an invitation, a change, a cancellation or an answer from a calendar. The text is its subject. */
+  sends: 'email' | OutgoingEvent['what'] | null;
   /** For a request: whether it's sent, whether the person asked themselves, and who asked when it's someone else they know. */
   request: boolean;
   sent: boolean;
@@ -1483,10 +1489,11 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     select p.id, p.space_id, s.name as space, s.private_to is not null and s.parent_id is null as personal,
            case when above.private_to is not null and above.parent_id is null then 'your personal space' else above.name end as within,
            p.action, coalesce(p.change->>'kind', rule.kind, 'preference') as kind,
-           coalesce(p.change->'mail'->>'subject', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
+           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
                     (select t.body from content t where t.page_id = p.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
                     case when p.action in ('archive space', 'share space') then s.name end, included.name) as text,
            included.kind as included, p.agent, case when p.action = 'plan' then jsonb_array_length(p.change->'steps') end as changes,
+           case when p.action = 'send' then coalesce(p.change->'event'->>'what', 'email') end as sends,
            coalesce((p.change->>'asked')::boolean, false) as asked, p.change->>'member' as member, p.request, p.state = 'requested' as sent, p.private_to,
            coalesce(p.requested_at, p.created_at) as created_at
     from proposals p
@@ -1908,7 +1915,7 @@ export function proposalData(proposal: ProposalView) {
         }
       : null,
     // An email to send: exactly what goes, from which account, who's outside its domain, and how it ended.
-    send: proposal.action === 'send' && proposal.change.mail ? sendData(proposal, proposal.change.mail) : null,
+    send: proposal.action !== 'send' ? null : proposal.change.mail ? sendData(proposal, proposal.change.mail) : proposal.change.event ? eventSendData(proposal, proposal.change.event) : null,
     // Including another space's rules or a skill, or no longer: what it brings in for the reader, as it is now.
     include: proposal.include,
     included: proposal.change.what ?? null,
@@ -1952,6 +1959,7 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
   const personal = mail.personal === true;
   const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
   return {
+    what: 'email' as const,
     kind: mail.kind,
     from: mail.from,
     personal,
@@ -1968,6 +1976,49 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
     // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : proposal.result,
     shown: mail.changeKey,
+  };
+}
+
+/**
+ * What goes from a calendar as its card and page show it: what it is, the account it goes from and whether it's a personal one, the
+ * event as it will be, when in UTC, for the card to show in the reader's own time zone, where, whether
+ * it has a Teams link, everyone it reaches by address, marked when they're outside the account's
+ * organization, the text that goes with it, what a change changes, the answer, and once approved, how it
+ * ended. While it waits, why it can't go any more, if it can't, and what approving checks it against.
+ */
+function eventSendData(proposal: Proposal, event: OutgoingEvent) {
+  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
+  const change = event.change ?? {};
+  const changes = [
+    change.subject !== undefined && 'subject',
+    (change.start !== undefined || change.allDay !== undefined) && 'time',
+    change.where !== undefined && 'where',
+    change.teams !== undefined && 'teams',
+    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
+    change.text !== undefined && 'text',
+  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
+  return {
+    what: event.what,
+    from: event.from,
+    personal: event.personal,
+    subject: event.subject,
+    start: event.start,
+    end: event.end,
+    allDay: event.allDay,
+    zone: event.zone,
+    where: event.where,
+    teams: event.teams,
+    organizer: event.organizer && person(event.organizer),
+    attendees: event.attendees.map(person),
+    optional: event.optional.map(person),
+    text: event.text,
+    changes: event.what === 'update' ? changes : [],
+    answer: event.answer,
+    link: event.link,
+    outcome: proposal.outcome,
+    endedAt: proposal.outcomeAt,
+    problem: proposal.outcome === 'sent' ? null : proposal.result,
+    shown: event.shown,
   };
 }
 
