@@ -889,7 +889,7 @@ async function resolve(s: Session, links: Links, request: string): Promise<strin
       ? `You are ${me}. Nothing in Homing matches this request. If it isn't about the user's work, answer it without Homing. ` +
         "If it is, ask the user which space it's about, or `search` with other words."
       : `You are ${me}. Choose the space this is about, or ask the user, and call \`context\` again with it for the rules that apply there. ` +
-        'What matched is below, and may already answer the request. To find a task or a proposal the user means, `search` for it: it looks in all their spaces.',
+        'What matched is below in short, and may already answer the request: `read` one before relying on it. To find a task or a proposal the user means, `search` for it: it looks in all their spaces.',
     ...(places.length ? [await describePlaces(s, places, links, 'without a space')] : []),
     ...(candidates.length ? ['\n## Spaces that fit', ...candidates.map((space) => `- ${space.name} (${ref('space', space.id)})`)] : []),
     ...(relevant.length ? ['\n## Relevant to the request', ...relevant] : []),
@@ -2230,11 +2230,16 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
 /**
  * The hits as an agent reads them. Searching within a space, a rule or skill from elsewhere is one
  * its guidance includes. With the query they matched, each shows a snippet around the match, which
- * `read` gives whole; without one, each shows whole.
+ * `read` gives whole; without one, each shows whole. A rule always shows whole, since it's short and
+ * a cut one can lose its condition. A source Homing read keeps the lines it begins with, who wrote
+ * it and when, before its snippet.
  */
 async function describeHits(s: Session, links: Links, hits: Hit[], options: { query?: string; within?: string } = {}): Promise<string[]> {
-  const { within } = options;
-  const texts = options.query === undefined ? hits.map((hit) => oneLine(hit.text)) : await snippets(s, options.query, hits.map((hit) => hit.text));
+  const { query, within } = options;
+  const heads = hits.map((hit) => (hit.kind === 'source' && hit.readByHoming && hit.text.includes('\n\n') ? hit.text.slice(0, hit.text.indexOf('\n\n')) : ''));
+  const cut = query === undefined ? [] : hits.flatMap((hit, index) => (hit.pageType === 'guidance' ? [] : [index]));
+  const shown = cut.length ? await snippets(s, query!, cut.map((index) => hits[index].text.slice(heads[index].length))) : [];
+  const texts = hits.map((hit, index) => (cut.includes(index) ? [oneLine(heads[index]), shown[cut.indexOf(index)]].filter(Boolean).join(' ') : oneLine(hit.text)));
   const spaces = new Map((await listSpaces(s)).map((space) => [space.id, space]));
   const inside = (spaceId: string) => {
     for (let at = spaces.get(spaceId); at; at = at.parentId ? spaces.get(at.parentId) : undefined) if (at.id === within) return true;

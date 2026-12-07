@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
+import { addRule } from '../src/guidance.ts';
 import { addSource, createPage, snippetOf, snippets, writeItem } from '../src/knowledge.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
@@ -85,9 +86,58 @@ test('context without a space shows what matched as snippets too', async () => {
   });
   const claude = await assistantOf(ana);
   const { text } = await claude.call('context', { request: 'When did the vendor sign the contract?' });
+  assert.ok(text.includes('What matched is below in short, and may already answer the request: `read` one before relying on it.'), text);
   assert.match(text, /## Relevant to the request\nEach match shows the words around what matched\. `read` gives the whole of any of them\.\n/);
   assert.match(line(text, `item:${item}`), /^- Migration: … .*the vendor signed the contract on 3 May.* … \(item:/);
   assert.match(text, /- Vendors: The vendor contract for Beta is still open\. \(item:/);
+  await claude.close();
+});
+
+test('a question in plain words shows the snippet around its telling words, not the common ones', async () => {
+  const ana = await member(homing.url, 'Ana');
+  const acme = await as({ person: ana.id, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+  // The opening has many of the question's common words; the middle has the two that tell it apart.
+  const body = [
+    'This is the status of the work: what is done, what is next, and what it is waiting for, as of the last of the weekly meetings.',
+    summary('reporting', 'Gunnar Holm leads the migration of the old ledger, which starts in June.'),
+  ].join('\n\n');
+  const item = await as({ person: ana.id, direct: true }, async (s) => {
+    const page = await createPage(s, { spaceId: acme, title: 'Status', shared: true });
+    return (await writeItem(s, { pageId: page, body, shared: true })).id;
+  });
+  const claude = await assistantOf(ana);
+  const found = line((await claude.call('search', { query: 'what is the status of the Gunnar migration' })).text, `item:${item}`);
+  assert.match(found, /^- Status: … .*Gunnar Holm leads the migration of the old ledger.* … \(item:/, found);
+  await claude.close();
+});
+
+test('a word too long for PostgreSQL to index stays in the snippet as written', async () => {
+  const { ana, acme } = await acmeWithSummary();
+  const link = `https://eur01.safelinks.protection.outlook.com/?url=${'a'.repeat(2400)}`;
+  const body = summary('rollout', `Approve the vendor payment only after ${'Z'.repeat(2100)} is signed. The invoice is at ${link} for now.`);
+  const item = await as({ person: ana.id, direct: true }, async (s) => {
+    const page = await createPage(s, { spaceId: acme, title: 'Payments', shared: true });
+    return (await writeItem(s, { pageId: page, body, shared: true })).id;
+  });
+  const claude = await assistantOf(ana);
+  const found = line((await claude.call('search', { query: 'vendor payment' })).text, `item:${item}`);
+  // Never "only after is signed": the long word is there, cut to 80 characters.
+  assert.ok(found.includes(`Approve the vendor payment only after ${'Z'.repeat(80)}… is signed.`), found);
+  // And the long link is there, cut the same way, so the line stays short.
+  const invoice = line((await claude.call('search', { query: 'invoice' })).text, `item:${item}`);
+  assert.ok(invoice.includes(`The invoice is at https://eur01.safelinks.protection.outlook.com/?url=${'a'.repeat(28)}… for now.`), invoice);
+  for (const one of [found, invoice]) assert.ok(one.length < 450, `${one.length}: ${one}`);
+  await claude.close();
+});
+
+test('a rule shows whole in search, since a cut one can lose its condition', async () => {
+  const { ana, acme } = await acmeWithSummary();
+  const rule = `Send invoices to Northwind only through their procurement portal, with the purchase order number, the project code and the name of the person who ordered the work on the first line, ${'and never by email to anyone at Northwind, '.repeat(4)}unless Gunnar Holm asks for an exception in writing.`;
+  await as({ person: ana.id, direct: true }, (s) => addRule(s, { spaceId: acme, kind: 'requirement', body: rule, shared: true }));
+  const claude = await assistantOf(ana);
+  const { text } = await claude.call('search', { query: 'invoices procurement portal' });
+  assert.ok(rule.length > 400);
+  assert.ok(text.includes(`- Rule: ${rule} (`), text);
   await claude.close();
 });
 
@@ -119,22 +169,33 @@ test('a source’s snippet stays quoted, so nothing in it passes for Homing’s 
   await claude.close();
 });
 
-test('a snippet is cut only between words, never inside one or inside a character', async () => {
+test('a snippet is cut between words, and a long word inside it, never inside a character', async () => {
   const ana = await person('Ana');
-  // Words with accents, marks, emoji and joiners, and a long one, at random.
-  const vocabulary = ['launch', 'Bølgen', 'naïve', 'café', 'éclair', '👩‍👩‍👧', '🚀', 'Ærlig', 'go-live', 'https://acme.no/a/b?c=1', 'x'.repeat(120), '“quoted”', 'budget,', '2.4.1', 'Δέλτα', '東京'];
+  // Words with accents, marks, emoji and joiners, long ones, and ones PostgreSQL leaves out of its copy, at random.
+  const vocabulary = ['launch', 'Bølgen', 'naïve', 'café', 'e\u0301clair', '👩‍👩‍👧', '🚀', 'Ærlig', 'go-live', 'https://acme.no/a/b?c=1', 'x'.repeat(120), '“quoted”', 'budget,', '2.4.1', 'Δέλτα', '東京', 'Z'.repeat(2100), 'å'.repeat(1100)];
   let seed = 1;
   const pick = () => vocabulary[(seed = (seed * 16807) % 2147483647) % vocabulary.length];
   const texts = Array.from({ length: 60 }, (_, index) => Array.from({ length: 20 + index * 5 }, pick).join(index % 3 ? ' ' : '\n'));
+  const segmenter = new Intl.Segmenter();
+  // A word of the text, or at most 80 of its characters in a row, cut where a character ends, with an ellipsis.
+  const fits = (piece: string, word: string) => {
+    if (piece === word) return true;
+    const core = piece.replace(/^…/, '').replace(/…$/, '');
+    const parts = [...segmenter.segment(word)];
+    const ends = new Set([0, ...parts.map((part) => part.index + part.segment.length)]);
+    const at = word.indexOf(core);
+    return core !== piece && at >= 0 && ends.has(at) && ends.has(at + core.length) && [...segmenter.segment(core)].length === 80;
+  };
   for (const query of ['launch', 'café Δέλτα', '東京 🚀', 'budget 2.4.1', 'nothing-here']) {
     const shown = await as(ana, (s) => snippets(s, query, texts));
     for (const [index, snippet] of shown.entries()) {
-      const inner = snippet.replace(/^… /, '').replace(/ …$/, '');
-      // Whole words of the text, in a row: with a space on each side, it's in the text with one on each side.
-      assert.ok(` ${texts[index].split(/\s+/).join(' ')} `.includes(` ${inner} `), `${query}: ${snippet}`);
-      if (query === 'launch' && texts[index].includes('launch')) assert.ok(inner.includes('launch'), snippet);
-      // About 280 characters, unless one word is longer.
-      assert.ok(inner.length <= 280 || !inner.includes(' '), `${inner.length}: ${snippet}`);
+      const words = texts[index].split(/\s+/);
+      const pieces = snippet.replace(/^… /, '').replace(/ …$/, '').split(' ');
+      // The text's words in a row, each whole or cut as above.
+      assert.ok(words.some((_, from) => pieces.every((piece, k) => words[from + k] !== undefined && fits(piece, words[from + k]))), `${query}: ${snippet}`);
+      if (query === 'launch' && texts[index].includes('launch')) assert.ok(pieces.includes('launch'), snippet);
+      // About 280 characters.
+      assert.ok(pieces.join(' ').length <= 280, `${pieces.join(' ').length}: ${snippet}`);
     }
   }
 });
