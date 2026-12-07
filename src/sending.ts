@@ -53,7 +53,7 @@ function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sen
 }
 
 /** The draft as it is now, read as the person, or why Homing can't tell. */
-async function draftNow(broker: Broker, person: string, place: Place & { removed: boolean }, draft: string): Promise<{ changeKey: string; draft: boolean } | undefined | { problem: string }> {
+async function draftNow(broker: Broker, person: string, place: Place & { removed: boolean }, draft: string): Promise<Awaited<ReturnType<Sends['check']>> | { problem: string }> {
   const from = sendingFrom(broker, place);
   if ('problem' in from) return from;
   const connector = broker.connectors.get(place.connector)!;
@@ -156,8 +156,9 @@ async function record(broker: Broker, person: string, proposalId: string, ended:
 /**
  * Settles a send left sending, such as when Homing stopped between approving and sending, once it's
  * been so for a while, by reading the draft back, never by sending it: no longer a draft means it
- * went, gone means Homing can't tell, and a draft still, an hour after it was approved, wasn't sent.
- * Called wherever its outcome is shown: its card, its page, and `read`.
+ * went, and gone means Homing can't tell. A draft still in the Drafts folder an hour after it was
+ * approved wasn't sent; a draft anywhere else then, such as in the Outbox, may still go, so Homing
+ * can't tell. Called wherever its outcome is shown: its card, its page, and `read`.
  */
 export async function settleSend(broker: Broker, person: string, proposalId: string): Promise<void> {
   const found = await sendOf(broker, person, proposalId);
@@ -168,8 +169,10 @@ export async function settleSend(broker: Broker, person: string, proposalId: str
     ? { outcome: 'unknown', result: null }
     : !now.draft
       ? { outcome: 'sent', result: referenceTo(found.place, found.mail.draft) }
-      : Date.now() - found.outcomeAt.getTime() > giveUpAfter
-        ? { outcome: 'refused', result: 'it was still a draft in Outlook an hour after you approved it, so Homing didn’t send it' }
-        : undefined;
+      : Date.now() - found.outcomeAt.getTime() <= giveUpAfter
+        ? undefined
+        : now.inDrafts
+          ? { outcome: 'refused', result: 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' }
+          : { outcome: 'unknown', result: null };
   if (ended) await record(broker, person, proposalId, ended);
 }

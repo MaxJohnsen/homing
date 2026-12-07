@@ -117,7 +117,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
         <>
           <p className="text-base font-semibold">
             {proposal.action === 'send' && proposal.send
-              ? `Send this email from ${proposal.send.from}?`
+              ? <>Send this email from <bdi>{proposal.send.from}</bdi>?</>
               : proposal.action === 'plan' && proposal.plan
               ? proposal.plan.create
                 ? `Create ${proposal.plan.create.name} in ${placeOf(proposal)} and make ${proposal.plan.steps.length === 1 ? 'this change' : `these ${proposal.plan.steps.length} changes`} in it?`

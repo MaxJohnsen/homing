@@ -852,6 +852,7 @@ export const sendProposal: ProposalData = {
   send: {
     kind: 'reply all',
     from: 'ana.berg@acme.no',
+    personal: false,
     to: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.no', outside: true }],
     cc: [{ name: 'Cara Lund', address: 'cara.lund@acme.no', outside: false }, { name: 'ben@beta.no', address: 'ben@beta.no', outside: true }],
     bcc: [],
@@ -872,7 +873,7 @@ export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...s
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sendProposal.send!, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
 export const forwardProposal: ProposalData = {
   ...sendProposal,
-  send: { ...sendProposal.send!, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: ['Budget 2027.xlsx'] },
+  send: { ...sendProposal.send!, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }, { name: null, inline: true }] },
 };
 
 // Ana's mailbox, after Claude filed, flagged and wrote for her, and she sent one.

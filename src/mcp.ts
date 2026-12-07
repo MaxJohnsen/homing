@@ -58,7 +58,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { unknownTime, whenOf, type Agenda, type ShownEvent } from './calendar.ts';
 import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Value } from './connectors.ts';
-import { mailbox, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { attachmentName, mailbox, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
@@ -2136,7 +2136,7 @@ async function renameSpaceFor(s: Session, links: Links, input: z.infer<typeof re
 }
 
 /** "Add a preference: "Write reports in Norwegian"", for an agent. */
-function describeProposal(proposal: Proposal): string {
+function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = {}): string {
   const { change } = proposal;
   if (proposal.action === 'plan') {
     const steps = (change.steps ?? []).map(describeStep);
@@ -2147,7 +2147,9 @@ function describeProposal(proposal: Proposal): string {
   if (proposal.action === 'send' && change.mail) {
     const { mail } = change;
     const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
-    const who = [...mail.to, ...mail.cc, ...mail.bcc].map(recipientLine).join(', ');
+    const everyone = [...mail.to, ...mail.cc, ...mail.bcc];
+    const more = everyone.length - recipientsAtMost;
+    const who = more > 0 ? `${everyone.slice(0, recipientsAtMost).map(recipientLine).join(', ')} and ${more} more` : everyone.map(recipientLine).join(', ');
     return `Send ${what} from ${plainLine(mail.from)} to ${who || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
   }
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
@@ -2182,11 +2184,12 @@ function describeProposal(proposal: Proposal): string {
 
 /**
  * A proposal in one line, as lists of them give it: a plan by how many changes of each kind it
- * makes, so a big one doesn't fill every answer while it waits, and any other as describeProposal
- * says it. read gives a plan whole.
+ * makes, and an email to send by its first few recipients, so a big one doesn't fill every answer
+ * while it waits, and any other as describeProposal says it. read gives each whole.
  */
 function inShort(proposal: Proposal): string {
   const { change } = proposal;
+  if (proposal.action === 'send') return describeProposal(proposal, { recipientsAtMost: 3 });
   if (proposal.action !== 'plan') return describeProposal(proposal);
   const steps = change.steps ?? [];
   const kinds = new Map<keyof typeof planKinds, number>();
@@ -2690,6 +2693,9 @@ const hiddenText =
 /** A refused action's answer. */
 const refusedWith = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
 
+/** "a, b and c". */
+const listed = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ');
+
 /**
  * The user's own mailbox an email's reference is in, for acting on that email. A reference to
  * anyone else's, or to nothing, is refused the same way, so whether it exists is never told.
@@ -2732,6 +2738,8 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if (hides(text) || hides(subject)) throw new Refused(hiddenText);
     if (/[\n\t]/.test(subject)) throw new Refused('A subject is one line. Write it without line breaks. Nothing was written.');
     const [to, cc, bcc] = [asked.to, asked.cc ?? [], asked.bcc ?? []].map((list) => list.map((address) => address.trim()));
+    const hiding = [...to, ...cc, ...bcc].find(hides);
+    if (hiding !== undefined) throw new Refused(`The address ${quoted(hiding)} has characters that hide or turn text around, so it wouldn't go where the user sees. Give each recipient by their plain address. Nothing was written.`);
     const odd = [...to, ...cc, ...bcc].find((address) => !plainAddress.test(address));
     if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each recipient by their address alone, such as ben@beta.test. Nothing was written.`);
 
@@ -2752,6 +2760,9 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
     if (acted.done === 'withheld') return refusedWith(actingProblem(links, place, 'never read'));
     if (!acted.done) return refusedWith(actingProblem(links, place, 'not there'));
+    if ('hidden' in acted.done) {
+      return refusedWith(`${capitalize(listed(acted.done.hidden))} of that email ${acted.done.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so the user couldn't see what goes along. Homing doesn't forward it. Nothing was written.`);
+    }
 
     const { draft, quoting } = acted.done;
     const who = [
@@ -2759,7 +2770,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       draft.cc.length ? `cc ${draft.cc.map(recipientLine).join(', ')}` : '',
       draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
     ].filter(Boolean).join(', ');
-    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${draft.attachments.map((attachment) => quoted(attachment)).join(', ')}` : ''}.`;
+    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(draft.attachments.map((attachment) => (attachment.name ? quoted(attachment.name) : attachmentName(attachment))))}` : ''}.`;
     if (asked.draft) {
       return {
         content: [{
@@ -2768,11 +2779,19 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
         }],
       };
     }
+    // What would go other than as the user sees it isn't offered to send; the draft stays theirs.
+    if (draft.hidden.length) {
+      return refusedWith(
+        `${written} But ${listed(draft.hidden)} on it ${draft.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so it wouldn't go as the user sees it, and Homing won't send it. ` +
+          `It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
+      );
+    }
     const mail: OutgoingMail = {
       kind: compose.kind,
       draft: draft.id,
       changeKey: draft.changeKey,
       from: place.address,
+      personal: kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.personal(place.tenant) ?? false,
       to: draft.to,
       cc: draft.cc,
       bcc: draft.bcc,

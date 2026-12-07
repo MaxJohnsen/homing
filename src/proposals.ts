@@ -1942,16 +1942,19 @@ export function proposalData(proposal: ProposalView) {
 }
 
 /**
- * An email to send as its card and page show it: what it is, the account it goes from, every
- * recipient by address, marked when they're outside the account's domain, its subject and text, what
- * it quotes and takes along, where its draft opens, and once approved, how it ended. While it waits,
- * why it can't be sent any more, if it can't, and what approving checks it against.
+ * An email to send as its card and page show it: what it is, the account it goes from and whether
+ * it's a personal one, every recipient by address, marked when they're outside the account's
+ * organization, or for a personal account, anyone but itself, its subject and text, what it quotes
+ * and takes along, where its draft opens, and once approved, how it ended. While it waits, why it
+ * can't be sent any more, if it can't, and what approving checks it against.
  */
 function sendData(proposal: Proposal, mail: OutgoingMail) {
-  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from) }));
+  const personal = mail.personal === true;
+  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
   return {
     kind: mail.kind,
     from: mail.from,
+    personal,
     to: people(mail.to),
     cc: people(mail.cc),
     bcc: people(mail.bcc),

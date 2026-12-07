@@ -82,7 +82,8 @@ export interface Email {
    * email that quotes nothing, or null when Exchange gives none.
    */
   unique?: string | null;
-  attachments?: { name: string; inline?: boolean }[];
+  /** Its attachments, by name, or without one, and whether each is shown in its text, such as an image. */
+  attachments?: { name: string | null; inline?: boolean }[];
   bcc?: { name: string; address: string }[];
   /** The folder it's in: a well-known one, such as sentitems or junkemail, or one of the owner's own by its path, such as Clients/Northwind, where an empty name is a folder without one. By default the inbox. */
   folder?: string;
@@ -474,7 +475,7 @@ export class MicrosoftStandIn {
     const from = { name: account.name, address: account.address };
     for (const recipient of [...(email.to ?? []), ...(email.cc ?? []), ...(email.bcc ?? [])]) {
       const address = recipient.address.toLowerCase();
-      const delivered: Delivered = { from, to: email.to ?? [], cc: email.cc ?? [], subject: email.subject, html: email.html, attachments: (email.attachments ?? []).map((attachment) => attachment.name) };
+      const delivered: Delivered = { from, to: email.to ?? [], cc: email.cc ?? [], subject: email.subject, html: email.html, attachments: (email.attachments ?? []).map((attachment) => attachment.name ?? '') };
       this.deliveries.set(address, [...(this.deliveries.get(address) ?? []), delivered]);
       const them = this.addresses.get(address);
       if (them) this.deliver(them, { from, to: email.to, cc: email.cc, subject: email.subject, html: email.html, at: new Date(), conversation: email.conversation, attachments: email.attachments });

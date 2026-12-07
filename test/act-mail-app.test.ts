@@ -42,6 +42,9 @@ after(async () => {
 /** A work account in Acme's directory, a new one each time so tests don't share connections. */
 const work = (who: string): Account => ({ tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.toLowerCase()}.${++n}@acme.test`, name: `${who} Berg` });
 
+/** A personal account, such as an Outlook.com one, which belongs to no organization. */
+const personal = (who: string): Account => ({ tenant: '9188040d-6c67-4c5b-b112-36a304b66dad', oid: crypto.randomUUID(), address: `${who.toLowerCase()}.${++n}@outlook.test`, name: `${who} Berg` });
+
 const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
 
 /** Signs in on Microsoft's page from a space's Connections, as the app does, and comes back. */
@@ -70,18 +73,17 @@ async function assistantOf(who: Member) {
 }
 
 /**
- * Ana and Cara in Acme, Ana's work mailbox connected there only for her, with Homing allowed to act
- * unless said otherwise, her inbox holding an email from Gunnar with an attachment, copied to Cara,
- * and each of them with their assistant.
+ * Ana and Cara in Acme, Ana's work mailbox, or another account of hers, connected there only for
+ * her, with Homing allowed to act unless said otherwise, her inbox holding an email from Gunnar with
+ * an attachment, copied to Cara, and each of them with their assistant.
  */
-async function world({ act = true } = {}) {
+async function world({ act = true, account = work('Ana') } = {}) {
   const [ana, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
   const acme = await as(ana, async (s) => {
     const acme = await createSpace(s, { name: 'Acme' });
     await addMember(s, acme, cara.id);
     return acme;
   });
-  const account = work('Ana');
   await signIn(ana, acme, account);
   const [{ id: connection }] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and account = ${account.oid} and revoked_at is null`;
   if (act) await signIn(ana, acme, account, { again: connection, act: true });
@@ -226,6 +228,8 @@ describe('writing and sending', () => {
     const shown = (await claude.card('approval', { proposal: id })).proposal!;
     assert.equal(shown.action, 'send');
     assert.equal(shown.state, 'open');
+    // A work account: outside means outside Acme's domain.
+    assert.equal(shown.send.personal, false);
     assert.deepEqual(
       { from: shown.send.from, to: shown.send.to, cc: shown.send.cc, subject: shown.send.subject, text: shown.send.text, kind: shown.send.kind },
       {
@@ -320,12 +324,53 @@ describe('writing and sending', () => {
     const { budget, ref, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
     const proposed = await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'For your review.' });
-    assert.ok(proposed.text.includes('taking along "Budget 2027.xlsx"'), proposed.text);
+    assert.ok(proposed.text.includes('taking along "Budget 2027.xlsx" and "logo.png".'), proposed.text);
     const id = proposalIn(proposed.text)!;
     const shown = (await claude.card('approval', { proposal: id })).proposal!.send;
-    assert.deepEqual([shown.kind, shown.subject, shown.attachments], ['forward', 'FW: Northwind budget 2027', ['Budget 2027.xlsx']]);
+    assert.deepEqual([shown.kind, shown.subject, shown.attachments], ['forward', 'FW: Northwind budget 2027', [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }]]);
     assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
     assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.attachments), [['Budget 2027.xlsx', 'logo.png']]);
+    await close(w);
+  });
+
+  test('a forward names every attachment that goes along, an image in the text without a name too', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const photos = microsoft.deliver(account, {
+      from: gunnar,
+      subject: 'Site photos',
+      html: '<p>Photos attached.</p>',
+      at: new Date('2026-12-03T09:00:00Z'),
+      attachments: [{ name: 'Site plan.pdf' }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }],
+    });
+    const proposed = await claude.act('mail.forward', { email: ref(photos), to: ['ben@beta.test'] });
+    assert.ok(proposed.text.includes('taking along "Site plan.pdf", "photo.jpg" and an image in the text.'), proposed.text);
+    const shown = (await claude.card('approval', { proposal: proposalIn(proposed.text)! })).proposal!.send;
+    assert.deepEqual(shown.attachments, [{ name: 'Site plan.pdf', inline: false }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }]);
+    await close(w);
+  });
+
+  test('from a personal account, everyone but the account itself is outside', async () => {
+    const account = personal('Ana');
+    const w = await world({ account });
+    const neighbour = `bob.${++n}@outlook.test`;
+    const id = proposalIn((await w.claude.act('mail.send', { to: [neighbour, 'ben@beta.test'], cc: [account.address.toUpperCase()], subject: 'Hi', text: 'Hi' })).text)!;
+    const shown = (await w.claude.card('approval', { proposal: id })).proposal!.send;
+    assert.equal(shown.personal, true);
+    assert.deepEqual([...shown.to, ...shown.cc].map((one: { address: string; outside: boolean }) => [one.address, one.outside]), [[neighbour, true], ['ben@beta.test', true], [account.address.toUpperCase(), false]]);
+    await close(w);
+  });
+
+  test('context lists a send to many by its first three, and read gives everyone', async () => {
+    const w = await world();
+    const { account, acme, ref, claude } = w;
+    const many = Array.from({ length: 7 }, (_, i) => ({ name: `Person ${i + 1}`, address: `person${i + 1}@northwind.test` }));
+    const kickoff = microsoft.deliver(account, { from: gunnar, to: [{ name: account.name, address: account.address }, ...many.slice(0, 5)], cc: many.slice(5), subject: 'Kickoff', html: '<p>See you all.</p>', at: new Date('2026-12-04T09:00:00Z') });
+    const id = proposalIn((await claude.act('mail.reply', { email: ref(kickoff), all: true, text: 'See you there.' })).text)!;
+    const context = (await claude.call('context', { request: 'Kickoff', space: `space:${acme}` })).text;
+    assert.ok(context.includes(`- Send a reply to all from ${account.address} to "Gunnar Lie" <gunnar@northwind.test>, "Person 1" <person1@northwind.test>, "Person 2" <person2@northwind.test> and 5 more, subject "RE: Kickoff" (proposal:${id}, approve at`), context);
+    const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
+    for (const person of [gunnar, ...many]) assert.ok(read.includes(`"${person.name}" <${person.address}>`), person.address);
     await close(w);
   });
 
@@ -353,6 +398,59 @@ describe('writing and sending', () => {
     await sendOnPage(ana, reply);
     const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.html.includes('Bold?'));
     assert.ok(toGunnar.html.startsWith('<p>&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;</p><hr>'), toGunnar.html);
+    await close(w);
+  });
+
+  test('an address or attachment name that hides characters is refused, and names and subjects read back come without them', async () => {
+    const w = await world();
+    const { account, ref, claude, ana } = w;
+    const changes = microsoft.asked.changes;
+    // An address the assistant gives with them, wherever it goes.
+    for (const field of ['to', 'cc', 'bcc']) {
+      const tried = await claude.act('mail.send', { to: ['ben@beta.test'], [field]: ['ben@beta.test\u202e'], subject: 'Hi', text: 'Hi' });
+      assert.deepEqual(tried, { failed: true, text: 'The address "ben@beta.test" has characters that hide or turn text around, so it wouldn\'t go where the user sees. Give each recipient by their plain address. Nothing was written.' });
+    }
+    assert.ok((await claude.act('mail.reply', { email: ref(w.budget), text: 'Hi', cc: ['cara@acme.test\u200b'] })).failed);
+    // A forward taking along an attachment whose name hides them isn't written, and says which.
+    const invoice = microsoft.deliver(account, { from: gunnar, subject: 'Invoice', html: '<p>Invoice attached.</p>', at: new Date('2026-12-03T09:00:00Z'), attachments: [{ name: 'Invoice.pdf' }, { name: 'Invoice\u202efdp.exe' }] });
+    assert.deepEqual(await claude.act('mail.forward', { email: ref(invoice), to: ['ben@beta.test'] }), {
+      failed: true,
+      text: 'The attachment "Invoicefdp.exe" of that email has characters that hide or turn text around, so the user couldn\'t see what goes along. Homing doesn\'t forward it. Nothing was written.',
+    });
+    assert.equal(microsoft.asked.changes, changes, 'nothing was written');
+
+    // Names and the subject from Exchange are shown without them.
+    const spoofed = microsoft.deliver(account, {
+      from: { name: 'Gunnar\u202e Lie', address: 'gunnar@northwind.test' },
+      to: [{ name: account.name, address: account.address }],
+      subject: 'Budget\u200b 2027',
+      html: '<p>Agreed?</p>',
+      at: new Date('2026-12-03T10:00:00Z'),
+    });
+    const reply = proposalIn((await claude.act('mail.reply', { email: ref(spoofed), text: 'Agreed.' })).text)!;
+    const shown = (await page(ana, reply)).body.proposal.send;
+    assert.deepEqual([shown.to, shown.subject, shown.quoting.from, shown.quoting.subject], [
+      [{ name: 'Gunnar Lie', address: 'gunnar@northwind.test', outside: true }],
+      'RE: Budget 2027',
+      { name: 'Gunnar Lie', address: 'gunnar@northwind.test' },
+      'Budget 2027',
+    ]);
+
+    // An address on the email that has them: the draft is written, but not offered to send.
+    const hiddenCc = microsoft.deliver(account, {
+      from: gunnar,
+      to: [{ name: account.name, address: account.address }],
+      cc: [{ name: 'Cara Lund', address: 'cara@acme.test\u200b' }],
+      subject: 'Dates',
+      html: '<p>Which dates?</p>',
+      at: new Date('2026-12-03T11:00:00Z'),
+    });
+    const waiting = (await ana.browser.json('/api/waiting')).body.waiting.length;
+    const all = await claude.act('mail.reply', { email: ref(hiddenCc), all: true, text: 'Monday.' });
+    assert.ok(all.failed);
+    assert.match(all.text, /^Wrote it as a draft in the user's mailbox .* But the address <cara@acme\.test> on it has characters that hide or turn text around, so it wouldn't go as the user sees it, and Homing won't send it\. It's in their Drafts in Outlook, at https:\/\/outlook\.office365\.com\/[^ ]+\. Nothing has been sent\.$/);
+    assert.equal(proposalIn(all.text), undefined);
+    assert.equal((await ana.browser.json('/api/waiting')).body.waiting.length, waiting);
     await close(w);
   });
 });
@@ -394,6 +492,26 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     await close(w);
   });
 
+  test('Send sends only what was shown: without it, or with another, nothing is sent', async () => {
+    const w = await world();
+    const { claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Shown', text: 'Shown' })).text)!;
+    const other = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Other', text: 'Other' })).text)!;
+    const otherShown = (await page(ana, other)).body.proposal.send.shown as string;
+    const sends = microsoft.asked.sends;
+    for (const shown of [undefined, otherShown]) {
+      const onPage = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, ...(shown && { shown }) });
+      assert.deepEqual([onPage.status, onPage.body.message], [409, 'This changed after you opened it. Check it again before sending it.']);
+      const onCard = await claude.card('decide', { proposal: id, approve: true, ...(shown && { shown }) });
+      assert.ok(onCard.failed, onCard.text);
+    }
+    assert.equal(microsoft.asked.sends, sends);
+    assert.deepEqual(microsoft.deliveredTo(ben), []);
+    assert.equal((await page(ana, id)).body.proposal.state, 'open');
+    await close(w);
+  });
+
   test('a lost answer is checked, never retried', async () => {
     const w = await world();
     const { claude, ana } = w;
@@ -429,7 +547,14 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     // An hour on, still a draft: not sent.
     await admin`update proposals set outcome_at = now() - interval '61 minutes' where id = ${unsent}`;
     const refusedNow = (await claude.card('approval', { proposal: unsent })).proposal!.send;
-    assert.deepEqual([refusedNow.outcome, refusedNow.problem], ['refused', 'it was still a draft in Outlook an hour after you approved it, so Homing didn’t send it']);
+    assert.deepEqual([refusedNow.outcome, refusedNow.problem], ['refused', 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it']);
+
+    // An hour on, still a draft but in the Outbox, it may yet go: Homing can't tell.
+    const queued = await approveOnly('Queued');
+    microsoft.move(account, await draftOf(queued), 'outbox');
+    await admin`update proposals set outcome_at = now() - interval '61 minutes' where id = ${queued}`;
+    assert.equal((await page(ana, queued)).body.proposal.send.outcome, 'unknown');
+    assert.match((await claude.call('read', { ref: `proposal:${queued}` })).text, /Homing couldn't tell whether it was sent, and won't try again/);
 
     // Homing stopped after it went, before it recorded so: checking finds it sent.
     const went = await approveOnly('Went');
@@ -522,6 +647,32 @@ describe('without permission, and for anyone else', () => {
     assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
     const [{ state }] = await admin<{ state: string }[]>`select state from proposals where id = ${id}`;
     assert.equal(state, 'open');
+    await close(w);
+  });
+
+  test('Cara, in Acme with Ana, can’t make or hold a send from Ana’s mailbox', async () => {
+    const w = await world();
+    const { cara, acme, place, carasClaude } = w;
+    for (const principal of [{ person: cara.id }, { person: cara.id, agent: 'Claude' }]) {
+      await assert.rejects(as(principal, (s) => s.tx`insert into proposals (space_id, private_to, action, place_id, change) values (${acme}, ${cara.id}, 'send', ${place}, '{}')`), refused);
+    }
+    // Nor turn a proposal of her own into one.
+    const own = proposalIn((await carasClaude.act('guidance.propose', { space: `space:${acme}`, change: 'add', kind: 'preference', text: 'Keep it short.', shared: false })).text)!;
+    await assert.rejects(as({ person: cara.id, direct: true }, (s) => s.tx`update proposals set place_id = ${place} where id = ${own}`), refused);
+    assert.equal((await admin`select id from proposals where place_id = ${place}`).length, 0);
+    await close(w);
+  });
+
+  test('an assistant can’t say what a use acted on: only Homing, as the person', async () => {
+    const w = await world();
+    const { ana, place, budget, ref, claude } = w;
+    assert.ok(!(await claude.call('read', { ref: ref(budget) })).failed);
+    const [{ id }] = await admin<{ id: string }[]>`select id from connection_uses where place_id = ${place} and operation = 'read' and item is null`;
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update connection_uses set item = 'AAkMadeUp', link = null where id = ${id}`), refused);
+    assert.deepEqual((await admin<{ item: string | null }[]>`select item from connection_uses where id = ${id}`).map((use) => use.item), [null]);
+    // As Ana herself, as Homing records it, it's taken.
+    await as({ person: ana.id }, (s) => s.tx`update connection_uses set item = ${budget} where id = ${id}`);
+    assert.deepEqual((await admin<{ item: string | null }[]>`select item from connection_uses where id = ${id}`).map((use) => use.item), [budget]);
     await close(w);
   });
 

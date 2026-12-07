@@ -135,13 +135,19 @@ export interface Action<Input = never, Output = unknown> {
 
 /**
  * Sending a draft Homing wrote, once its owner approved it (spec §6): what it needs, which Homing
- * checks before it asks the system anything, the draft as it is now, sending it, and why the
- * system refused, in plain words. Homing never reads a draft's text.
+ * checks before it asks the system anything, whether an account is a personal one, the draft as it
+ * is now, sending it, and why the system refused, in plain words. Homing never reads a draft's text.
  */
 export interface Sends {
   needs: string[];
-  /** The draft as it is now: its change key, and whether it's still a draft or was sent. Undefined once it's gone. */
-  check(access: Access, id: string): Promise<{ changeKey: string; draft: boolean } | undefined>;
+  /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside. */
+  personal(tenant: string): boolean;
+  /**
+   * The draft as it is now: its change key, whether it's still a draft or was sent, and whether a
+   * draft is where drafts wait, in the Drafts folder, rather than on its way, such as in the Outbox.
+   * Undefined once it's gone.
+   */
+  check(access: Access, id: string): Promise<{ changeKey: string; draft: boolean; inDrafts: boolean } | undefined>;
   /** Sends the draft as it is, once, and resolves once the system took it. */
   send(access: Access, id: string): Promise<void>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */

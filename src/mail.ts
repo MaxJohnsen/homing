@@ -280,38 +280,57 @@ export interface Draft {
   cc: Party[];
   bcc: Party[];
   subject: string | null;
-  /** The attachments a forward takes along, by name. */
-  attachments: string[];
+  /** The attachments a forward takes along, those shown in its text included. */
+  attachments: Attachment[];
   /** Where it opens in the mailbox's own app, if it says. */
   link: string | null;
+  /**
+   * What on it has characters that hide or turn text around, which are left out of what Homing
+   * shows of it, such as an address or an attachment's name, so the person couldn't see it as it goes.
+   */
+  hidden: string[];
+}
+
+/** An attachment an email takes along: its name, if it has one, and whether it's shown in the email's text, such as an image. */
+export interface Attachment {
+  name: string | null;
+  inline: boolean;
+}
+
+/** An attachment as Homing says it: its name, or without one, what it is. */
+export function attachmentName(attachment: Attachment): string {
+  return attachment.name ?? (attachment.inline ? 'an image in the text' : 'a file without a name');
 }
 
 /** The email a reply or forward quotes below its text: who it's from, when it came and its subject. */
 export type Quoting = { from: Party | null; at: Date | null; subject: string | null };
 
-/** What writing an email gave: the draft, and the email it quotes. */
-export interface Composed {
-  draft: Draft;
-  quoting: Quoting | null;
-}
+/**
+ * What writing an email gave: the draft, and the email it quotes. Or, with nothing written, what on
+ * the email it would forward has characters that hide or turn text around, such as an attachment's name.
+ */
+export type Composed = { draft: Draft; quoting: Quoting | null } | { hidden: string[] };
 
 /**
  * An email waiting to be sent, as a send proposal holds it: what it is, the draft and its change
- * key when it was shown, the account it goes from, its recipients and subject, the text the
- * assistant wrote, the email it quotes, the attachments it takes along, and where the draft opens.
+ * key when it was shown, the account it goes from and whether that's a personal one, its
+ * recipients and subject, the text the assistant wrote, the email it quotes, the attachments it
+ * takes along, and where the draft opens.
  */
 export interface OutgoingMail {
   kind: Compose['kind'];
   draft: string;
   changeKey: string;
   from: string;
+  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
   to: Party[];
   cc: Party[];
   bcc: Party[];
   subject: string | null;
   text: string;
   quoting: { from: Party | null; at: string | null; subject: string | null } | null;
-  attachments: string[];
+  attachments: Attachment[];
   link: string | null;
 }
 
@@ -341,10 +360,15 @@ export function htmlOfText(text: string): string {
 /** One plain address, nothing a mail program could read as a name and another address. */
 export const plainAddress = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
 
-/** Whether an address is outside an account's own domain and the domains under it. */
-export function outside(address: string | null, account: string): boolean {
+/**
+ * Whether an address is outside an account's organization: its own domain and the domains under
+ * it. A personal account belongs to none, so everyone but the account itself is outside, whatever
+ * their domain, as everyone on Outlook.com is.
+ */
+export function outside(address: string | null, account: string, personal = false): boolean {
   const domainOf = (value: string) => value.slice(value.lastIndexOf('@') + 1).toLowerCase();
   if (!address) return true;
+  if (personal) return address.toLowerCase() !== account.toLowerCase();
   const own = domainOf(account);
   const theirs = domainOf(address);
   return theirs !== own && !theirs.endsWith(`.${own}`);

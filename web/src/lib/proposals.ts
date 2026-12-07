@@ -96,7 +96,7 @@ export interface ProposalData {
   send?: SendData | null;
 }
 
-/** Someone an email goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's own domain. */
+/** Someone an email goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
 export interface Recipient {
   name: string | null;
   address: string | null;
@@ -111,13 +111,16 @@ export interface Recipient {
 export interface SendData {
   kind: 'new' | 'reply' | 'reply all' | 'forward';
   from: string;
+  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
   to: Recipient[];
   cc: Recipient[];
   bcc: Recipient[];
   subject: string | null;
   text: string;
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
-  attachments: string[];
+  /** What it takes along, those shown in its text included: each by its name, if it has one. */
+  attachments: { name: string | null; inline: boolean }[];
   link: string | null;
   /** Once you sent it: still sending, sent, refused, or Homing can't tell. */
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;

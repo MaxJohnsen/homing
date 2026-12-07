@@ -15,8 +15,8 @@ import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import { calendar, eventFound, eventItem, shownOf, type Agenda, type Answer, type CalendarEvent, type ShownEvent, type Window } from './calendar.ts';
 import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Tokens } from './connectors.ts';
-import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Compose, type Composed, type Destination, type Draft, type Marks, type Quoting, type Where } from './mail.ts';
-import { quoted } from './places.ts';
+import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type Quoting, type Where } from './mail.ts';
+import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
 export interface MicrosoftSettings {
@@ -241,6 +241,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         },
         sends: {
           needs: composing,
+          personal: (tenant) => tenant.toLowerCase() === personalAccounts,
           check: async (access, id) => checkDraft(await asking(set(), access), id),
           send: async (access, id) => {
             await (await asking(set(), access)).change('POST', `/v1.0/me/messages/${encodeURIComponent(id)}/send`);
@@ -810,23 +811,27 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
 /** What Homing reads of a draft it wrote: never its text. */
 const draftFields = 'id,changeKey,isDraft,parentFolderId,toRecipients,ccRecipients,bccRecipients,subject,webLink';
 
+/** How Homing asks for the attachments an email takes along: their names only, never the files. */
+const attachmentNames = '$expand=attachments($select=name,isInline)';
+
 /**
  * An email an action is about, placed as reading places it, so one on the never-read list is
  * withheld and nothing is done with it, whatever the action: who it's from, when it came and its
- * subject, which a reply or forward quotes. Undefined when it isn't in the mailbox. A draft counts as
- * in Drafts, which the list starts with, so Homing never acts on one.
+ * subject, which a reply or forward quotes, without characters that hide or turn text around, and
+ * for a forward, the names of its attachments that have such characters. Undefined when it isn't in
+ * the mailbox. A draft counts as in Drafts, which the list starts with, so Homing never acts on one.
  */
-async function toActOn(box: Mailbox, id: string): Promise<Quoting | 'withheld' | undefined> {
+async function toActOn(box: Mailbox, id: string, { attachments = false } = {}): Promise<(Quoting & { hidden: string[] }) | 'withheld' | undefined> {
   let placing: Record<string, unknown>;
   try {
-    placing = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,subject,receivedDateTime,sentDateTime,${placingFields}`));
+    placing = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,subject,receivedDateTime,sentDateTime,${placingFields}${attachments ? `&${attachmentNames}` : ''}`));
   } catch (error) {
     if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
     throw error;
   }
   if ((await keptOf(box, [placing])).kept.length === 0) return 'withheld';
   const { from, at, subject } = summaryOf(placing);
-  return { from, at, subject };
+  return { from, at, subject: subject && oneLine(subject), hidden: attachmentsOf(placing).hidden };
 }
 
 /** People as Graph takes recipients. */
@@ -839,7 +844,8 @@ const addressed = (addresses: string[]) => recipients(addresses.map((address) =>
  * quoted below the text. Exchange takes the text above it as HTML, so it goes escaped and reads as
  * written. Those added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
  * back its own draft, without its text: its change key, recipients, subject, link and, for a
- * forward, the attachments it takes along.
+ * forward, the attachments it takes along. A forward of an email with an attachment whose name hides
+ * characters isn't written at all.
  */
 async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withheld' | undefined> {
   let quoting: Quoting | null = null;
@@ -853,9 +859,10 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
       bccRecipients: addressed(input.bcc),
     });
   } else {
-    const found = await toActOn(box, input.email);
+    const found = await toActOn(box, input.email, { attachments: input.kind === 'forward' });
     if (found === undefined || found === 'withheld') return found;
-    quoting = found;
+    if (found.hidden.length) return { hidden: found.hidden };
+    quoting = { from: found.from, at: found.at, subject: found.subject };
     const how = { reply: 'createReply', 'reply all': 'createReplyAll', forward: 'createForward' }[input.kind];
     created = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(input.email)}/${how}`, {
       comment: htmlOfText(input.text),
@@ -866,30 +873,58 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
   if (typeof id !== 'string' || !graphIds.test(id)) throw new MicrosoftUnreachable('Graph');
   const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
   if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
+    // Whoever the draft has stays exactly as Exchange gave them.
+    const already = (value: unknown) => (Array.isArray(value) ? value : []);
     await box.change('PATCH', path, {
-      ccRecipients: [...recipients(addressesOf(created.ccRecipients)), ...addressed(input.cc)],
-      bccRecipients: [...recipients(addressesOf(created.bccRecipients)), ...addressed(input.bcc)],
+      ccRecipients: [...already(created.ccRecipients), ...addressed(input.cc)],
+      bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
     });
   }
-  const draft = draftOf(await box.get(`${path}?$select=${draftFields}${input.kind === 'forward' ? '&$expand=attachments($select=name,isInline)' : ''}`));
+  const draft = draftOf(await box.get(`${path}?$select=${draftFields}${input.kind === 'forward' ? `&${attachmentNames}` : ''}`));
   await box.acted(draft.id, draft.link);
   return { draft, quoting };
 }
 
-/** A draft as Graph gives it back, with its id and change key, or it's no answer. */
+/**
+ * A draft as Graph gives it back, with its id and change key, or it's no answer. Names and its
+ * subject come without characters that hide or turn text around, as reading gives them, and an
+ * address or attachment name that has them is said, since it wouldn't go as shown.
+ */
 function draftOf(body: Record<string, unknown>): Draft {
   if (typeof body.id !== 'string' || !graphIds.test(body.id) || typeof body.changeKey !== 'string' || !body.changeKey) throw new MicrosoftUnreachable('Graph');
-  const attachments = Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; isInline?: unknown } | null)[]) : [];
+  const attachments = attachmentsOf(body);
+  const addresses = [body.toRecipients, body.ccRecipients, body.bccRecipients].flatMap((value) => (Array.isArray(value) ? value : []))
+    .map((recipient) => (recipient as { emailAddress?: { address?: unknown } } | null)?.emailAddress?.address)
+    .filter((address): address is string => typeof address === 'string' && hides(address))
+    .map((address) => `the address <${oneLine(address)}>`);
   return {
     id: body.id,
     changeKey: body.changeKey,
     to: addressesOf(body.toRecipients),
     cc: addressesOf(body.ccRecipients),
     bcc: addressesOf(body.bccRecipients),
-    subject: typeof body.subject === 'string' ? body.subject : null,
-    attachments: attachments.filter((one) => one?.isInline !== true).flatMap((one) => (typeof one?.name === 'string' && one.name.trim() ? [one.name.trim()] : [])),
+    subject: typeof body.subject === 'string' ? oneLine(body.subject) : null,
+    attachments: attachments.all,
     link: outlookLink(body.webLink),
+    hidden: [...addresses, ...attachments.hidden],
   };
+}
+
+/**
+ * The attachments an email takes along, as Graph gives them when asked, those shown in its text
+ * included: each by its name, without characters that hide or turn text around, or without a name,
+ * and the names that have such characters.
+ */
+function attachmentsOf(body: Record<string, unknown>): { all: Attachment[]; hidden: string[] } {
+  const given = Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; isInline?: unknown } | null)[]) : [];
+  const all: Attachment[] = [];
+  const hidden: string[] = [];
+  for (const one of given) {
+    const name = typeof one?.name === 'string' ? one.name.trim() : '';
+    if (hides(name)) hidden.push(`the attachment ${quoted(name)}`);
+    all.push({ name: oneLine(name) || null, inline: one?.isInline === true });
+  }
+  return { all, hidden };
 }
 
 /** A link Graph gave to an item in Outlook on the web, only when it's Outlook's own. */
@@ -960,12 +995,18 @@ async function markMail(box: Mailbox, { email, ...marks }: { email: string } & M
   return { marked: marks };
 }
 
-/** A draft as it is now, never its text: its change key, and whether it's still a draft. Undefined once it's gone. */
-async function checkDraft(use: Asking, id: string): Promise<{ changeKey: string; draft: boolean } | undefined> {
-  const found = await use.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,changeKey,isDraft`).catch(gone);
+/**
+ * A draft as it is now, never its text: its change key, whether it's still a draft, and if so,
+ * whether it's in the Drafts folder, where it waits for nothing, rather than somewhere such as the
+ * Outbox, where it may be on its way. Undefined once it's gone.
+ */
+async function checkDraft(use: Asking, id: string): Promise<{ changeKey: string; draft: boolean; inDrafts: boolean } | undefined> {
+  const found = await use.get(`/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,changeKey,isDraft,parentFolderId`).catch(gone);
   if (!found) return undefined;
   if (typeof found.changeKey !== 'string' || typeof found.isDraft !== 'boolean') throw new MicrosoftUnreachable('Graph');
-  return { changeKey: found.changeKey, draft: found.isDraft };
+  // Only the Drafts folder's own id counts; a folder Graph names another way is somewhere else.
+  const drafts = found.isDraft && typeof found.parentFolderId === 'string' ? await use.get('/v1.0/me/mailFolders/drafts?$select=id').catch(gone) : undefined;
+  return { changeKey: found.changeKey, draft: found.isDraft, inDrafts: typeof drafts?.id === 'string' && drafts.id === found.parentFolderId };
 }
 
 /**
@@ -1028,13 +1069,15 @@ function summaryOf(message: Record<string, unknown>): MailSummary {
   };
 }
 
+/** People as Graph gives them, each by name and address, without characters that hide or turn text around, as reading gives them. */
 function addressesOf(recipients: unknown): Party[] {
   if (!Array.isArray(recipients)) return [];
+  const plain = (value: unknown) => (typeof value === 'string' ? withoutHidden(value).trim() || null : null);
   return recipients.flatMap((recipient) => {
     const email = (recipient as { emailAddress?: { name?: unknown; address?: unknown } } | null)?.emailAddress;
     if (!email) return [];
-    const name = typeof email.name === 'string' && email.name.trim() ? email.name.trim() : null;
-    const address = typeof email.address === 'string' && email.address.trim() ? email.address.trim() : null;
+    const name = plain(email.name);
+    const address = plain(email.address);
     return name || address ? [{ name, address }] : [];
   });
 }
