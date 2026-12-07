@@ -99,6 +99,7 @@ Homing picks the rules that apply and puts them in order, and requirements alway
 - Homing doesn't judge whether two rules contradict each other, because that means interpreting their text. The agent does, and Homing can't guarantee it notices every contradiction.
 - If two requirements conflict, the agent stops the affected action, tells the user which rules conflict, and can propose a fix.
 - When someone adds a rule, they see the rules that already apply there.
+- An assistant can't propose a rule a space already has, or one already waiting for the person to add there, alone or in a plan, so approving both can't add it twice.
 - Skills are matched by name. A skill in a more specific space replaces an inherited one with the same name, personal skills are the least specific, and between equally specific skills the private one wins. An included skill counts as set in the space that includes it, and a skill with its name set there wins.
 - Homing comes with skills of its own, never matched to a request by Homing. The one for learning from each kind of place it reads, such as a mailbox, is offered with a connected place of its kind, so only someone who connected one gets it. Others, such as the one for bringing a project kept in a folder into Homing, are offered to everyone, wherever they are. Where a skill of theirs with the same name applies where Homing's is offered, to the place or, like one in their personal space, everywhere, theirs is offered instead.
 
@@ -408,6 +409,7 @@ More about the tools:
 - `remember` can change part of an item, such as one section of a long document, without sending the rest. It names each exact passage to replace and what it becomes, and the edits are made in order, all or none, only where updating or replacing the whole item is allowed. A passage that isn't there, or is there more than once, is refused, saying which, so the agent reads the item again or includes the text around it.
 - `remember` replaces several items on one page with one when it names all of them, under the rules in §3.
 - `act` returns one of three outcomes: done, waiting for approval (with a form or a link), or blocked. Approval is never a tool.
+- Where `context` and `search` list proposals, each is one line, and a plan says only how many changes of which kinds it makes, so a big one doesn't fill every answer while it waits. `read` shows a proposal whole.
 - What a person does only in Homing, such as downloading a space's export, `act` answers with the link to it.
 - Connecting a system can start in conversation, such as "connect my work mailbox to Acme and learn from the last year". The assistant prepares it, and the person finishes it: signing in on the system's own page, and deciding any sharing in Homing (§6). An assistant never approves more access for itself.
 - Every write can, and should, cite its sources.

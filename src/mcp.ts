@@ -964,27 +964,27 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
       ? [
           '\n## Waiting for approval',
           'Changes the user hasn\'t decided yet. Nothing changes until they approve them.',
-          ...waiting.map((proposal) => `- ${describeProposal(proposal)} (${ref('proposal', proposal.id)}, ${proposal.request ? 'send' : 'approve'} at ${links.proposal(proposal.id)})`),
+          ...waiting.map((proposal) => `- ${inShort(proposal)} (${ref('proposal', proposal.id)}, ${proposal.request ? 'send' : 'approve'} at ${links.proposal(proposal.id)})`),
         ]
       : []),
     ...(ended.length
       ? [
           '\n## Ended lately',
           'How the changes you proposed here ended in the last day. Go by this, not by what you said before.',
-          ...ended.map((proposal) => `- ${describeProposal(proposal)} (${ref('proposal', proposal.id)}): ${outcome(proposal, links)}`),
+          ...ended.map((proposal) => `- ${inShort(proposal)} (${ref('proposal', proposal.id)}): ${outcome(proposal, links)}`),
         ]
       : []),
     ...(sent.length
       ? [
           "\n## The user's requests to the admins",
-          ...sent.map((request) => `- ${describeProposal(request)} (${ref('proposal', request.id)}): ${outcome(request, links)}`),
+          ...sent.map((request) => `- ${inShort(request)} (${ref('proposal', request.id)}): ${outcome(request, links)}`),
         ]
       : []),
     ...(toDecide.length
       ? [
           '\n## Requests waiting for the user',
           "Members asked this space's admins for these. The user decides them in Homing, never you.",
-          ...toDecide.map((request) => `- ${describeProposal(request)} (${ref('proposal', request.id)}, decide at ${links.proposal(request.id)})`),
+          ...toDecide.map((request) => `- ${inShort(request)} (${ref('proposal', request.id)}, decide at ${links.proposal(request.id)})`),
         ]
       : []),
     ...(skills.length
@@ -2076,6 +2076,41 @@ function describeProposal(proposal: Proposal): string {
   return proposal.action === 'change rule' ? `${ask}${ask ? 'change' : 'Change'} ${rule} to: ${quote(change.text!)}` : `${ask}${ask ? 'remove' : 'Remove'} ${rule}`;
 }
 
+/**
+ * A proposal in one line, as lists of them give it: a plan by how many changes of each kind it
+ * makes, so a big one doesn't fill every answer while it waits, and any other as describeProposal
+ * says it. read gives a plan whole.
+ */
+function inShort(proposal: Proposal): string {
+  const { change } = proposal;
+  if (proposal.action !== 'plan') return describeProposal(proposal);
+  const steps = change.steps ?? [];
+  const kinds = new Map<keyof typeof planKinds, number>();
+  for (const step of steps) {
+    const kind = step.action === 'change members' ? step.member : step.action === 'add rule' ? step.kind : step.action;
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+  }
+  const said = [...kinds].map(([kind, n]) => planKinds[kind](n));
+  return `A plan of ${steps.length + (change.space ? 1 : 0)} changes, decided together, which \`read\` shows in full: ` +
+    `${change.space ? `create a space called ${quote(change.space.name)} here, then in it: ` : ''}${[said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ')}`;
+}
+
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** Each kind of change a plan makes, by how many of it: "add 18 requirements". */
+const planKinds = {
+  publish: (n: number) => `share ${counted(n, 'item', 'items')}`,
+  'share task': (n: number) => `share ${counted(n, 'task', 'tasks')}`,
+  add: (n: number) => `add ${counted(n, 'person', 'people')}`,
+  'make admin': (n: number) => (n === 1 ? 'make 1 person an admin' : `make ${n} people admins`),
+  'make member': (n: number) => (n === 1 ? 'make 1 admin a member' : `make ${n} admins members`),
+  remove: (n: number) => `remove ${counted(n, 'person', 'people')}`,
+  requirement: (n: number) => `add ${counted(n, 'requirement', 'requirements')}`,
+  preference: (n: number) => `add ${counted(n, 'preference', 'preferences')}`,
+  'change rule': (n: number) => `change ${counted(n, 'rule', 'rules')}`,
+  'remove rule': (n: number) => `remove ${counted(n, 'rule', 'rules')}`,
+};
+
 /** One change of a plan, for an agent. */
 function describeStep(step: PlanStep): string {
   switch (step.action) {
@@ -2642,7 +2677,7 @@ async function describeWaiting(s: Session, proposals: Proposal[]): Promise<strin
   const spaces = new Map((await listSpaces(s)).map((space) => [space.id, space]));
   return proposals.map((proposal) => {
     const waiting = proposal.state === 'requested' ? "Request waiting for the space's admins" : proposal.request ? 'Request waiting for the user to send' : 'Waiting for the user';
-    return `- ${waiting}: ${describeProposal(proposal)} (${ref('proposal', proposal.id)}, in ${spaces.get(proposal.spaceId)?.name ?? 'a space above'})`;
+    return `- ${waiting}: ${inShort(proposal)} (${ref('proposal', proposal.id)}, in ${spaces.get(proposal.spaceId)?.name ?? 'a space above'})`;
   });
 }
 

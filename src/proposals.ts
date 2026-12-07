@@ -291,6 +291,7 @@ async function ruleChange(
   if (input.action === 'add rule') {
     const shared = input.shared ?? false;
     if (shared && space.privateTo) throw new AccessDenied('Spaces in a personal tree have no shared side.');
+    await notTwice(s, space, input.text, shared);
     return {
       spaceId: space.id,
       action: input.action,
@@ -312,6 +313,36 @@ async function ruleChange(
     change: input.action === 'change rule' ? { text: input.text } : {},
     request: rule.shared && !space.admin,
   };
+}
+
+/** A rule's text as rules are compared, so one isn't added twice: trimmed, with each run of spaces as one, in any case. */
+function ruleText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Refuses adding a rule the space already has, or one already waiting to be added there for the
+ * person, alone or as a step of a plan, so approving both can't give the rule twice. A rule in the
+ * space counts unless it's only the person's own and the new one is shared.
+ */
+async function notTwice(s: Session, space: Space, text: string, shared: boolean): Promise<void> {
+  // One person's proposals are made one at a time, so two at once can't both pass the check.
+  await s.tx`select pg_advisory_xact_lock(hashtext('homing.suggest:' || ${personOf(s.principal)!}))`;
+  const same = (other: string | undefined) => other !== undefined && ruleText(other) === ruleText(text);
+  const rule = (await rulesFor(s, space.id)).find((candidate) => candidate.spaceId === space.id && !candidate.includedIn && same(candidate.body) && (candidate.privateTo === null || !shared));
+  if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`);
+  // A plan that creates a space adds its rules there, not here.
+  const waiting = await s.tx<(Pick<Proposal, 'id' | 'change'> & { state: string })[]>`
+    select id, change, state from proposals
+    where ${yours(s)} and space_id = ${space.id}::uuid and state in ('open', 'requested') and expires_at > now()
+      and (action = 'add rule' or (action = 'plan' and change->'space' is null))
+    order by created_at
+  `;
+  const proposal = waiting.find(({ change }) => same(change.text) || (change.steps ?? []).some((step) => step.action === 'add rule' && same(step.text)));
+  if (proposal) {
+    const who = proposal.state === 'requested' ? "the space's admins" : "the user's approval";
+    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`);
+  }
 }
 
 /**
@@ -735,7 +766,7 @@ function stepKey(step: PlanStep): string {
     case 'change members':
       return `person:${step.person ?? step.email?.toLowerCase()}`;
     case 'add rule':
-      return `new rule:${step.text.trim().toLowerCase()}`;
+      return `new rule:${ruleText(step.text)}`;
     default:
       return `rule:${step.rule}`;
   }
