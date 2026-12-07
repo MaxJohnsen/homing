@@ -2,7 +2,8 @@
 // as Claude Code does, gets the person's skills as skills of its own: every one its `read` gets,
 // each once and whole, at an address of its own, but not one in a space they see archived or one
 // another with its name is used instead of in its own space, which still open by their address,
-// and Homing's skill for learning from a mailbox when it's offered to them. Ana runs Acme, with
+// Homing's skill for learning from a mailbox when it's offered to them, and its skill for onboarding
+// a project, which everyone gets unless their own with its name applies everywhere. Ana runs Acme, with
 // the Website project below it; Cara is her colleague there, and Gunnar, from the client, is only
 // in a closed workshop below it. Microsoft is a stand-in.
 
@@ -46,7 +47,16 @@ async function assistantOf(who: Member, url = homing.url) {
 type Session = Awaited<ReturnType<typeof assistantOf>>;
 
 const uri = (pageId: string, name: string, path = 'SKILL.md') => `skill://${pageId}/${name}/${path}`;
-const listed = async ({ skills }: Session) => (await skills.list()).skills.map((skill) => skill.uri).sort();
+
+/** The address of one of Homing's own skills, whose reference is made from its name. */
+function homingUri(name: string) {
+  const hash = createHash('sha256').update(`homing skill ${name}`).digest('hex');
+  return uri([hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20, 32)].join('-'), name);
+}
+const onboarding = homingUri('onboard-a-project');
+
+/** The addresses listed, but Homing's skill for onboarding a project, which everyone gets, as the test of it shows. */
+const listed = async ({ skills }: Session) => (await skills.list()).skills.map((skill) => skill.uri).filter((address) => address !== onboarding).sort();
 
 /** Ana's Acme with the Website below it, which Cara also works in, and a closed workshop below it that Gunnar is in. */
 async function acme() {
@@ -86,7 +96,7 @@ test('an assistant that takes skills gets each of the person’s skills as its o
   // Each skill once, by its own reference, so the two with one name stay two; private, and never kept.
   const listing = await anas.skills.list();
   assert.deepEqual([listing.ttlMs, listing.cacheScope], [0, 'private']);
-  assert.deepEqual(listing.skills.map((skill) => skill.uri).sort(), [uri(report.pageId, 'status-report'), uri(websiteReport.pageId, 'status-report'), uri(invoice.pageId, 'invoice')].sort());
+  assert.deepEqual(await listed(anas), [uri(report.pageId, 'status-report'), uri(websiteReport.pageId, 'status-report'), uri(invoice.pageId, 'invoice')].sort());
   const entry = listing.skills.find((skill) => skill.uri === uri(report.pageId, 'status-report'))!;
   assert.deepEqual(entry.frontmatter, { name: 'status-report', description: 'Writes the weekly status report for a client.' });
   const got = await anas.skills.get(entry.uri);
@@ -238,9 +248,9 @@ test('Homing’s skill for learning from a mailbox comes with a connected mailbo
   // Without a mailbox, nobody gets it.
   assert.deepEqual(await listed(anas), []);
   await connectMailbox(ana, space);
-  const listing = await anas.skills.list();
-  assert.deepEqual(listing.skills.map((skill) => skill.frontmatter.name), ['learn-from-a-mailbox']);
-  const [entry] = listing.skills;
+  const listing = (await anas.skills.list()).skills.filter((skill) => skill.uri !== onboarding);
+  assert.deepEqual(listing.map((skill) => skill.frontmatter.name), ['learn-from-a-mailbox']);
+  const [entry] = listing;
   assert.match(entry.uri, /^skill:\/\/[0-9a-f-]{36}\/learn-from-a-mailbox\/SKILL\.md$/);
   // It's the skill context points to for the mailbox, whole.
   const context = (await anas.call('context', { request: 'Learn from my mailbox', space: `space:${space}` })).text;
@@ -265,6 +275,39 @@ test('Homing’s skill for learning from a mailbox comes with a connected mailbo
   assert.deepEqual(await listed(anas), [uri(below.pageId, 'learn-from-a-mailbox'), uri(mine.pageId, 'learn-from-a-mailbox')].sort());
   assert.deepEqual(await skillAnswers(anas, entry.uri), await unknownSkillAnswers(anas, entry.uri));
   for (const chat of [anas, caras]) await chat.close();
+});
+
+test('Homing’s skill for onboarding a project comes to everyone, wherever they are, unless the person’s own with its name applies everywhere', async () => {
+  const { ana, cara, gunnar, website } = await acme();
+  const [anas, caras, gunnars] = [await assistantOf(ana), await assistantOf(cara), await assistantOf(gunnar)];
+  const skillFile = await readFile(new URL('../skills/onboard-a-project/SKILL.md', import.meta.url), 'utf8');
+  const reference = `page:${onboarding.slice('skill://'.length, 'skill://'.length + 36)}`;
+
+  // Everyone gets it, with nothing connected, Gunnar in only a closed workshop too, and opens it whole.
+  for (const chat of [anas, caras, gunnars]) {
+    const [entry] = (await chat.skills.list()).skills.filter((skill) => skill.uri === onboarding);
+    assert.equal(entry.frontmatter.name, 'onboard-a-project');
+    assert.equal((await chat.skills.read(entry)).text, skillFile);
+    const read = await chat.call('read', { ref: reference });
+    assert.equal(read.text, `# onboard-a-project\nA skill built into Homing (${reference}). A skill of the user's own with its name replaces it. Its SKILL.md:\n\n${skillFile}`);
+  }
+  // Never matched to a request or listed among a space's skills.
+  for (const space of [website, undefined]) {
+    const context = (await anas.call('context', { request: 'Onboard my project folder to Homing', ...(space && { space: `space:${space}` }) })).text;
+    assert.doesNotMatch(context, /onboard-a-project/, context);
+  }
+
+  // Ana's own with its name, set only in the Website, doesn't apply everywhere, so both are offered.
+  const own = (description: string) => [{ path: 'SKILL.md', body: skillMd('onboard-a-project', description) }];
+  const below = await as(direct(ana), (s) => saveSkill(s, { spaceId: website, files: own('Ana’s way for the website.') }));
+  assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri).sort(), [onboarding, uri(below.pageId, 'onboard-a-project')].sort());
+  // In her personal space it applies everywhere, so hers is offered instead, and Homing's isn't there for her.
+  const mine = await as(direct(ana), (s) => saveSkill(s, { spaceId: ana.personalSpaceId, files: own('Ana’s own way.') }));
+  assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri).sort(), [uri(below.pageId, 'onboard-a-project'), uri(mine.pageId, 'onboard-a-project')].sort());
+  assert.deepEqual(await skillAnswers(anas, onboarding), await unknownSkillAnswers(anas, onboarding));
+  // Cara still gets Homing's.
+  assert.ok((await caras.skills.list()).skills.some((skill) => skill.uri === onboarding));
+  for (const chat of [anas, caras, gunnars]) await chat.close();
 });
 
 test('a skill the Skills extension can’t serve is left out, and the rest are still served; context and read still have it', async () => {
