@@ -332,14 +332,17 @@ async function notTwice(s: Session, space: Space, text: string, shared: boolean)
   const rule = (await rulesFor(s, space.id)).find((candidate) => candidate.spaceId === space.id && !candidate.includedIn && same(candidate.body) && (candidate.privateTo === null || !shared));
   if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`);
   // A plan that creates a space adds its rules there, not here.
-  const waiting = await s.tx<Pick<Proposal, 'id' | 'change'>[]>`
-    select id, change from proposals
+  const waiting = await s.tx<(Pick<Proposal, 'id' | 'change'> & { state: string })[]>`
+    select id, change, state from proposals
     where ${yours(s)} and space_id = ${space.id}::uuid and state in ('open', 'requested') and expires_at > now()
       and (action = 'add rule' or (action = 'plan' and change->'space' is null))
     order by created_at
   `;
   const proposal = waiting.find(({ change }) => same(change.text) || (change.steps ?? []).some((step) => step.action === 'add rule' && same(step.text)));
-  if (proposal) throw new AccessDenied(`That rule already waits for the user's approval in proposal:${proposal.id}; nothing changed.`);
+  if (proposal) {
+    const who = proposal.state === 'requested' ? "the space's admins" : "the user's approval";
+    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`);
+  }
 }
 
 /**
