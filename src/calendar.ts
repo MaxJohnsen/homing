@@ -1,11 +1,13 @@
 // A calendar in general, for any connector with one (spec §7, §10): how
 // Homing words a calendar, what it reads of an event as an item, who could see
-// it, what it withholds and what a source keeps of one. What's Microsoft's own,
-// such as Graph, stays in microsoft.ts, and how an agenda reads to an
-// assistant is in mcp.ts.
+// it, what it withholds and what a source keeps of one, and what Homing does in
+// it for the person: what goes at once and what waits for them, since others
+// get it (spec §6). What's Microsoft's own, such as Graph, stays in
+// microsoft.ts, and how an agenda reads to an assistant is in mcp.ts.
 
+import { createHash } from 'node:crypto';
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
-import { neverReadSender } from './mail.ts';
+import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused, when } from './places.ts';
 
 /** How Homing words a calendar and the events in it. */
@@ -24,19 +26,30 @@ export const calendar: Words = {
 /** How someone answered an invitation, or that they organize it. */
 export type Answer = 'organizer' | 'accepted' | 'tentative' | 'declined' | 'none';
 
+/** The days an all-day event takes: its first, YYYY-MM-DD, and how many. */
+export interface Days {
+  first: string;
+  count: number;
+}
+
 /** An event as its calendar gives it, each occurrence of a series on its own. */
 export interface CalendarEvent {
   id: string;
   subject: string | null;
-  /** When it starts and ends. For an all-day event, the start of its first day and of the day after its last, in UTC. */
+  /** When it starts and ends. For an all-day event, the start of its first day and of the day after its last, in its own time zone. */
   start: Date | null;
   end: Date | null;
   allDay: boolean;
+  /** For an all-day event, its days, as its own time zone has them. */
+  days: Days | null;
   /** Its own time zone, as the system names it, such as W. Europe Standard Time. */
   zone: string | null;
   where: string | null;
   organizer: Party | null;
-  attendees: (Party & { answer: Answer })[];
+  /** Who's invited, with their answers, whether each is only optional, and the rooms booked for it, which are invited as resources. */
+  attendees: (Party & { answer: Answer; optional?: boolean; room?: boolean })[];
+  /** How the person shows meanwhile, where it was read. */
+  showAs: ShowAs | null;
   /** The account's own answer, or that it organizes it. */
   answer: Answer;
   /** Its online meeting's link, and whether it's a Teams meeting. */
@@ -47,6 +60,10 @@ export interface CalendarEvent {
   preview: string;
   /** Whether its owner marked it private. */
   private: boolean;
+  /** Whether it's a whole series rather than one event or one occurrence of one. */
+  series: boolean;
+  /** Where it opens in the calendar's own app, if it says. */
+  link: string | null;
 }
 
 /**
@@ -63,8 +80,8 @@ export type ShownEvent = CalendarEvent & { shown: 'whole' | 'private' | 'busy' }
 export function shownOf(event: CalendarEvent, never: NeverRead): ShownEvent {
   const busy = neverReadSender([event.organizer, ...event.attendees].filter((party) => party !== null), never);
   if (!busy && !event.private) return { ...event, shown: 'whole' };
-  const { id, start, end, allDay, zone } = event;
-  return { id, start, end, allDay, zone, subject: null, where: null, organizer: null, attendees: [], answer: 'none', join: null, text: null, preview: '', private: !busy, shown: busy ? 'busy' : 'private' };
+  const { id, start, end, allDay, days, zone, series } = event;
+  return { id, start, end, allDay, days, zone, series, subject: null, where: null, organizer: null, attendees: [], showAs: null, answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
 }
 
 /** From one moment until another, such as the days of an agenda. */
@@ -95,12 +112,26 @@ export function eventFound(event: ShownEvent): Found {
   return { ...envelopeOf(event), preview: event.preview };
 }
 
+/** A day, in milliseconds. */
+const dayLength = 24 * 60 * 60 * 1000;
+
+/**
+ * The days an all-day event takes, from when it starts and ends: by the dates in its own time zone,
+ * given by its IANA name, or without one, by the nearest midnights in UTC, which holds for every zone
+ * within twelve hours of it.
+ */
+export function daysIn(start: Date, end: Date | null, zone: string | null): Days {
+  const date = (at: Date) => (zone ? wallTime(at, zone) : new Date(Math.round(at.getTime() / dayLength) * dayLength).toISOString()).slice(0, 10);
+  const first = date(start);
+  return { first, count: end ? Math.max(1, Math.round((Date.parse(date(end)) - Date.parse(first)) / dayLength)) : 1 };
+}
+
 /** The days an all-day event takes, as YYYY-MM-DD: "2026-12-08", or "2026-12-08 to 2026-12-10". */
-export function daysOf(event: Pick<CalendarEvent, 'start' | 'end'>): string {
-  if (!event.start) return 'unknown';
-  const first = event.start.toISOString().slice(0, 10);
-  const last = event.end && event.end > event.start ? new Date(event.end.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10) : first;
-  return last > first ? `${first} to ${last}` : first;
+export function daysOf(event: { start: Date | null; end: Date | null; days?: Days | null }): string {
+  const days = event.days ?? (event.start ? daysIn(event.start, event.end, null) : null);
+  if (!days) return 'unknown';
+  const last = new Date(Date.parse(days.first) + (days.count - 1) * dayLength).toISOString().slice(0, 10);
+  return days.count > 1 ? `${days.first} to ${last}` : days.first;
 }
 
 /** What Homing says of an event whose time it couldn't read, as when the calendar gave it in another zone. */
@@ -110,7 +141,7 @@ export const unknownTime = "at a time Homing couldn't read";
  * When an event is, as Homing says it: in UTC to the minute, with its own time zone, or all day:
  * "2026-12-08 08:00 to 09:00 UTC (its own time zone: W. Europe Standard Time)", "all day on 2026-12-08".
  */
-export function whenOf(event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'>): string {
+export function whenOf(event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'> & { days?: Days | null }): string {
   if (!event.start) return unknownTime;
   if (event.allDay) return `all day ${daysOf(event).includes(' to ') ? 'from' : 'on'} ${daysOf(event)}`;
   const start = when(event.start).replace(' UTC', '');
@@ -146,9 +177,11 @@ export function eventItem(event: ShownEvent): Item {
   fields.push(['Organizer', { party: event.organizer }]);
   const answers: [Answer, string][] = [['accepted', 'Accepted'], ['tentative', 'Tentatively accepted'], ['declined', 'Declined'], ['none', 'Not answered']];
   for (const [answer, label] of answers) {
-    const these = event.attendees.filter((attendee) => attendee.answer === answer).map(({ name, address }) => ({ name, address }));
+    const these = event.attendees.filter((attendee) => !attendee.room && attendee.answer === answer).map(({ name, address }) => ({ name, address }));
     if (these.length) fields.push([label, { parties: these }]);
   }
+  const rooms = event.attendees.filter((attendee) => attendee.room).map(({ name, address }) => ({ name, address }));
+  if (rooms.length) fields.push(['Rooms', { parties: rooms }]);
   fields.push(["The user's answer", { text: answered[event.answer] }]);
   if (event.join) fields.push([event.join.teams ? 'Teams link' : 'Online meeting link', { text: event.join.link }]);
   return {
@@ -193,4 +226,179 @@ function partyLine(someone: Party | null): string {
   const name = someone.name && oneLine(someone.name);
   const at = someone.address && oneLine(someone.address);
   return name && at && name !== at ? `${name} <${at}>` : (name || at || 'unknown');
+}
+
+/** How the person shows in their calendar while an event is on. */
+export type ShowAs = 'free' | 'tentative' | 'busy' | 'oof' | 'workingElsewhere';
+
+/**
+ * What an assistant asks to make or change in an event, each part left out staying as it is: its
+ * subject; when it is, from one moment until another, in UTC, or all day, from midnight to midnight in
+ * its own time zone; its own time zone, by its IANA name; where; its text, as plain text; whether it
+ * has a Teams link; who's invited, by address alone, which replaces everyone invited before; and how
+ * the person shows meanwhile. Rooms aren't the assistant's to give: when who's invited changes, Homing
+ * keeps the rooms booked for it as they are.
+ */
+export interface EventChange {
+  subject?: string;
+  start?: string;
+  end?: string;
+  allDay?: boolean;
+  zone?: string;
+  where?: string;
+  text?: string;
+  teams?: boolean;
+  attendees?: string[];
+  optional?: string[];
+  rooms?: string[];
+  showAs?: ShowAs;
+}
+
+/** How someone answers an invitation through Homing. */
+export type Reply = 'accept' | 'tentative' | 'decline';
+
+/**
+ * Something Homing does in a calendar for its owner, as it goes at once or as a send proposal holds
+ * it, for them to approve: a new event, an invitation once anyone is invited; a change to one; its
+ * cancellation; or an answer to an invitation. It holds the account it goes from, the event by its id
+ * once there is one, what approving checks it against (for a new event, the id Homing makes it with
+ * once, and otherwise the event as it was shown), the event as it will be, everyone it reaches, the
+ * text that goes with it, what changes, the answer, and where it opens.
+ */
+export interface OutgoingEvent {
+  what: 'invitation' | 'update' | 'cancellation' | 'answer';
+  from: string;
+  /** A personal account, which belongs to no organization: everyone but itself is outside. */
+  personal: boolean;
+  event: string | null;
+  shown: string;
+  subject: string | null;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  /** For all day, its days, as its own time zone has them, which is how they're shown. */
+  days: Days | null;
+  zone: string | null;
+  where: string | null;
+  teams: boolean;
+  organizer: Party | null;
+  attendees: Party[];
+  optional: Party[];
+  /** The rooms booked for it, which aren't people invited. */
+  rooms: Party[];
+  /** For a change, those it no longer invites, required or optional, who are told it's cancelled for them. */
+  removed: Party[];
+  text: string;
+  change: EventChange | null;
+  answer: Reply | null;
+  link: string | null;
+}
+
+/**
+ * What approving a change to an event checks it against: the event as it was shown, by what others
+ * see of it, so a change made in the calendar meanwhile is never overwritten: its subject, times,
+ * where, organizer, who's invited and the rooms booked, its Teams link and a hash of its text, such as
+ * an agenda edited since. Its attendees' answers and the person's own aren't part of it, since they
+ * come in all the time.
+ */
+export function fingerprintOf(event: CalendarEvent): string {
+  const invited = (attendee: CalendarEvent['attendees'][number]) => `${attendee.room ? '#' : attendee.optional ? '?' : ''}${attendee.address?.toLowerCase() ?? ''}`;
+  const shown = [
+    event.subject, event.start?.toISOString() ?? null, event.end?.toISOString() ?? null, event.allDay, event.where,
+    event.organizer?.address?.toLowerCase() ?? null, event.attendees.map(invited).sort(), Boolean(event.join?.teams), textHash(event.text),
+  ];
+  return createHash('sha256').update(JSON.stringify(shown)).digest('base64url').slice(0, 22);
+}
+
+/** A hash of an event's text by its words alone, so the same text compares the same however the calendar spaces it, or null without one. */
+export function textHash(text: string | null): string | null {
+  return text === null ? null : createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('base64url').slice(0, 22);
+}
+
+/**
+ * Whether what Homing does in a calendar reaches anyone but its owner, so it waits for them to
+ * approve it (spec §6): an event anyone is or was invited to, required, optional or as a room, and
+ * an answer that declines, says something, or goes to an organizer outside the account's own domain,
+ * since even an accept tells them the address is real, and for a personal account, anyone else is
+ * outside. What only the person gets happens at once.
+ */
+export function reachesOthers(outgoing: OutgoingEvent, before: Pick<CalendarEvent, 'attendees'> | null): boolean {
+  if (outgoing.what === 'answer') return outgoing.answer === 'decline' || outgoing.text.trim() !== '' || outside(outgoing.organizer?.address ?? null, outgoing.from, outgoing.personal);
+  return outgoing.attendees.length + outgoing.optional.length + outgoing.rooms.length + outgoing.removed.length + (before?.attendees.length ?? 0) > 0;
+}
+
+/** Whether a new event's start has passed, so an invitation can't be approved any more. */
+export const startPassed = (outgoing: Pick<OutgoingEvent, 'what' | 'start'>) => outgoing.what === 'invitation' && outgoing.start !== null && Date.parse(outgoing.start) <= Date.now();
+
+/** How many minutes a time zone, by its IANA name, is ahead of UTC at a moment. */
+export function offsetIn(zone: string, at: Date): number {
+  const named = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' }).formatToParts(at).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
+  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
+  return sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+}
+
+/** Whether a time zone is one by its IANA name, such as Europe/Oslo. */
+export function isZone(zone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/.test(zone);
+  } catch {
+    return false;
+  }
+}
+
+/** The moment a day, YYYY-MM-DD, begins in a time zone. */
+export function midnightIn(day: string, zone: string): Date {
+  const utc = new Date(`${day}T00:00:00Z`);
+  // Twice, since the offset at midnight there may differ from the one at midnight in UTC.
+  const first = new Date(utc.getTime() - offsetIn(zone, utc) * 60_000);
+  return new Date(utc.getTime() - offsetIn(zone, first) * 60_000);
+}
+
+/** A moment as its wall time in a time zone, YYYY-MM-DDTHH:MM:SS, as a calendar takes it with the zone beside it. */
+export function wallTime(at: Date, zone: string): string {
+  return new Date(at.getTime() + offsetIn(zone, at) * 60_000).toISOString().slice(0, 19);
+}
+
+/**
+ * Whether an event now has what a change asked of it, so Homing knows the change was made when the
+ * system didn't answer: its subject, when it is, all-day ones by their days, where, its Teams link,
+ * who's invited and the rooms, how the person shows, and its text, by its words. False when a part
+ * plainly isn't so; undefined when the rest is but a part can't be compared, as when the calendar gave
+ * no text or put the text in its own form, so Homing can't tell.
+ */
+export function hasChange(event: CalendarEvent, change: EventChange): boolean | undefined {
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((one) => b.includes(one));
+  const invited = (kind: 'required' | 'optional' | 'room') => event.attendees.filter((attendee) => (attendee.room ? 'room' : attendee.optional ? 'optional' : 'required') === kind).map((attendee) => attendee.address?.toLowerCase() ?? '');
+  const lower = (addresses: string[]) => addresses.map((one) => one.toLowerCase());
+  const timing = () => {
+    if (change.start === undefined || change.end === undefined) return true;
+    if (!change.allDay) return !event.allDay && event.start?.getTime() === Date.parse(change.start) && event.end?.getTime() === Date.parse(change.end);
+    const days = daysIn(new Date(change.start), new Date(change.end), change.zone ?? null);
+    return event.allDay && event.days?.first === days.first && event.days.count === days.count;
+  };
+  const seen =
+    (change.subject === undefined || event.subject === (change.subject.trim() || null)) &&
+    timing() &&
+    (change.where === undefined || (event.where ?? '') === change.where.trim()) &&
+    (change.teams === undefined || Boolean(event.join?.teams) === change.teams) &&
+    (change.attendees === undefined || same(invited('required'), lower(change.attendees))) &&
+    (change.optional === undefined || same(invited('optional'), lower(change.optional))) &&
+    (change.rooms === undefined || same(invited('room'), lower(change.rooms))) &&
+    (change.showAs === undefined || event.showAs === null || event.showAs === change.showAs);
+  if (!seen) return false;
+  if (change.showAs !== undefined && event.showAs === null) return undefined;
+  // The calendar keeps text in its own form, so text that differs may still be what was sent.
+  if (change.text !== undefined && (event.text === null || textHash(event.text) !== textHash(change.text))) return undefined;
+  return true;
+}
+
+/**
+ * Someone's free and busy times, as their calendar's system gives them to the person's account: when
+ * they're busy, tentatively so, away or working elsewhere, by address, or null when it couldn't tell,
+ * as for an address outside the organization.
+ */
+export interface Schedule {
+  address: string;
+  busy: { status: 'busy' | 'tentative' | 'away' | 'elsewhere'; start: Date; end: Date }[] | null;
 }

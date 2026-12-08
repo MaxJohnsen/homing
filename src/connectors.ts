@@ -7,8 +7,9 @@
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
 // assistant, and has actions, each with the permissions it needs, which
-// Homing checks before it asks the system anything. A kind whose items Homing
-// writes as drafts, such as a mailbox, says how to send one its owner approved.
+// Homing checks before it asks the system anything. A kind where Homing does
+// what others would get, such as a mailbox's drafts or a calendar's
+// invitations, says how to send what its owner approved.
 
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 
@@ -119,7 +120,7 @@ export interface PlaceKind {
   inOrder?: InOrder;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as list for calendar.list. */
   actions?: Record<string, Action>;
-  /** For a kind whose actions write drafts for its owner to send, such as a mailbox: sending one they approved. */
+  /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
   sends?: Sends;
 }
 
@@ -134,24 +135,35 @@ export interface Action<Input = never, Output = unknown> {
 }
 
 /**
- * Sending a draft Homing wrote, once its owner approved it (spec §6): what it needs, which Homing
- * checks before it asks the system anything, whether an account is a personal one, the draft as it
- * is now, sending it, and why the system refused, in plain words. Homing never reads a draft's text.
+ * Sending what its owner approved (spec §6): an email Homing wrote as a draft, or a change in a
+ * calendar others get, such as an invitation or an answer, as its send proposal holds it. What it
+ * needs, which Homing checks before it asks the system anything; whether an account is a personal
+ * one; whether it can still go as it was shown; sending it, once; and, when the system didn't answer, whether it went, by looking, never by
+ * sending again. Homing never reads a draft's text.
  */
-export interface Sends {
+export interface Sends<Held = never> {
   needs: string[];
-  /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside. */
+  /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
+  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. */
+  check(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
+  send(access: Access, held: Held): Promise<Sent>;
   /**
-   * The draft as it is now: its change key, whether it's still a draft or was sent, and whether a
-   * draft is where drafts wait, in the Drafts folder, rather than on its way, such as in the Outbox.
-   * Undefined once it's gone.
+   * Whether it went, by looking: what it sent once it shows; while it shows it didn't, why it counts as
+   * not sent if it still hasn't an hour after its owner approved it, or null when even then Homing
+   * can't tell, as for a draft on its way in the Outbox; or undefined when Homing can't tell now, as
+   * when it's gone.
    */
-  check(access: Access, id: string): Promise<{ changeKey: string; draft: boolean; inDrafts: boolean } | undefined>;
-  /** Sends the draft as it is, once, and resolves once the system took it. */
-  send(access: Access, id: string): Promise<void>;
+  went(access: Access, held: Held): Promise<Sent | { waiting: string | null } | undefined>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
   refusal(error: unknown): string | undefined;
+}
+
+/** What Homing sent or changed in a place, by its id there, and a link to it in the system's own app, if there is one. */
+export interface Sent {
+  id: string;
+  link: string | null;
 }
 
 /**

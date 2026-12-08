@@ -1,64 +1,75 @@
-// Sending an email the person approved (spec §6, guarantee 1). Their
-// assistant wrote it as a draft in their own mailbox, and a send proposal
-// shows it to them exactly. Approving, on the card or the page, checks the
-// draft first, outside any transaction, then marks the proposal approved and
-// sending, sends the draft once, outside any transaction, and records how
-// that ended. Nothing is ever sent twice: when Homing can't tell whether it
-// was sent, it reads the draft back once, by the id it keeps once sent, and
-// a send left unsettled is settled later the same way, never by sending.
+// Sending what the person approved (spec §6, guarantee 1): an email their
+// assistant wrote as a draft in their own mailbox, or an invitation, a change
+// or cancellation others get, or an answer, in their own calendar. A send
+// proposal shows it to them exactly. Approving, on the card or the page,
+// checks it can still go as shown, outside any transaction, then marks the
+// proposal approved and sending, sends it once, outside any transaction, and
+// records how that ended. Nothing is ever sent twice: when Homing can't tell
+// whether it went, it looks once, and a send left unsettled is settled later
+// the same way, never by sending.
 
+import type { OutgoingEvent } from './calendar.ts';
 import { ConnectionUnusable, kindOf, Unanswered, type Broker } from './connections.ts';
-import type { Sends } from './connectors.ts';
+import type { Access, Sends, Sent } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import type { OutgoingMail } from './mail.ts';
 import { asOwner, grants, placeById, problemOf, referenceTo, type Place } from './places.ts';
 import { readProposal, Undecidable, type Proposal, type ProposalView } from './proposals.ts';
 import { accessibleSpaces } from './spaces.ts';
 
-/** How long checking a draft may take, and sending it. */
+/** How long checking what waits may take, and sending it. */
 const checkTimeLimit = 15_000;
 const sendTimeLimit = 30_000;
-/** How long a send may stay unsettled before Homing checks how it ended, and how long a draft may stay a draft after it was approved before it counts as not sent. */
+/** How long a send may stay unsettled before Homing looks how it ended, and how long it may not show after it was approved before it counts as not sent. */
 const settleAfter = 2 * 60_000;
 const giveUpAfter = 60 * 60_000;
 
-/** How a send ended: sent, with the sent email's reference, refused, with why, or unknown. */
+/** What a send proposal holds: an email's draft, or what goes from a calendar. */
+type Held = OutgoingMail | OutgoingEvent;
+
+/** What approving it is checked against: the draft's change key, or what the calendar's was shown with. */
+export const shownBy = (held: Held) => ('changeKey' in held ? held.changeKey : held.shown);
+
+/** How a send ended: sent, with the reference of what it sent or changed, refused, with why, or unknown. */
 type Ended = { outcome: 'sent'; result: string } | { outcome: 'refused'; result: string } | { outcome: 'unknown'; result: null };
 
-/** The person's own send proposal, as it stands, with the place its draft is in, or undefined. */
+/** The person's own send proposal, as it stands, with what it holds and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
   return withPrincipal(broker.sql, { person }, async (s) => {
-    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result'> & { placeId: string; state: Proposal['state']; change: { mail: OutgoingMail } })[]>`
+    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result'> & { placeId: string; state: Proposal['state']; change: { mail?: OutgoingMail; event?: OutgoingEvent } })[]>`
       select id, place_id, agent, outcome, outcome_at, result, change,
              case when state = 'open' and expires_at <= now() then 'expired' else state end as state
       from proposals
       where id = ${proposalId}::uuid and action = 'send' and private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)})
     `;
-    if (!row) return undefined;
+    const held: Held | undefined = row?.change.mail ?? row?.change.event;
+    if (!row || !held) return undefined;
     const place = await placeById(s, row.placeId);
-    return place && { ...row, mail: row.change.mail, place };
+    return place && { ...row, held, place };
   });
 }
 
+type Found = NonNullable<Awaited<ReturnType<typeof sendOf>>>;
+
 /** Sending from a place, as its connector does it, or why Homing can't now, in words for the person. */
-function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sends: Sends } | { problem: string } {
+function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sends: Sends<Held> } | { problem: string } {
   const connector = broker.connectors.get(place.connector);
-  const sends = kindOf(connector, place.kind)?.sends;
+  const sends = kindOf(connector, place.kind)?.sends as Sends<Held> | undefined;
   const vendor = connector?.vendor ?? place.connector;
-  if (place.removed) return { problem: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or send the draft yourself.` };
+  if (place.removed) return { problem: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or do it yourself.` };
   if (!connector?.ready || !sends) return { problem: `This Homing isn’t set up to reach ${connector?.name ?? place.connector} any more, so nothing was sent.` };
   if (place.status === 'needs attention') return { problem: `Sign in to ${vendor} again in the space’s Connections first. Nothing was sent.` };
   if (!grants(place, sends.needs)) return { problem: `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in the space’s Connections, then send it. Nothing was sent.` };
   return { sends };
 }
 
-/** The draft as it is now, read as the person, or why Homing can't tell. */
-async function draftNow(broker: Broker, person: string, place: Place & { removed: boolean }, draft: string): Promise<Awaited<ReturnType<Sends['check']>> | { problem: string }> {
+/** Looks in the place as the person, within the time checking has, never changing anything, or says why Homing can't. */
+async function looking<T>(broker: Broker, person: string, place: Place & { removed: boolean }, fn: (sends: Sends<Held>, access: Access) => Promise<T>): Promise<T | { problem: string }> {
   const from = sendingFrom(broker, place);
   if ('problem' in from) return from;
   const connector = broker.connectors.get(place.connector)!;
   try {
-    return await asOwner(broker, connector, { person }, place, 'read', AbortSignal.timeout(checkTimeLimit), (access) => from.sends.check(access, draft));
+    return await asOwner(broker, connector, { person }, place, 'read', AbortSignal.timeout(checkTimeLimit), (access) => fn(from.sends, access));
   } catch (error) {
     const problem = problemOf(connector, place, error);
     if (problem === 'withdrawn') return { problem: `${connector.vendor} no longer lets Homing send from ${place.address}. Let Homing act for you again in the space’s Connections. Nothing was sent.` };
@@ -67,13 +78,19 @@ async function draftNow(broker: Broker, person: string, place: Place & { removed
   }
 }
 
+/** Whether what waits went, by looking, or { problem } when Homing couldn't look. */
+const wentNow = (broker: Broker, person: string, found: Found) => looking(broker, person, found.place, (sends, access) => sends.went(access, found.held));
+
+const isSent = (went: Sent | { waiting: string | null } | undefined | { problem: string }): went is Sent => typeof went === 'object' && 'id' in went;
+
 /**
- * Approves sending an email, as the person, from its card or its page, and sends it (spec §6). First,
- * outside any transaction, Homing checks it can send from the place and reads the draft back: one
- * changed, deleted or sent in Outlook since it was shown is never sent, and the proposal stays open,
- * saying why, to be declined. Then, in one transaction, the person's decision, exactly as shown,
- * marks it approved and sending. Then Homing sends the draft once, outside any transaction, and
- * records how it ended. 'not a send' for any other proposal, and undefined for none of theirs.
+ * Approves sending what a send proposal holds, as the person, from its card or its page, and sends it
+ * (spec §6). First, outside any transaction, Homing checks it can send from the place, and that it can
+ * still go as it was shown: a draft changed, deleted or sent in Outlook since, an event changed or
+ * gone, or an invitation whose start passed, is never sent, and the proposal stays open, saying why,
+ * to be declined. Then, in one transaction, the person's decision, exactly as shown, marks it approved
+ * and sending. Then Homing sends it once, outside any transaction, and records how it ended. 'not a
+ * send' for any other proposal, and undefined for none of theirs.
  */
 export async function approveSend(
   broker: Broker,
@@ -87,18 +104,10 @@ export async function approveSend(
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');
   if (found.result) throw new Undecidable('changed', found.result);
-  if (decision.shown !== found.mail.changeKey) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
+  if (decision.shown !== shownBy(found.held)) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
 
-  const now = await draftNow(broker, person, found.place, found.mail.draft);
-  if (now && 'problem' in now) throw new Undecidable('changed', now.problem);
-  const assistant = found.agent ?? 'your assistant';
-  const why = !now
-    ? 'It was deleted in Outlook, so there’s nothing to send.'
-    : !now.draft
-      ? 'It was sent from Outlook already, so Homing won’t send it again.'
-      : now.changeKey !== found.mail.changeKey
-        ? `It was changed in Outlook after ${assistant} wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.`
-        : undefined;
+  const why = await looking(broker, person, found.place, (sends, access) => sends.check(access, found.held, found.agent ?? 'your assistant'));
+  if (typeof why === 'object') throw new Undecidable('changed', why.problem);
   if (why) {
     await withPrincipal(broker.sql, { person }, (s) => s.tx`
       update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
@@ -119,30 +128,31 @@ export async function approveSend(
 }
 
 /**
- * Sends the draft once, as the person, recorded as a use of its place for the assistant that wrote
- * it. When the system refused, it wasn't sent, and why is said in plain words. When it didn't
- * answer, Homing reads the draft back once: no longer a draft means it went, and otherwise it can't
+ * Sends it once, as the person, recorded as a use of its place for the assistant that proposed it,
+ * with what it sent or changed. When the system refused, it wasn't sent, and why is said in plain
+ * words. When it didn't answer, Homing looks once: shown there means it went, and otherwise it can't
  * tell, which it says. Never sent again either way.
  */
-async function send(broker: Broker, person: string, found: NonNullable<Awaited<ReturnType<typeof sendOf>>>): Promise<Ended> {
-  const { place, mail } = found;
+async function send(broker: Broker, person: string, found: Found): Promise<Ended> {
+  const { place, held } = found;
   const from = sendingFrom(broker, place);
   if ('problem' in from) return { outcome: 'refused', result: 'Homing couldn’t send from the account any more' };
   const connector = broker.connectors.get(place.connector)!;
   try {
-    await asOwner(broker, connector, { person }, place, 'send', AbortSignal.timeout(sendTimeLimit), async (access) => {
-      await from.sends.send(access, mail.draft);
-      await access.acted(mail.draft);
+    const sent = await asOwner(broker, connector, { person }, place, 'send', AbortSignal.timeout(sendTimeLimit), async (access) => {
+      const done = await from.sends.send(access, held);
+      await access.acted(done.id, done.link);
+      return done;
     }, found.agent ?? undefined);
-    return { outcome: 'sent', result: referenceTo(place, mail.draft) };
+    return { outcome: 'sent', result: referenceTo(place, sent.id) };
   } catch (error) {
     // Without a token, nothing was asked of the system.
     if (error instanceof ConnectionUnusable) return { outcome: 'refused', result: error.reason === 'needs attention' ? 'the account needs its owner to sign in again' : 'Homing couldn’t send from the account any more' };
     if (error instanceof Unanswered) return { outcome: 'refused', result: `${connector.vendor} didn’t answer in time` };
     const why = from.sends.refusal(error);
     if (why) return { outcome: 'refused', result: why };
-    const now = await draftNow(broker, person, place, mail.draft);
-    return now && !('problem' in now) && !now.draft ? { outcome: 'sent', result: referenceTo(place, mail.draft) } : { outcome: 'unknown', result: null };
+    const went = await wentNow(broker, person, found);
+    return isSent(went) ? { outcome: 'sent', result: referenceTo(place, went.id) } : { outcome: 'unknown', result: null };
   }
 }
 
@@ -155,24 +165,24 @@ async function record(broker: Broker, person: string, proposalId: string, ended:
 
 /**
  * Settles a send left sending, such as when Homing stopped between approving and sending, once it's
- * been so for a while, by reading the draft back, never by sending it: no longer a draft means it
- * went, and gone means Homing can't tell. A draft still in the Drafts folder an hour after it was
- * approved wasn't sent; a draft anywhere else then, such as in the Outbox, may still go, so Homing
- * can't tell. Called wherever its outcome is shown: its card, its page, and `read`.
+ * been so for a while, by looking, never by sending: shown there means it went, and gone means Homing
+ * can't tell. Not there an hour after it was approved means it wasn't sent, such as a draft still in
+ * the Drafts folder, unless it may still go, such as a draft in the Outbox, so Homing can't tell.
+ * Called wherever its outcome is shown: its card, its page, and `read`.
  */
 export async function settleSend(broker: Broker, person: string, proposalId: string): Promise<void> {
   const found = await sendOf(broker, person, proposalId);
   if (!found || found.outcome !== 'sending' || !found.outcomeAt || Date.now() - found.outcomeAt.getTime() < settleAfter) return;
-  const now = await draftNow(broker, person, found.place, found.mail.draft);
-  if (now && 'problem' in now) return;
-  const ended: Ended | undefined = !now
-    ? { outcome: 'unknown', result: null }
-    : !now.draft
-      ? { outcome: 'sent', result: referenceTo(found.place, found.mail.draft) }
+  const went = await wentNow(broker, person, found);
+  if (went && 'problem' in went) return;
+  const ended: Ended | undefined = isSent(went)
+    ? { outcome: 'sent', result: referenceTo(found.place, went.id) }
+    : went === undefined
+      ? { outcome: 'unknown', result: null }
       : Date.now() - found.outcomeAt.getTime() <= giveUpAfter
         ? undefined
-        : now.inDrafts
-          ? { outcome: 'refused', result: 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' }
+        : went.waiting
+          ? { outcome: 'refused', result: went.waiting }
           : { outcome: 'unknown', result: null };
   if (ended) await record(broker, person, proposalId, ended);
 }

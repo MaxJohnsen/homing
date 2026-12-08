@@ -1,7 +1,7 @@
 import { firstChoice, shareButton, shareOf, type ShareChoice } from '@/components/share-space-fields';
 import { useState } from 'react';
 import { cn } from 'cn';
-import { OutcomeIcon, ProposalDetails, SettledChange } from '@/components/proposal';
+import { OutcomeIcon, ProposalDetails, SendQuestion, SettledChange } from '@/components/proposal';
 import { wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
@@ -117,7 +117,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
         <>
           <p className="text-base font-semibold">
             {proposal.action === 'send' && proposal.send
-              ? <>Send this email from <bdi>{proposal.send.from}</bdi>?</>
+              ? <SendQuestion send={proposal.send} />
               : proposal.action === 'plan' && proposal.plan
               ? proposal.plan.create
                 ? `Create ${proposal.plan.create.name} in ${placeOf(proposal)} and make ${proposal.plan.steps.length === 1 ? 'this change' : `these ${proposal.plan.steps.length} changes`} in it?`

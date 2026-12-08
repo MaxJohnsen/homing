@@ -40,7 +40,17 @@
 // it lists as its calendar view does, each occurrence on its own, reads by
 // id, and searches with the Search API, only in work and school accounts. It
 // gives an all-day event from midnight to midnight in its own time zone, as
-// Graph does, and can give an event's times badly.
+// Graph does, and can give an event's times badly, there and in free and busy
+// times. It gives the free and busy times of accounts in the same
+// organization, never to a personal account. A room is invited as a resource.
+//
+// A calendar can be written to, with Calendars.ReadWrite: an event made, once
+// for each transactionId, in UTC, a Windows time zone or one of the IANA ones
+// Graph documents, never another; changed, deleted, or cancelled by its
+// organizer; or an invitation answered. Invitations, changes and
+// cancellations reach everyone invited, and a change everyone it leaves out,
+// and their calendars when they're accounts here; answers reach the organizer, and the organizer's event. The
+// answer to a change can be lost on the way back, as a send's can.
 
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
@@ -110,6 +120,8 @@ export interface Delivered {
   subject: string;
   html: string;
   attachments: string[];
+  /** For a meeting's message, what it is; none for an email. */
+  meeting?: MeetingMessage;
 }
 
 /** A folder in a mailbox: its name, the folder it's in, and the well-known name of one Outlook makes. */
@@ -150,7 +162,8 @@ export interface CalendarEntry {
   zone?: string;
   where?: string;
   organizer: { name: string; address: string };
-  attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none' }[];
+  /** Who's invited, each with their answer, as optional, or as a room booked for it. */
+  attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none'; optional?: boolean; room?: boolean }[];
   /** The account's own answer: organizer by default when it organizes it, and otherwise not answered. */
   answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded';
   /** A Teams meeting, with its link. */
@@ -162,12 +175,19 @@ export interface CalendarEntry {
   weekly?: number;
   /** Graph gives its times badly: what isn't a time, or a time in another zone than asked for. */
   badTime?: 'not a time' | 'another zone';
+  /** How its owner shows meanwhile. Busy by default. */
+  showAs?: string;
 }
 
-/** An event in a calendar, by its immutable id. */
+/** An event in a calendar, by its immutable id, with the id its maker gave it to make it once, and the meeting it's a copy of in an attendee's calendar. */
 interface KeptEvent extends CalendarEntry {
   id: string;
+  transactionId?: string;
+  meeting?: string;
 }
+
+/** What reached someone about a meeting: an invitation, a change or a cancellation from its organizer, or an answer to it. */
+export type MeetingMessage = 'invitation' | 'update' | 'cancellation' | 'accepted' | 'tentative' | 'declined';
 
 /** The directory of every personal Microsoft account. */
 const personalAccounts = '9188040d-6c67-4c5b-b112-36a304b66dad';
@@ -187,13 +207,30 @@ const graphDateTime = (at: Date) => ({ dateTime: at.toISOString().replace(/\.\d+
 
 /** Outlook's names for the time zones tests use, as IANA names them. */
 const zones: Record<string, string> = { 'W. Europe Standard Time': 'Europe/Berlin', 'Pacific Standard Time': 'America/Los_Angeles', 'Tokyo Standard Time': 'Asia/Tokyo', UTC: 'UTC' };
+/** Some of the IANA time zones Graph documents for an event's times, one for each Windows zone, which it takes as they are. It refuses others, such as Europe/Oslo. */
+const documented = new Set(['Europe/Berlin', 'Europe/London', 'Europe/Paris', 'Europe/Warsaw', 'Africa/Lagos', 'America/New_York', 'America/Los_Angeles', 'Asia/Tokyo', 'Pacific/Auckland', 'Etc/GMT']);
+
+/** How many minutes a time zone, by its IANA name, is ahead of UTC at a moment. */
+function offsetIn(zone: string, at: Date): number {
+  const named = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' }).formatToParts(at).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
+  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
+  return sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+}
+
+/** A time as Graph takes an event's, its wall time in a zone Graph knows, as a moment, or undefined for a zone Graph doesn't take. */
+function momentOf(value: unknown): Date | undefined {
+  const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
+  if (typeof dateTime !== 'string' || typeof timeZone !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(dateTime)) return undefined;
+  const zone = zones[timeZone] ?? (documented.has(timeZone) ? timeZone : undefined);
+  if (!zone) return undefined;
+  const wall = Date.parse(`${dateTime}Z`);
+  const first = wall - offsetIn(zone, new Date(wall)) * 60_000;
+  return new Date(wall - offsetIn(zone, new Date(first)) * 60_000);
+}
 
 /** The start of a day, given at midnight in UTC, at midnight in a time zone instead, as a moment. */
 function midnightIn(day: Date, zone: string): Date {
-  const named = new Intl.DateTimeFormat('en-US', { timeZone: zones[zone] ?? 'UTC', timeZoneName: 'longOffset' }).formatToParts(day).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
-  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
-  const offset = sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
-  return new Date(day.getTime() - offset * 60_000);
+  return new Date(day.getTime() - offsetIn(zones[zone] ?? (documented.has(zone) ? zone : 'UTC'), day) * 60_000);
 }
 
 /** When an event is, as Graph keeps it: an all-day one from midnight to midnight in its own time zone. */
@@ -251,7 +288,7 @@ export class MicrosoftStandIn {
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
    * and anything that would change a mailbox, which it refuses.
    */
-  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0 };
+  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0 };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
@@ -290,6 +327,8 @@ export class MicrosoftStandIn {
   private readonly deliveries = new Map<string, Delivered[]>();
   /** Whether the answer to Homing's next send is lost on the way back, after the email went. */
   private loseSendAnswer = false;
+  /** Events deleted or cancelled, which Outlook keeps in Deleted Items. */
+  readonly deletedEvents: CalendarEntry[] = [];
   /** Accounts whose sends Graph refuses, with its code for why. */
   private readonly sendRefusals = new Map<string, string>();
   private server?: Server;
@@ -391,10 +430,27 @@ export class MicrosoftStandIn {
   }
 
   /** Someone puts an event in the account's calendar. Returns its immutable id; a series' occurrences have their own. */
-  schedule(account: Account, entry: CalendarEntry): string {
+  schedule(account: Account, entry: CalendarEntry & { meeting?: string }): string {
     const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`;
+    this.addresses.set(account.address.toLowerCase(), account);
     this.calendarOf(account).push({ ...entry, id });
     return id;
+  }
+
+  /** An event in the account's calendar as it is now, or undefined once it's gone. */
+  event(account: Account, id: string): (CalendarEntry & { transactionId?: string }) | undefined {
+    return this.calendarOf(account).find((event) => event.id === id);
+  }
+
+  /** Every event in the account's calendar now, series once. */
+  events(account: Account): (CalendarEntry & { id: string; transactionId?: string })[] {
+    return [...this.calendarOf(account)];
+  }
+
+  /** The account's owner changes an event in Outlook, such as its time. */
+  changeInOutlook(account: Account, id: string, change: Partial<CalendarEntry>) {
+    const event = this.calendarOf(account).find((one) => one.id === id);
+    if (event) Object.assign(event, change);
   }
 
   /** The immutable ids of a series' occurrences, in order. */
@@ -452,7 +508,7 @@ export class MicrosoftStandIn {
     if (email) this.sent(account, email);
   }
 
-  /** The answer to Homing's next send is lost on the way back, after the email went. */
+  /** The answer to Homing's next send, or change to a calendar, is lost on the way back, after it was done. */
   loseAnswerAfterSending() {
     this.loseSendAnswer = true;
   }
@@ -576,15 +632,16 @@ export class MicrosoftStandIn {
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Translating ids and searching change nothing; any other post, or a patch, changes the mailbox, and is counted.
+    // Translating ids, searching and asking for free and busy times change nothing; any other post, a patch or a delete changes a mailbox or a calendar, and is counted.
     const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
     const searching = method === 'POST' && url.pathname === '/v1.0/search/query';
-    const writing = (method === 'POST' || method === 'PATCH') && !translating && !searching;
-    if (method !== 'GET' && !translating && !searching && !writing && url.pathname.startsWith('/v1.0/')) {
+    const scheduling = method === 'POST' && url.pathname === '/v1.0/me/calendar/getSchedule';
+    const writing = (method === 'POST' || method === 'PATCH' || method === 'DELETE') && !translating && !searching && !scheduling;
+    if (method !== 'GET' && !translating && !searching && !scheduling && !writing && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
       return { status: 405, body: { error: { code: 'ErrorInvalidRequest' } } };
     }
-    if ((method === 'GET' || translating || searching || writing) && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating || searching || scheduling || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
       if (writing) this.asked.changes++;
       const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
@@ -616,8 +673,10 @@ export class MicrosoftStandIn {
       }
       if (calendarPath) {
         let text = '';
-        if (searching) for await (const chunk of req) text += chunk;
-        const answer = searching ? this.searchEvents(held.account, text) : this.calendar(held.account, url, String(req.headers.prefer ?? ''));
+        if (searching || scheduling || writing) for await (const chunk of req) text += chunk;
+        const prefer = [req.headers.prefer ?? ''].flat().join(', ');
+        if (writing) return this.writeCalendar(held.account, method, url, text, prefer);
+        const answer = searching ? this.searchEvents(held.account, text) : scheduling ? this.freeBusy(held.account, text) : this.calendar(held.account, url, prefer);
         const bad = this.badly.get(held.account.oid);
         return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
@@ -975,38 +1034,211 @@ export class MicrosoftStandIn {
     return { status: 200, body: { value: [{ searchTerms: terms, hitsContainers: [{ hits, total: hits.length, moreResultsAvailable: false }] }] } };
   }
 
+  /** An event as Graph gives it, with only the fields selected, if any, and its text as asked for. */
+  private eventFields(account: Account, event: KeptEvent & { series?: string }, { id = event.id, select = [], prefer = '' }: { id?: string; select?: string[]; prefer?: string }): Record<string, unknown> {
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const organizes = event.organizer.address === account.address;
+    const all: Record<string, unknown> = {
+      id,
+      subject: event.subject,
+      ...(() => {
+        const { start, end } = timesOf(event);
+        if (event.badTime === 'not a time') return { start: { dateTime: 'soon', timeZone: 'UTC' }, end: { dateTime: 'later', timeZone: 'UTC' } };
+        if (event.badTime === 'another zone') return { start: { ...graphDateTime(start), timeZone: 'Pacific Standard Time' }, end: { ...graphDateTime(end), timeZone: 'Pacific Standard Time' } };
+        return { start: graphDateTime(start), end: graphDateTime(end) };
+      })(),
+      isAllDay: event.allDay === true,
+      originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
+      location: { displayName: event.where ?? '' },
+      organizer: { emailAddress: event.organizer },
+      attendees: (event.attendees ?? []).map(({ answer, optional, room, ...emailAddress }) => ({ type: room ? 'resource' : optional ? 'optional' : 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
+      responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
+      sensitivity: event.private ? 'private' : 'normal',
+      showAs: event.showAs ?? 'busy',
+      isOnlineMeeting: event.teams === true,
+      onlineMeetingProvider: event.teams ? 'teamsForBusiness' : 'unknown',
+      onlineMeeting: event.teams ? { joinUrl: `https://teams.microsoft.com/l/meetup-join/${event.id.slice(-12)}` } : null,
+      bodyPreview: textOf(event.html ?? '').slice(0, 255),
+      body: content(event.html ?? ''),
+      type: event.series ? 'occurrence' : event.weekly ? 'seriesMaster' : 'singleInstance',
+      ...(event.series && { seriesMasterId: event.series }),
+      webLink: `https://outlook.office365.com/calendar/item/${encodeURIComponent(id)}`,
+      ...(event.transactionId && { transactionId: event.transactionId }),
+    };
+    return Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+  }
+
+  /** Something about a meeting reaches someone: once, as what it is, with its subject and the text that goes with it, and in their calendar when they're an account here. */
+  private tell(from: Account, to: string, meeting: MeetingMessage, event: KeptEvent, text = event.html ?? '') {
+    const address = to.toLowerCase();
+    const prefix = { invitation: '', update: 'Updated: ', cancellation: 'Canceled: ', accepted: 'Accepted: ', tentative: 'Tentative: ', declined: 'Declined: ' }[meeting];
+    const delivered: Delivered = { from: { name: from.name, address: from.address }, to: [{ address: to }], cc: [], subject: `${prefix}${event.subject}`, html: text, attachments: [], meeting };
+    this.deliveries.set(address, [...(this.deliveries.get(address) ?? []), delivered]);
+    const them = this.addresses.get(address);
+    if (!them) return;
+    const theirs = this.calendarOf(them);
+    const copy = theirs.find((one) => one.meeting === (event.meeting ?? event.id) || one.id === event.meeting);
+    if (meeting === 'invitation' && !copy) this.schedule(them, { ...event, meeting: event.id, answer: undefined, transactionId: undefined } as CalendarEntry & { meeting: string });
+    else if (meeting === 'update' && copy) Object.assign(copy, { subject: event.subject, start: event.start, end: event.end, allDay: event.allDay, zone: event.zone, where: event.where, attendees: event.attendees, teams: event.teams, html: event.html });
+    else if (meeting === 'cancellation' && copy) theirs.splice(theirs.indexOf(copy), 1);
+    else if (['accepted', 'tentative', 'declined'].includes(meeting) && copy) {
+      const attendee = copy.attendees?.find((one) => one.address.toLowerCase() === from.address.toLowerCase());
+      if (attendee) attendee.answer = { accepted: 'accepted', tentative: 'tentativelyAccepted', declined: 'declined' }[meeting as 'accepted'] as 'accepted';
+    }
+  }
+
+  /**
+   * A change to the account's calendar, as Graph takes it: an event made, once for each transactionId,
+   * changed, deleted, or cancelled by its organizer, or an invitation answered. Each tells whoever it
+   * reaches. Only single events: a change to an occurrence is refused here.
+   */
+  private writeCalendar(account: Account, method: string, url: URL, text: string, prefer: string): { status: number; body: unknown; lost?: boolean } {
+    const bad = (code = 'ErrorInvalidRequest') => ({ status: 400, body: { error: { code } } });
+    const notFound = { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
+    let asked: Record<string, unknown> = {};
+    if (text) {
+      try {
+        asked = JSON.parse(text);
+      } catch {
+        return bad();
+      }
+    }
+    const calendar = this.calendarOf(account);
+    const me = { name: account.name, address: account.address };
+    const done = <T extends { status: number; body: unknown }>(answer: T) => {
+      this.asked.eventChanges++;
+      const lost = this.loseSendAnswer;
+      this.loseSendAnswer = false;
+      return { ...answer, lost };
+    };
+    const fields = (event: KeptEvent) => this.eventFields(account, event, { prefer });
+    const invitedOf = (value: unknown) =>
+      (Array.isArray(value) ? value : []).map((one) => {
+        const { emailAddress, type } = one as { emailAddress?: { name?: string; address?: string }; type?: string };
+        return { name: emailAddress?.name ?? emailAddress?.address ?? '', address: emailAddress?.address ?? '', ...(type === 'optional' && { optional: true }), ...(type === 'resource' && { room: true }) };
+      });
+    /** What the body says of an event, onto it, or why Graph refuses it. */
+    const apply = (event: Partial<KeptEvent>): string | undefined => {
+      if ('subject' in asked) event.subject = String(asked.subject);
+      if ('start' in asked || 'end' in asked) {
+        const [start, end] = [momentOf(asked.start), momentOf(asked.end)];
+        if (!start || !end) return 'TimeZoneNotSupportedException';
+        const allDay = asked.isAllDay === true;
+        const zone = String((asked.start as { timeZone: string }).timeZone);
+        // An all-day event is kept by its days, as tests give them, from midnight in UTC.
+        const dayOf = (value: unknown) => new Date(`${String((value as { dateTime: string }).dateTime).slice(0, 10)}T00:00:00Z`);
+        Object.assign(event, allDay ? { start: dayOf(asked.start), end: dayOf(asked.end), allDay, zone } : { start, end, allDay, zone });
+      }
+      if ('location' in asked) event.where = String((asked.location as { displayName?: string }).displayName ?? '');
+      if ('body' in asked) {
+        const body = asked.body as { contentType?: string; content?: string };
+        event.html = body.contentType?.toLowerCase() === 'text' ? `<p>${String(body.content).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')}</p>` : String(body.content);
+      }
+      if ('isOnlineMeeting' in asked) {
+        if (asked.isOnlineMeeting === true && account.tenant === personalAccounts) return 'ErrorOnlineMeetingNotSupported';
+        event.teams = asked.isOnlineMeeting === true;
+      }
+      if ('attendees' in asked) event.attendees = invitedOf(asked.attendees);
+      if ('showAs' in asked) event.showAs = String(asked.showAs);
+      return undefined;
+    };
+
+    if (method === 'POST' && url.pathname === '/v1.0/me/events') {
+      // As Graph: one event for each transactionId, however often it's asked for.
+      const made = typeof asked.transactionId === 'string' && calendar.find((event) => event.transactionId === asked.transactionId);
+      if (made) return done({ status: 201, body: fields(made) });
+      if (typeof asked.subject !== 'string' || !asked.start || !asked.end) return bad();
+      const event: KeptEvent = { id: `AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`, subject: '', start: new Date(), end: new Date(), organizer: me, ...(typeof asked.transactionId === 'string' && { transactionId: asked.transactionId }) };
+      const refused = apply(event);
+      if (refused) return bad(refused);
+      calendar.push(event);
+      for (const attendee of event.attendees ?? []) this.tell(account, attendee.address, 'invitation', event);
+      return done({ status: 201, body: fields(event) });
+    }
+    const acting = /^\/v1\.0\/me\/events\/([^/]+)(?:\/(cancel|accept|tentativelyAccept|decline))?$/.exec(url.pathname);
+    if (!acting) return { status: 404, body: {} };
+    const event = calendar.find((one) => one.id === decodeURIComponent(acting[1]));
+    if (!event) return notFound;
+    const organizes = event.organizer.address.toLowerCase() === account.address.toLowerCase();
+    const how = acting[2];
+    if (method === 'PATCH' && !how) {
+      const before = [...(event.attendees ?? [])];
+      const refused = apply(event);
+      if (refused) return bad(refused);
+      if (organizes) {
+        for (const attendee of event.attendees ?? []) this.tell(account, attendee.address, 'update', event);
+        for (const gone of before.filter((one) => !(event.attendees ?? []).some((now) => now.address === one.address))) this.tell(account, gone.address, 'cancellation', event);
+      }
+      return done({ status: 200, body: fields(event) });
+    }
+    if (method === 'DELETE' && !how) {
+      calendar.splice(calendar.indexOf(event), 1);
+      this.deletedEvents.push(event);
+      // As Graph: deleting a meeting its organizer has tells those invited.
+      if (organizes) for (const attendee of event.attendees ?? []) this.tell(account, attendee.address, 'cancellation', event);
+      return done({ status: 204, body: undefined });
+    }
+    if (method !== 'POST' || !how) return bad();
+    const comment = typeof asked.comment === 'string' ? asked.comment : '';
+    if (how === 'cancel') {
+      if (!organizes) return bad('ErrorAccessDenied');
+      if (!event.attendees?.length) return bad();
+      calendar.splice(calendar.indexOf(event), 1);
+      this.deletedEvents.push(event);
+      for (const attendee of event.attendees) this.tell(account, attendee.address, 'cancellation', event, comment);
+      return done({ status: 202, body: undefined });
+    }
+    if (organizes) return bad();
+    const answer = ({ accept: 'accepted', tentativelyAccept: 'tentativelyAccepted', decline: 'declined' } as const)[how as 'accept'];
+    event.answer = answer;
+    if (asked.sendResponse !== false) this.tell(account, event.organizer.address, ({ accept: 'accepted', tentativelyAccept: 'tentative', decline: 'declined' } as const)[how as 'accept'], event, comment);
+    return done({ status: 202, body: undefined });
+  }
+
+  /**
+   * Free and busy times, as Graph gives them to an account in an organization, in UTC: for each
+   * address, its owner's events from one moment until another, with their subjects and where, if it's
+   * an account here in the same organization, and otherwise an error. A personal account gets none.
+   */
+  private freeBusy(account: Account, text: string): { status: number; body: unknown } {
+    const bad = { status: 400, body: { error: { code: 'ErrorInvalidRequest' } } };
+    let asked: { schedules?: unknown; startTime?: { dateTime?: string; timeZone?: string }; endTime?: { dateTime?: string; timeZone?: string } };
+    try {
+      asked = JSON.parse(text);
+    } catch {
+      return bad;
+    }
+    if (account.tenant === personalAccounts) return { status: 403, body: { error: { code: 'ErrorAccessDenied', message: 'Not supported for personal accounts.' } } };
+    const [from, until] = [momentOf(asked.startTime), momentOf(asked.endTime)];
+    if (!Array.isArray(asked.schedules) || asked.schedules.length < 1 || asked.schedules.length > 20 || !from || !until) return bad;
+    this.asked.schedules++;
+    return {
+      status: 200,
+      body: {
+        value: asked.schedules.map((address: string) => {
+          const them = this.addresses.get(String(address).toLowerCase());
+          if (!them || them.tenant !== account.tenant) return { scheduleId: address, availabilityView: '', scheduleItems: [], error: { message: 'The user could not be found.', responseCode: 'ErrorMailRecipientNotFound' } };
+          const items = this.expanded(them)
+            .filter((event) => timesOf(event).end > from && timesOf(event).start < until && event.answer !== 'declined')
+            .map((event) => ({
+              isPrivate: event.private === true,
+              status: event.showAs ?? (event.answer === 'tentativelyAccepted' ? 'tentative' : 'busy'),
+              subject: event.subject,
+              location: event.where ?? '',
+              // An event whose times Graph gives badly here gives them badly in free and busy times too.
+              start: event.badTime === 'not a time' ? { dateTime: 'soon', timeZone: 'UTC' } : { ...graphDateTime(timesOf(event).start), ...(event.badTime === 'another zone' && { timeZone: 'Pacific Standard Time' }) },
+              end: event.badTime === 'not a time' ? { dateTime: 'later', timeZone: 'UTC' } : { ...graphDateTime(timesOf(event).end), ...(event.badTime === 'another zone' && { timeZone: 'Pacific Standard Time' }) },
+            }));
+          return { scheduleId: address, availabilityView: '', scheduleItems: items, workingHours: { daysOfWeek: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday'], startTime: '08:00:00.0000000', endTime: '17:00:00.0000000', timeZone: { name: 'W. Europe Standard Time' } } };
+        }),
+      },
+    };
+  }
+
   /** The calendar as Homing reads it: one event by its id, and the calendar view between two moments. */
   private calendar(account: Account, url: URL, prefer: string): { status: number; body: unknown } {
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
-    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
-    const fields = (event: KeptEvent & { series?: string }, id = event.id): Record<string, unknown> => {
-      const organizes = event.organizer.address === account.address;
-      const all: Record<string, unknown> = {
-        id,
-        subject: event.subject,
-        ...(() => {
-          const { start, end } = timesOf(event);
-          if (event.badTime === 'not a time') return { start: { dateTime: 'soon', timeZone: 'UTC' }, end: { dateTime: 'later', timeZone: 'UTC' } };
-          if (event.badTime === 'another zone') return { start: { ...graphDateTime(start), timeZone: 'Pacific Standard Time' }, end: { ...graphDateTime(end), timeZone: 'Pacific Standard Time' } };
-          return { start: graphDateTime(start), end: graphDateTime(end) };
-        })(),
-        isAllDay: event.allDay === true,
-        originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
-        location: { displayName: event.where ?? '' },
-        organizer: { emailAddress: event.organizer },
-        attendees: (event.attendees ?? []).map(({ answer, ...emailAddress }) => ({ type: 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
-        responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
-        sensitivity: event.private ? 'private' : 'normal',
-        isOnlineMeeting: event.teams === true,
-        onlineMeetingProvider: event.teams ? 'teamsForBusiness' : 'unknown',
-        onlineMeeting: event.teams ? { joinUrl: `https://teams.microsoft.com/l/meetup-join/${event.id.slice(-12)}` } : null,
-        bodyPreview: textOf(event.html ?? '').slice(0, 255),
-        body: content(event.html ?? ''),
-        type: event.series ? 'occurrence' : event.weekly ? 'seriesMaster' : 'singleInstance',
-        ...(event.series && { seriesMasterId: event.series }),
-      };
-      return Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
-    };
+    const fields = (event: KeptEvent & { series?: string }, id = event.id) => this.eventFields(account, event, { id, select, prefer });
     const one = /^\/v1\.0\/me\/events\/([^/]+)$/.exec(url.pathname);
     if (one) {
       this.asked.eventReads++;

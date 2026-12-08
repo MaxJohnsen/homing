@@ -325,11 +325,15 @@ const doneSaid: Record<string, string> = {
   'mail.send': 'wrote an email as a draft',
   'mail.reply': 'wrote a reply as a draft',
   'mail.forward': 'wrote a forward as a draft',
+  'calendar.create': 'made an event',
+  'calendar.update': 'changed an event',
+  'calendar.cancel': 'deleted an event',
+  'calendar.respond': 'answered an invitation',
 };
 
 /**
  * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
- * it opens in the service's own app. An email you approved sending says it was sent.
+ * it opens in the service's own app. What you approved sending says it was sent.
  */
 function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
   const id = `done-${place.id}`;
@@ -340,7 +344,11 @@ function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
         {done.map((one, index) => (
           <li key={index} className="flex flex-wrap items-baseline gap-x-2">
             <span>
-              {one.operation === 'send' ? `Sent an email ${one.agent ?? 'your assistant'} wrote, once you approved it` : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
+              {one.operation === 'send'
+                ? place.kind === 'calendar'
+                  ? `Sent what ${one.agent ?? 'your assistant'} prepared, once you approved it`
+                  : `Sent an email ${one.agent ?? 'your assistant'} wrote, once you approved it`
+                : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
               <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
             </span>
             {one.link && (
