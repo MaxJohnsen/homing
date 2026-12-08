@@ -98,8 +98,7 @@ import {
   documentText,
   currentOf,
   newDocumentProblem,
-  parseDocumentReference,
-  isPassage,
+  parseSourceReference,
   passageExcerpt,
   passageIn,
   passageName,
@@ -1212,7 +1211,7 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
 
 async function read(s: Session, links: Links, value: string): Promise<string> {
   // A document, from its start or a place in it. Anyone else's, or a place in a source that isn't one, is no source.
-  const place = parseDocumentReference(value);
+  const place = parseSourceReference(value);
   if (place) {
     const document = await documentOf(s, place.id);
     if (document) return readDocument(s, document, place.at ?? 0);
@@ -1466,6 +1465,7 @@ async function remember(
   const sources: string[] = [];
   const elsewhere = new Map<string, KeptSource>();
   const passagesElsewhere: string[] = [];
+  const citedAsIs: string[] = [];
   for (const [index, { reference, excerpt }] of (input.sources ?? []).entries()) {
     // What Homing read itself, such as an email, is kept where its place is, on the user's private side, saying so.
     const read = kept.get(index);
@@ -1474,12 +1474,21 @@ async function remember(
       if (read.spaceId !== spaceId && !elsewhere.has(read.spaceId)) elsewhere.set(read.spaceId, read);
       continue;
     }
-    // A document is cited by what Homing finds in it itself, kept beside it.
-    const place = reference === undefined ? undefined : parseDocumentReference(reference);
-    if (place) {
-      const kept = await passageOf(s, place, excerpt);
-      sources.push((await addSource(s, { spaceId: kept.spaceId, reference: kept.reference, excerpt: kept.excerpt })).id);
-      if (kept.spaceId !== spaceId && !passagesElsewhere.includes(kept.spaceId)) passagesElsewhere.push(kept.spaceId);
+    // A source: reference always means a source that's there: a document of the user's is cited by
+    // what Homing finds in it itself, kept beside it, and any other source is cited as it is.
+    if (reference !== undefined && /^\s*source:/i.test(reference)) {
+      const place = parseSourceReference(reference);
+      const document = place && (await documentOf(s, place.id));
+      if (document) {
+        const kept = await passageFor(s, document, place.at, excerpt);
+        sources.push((await addSource(s, kept)).id);
+        if (kept.spaceId !== spaceId && !passagesElsewhere.includes(kept.spaceId)) passagesElsewhere.push(kept.spaceId);
+        continue;
+      }
+      const existing = place?.at === undefined && place ? await readSource(s, place.id) : undefined;
+      if (!existing) throw new Refused('Nothing was saved: there is no source with that reference that you can see.');
+      sources.push(existing.id);
+      citedAsIs.push(existing.id);
       continue;
     }
     if (!excerpt) throw new Refused("Nothing was saved: give each source the words it rests on as its excerpt, or an email's microsoft:… reference.");
@@ -1497,7 +1506,11 @@ async function remember(
     there += ` Homing keeps the ${words.item} it read on your private side in ${names.join(' and ')}, where that ${words.place} is.`;
   }
   if (!input.text && !input.edits) {
-    return `Kept as evidence on your private side: ${sources.map((id) => ref('source', id)).join(', ')}. Search finds it.${there}`;
+    // A source named by its reference is kept already.
+    const kept = sources.filter((id) => !citedAsIs.includes(id));
+    const already = citedAsIs.length ? `Homing keeps ${listed(citedAsIs.map((id) => ref('source', id)))} already.` : '';
+    if (!kept.length) return `${already}${there}`;
+    return `Kept as evidence on your private side: ${kept.map((id) => ref('source', id)).join(', ')}. Search finds it.${already && ` ${already}`}${there}`;
   }
 
   if (several) {
@@ -2493,7 +2506,7 @@ function sentSaid(proposal: Proposal): string {
 async function describeHits(s: Session, links: Links, hits: Hit[], options: { query?: string; within?: string } = {}): Promise<string[]> {
   const { query, within } = options;
   // What's kept from a document names it on its first line, which describeSource says instead.
-  const passage = (hit: Hit) => hit.kind === 'source' && isPassage(hit.title, hit.text);
+  const passage = (hit: Hit) => hit.kind === 'source' && hit.passageOf !== null;
   const heads = hits.map((hit) => ((hit.kind === 'source' && hit.readByHoming) || passage(hit)) && hit.text.includes('\n\n') ? hit.text.slice(0, hit.text.indexOf('\n\n')) : '');
   const cut = query === undefined ? [] : hits.flatMap((hit, index) => (hit.pageType === 'guidance' ? [] : [index]));
   const shown = cut.length ? await snippets(s, query!, cut.map((index) => hits[index].text.slice(heads[index].length))) : [];
@@ -2512,7 +2525,7 @@ async function describeHits(s: Session, links: Links, hits: Hit[], options: { qu
       hit.kind === 'page'
         ? `${hit.pageType === 'skill' ? 'Skill' : 'Page'} "${text}"`
         : hit.kind === 'source'
-          ? `Source: ${describeSource(links, { reference: hit.title, excerpt: hit.text, readFrom: hit.readFrom }, hit.readByHoming, text)}`
+          ? `Source: ${describeSource(links, { reference: hit.title, excerpt: hit.text, readFrom: hit.readFrom, passageOf: hit.passageOf }, hit.readByHoming, text)}`
           : hit.pageType === 'guidance'
             ? `Rule: ${text}`
             : `${hit.title ? `${oneLine(hit.title)}: ` : ''}${text}`;
@@ -2696,20 +2709,18 @@ async function readDocument(s: Session, document: Document, at: number): Promise
 }
 
 /**
- * What `remember` keeps when it cites one of the user's documents: the words given, found in it by
- * Homing, with what's around them, kept in the document's space on the user's side, by a reference
- * to where they are. Never the document itself.
+ * What `remember` keeps when it cites one of the user's documents, a passage: the words given, found
+ * in it by Homing, with what's around them, kept in the document's space on the user's side, by a
+ * reference to the line they begin on. Never the document itself.
  */
-async function passageOf(s: Session, place: { id: string; at: number | undefined }, words?: string): Promise<{ spaceId: string; reference: string; excerpt: string }> {
-  const document = await documentOf(s, place.id);
-  if (!document) throw new Refused('Nothing was saved: there is no document with that reference that you can see.');
+async function passageFor(s: Session, document: Document, at: number | undefined, words?: string): Promise<{ spaceId: string; reference: string; excerpt: string; passageOf: string }> {
   if (document.removedAt) throw new Refused('Nothing was saved: the user removed that document. Only they put it back, in Homing.');
-  const found = passageIn((await documentText(s, document.id)) ?? '', place.at ?? 0, words);
+  const found = passageIn((await documentText(s, document.id)) ?? '', at ?? 0, words);
   if (found === 'length') throw new Refused('Nothing was saved: quote 12 to 600 characters of the document as its excerpt, the words the knowledge rests on.');
   if (found === 'missing') {
     throw new Refused('Nothing was saved: those words aren’t in the document as Homing reads it. Quote them exactly as `read` shows them, or leave out the excerpt to keep its opening.');
   }
-  return { spaceId: document.spaceId, reference: `source:${document.id}#${found.at}`, excerpt: passageExcerpt(document.name, found.words) };
+  return { spaceId: document.spaceId, reference: `source:${document.id}#${found.at}`, excerpt: passageExcerpt(document.name, found.words), passageOf: document.id };
 }
 
 /**
@@ -2722,7 +2733,7 @@ async function documentLink(s: Session, links: Links, uploads: Uploads | undefin
   const space = (await listSpaces(s)).find((candidate) => candidate.id === spaceId);
   const label = space ? spaceLabel(space) : 'that space';
   const nothing = (problem: Parameters<typeof problemSaid>[0]) => new Refused(`${problemSaid(problem, label, 'assistant')} Nothing was added.`);
-  const replaces = input.replaces === undefined ? null : parseDocumentReference(input.replaces);
+  const replaces = input.replaces === undefined ? null : parseSourceReference(input.replaces);
   if (replaces === undefined || replaces?.at !== undefined) throw nothing({ kind: 'missing' });
   const problem = await newDocumentProblem(s, { spaceId, name: input.name, replaces: replaces?.id ?? null });
   if (problem) throw nothing(problem);
@@ -3778,11 +3789,16 @@ function describeRule(rule: Rule): string {
  * such as an email, says so, by the kind of place it read it in, so it's never taken for what an
  * assistant reported. What's quoted is the excerpt, or the part of it shown, such as a snippet.
  */
-function describeSource(links: Links, source: { reference: string | null; excerpt: string; readFrom?: string | null }, readByHoming = false, shown = source.excerpt): string {
+function describeSource(
+  links: Links,
+  source: { reference: string | null; excerpt: string; readFrom?: string | null; passageOf?: string | null },
+  readByHoming = false,
+  shown = source.excerpt,
+): string {
   // What's kept from one of the user's documents always says which.
-  if (isPassage(source.reference, source.excerpt)) {
+  if (source.passageOf) {
     const words = shown === source.excerpt ? source.excerpt.slice(source.excerpt.indexOf('\n\n') + 2) : shown;
-    return `${oneLine(source.reference!)}, a passage of the user's document ${quoted(passageName(source.excerpt)!)}: ${quote(withoutHidden(words))}`;
+    return `${oneLine(source.reference ?? `source:${source.passageOf}`)}, a passage of the user's document ${quoted(passageName(source.excerpt))}: ${quote(withoutHidden(words))}`;
   }
   const read = () => {
     const words = wordsOf(connectorOf(links.connectors, source.reference ?? undefined), source.readFrom ?? undefined);

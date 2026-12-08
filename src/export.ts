@@ -139,6 +139,8 @@ export interface Manifest {
     createdAt: string;
     /** For a document the exporter keeps: its file's name, the SHA-256 of its text in UTF-8, the earlier one it replaces, and when they removed it. */
     document?: { name: string; sha256: string; replaces: string | null; removedAt: string | null };
+    /** For a passage, what knowledge cites of one of those documents: the document. */
+    passageOf?: string;
     imported?: ImportedFrom;
   }[];
   /** Pages that mention other pages, as page:… in an item. */
@@ -747,9 +749,9 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
     let after: { at: string; id: string } | undefined;
     for (;;) {
       // A document's text is read one at a time below, not a thousand of them at once.
-      const sources = await s.tx<{ id: string; spaceId: string; privateTo: string | null; reference: string | null; excerpt: string; writtenBy: string | null; agent: string | null; createdAt: Date; at: string; imported: Imported | null; name: string | null; sha256: string | null; replaces: string | null; removedAt: Date | null }[]>`
+      const sources = await s.tx<{ id: string; spaceId: string; privateTo: string | null; reference: string | null; excerpt: string; writtenBy: string | null; agent: string | null; createdAt: Date; at: string; imported: Imported | null; name: string | null; sha256: string | null; replaces: string | null; removedAt: Date | null; passageOf: string | null }[]>`
         select src.id, src.space_id, src.private_to, src.reference, ${excerptOf(s, 'src')} as excerpt, src.written_by, src.agent, src.created_at, src.created_at::text as at, src.imported,
-               src.name, encode(src.sha256, 'hex') as sha256, src.replaces, src.removed_at
+               src.name, encode(src.sha256, 'hex') as sha256, src.replaces, src.removed_at, src.passage_of
         from sources src
         where src.space_id = ${here}::uuid and ${visible(s, 'src')}
           and ${after ? s.tx`(src.created_at, src.id) > (${after.at}::text::timestamptz, ${after.id}::uuid)` : s.tx`true`}
@@ -763,12 +765,11 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
         join content c on c.id = ci.content_id
         where ci.source_id in ${s.tx(sources.map((source) => source.id))} and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
         union
-        select distinct d.id, c.page_id from sources d
-        join sources k on k.space_id = d.space_id and k.reference like 'source:' || d.id || '#%' and ${visible(s, 'k')}
+        select distinct k.passage_of, c.page_id from sources k
         join citations ci on ci.source_id = k.id
         join content c on c.id = ci.content_id
-        where d.id in ${s.tx(sources.filter((source) => source.name !== null).map((source) => source.id).concat('00000000-0000-0000-0000-000000000000'))}
-          and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
+        where k.passage_of in ${s.tx(sources.filter((source) => source.name !== null).map((source) => source.id).concat('00000000-0000-0000-0000-000000000000'))}
+          and ${visible(s, 'k')} and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
       `;
       // A document comes word for word: nothing in it is a reference Homing follows.
       const clean = await cleaner(sources.flatMap((source) => [source.reference, source.name === null ? source.excerpt : null]));
@@ -789,6 +790,7 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
           ...(source.name !== null && {
             document: { name: source.name, sha256: source.sha256!, replaces: source.replaces, removedAt: source.removedAt && time(source.removedAt) },
           }),
+          ...(source.passageOf !== null && { passageOf: source.passageOf }),
           ...from(source.imported),
         };
         await sink.line('sources', entry);

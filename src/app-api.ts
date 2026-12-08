@@ -14,14 +14,14 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { entryName, grants, neverReadIn, placesFor, withoutHidden } from './places.ts';
+import { entryName, grants, neverReadIn, placesFor, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
 import { addTask, changeTask, searchTasks, shareTask, TaskRefused, tasksIn, type Task } from './tasks.ts';
 import { archiveSpace, changeMember, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, SpaceRefused, spaceView, type Space } from './spaces.ts';
 import { json, readJson, type App } from './web.ts';
-import { documentOf, documentText, newDocumentProblem, parseDocumentReference, partsOf, passageName, problemSaid, removedIn, searchDocuments, setDocumentRemoved, versionsOf, type Document } from './documents.ts';
+import { documentOf, documentText, newDocumentProblem, partsOf, passagePlace, problemSaid, removedIn, searchDocuments, setDocumentRemoved, versionsOf, type Document } from './documents.ts';
 
 const uuid = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})';
 /**
@@ -602,11 +602,17 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       case 'remove document':
       case 'restore document': {
         // Only the person, here: an assistant has no way to, and the database refuses one.
-        const outcome = await write((s) => setDocumentRemoved(s, route.id, route.name === 'remove document'));
-        if (outcome === 'none') return answer(res, 404, { message: 'There’s no document of yours here.' });
-        if (outcome === 'not current') return answer(res, 409, { message: 'A newer version of it is there now. Remove that one instead.' });
-        if (outcome === 'replaced') return answer(res, 409, { message: 'The version it’s newer than was removed or replaced since. Put that one back first, or remove the newer one.' });
-        if (outcome === 'name') return answer(res, 409, { message: 'Another document of yours there has its name now. Remove that one first.' });
+        const removing = route.name === 'remove document';
+        const done = await write((s) => setDocumentRemoved(s, route.id, removing));
+        if (done.outcome === 'none') return answer(res, 404, { message: 'There’s no document of yours here.' });
+        if (done.outcome === 'replaced') return answer(res, 409, { message: 'Another version of it took its place since. Remove that one first.' });
+        if (done.outcome === 'name') {
+          return answer(res, 409, {
+            message: removing
+              ? `Removing it brings back the version before it, ${quoted(done.taken)}, and another document of yours here has that name now. Remove that one first.`
+              : `Another document of yours here is called ${quoted(done.taken)} now. Remove that one first.`,
+          });
+        }
         json(res, 200, {});
         break;
       }
@@ -640,6 +646,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           readIn: source.readIn,
           readFrom: source.readFrom,
           name: source.name,
+          passageOf: source.passageOf,
           space: { id: space.id, name: space.name, personal: space.privateTo !== null && space.parentId === null, private: space.privateTo !== null },
           pages: [...pages.values()],
           document: found.document,
@@ -706,7 +713,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             .map((hit) => ({ id: hit.pageId, name: hit.title, onlyYou: hit.private, space: where(hit.spaceId) })),
           sources: hits
             .filter((hit) => hit.kind === 'source')
-            .map((hit) => ({ id: hit.id, reference: hit.title, excerpt: hit.text, readFrom: hit.readFrom, onlyYou: hit.private, space: where(hit.spaceId) })),
+            .map((hit) => ({ id: hit.id, reference: hit.title, excerpt: hit.text, readFrom: hit.readFrom, passageOf: hit.passageOf, onlyYou: hit.private, space: where(hit.spaceId) })),
           // Best match first, open before done, as assistants find them.
           tasks: tasks.map((task) => ({ id: task.id, title: task.title, due: task.due, done: task.doneAt !== null, onlyYou: task.privateTo !== null, space: where(task.spaceId) })),
           // Inside your documents, each opening at the part where it matches.
@@ -1284,13 +1291,10 @@ async function documentPart(s: Session, id: string, at: number) {
   };
 }
 
-/** For what was kept from one of the person's documents: which document, and where in it. */
-async function passageFrom(s: Session, source: { reference: string | null; excerpt: string; name: string | null }) {
-  const name = source.name === null && source.reference ? passageName(source.excerpt) : undefined;
-  const place = name === undefined ? undefined : parseDocumentReference(source.reference!);
-  if (!place || place.at === undefined) return null;
-  const document = await documentOf(s, place.id);
-  return document ? { id: document.id, name: document.name, at: place.at, removed: document.removedAt !== null } : null;
+/** For a passage of one of the person's documents: which document, and where in it. */
+async function passageFrom(s: Session, source: { reference: string | null; passageOf: string | null }) {
+  const document = source.passageOf === null ? undefined : await documentOf(s, source.passageOf);
+  return document ? { id: document.id, name: document.name, at: passagePlace(source.reference), removed: document.removedAt !== null } : null;
 }
 
 function answer(res: ServerResponse, status: number, body: unknown): true {

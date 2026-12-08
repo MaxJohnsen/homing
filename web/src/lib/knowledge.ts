@@ -64,7 +64,7 @@ export interface ItemData {
   sharedBy?: Author;
   sharedAt?: string | null;
   /** Its sources as you see them. Your own aren't shared, such as those behind something you shared. */
-  sources: { id: string; reference: string | null; excerpt: string; shared?: boolean; readFrom?: string | null }[];
+  sources: { id: string; reference: string | null; excerpt: string; shared?: boolean; readFrom?: string | null; passageOf?: string | null }[];
   /** The kind of place Homing read what it rests on in, such as a mailbox, if it read any itself, told to everyone who sees it. */
   readFrom?: string | null;
   /** What it replaced. When it's your private update of something shared that the others still see, shared is true. */
@@ -163,7 +163,7 @@ export function restsOn(readFrom: string | null | undefined): string | null {
  * mailbox, whose email it is, and for what was kept from one of your documents, which one, since
  * their references are for assistants to open them again.
  */
-export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null; name?: string | null }, unnamed = 'A source without a name'): string {
+export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null; name?: string | null; passageOf?: string | null }, unnamed = 'A source without a name'): string {
   if (source.name) return source.name;
   const document = passageOf(source);
   if (document) return `A passage of ${document}`;
@@ -172,15 +172,15 @@ export function sourceName(source: { reference: string | null; excerpt: string; 
   return from && from !== 'unknown' ? `${from}’s email` : 'An email';
 }
 
-/** For what was kept when knowledge cited one of your documents: the document's name, which its first line says. */
-export function passageOf(source: { reference: string | null; excerpt: string }): string | undefined {
-  if (!/^source:[0-9a-f-]{36}#\d+$/.test(source.reference ?? '')) return undefined;
-  return /^Document: (.+)\n\n/.exec(source.excerpt)?.[1];
+/** For a passage, what was kept when knowledge cited one of your documents: the document's name, which its first line says. */
+export function passageOf(source: { excerpt: string; passageOf?: string | null }): string | undefined {
+  if (!source.passageOf) return undefined;
+  return /^Document: (.+)\n\n/.exec(source.excerpt)?.[1] ?? '';
 }
 
 /** What was kept of a source, without the line a passage of a document starts with to name it. */
-export function keptWords(source: { reference: string | null; excerpt: string }): string {
-  return passageOf(source) ? source.excerpt.slice(source.excerpt.indexOf('\n\n') + 2) : source.excerpt;
+export function keptWords(source: { excerpt: string; passageOf?: string | null }): string {
+  return passageOf(source) === undefined ? source.excerpt : source.excerpt.slice(source.excerpt.indexOf('\n\n') + 2);
 }
 
 /** The kinds of file Homing keeps as a document for now, and how large one may be. */
@@ -214,6 +214,8 @@ export interface SourceSummary {
   /** For a document you keep: its file's name and its size in bytes. */
   name?: string | null;
   bytes?: number | null;
+  /** For a passage of one of your documents, the document. */
+  passageOf?: string | null;
 }
 
 /** One of your documents, without its text. */
@@ -273,6 +275,7 @@ export interface SourceData {
   document?: DocumentData | null;
   /** For what was kept from one of your documents: which one, and where in it. */
   passage?: { id: string; name: string; at: number; removed: boolean } | null;
+  passageOf?: string | null;
   /** A document's name. */
   name?: string | null;
 }

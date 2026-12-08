@@ -41,6 +41,11 @@ export interface App {
   model?: Model;
   /** Links to send a document's file to, once each. */
   uploads: Uploads;
+  /**
+   * Whether a client address may send one more file to a link, apart from joining, generous enough
+   * for a folder of transcripts, so an office's uploads never keep anyone from joining.
+   */
+  uploadLimit: (address: string) => boolean;
 }
 
 // One plain address, nothing a mail program could read as a name and another address.
@@ -386,7 +391,7 @@ async function receiveDocument(app: App, req: IncomingMessage, res: ServerRespon
   const say = (status: number, text: string, headers: Record<string, string> = {}) => {
     res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...headers }).end(`${text}\n`);
   };
-  if (!app.limit(String(req.headers[clientAddressHeader] ?? ''))) return say(429, 'Too many tries. Wait a few minutes and try again.');
+  if (!app.uploadLimit(String(req.headers[clientAddressHeader] ?? ''))) return say(429, 'Too many tries. Wait a few minutes and try again.');
   const tooLarge = 'That file is larger than Homing keeps as a document, 1 MB. Nothing was kept.';
   if (Number(req.headers['content-length'] ?? 0) > documentBytes) {
     res.setHeader('connection', 'close');

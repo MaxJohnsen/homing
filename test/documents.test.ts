@@ -62,7 +62,7 @@ test('a match is read from the first line that starts in the 1,000 characters be
   assert.equal(readFrom(text, 500), 0);
 });
 
-test('a passage is where its paragraph starts, looked for from the point given, or else from the start', () => {
+test('a passage is where the line its words begin on starts, looked for from the line holding the point given, or else from the start', () => {
   const text = [
     '[00:01] Kari: The budget is approved.',
     '',
@@ -74,8 +74,13 @@ test('a passage is where its paragraph starts, looked for from the point given, 
   const second = text.indexOf('[00:02]');
   const third = text.indexOf('[00:03]');
   assert.deepEqual(passageIn(text, 0, 'The budget is approved'), { at: 0, words: '[00:01] Kari: The budget is approved.' });
-  // A paragraph's lines join, so the words are found across a wrapped line.
+  // A paragraph's lines join, so the words are found across a wrapped line, and kept with their paragraph.
   assert.deepEqual(passageIn(text, second, 'approved, but only for the first'), { at: second, words: '[00:02] Gunnar: The budget is approved, but only for the first phase.' });
+  // Words on a paragraph's second line are at that line, not where the paragraph starts.
+  const wrapped = text.indexOf('only for the first phase');
+  assert.deepEqual(passageIn(text, 0, 'only for the first phase'), { at: wrapped, words: '[00:02] Gunnar: The budget is approved, but only for the first phase.' });
+  // Without words, from the line holding the point.
+  assert.deepEqual(passageIn(text, wrapped + 3, ''), { at: wrapped, words: 'only for the first phase. [00:03] Ola:…' });
   // After a word longer than 2,048 bytes, which search leaves out, the place is still right.
   assert.deepEqual(passageIn(text, third, 'The budget is approved again'), { at: third, words: '…The budget is approved again.' });
   // Not there from the point given: from the start.
@@ -84,6 +89,27 @@ test('a passage is where its paragraph starts, looked for from the point given, 
   assert.equal(passageIn(text, 0, 'The budget is rejected'), 'missing');
   // Without words, its opening from the point.
   assert.deepEqual(passageIn(text, second, ''), { at: second, words: '[00:02] Gunnar: The budget is approved, but only for the first phase. [00:03] Ola:…' });
+});
+
+test('a passage in lines without a blank one between them is at its own line, and the same words are found from the point given', () => {
+  const lines = Array.from({ length: 1_000 }, (_, n) => `[${n}] Kari: the budget holds.`);
+  const text = lines.join('\n');
+  const line = (n: number) => text.indexOf(`[${n}] Kari`);
+  // Kept with up to 200 characters of the one paragraph they make on each side.
+  const found = passageIn(text, 0, '[600] Kari: the budget') as { at: number; words: string };
+  assert.equal(found.at, line(600));
+  assert.match(found.words, /^…the budget holds\. \[594\] .* \[600\] Kari: the budget holds\. .* \[607\] Kari:…$/);
+  assert.ok(found.words.length <= 22 + 2 * 200 + 2, `${found.words.length}`);
+  assert.equal((passageIn(text, line(800) + 4, 'Kari: the budget holds') as { at: number }).at, line(800));
+  assert.equal((passageIn(text, text.length, 'Kari: the budget holds') as { at: number }).at, line(999));
+});
+
+test('a speaker between angle brackets is marked as words, on the text as written', async () => {
+  const ana = await person('Ana');
+  const text = '00:00:01.000 --> 00:00:04.000\n<v Gunnar Lie>The launch moves to March.</v>';
+  const { marked, telling } = await as(ana, (s) => markedFor(s, 'Gunnar Lie', [text]));
+  assert.equal(marked[0], '00:00:01.000 --> 00:00:04.000\n<v \x01Gunnar\x02 \x01Lie\x02>The launch moves to March.</v>');
+  assert.deepEqual(snippetIn(marked[0], telling), { text: '00:00:01.000 --> 00:00:04.000 <v Gunnar Lie>The launch moves to March.</v>', from: 0, at: text.indexOf('Gunnar'), matches: [text.indexOf('Gunnar'), text.indexOf('Lie')] });
 });
 
 test('where a search matches in a document stays right after a word longer than 2,048 bytes', async () => {

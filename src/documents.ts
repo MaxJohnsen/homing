@@ -8,7 +8,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import postgres from 'postgres';
 import { personOf, type Session } from './db.ts';
-import { around, checkSpace, markedFor, snippetIn, termsOf, visible, type Imported } from './knowledge.ts';
+import { aroundAt, checkSpace, markedFor, snippetIn, termsOf, visible, type Imported } from './knowledge.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces } from './spaces.ts';
 import type { App } from './web.ts';
@@ -144,14 +144,14 @@ export async function documentText(s: Session, id: string): Promise<string | und
   return found?.excerpt;
 }
 
-/** The current document of a line of versions a document is in: following what replaced it, as long as that isn't removed. */
+/** The current version among a document and those that replaced it since, however many on, removed or not. */
 export async function currentOf(s: Session, id: string): Promise<string | undefined> {
   const [found] = await s.tx<{ id: string }[]>`
     with recursive line (id, depth) as (
       select ${id}::uuid, 0
       union all
       select n.id, line.depth + 1 from sources n join line on n.replaces = line.id
-      where n.removed_at is null and ${visible(s, 'n')} and line.depth < 1000
+      where ${visible(s, 'n')} and line.depth < 1000
     )
     select id from line where document_current(id) order by depth desc limit 1
   `;
@@ -262,6 +262,8 @@ export async function addDocument(
   } catch (error) {
     // PostgreSQL's search index holds at most 1 MB of distinct words and where they are.
     if (error instanceof postgres.PostgresError && error.code === '54000') throw new DocumentRefused({ kind: 'words' });
+    // Their documents in the space would come to more than 100 MB, as another one came first.
+    if (error instanceof postgres.PostgresError && error.code === '53400') throw new DocumentRefused({ kind: 'full' });
     // Two at once: whichever came second is told what the first did.
     if (error instanceof postgres.PostgresError && (error.code === '23505' || error.code === '42501' || error.code === '23514')) {
       const now = await newDocumentProblem(s, { ...input, bytes: bytes.length });
@@ -273,14 +275,20 @@ export async function addDocument(
 }
 
 /**
- * Removes one of the person's current documents, or puts back one they removed, as the person in the
- * app: never an assistant, which the database refuses. Says what happened.
+ * Removes one of the person's documents, whichever version, or puts back one they removed, as the
+ * person in the app: never an assistant, which the database refuses. Says what happened: done,
+ * unchanged, none of theirs, replaced, as another version took its place since, or the name of
+ * another current document of theirs there that the one it would make current has.
  */
-export async function setDocumentRemoved(s: Session, id: string, removed: boolean): Promise<'done' | 'unchanged' | 'none' | 'not current' | 'replaced' | 'name'> {
-  const [{ outcome }] = await s.tx<{ outcome: 'done' | 'unchanged' | 'none' | 'not current' | 'replaced' | 'name' }[]>`
-    select set_document_removed(${id}::uuid, ${removed}) as outcome
+export async function setDocumentRemoved(
+  s: Session,
+  id: string,
+  removed: boolean,
+): Promise<{ outcome: 'done' | 'unchanged' | 'none' | 'replaced' } | { outcome: 'name'; taken: string }> {
+  const [found] = await s.tx<{ outcome: 'done' | 'unchanged' | 'none' | 'replaced' | 'name'; taken: string | null }[]>`
+    select outcome, taken from set_document_removed(${id}::uuid, ${removed})
   `;
-  return outcome;
+  return found.outcome === 'name' ? { outcome: 'name', taken: found.taken! } : { outcome: found.outcome };
 }
 
 /** A document's match in a search: where, and the words around it. */
@@ -409,25 +417,32 @@ export function partsOf(text: string): number[] {
 /** Text as compared and kept from a document: as `read` shows it, on one line, in one form of Unicode. */
 const flat = (value: string) => oneLine(withoutHidden(value).normalize('NFC'));
 
-/** A document's paragraphs, each on one line as `flat` keeps it, with where its first line starts. A blank line ends one. */
-function paragraphsOf(text: string): { at: number; text: string }[] {
-  const found: { at: number; text: string }[] = [];
-  let lines: string[] = [];
-  let start = 0;
+/**
+ * A document's paragraphs, each on one line as `flat` keeps it, and its lines with words: where each
+ * starts in the document, its paragraph, and where it starts in that paragraph's line. A blank line
+ * ends a paragraph.
+ */
+function paragraphsOf(text: string): { paragraphs: string[]; lines: { at: number; paragraph: number; start: number }[] } {
+  const paragraphs: string[] = [];
+  const lines: { at: number; paragraph: number; start: number }[] = [];
+  let words: string[] = [];
+  let length = 0;
   let offset = 0;
   for (const line of text.split('\n')) {
-    const words = flat(line);
-    if (words) {
-      if (!lines.length) start = offset;
-      lines.push(words);
-    } else if (lines.length) {
-      found.push({ at: start, text: lines.join(' ') });
-      lines = [];
+    const flattened = flat(line);
+    if (flattened) {
+      const start = words.length ? length + 1 : 0;
+      lines.push({ at: offset, paragraph: paragraphs.length, start });
+      words.push(flattened);
+      length = start + flattened.length;
+    } else if (words.length) {
+      paragraphs.push(words.join(' '));
+      words = [];
     }
     offset += line.length + 1;
   }
-  if (lines.length) found.push({ at: start, text: lines.join(' ') });
-  return found;
+  if (words.length) paragraphs.push(words.join(' '));
+  return { paragraphs, lines };
 }
 
 /** The fewest and most characters an assistant quotes from a document for what it keeps, and how much of its opening is kept without words. */
@@ -435,42 +450,36 @@ const quoteLength = { least: 12, most: 600 };
 const openingLength = 500;
 
 /**
- * What's kept when knowledge cites a document (spec §10): the words given, with up to 200 characters
- * of their paragraph on each side, looked for from the paragraph holding the point given, or else
- * from its start, and where that paragraph starts, the passage's place. Without words, its opening
- * from the point. Homing finds the words itself, as `read` shows the text, so what's kept is what the
+ * What's kept when knowledge cites a document (spec §10): the words given, looked for from the line
+ * holding the point given, or else from its start, with up to 200 characters of their paragraph, or
+ * the paragraphs they run across, on each side, and where the line they begin on starts, the
+ * passage's place, so a citation opens at its line. Without words, its opening from the line holding
+ * the point. Homing finds the words itself, as `read` shows the text, so what's kept is what the
  * document says, never what an assistant said it says.
  */
 export function passageIn(text: string, point: number, words?: string): { at: number; words: string } | 'length' | 'missing' {
-  const paragraphs = paragraphsOf(text);
-  let first = 0;
-  for (const [index, paragraph] of paragraphs.entries()) if (paragraph.at <= point) first = index;
+  const { paragraphs, lines } = paragraphsOf(text);
+  // The paragraphs on one line, and where each starts in it.
+  const all = paragraphs.join(' ');
+  const starts: number[] = [];
+  for (let index = 0, at = 0; index < paragraphs.length; at += paragraphs[index].length + 1, index++) starts.push(at);
+  const inAll = (line: (typeof lines)[number]) => starts[line.paragraph] + line.start;
+  const holding = lines.findLast((line) => line.at <= point) ?? lines[0];
+  if (!holding) return { at: 0, words: '' };
   if (!words?.trim()) {
-    const rest = paragraphs.slice(first);
-    const opening = rest.map((paragraph) => paragraph.text).join(' ');
+    const opening = all.slice(inAll(holding));
     const cut = opening.lastIndexOf(' ', openingLength);
-    return { at: rest[0]?.at ?? 0, words: opening.length > openingLength ? `${opening.slice(0, cut > 0 ? cut : openingLength)}…` : opening };
+    return { at: holding.at, words: opening.length > openingLength ? `${opening.slice(0, cut > 0 ? cut : openingLength)}…` : opening };
   }
   const wanted = flat(words);
   if (wanted.length < quoteLength.least || wanted.length > quoteLength.most) return 'length';
-  for (const from of first > 0 ? [first, 0] : [0]) {
-    const rest = paragraphs.slice(from);
-    const one = rest.find((paragraph) => paragraph.text.includes(wanted));
-    if (one) return { at: one.at, words: around([one.text], wanted)! };
-    const joined = rest.map((paragraph) => paragraph.text).join(' ');
-    const found = joined.indexOf(wanted);
+  for (const from of inAll(holding) > 0 ? [inAll(holding), 0] : [0]) {
+    const found = all.indexOf(wanted, from);
     if (found < 0) continue;
-    // Where it begins, across paragraphs.
-    let seen = 0;
-    let at = rest[0].at;
-    for (const paragraph of rest) {
-      if (seen + paragraph.text.length >= found) {
-        at = paragraph.at;
-        break;
-      }
-      seen += paragraph.text.length + 1;
-    }
-    return { at, words: around(rest.map((paragraph) => paragraph.text), wanted)! };
+    const begins = lines.findLast((line) => inAll(line) <= found)!;
+    const ends = lines.findLast((line) => inAll(line) < found + wanted.length)!;
+    const within = paragraphs.slice(begins.paragraph, ends.paragraph + 1).join(' ');
+    return { at: begins.at, words: aroundAt(within, found - starts[begins.paragraph], wanted.length) };
   }
   return 'missing';
 }
@@ -480,18 +489,21 @@ export function passageExcerpt(name: string, words: string): string {
   return `Document: ${oneLine(name)}\n\n${words}`;
 }
 
-/** Whether a source is what was kept when knowledge cited a document: by its reference to a place in one, and the document it names. */
-export function isPassage(reference: string | null, excerpt: string): boolean {
-  return reference !== null && /^source:[0-9a-f-]{36}#\d+$/.test(reference) && passageName(excerpt) !== undefined;
+/** The name of the document a passage is kept from, which the first line of what it keeps says. */
+export function passageName(excerpt: string): string {
+  return /^Document: (.+)\n\n/.exec(excerpt)?.[1] ?? '';
 }
 
-/** The document a passage's excerpt names, from its first line. */
-export function passageName(excerpt: string): string | undefined {
-  return /^Document: (.+)\n\n/.exec(excerpt)?.[1];
+/** Where a passage is in its document, which its reference says, as Homing wrote it. */
+export function passagePlace(reference: string | null): number {
+  return Number(/#(\d+)$/.exec(reference ?? '')?.[1] ?? 0);
 }
 
-/** A reference to a place in a document, source:<id>#<offset>, or to a document from its start. */
-export function parseDocumentReference(value: string): { id: string; at: number | undefined } | undefined {
+/**
+ * A reference to a source, source:<id>, or to a place in a document, source:<id>#<offset>, as
+ * Homing gives them: undefined for anything else.
+ */
+export function parseSourceReference(value: string): { id: string; at: number | undefined } | undefined {
   const match = /^source:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:#(\d{1,9}))?$/i.exec(value.trim());
   return match ? { id: match[1].toLowerCase(), at: match[2] === undefined ? undefined : Number(match[2]) } : undefined;
 }

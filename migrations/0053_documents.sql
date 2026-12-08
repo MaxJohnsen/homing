@@ -15,14 +15,25 @@ alter table sources
   add column replaces uuid references sources (id),
   -- When the person removed it, if they did.
   add column removed_at timestamptz,
+  -- For a passage, what knowledge cites of a document: the document Homing found its words in. Only
+  -- that path sets it, and it never changes, so whether a source is a passage, and of which document,
+  -- is this and nothing else.
+  add column passage_of uuid references sources (id),
   add constraint document check (
     (name is null and sha256 is null and replaces is null and removed_at is null)
-    or (name is not null and sha256 is not null and private_to is not null
+    or (name is not null and sha256 is not null and private_to is not null and passage_of is null
         and length(name) between 1 and 200 and name !~ '[[:cntrl:]]'
         and octet_length(excerpt) between 1 and 1048576)
   ),
+  -- A passage is its owner's alone, as the document it's from is.
+  add constraint passage check (passage_of is null or private_to is not null),
   -- So "long means a document" is a fact every reader of excerpt can rely on.
   add constraint excerpt_short check (name is not null or length(excerpt) <= 20000) not valid;
+
+-- PostgreSQL's parser skips whatever reads as a tag, such as a speaker in a subtitle file,
+-- <v Gunnar Lie>, so angle brackets are spaces to it. One character for one, so a place in the text
+-- it marks is the same place in the text as written.
+alter table sources alter column search set expression as (to_tsvector('simple', translate(excerpt, '<>', '  ')));
 
 -- The same file once for each person in a space, however it was removed or
 -- replaced since, so sending it again never brings one back. Per person, so
@@ -30,8 +41,10 @@ alter table sources
 create unique index sources_document_content on sources (space_id, private_to, sha256) where name is not null;
 create index sources_documents on sources (space_id, private_to, created_at desc) where name is not null;
 create index sources_replaces on sources (replaces) where replaces is not null;
+create index sources_passage_of on sources (passage_of) where passage_of is not null;
 
-grant insert (name, sha256, replaces) on sources to homing_app;
+-- Written once, as everything on sources is: homing_app updates none of it.
+grant insert (name, sha256, replaces, passage_of) on sources to homing_app;
 
 -- An item cites what was kept from a document, never the document itself.
 alter policy visible on citations
@@ -45,14 +58,23 @@ with check (
   and exists (select from sources where sources.id = citations.source_id and sources.name is null)
 );
 
--- The one definition of a current document: not removed, and no document that
--- isn't removed replaces it. Removing a newer version makes the earlier one
--- current again. It runs as its caller, who sees only their own.
+-- The one definition of a current document: not removed, and no newer version
+-- of it, however many versions on, that isn't removed. Removing the newest
+-- version makes the newest one before it that isn't removed current again, and
+-- removing an earlier one changes nothing. It runs as its caller, who sees only
+-- their own.
 create function document_current(document uuid) returns boolean
 language sql stable
 as $$
   select exists (select from sources d where d.id = document and d.name is not null and d.removed_at is null)
-     and not exists (select from sources n where n.replaces = document and n.removed_at is null)
+     and not exists (
+       with recursive later (id, removed) as (
+         select n.id, n.removed_at is not null from sources n where n.replaces = document
+         union all
+         select n.id, n.removed_at is not null from sources n join later on n.replaces = later.id
+       )
+       select from later where not removed
+     )
 $$;
 
 -- A new document is the person's own, never a routine's, and its fingerprint
@@ -96,7 +118,8 @@ begin
   if octet_length(new.excerpt) + (
     select coalesce(sum(octet_length(d.excerpt)), 0) from sources d where d.space_id = new.space_id and d.private_to = me and d.name is not null
   ) > 100 * 1024 * 1024 then
-    raise exception 'the person''s documents in a space stay under 100 MB' using errcode = 'program_limit_exceeded';
+    -- Apart from the search index's own limit, 54000, which a text with too many different words reaches.
+    raise exception 'the person''s documents in a space stay under 100 MB' using errcode = 'configuration_limit_exceeded';
   end if;
   return new;
 end
@@ -107,19 +130,50 @@ before insert on sources
 for each row when (new.name is not null)
 execute function check_document();
 
--- Removes one of the person's own current documents, or puts back one they
--- removed, for the person in Homing only, never an assistant. Nothing is
--- deleted. Putting one back keeps one line of versions current and one
--- name to each: what it replaces has to be current, and no other current
--- document of theirs there may have its name. Says what happened: done,
--- unchanged, none (nothing of theirs, as for one that doesn't exist), not
--- current, replaced, or name.
-create function set_document_removed(document uuid, removed boolean) returns text
+-- A passage is kept from a document of the writer's own, in the same space,
+-- and is theirs alone, as the document is. An import's points to a document it
+-- brought, which is in a space it made.
+create function check_passage() returns trigger
+language plpgsql security definer set search_path = public, pg_temp
+as $$
+declare
+  me uuid := current_person_id();
+begin
+  if me is null or new.private_to is distinct from me or not exists (
+    select from sources d where d.id = new.passage_of and d.name is not null and d.space_id = new.space_id and d.private_to = me
+  ) then
+    raise exception 'a passage is kept from a document of the person''s own, in its space, and is theirs' using errcode = 'insufficient_privilege';
+  end if;
+  return new;
+end
+$$;
+
+create trigger check_passage
+before insert on sources
+for each row when (new.passage_of is not null)
+execute function check_passage();
+
+-- Removes one of the person's own documents, whichever version, or puts back
+-- one they removed, for the person in Homing only, never an assistant. Nothing
+-- is deleted. A line of versions keeps at most one current, and current ones
+-- keep their names apart. Removing the current version brings back the newest
+-- one before it that isn't removed, unless another current document of theirs
+-- there has that one's name. Putting one back keeps every version that isn't
+-- removed in one line, newer or older than it, and then, if it's current, no
+-- other current one there may have its name. Says what happened: done,
+-- unchanged, none (nothing of theirs, as for one that doesn't exist),
+-- replaced (another version took its place since), or name, with the name
+-- that's taken.
+create function set_document_removed(document uuid, removed boolean, out outcome text, out taken text)
 language plpgsql security definer set search_path = public, pg_temp
 as $$
 declare
   me uuid := current_person_id();
   doc sources;
+  back uuid;
+  older uuid[];
+  newer uuid[];
+  line uuid[];
 begin
   if not direct_edit() then
     raise exception 'only the person removes or puts back a document, in Homing itself' using errcode = 'insufficient_privilege';
@@ -127,26 +181,76 @@ begin
   select * into doc from sources s
   where s.id = document and s.name is not null and s.private_to = me and s.space_id in (select accessible_spaces());
   if not found then
-    return 'none';
+    outcome := 'none';
+    return;
   end if;
   perform pg_advisory_xact_lock(hashtextextended('homing.documents ' || doc.space_id || ' ' || me, 0));
   if removed then
-    if doc.removed_at is not null then return 'unchanged'; end if;
-    if not document_current(doc.id) then return 'not current'; end if;
+    if doc.removed_at is not null then
+      outcome := 'unchanged';
+      return;
+    end if;
+    if document_current(doc.id) then
+      with recursive earlier (id, depth) as (
+        select doc.replaces, 1 where doc.replaces is not null
+        union all
+        select d.replaces, earlier.depth + 1 from sources d join earlier on d.id = earlier.id where d.replaces is not null
+      )
+      select d.id, d.name into back, taken from earlier join sources d on d.id = earlier.id
+      where d.removed_at is null order by earlier.depth limit 1;
+      if back is not null and exists (
+        select from sources d
+        where d.space_id = doc.space_id and d.private_to = me and d.name is not null and lower(d.name) = lower(taken)
+          and d.id <> doc.id and d.id <> back and document_current(d.id)
+      ) then
+        outcome := 'name';
+        return;
+      end if;
+      taken := null;
+    end if;
     update sources set removed_at = clock_timestamp() where id = doc.id;
   else
-    if doc.removed_at is null then return 'unchanged'; end if;
-    if doc.replaces is not null and not document_current(doc.replaces) then return 'replaced'; end if;
-    if exists (
-      select from sources d
-      where d.space_id = doc.space_id and d.private_to = me and d.name is not null and lower(d.name) = lower(doc.name)
-        and d.id <> doc.id and d.id is distinct from doc.replaces and document_current(d.id)
-    ) then
-      return 'name';
+    if doc.removed_at is null then
+      outcome := 'unchanged';
+      return;
+    end if;
+    -- Its line of versions: it and those before it, oldest last, it and those after it, and all of them.
+    with recursive up (id, depth) as (
+      select doc.id, 0
+      union all
+      select d.replaces, up.depth + 1 from sources d join up on d.id = up.id where d.replaces is not null
+    )
+    select array_agg(up.id order by up.depth) into older from up;
+    with recursive down (id) as (
+      select doc.id
+      union all
+      select n.id from sources n join down on n.replaces = down.id
+    )
+    select array_agg(down.id) into newer from down;
+    with recursive whole (id) as (
+      select older[cardinality(older)]
+      union all
+      select n.id from sources n join whole on n.replaces = whole.id
+    )
+    select array_agg(whole.id) into line from whole;
+    if exists (select from sources d where d.id = any (line) and d.removed_at is null and d.id <> all (older) and d.id <> all (newer)) then
+      outcome := 'replaced';
+      return;
+    end if;
+    -- Current once it's back, a current one of theirs there may not have its name.
+    if not exists (select from sources d where d.id = any (newer) and d.id <> doc.id and d.removed_at is null)
+       and exists (
+         select from sources d
+         where d.space_id = doc.space_id and d.private_to = me and d.name is not null and lower(d.name) = lower(doc.name)
+           and d.id <> all (older) and document_current(d.id)
+       ) then
+      outcome := 'name';
+      taken := doc.name;
+      return;
     end if;
     update sources set removed_at = null where id = doc.id;
   end if;
-  return 'done';
+  outcome := 'done';
 end
 $$;
 
@@ -154,7 +258,8 @@ revoke execute on function set_document_removed from public;
 grant execute on function set_document_removed to homing_app;
 
 -- Writes a batch of an import as 0051 has it, with a document's name,
--- fingerprint, the earlier one it replaces, and whether it was removed.
+-- fingerprint, the earlier one it replaces, and whether it was removed, and
+-- the document a passage is kept from.
 create or replace function import_load(import uuid, batch jsonb) returns void
 language plpgsql security definer set search_path = public, pg_temp set plan_cache_mode = auto set enable_seqscan = off
 as $$
@@ -177,12 +282,12 @@ begin
     raise exception 'an import writes only into its own spaces' using errcode = 'insufficient_privilege';
   end if;
 
-  -- One at a time, in order, so a newer version of a document comes after the one it replaces.
-  insert into sources (id, space_id, private_to, reference, excerpt, written_by, agent, created_at, imported, name, sha256, replaces, removed_at)
+  -- One at a time, in order, so a newer version of a document, or a passage of one, comes after it.
+  insert into sources (id, space_id, private_to, reference, excerpt, written_by, agent, created_at, imported, name, sha256, replaces, removed_at, passage_of)
   select (s ->> 'id')::uuid, (s ->> 'space')::uuid, case when (s ->> 'private')::boolean then me end, s ->> 'reference', s ->> 'excerpt',
          null, null, not_later((s ->> 'createdAt')::timestamptz), coalesce(s -> 'imported', '{}') || jsonb_build_object('import', import),
          s -> 'document' ->> 'name', decode(s -> 'document' ->> 'sha256', 'hex'), (s -> 'document' ->> 'replaces')::uuid,
-         not_later((s -> 'document' ->> 'removedAt')::timestamptz)
+         not_later((s -> 'document' ->> 'removedAt')::timestamptz), (s ->> 'passageOf')::uuid
   from jsonb_array_elements(coalesce(batch -> 'sources', '[]')) with ordinality as e(s, ord)
   where (s ->> 'space')::uuid = any (made)
   order by ord;
@@ -280,8 +385,8 @@ end
 $$;
 
 -- Takes out a step of an import as 0038 has it. A document that replaces
--- another lets go of it first, a step at a time, so documents go out in any
--- order.
+-- another, and a passage, let go of what they point to first, a step at a
+-- time, so sources go out in any order.
 create or replace function import_take_out(import uuid, step integer) returns boolean
 language plpgsql security definer set search_path = public, pg_temp set plan_cache_mode = auto set enable_seqscan = off
 as $$
@@ -321,7 +426,8 @@ begin
   end loop;
   delete from content where space_id = any (made);
   if found then return false; end if;
-  update sources set replaces = null where id = any (array(select id from sources where space_id = any (made) and replaces is not null limit step));
+  update sources set replaces = null, passage_of = null
+  where id = any (array(select id from sources where space_id = any (made) and (replaces is not null or passage_of is not null) limit step));
   if found then return false; end if;
   delete from sources where id = any (array(select id from sources where space_id = any (made) limit step));
   if found then return false; end if;

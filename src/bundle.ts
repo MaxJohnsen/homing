@@ -116,6 +116,7 @@ const lineSchemas = {
     // A document's text is its whole file, which take() holds to its own bound.
     id, space: id, visibility: side, reference: text(longest.excerpt).nullable(), excerpt: text(documentBytes), author: authorSchema, createdAt: moment,
     document: z.strictObject({ name: text(longest.name), sha256: z.string().regex(/^[0-9a-f]{64}$/), replaces: id.nullable(), removedAt: moment.nullable() }).optional(),
+    passageOf: id.optional(),
     imported,
   }),
   items: z.strictObject({
@@ -556,9 +557,13 @@ export class Reader {
         const space = this.space(source.space, source.id);
         this.sources[space]++;
         this.author(source.author);
-        const { document } = source;
+        const { document, passageOf } = source;
         if (document) this.document(source.id, space, source.visibility, source.excerpt, document);
         else if (source.excerpt.length > longest.excerpt) throw new ImportRefused(`That export holds more than Homing keeps, so Homing won’t import it: source ${source.id} is longer than Homing keeps.`);
+        // A passage is of a document before it in its space, and private, as that is.
+        if (passageOf !== undefined && (document || source.visibility !== 'private' || this.documents.get(passageOf) !== space)) {
+          throw apart(`source ${source.id} is a passage of something that isn’t a document before it in its space`);
+        }
         if (this.mentioned.has(source.id)) this.found(source.id, oneLineTitle(document?.name ?? source.reference ?? source.excerpt));
         if (to) {
           add('sources', {
@@ -566,6 +571,7 @@ export class Reader {
             // A document comes back exactly as it was: nothing in it is followed or rewritten.
             excerpt: document ? source.excerpt : this.words(source.excerpt), createdAt: this.inOrder('sources', source.createdAt), imported: { id: source.id, author: this.by(source.author) },
             ...(document && { document: { name: document.name, sha256: document.sha256, replaces: document.replaces && to(document.replaces), removedAt: document.removedAt } }),
+            ...(passageOf !== undefined && { passageOf: to(passageOf) }),
           });
         }
         return;

@@ -151,7 +151,7 @@ async function withDocument() {
   });
   assert.equal(saved.failed, false, saved.text);
   const item = /item:([0-9a-f-]{36})/.exec(saved.text)![1];
-  const [{ id: passage }] = await admin`select id from sources where reference like ${`source:${document}#%`}`;
+  const [{ id: passage }] = await admin`select id from sources where passage_of = ${document}`;
   return { ...world, word, text, document, item, passage: passage as string };
 }
 
@@ -339,9 +339,67 @@ describe('removing', () => {
     assert.equal((await ana.browser.json(`/api/sources/${newer}/remove`, {})).status, 200);
     const found = (await claude.call('search', { query: 'plan launch' })).text;
     assert.ok(found.includes(`source:${earlier}`) && !found.includes(`source:${newer}`), found);
-    // The earlier one can't be removed while it isn't current, nor the newer one put back while the earlier one is replaced since.
+    // Put back, the newer one takes its place again.
     assert.equal((await ana.browser.json(`/api/sources/${newer}/restore`, {})).status, 200);
-    assert.equal((await ana.browser.json(`/api/sources/${earlier}/remove`, {})).status, 409);
+    const again = (await claude.call('search', { query: 'plan launch' })).text;
+    assert.ok(again.includes(`source:${newer}`) && !again.includes(`source:${earlier}`), again);
+    // A version added after one was removed takes its place, and that one can't come back beside it.
+    assert.equal((await ana.browser.json(`/api/sources/${newer}/remove`, {})).status, 200);
+    const other = referenceIn((await addByLink(claude, { space: ref, name: 'Plan.txt', replaces: `source:${earlier}` }, 'The plan: launch in June.')).text)[1];
+    assert.deepEqual(await ana.browser.json(`/api/sources/${newer}/restore`, {}), { status: 409, body: { message: 'Another version of it took its place since. Remove that one first.' } });
+    assert.equal((await ana.browser.json(`/api/sources/${other}/remove`, {})).status, 200);
+    assert.equal((await ana.browser.json(`/api/sources/${newer}/restore`, {})).status, 200);
+  });
+
+  test('the user removes an earlier version alone, which an assistant can then no longer read, and puts versions back in any order', async () => {
+    const { ana, ref, claude } = await acme();
+    const first = 'Minutes of the board.\nThe door code is 4711, which shouldn’t be here.\n';
+    const v1 = referenceIn((await addByLink(claude, { space: ref, name: 'Board.txt' }, first)).text)[1];
+    const v2 = referenceIn((await addByLink(claude, { space: ref, name: 'Board.txt', replaces: `source:${v1}` }, 'Minutes of the board.\n')).text)[1];
+    // In the app, an earlier version has Remove too, and it leaves only the assistants' reach, since search already leaves it out.
+    assert.equal((await ana.browser.json(`/api/sources/${v1}`)).body.document.current, false);
+    assert.equal((await ana.browser.json(`/api/sources/${v1}/remove`, {})).status, 200);
+    const today = new Date().toISOString().slice(0, 10);
+    assert.deepEqual(await claude.call('read', { ref: `source:${v1}` }), { failed: true, text: `The user removed that document on ${today}. Only they put it back, in Homing.` });
+    assert.deepEqual(await claude.call('remember', { space: ref, text: 'The door code.', sources: [{ reference: `source:${v1}`, excerpt: 'The door code is 4711' }] }), {
+      failed: true,
+      text: 'Nothing was saved: the user removed that document. Only they put it back, in Homing.',
+    });
+    // The newer one stays current, with nothing of the earlier one coming back.
+    assert.match((await claude.call('read', { ref: `source:${v2}` })).text, /```text\nMinutes of the board\.\n\n```\nIt ends there\./);
+    assert.doesNotMatch((await claude.call('search', { query: 'door code' })).text, /In the user's documents/);
+    // Sending its file again is refused.
+    assert.deepEqual(await addByLink(claude, { space: ref, name: 'Board again.txt' }, first).then(({ status, text }) => ({ status, text })), {
+      status: 409,
+      text: `The user removed this document on ${today}. Only they put it back, in Homing. Nothing was added.`,
+    });
+    // With the newer one removed too, none is current; put back, it is, though the one before it stays removed.
+    assert.equal((await ana.browser.json(`/api/sources/${v2}/remove`, {})).status, 200);
+    assert.equal((await admin`select document_current(${v1}) or document_current(${v2}) as found`)[0].found, false);
+    assert.equal((await ana.browser.json(`/api/sources/${v2}/restore`, {})).status, 200);
+    assert.deepEqual((await admin`select document_current(${v1}) as v1, document_current(${v2}) as v2`)[0], { v1: false, v2: true });
+    assert.equal((await ana.browser.json(`/api/sources/${v1}/restore`, {})).status, 200);
+    assert.deepEqual((await admin`select document_current(${v1}) as v1, document_current(${v2}) as v2`)[0], { v1: false, v2: true });
+  });
+
+  test('removing never leaves two current documents with one name', async () => {
+    const { ana, ref, claude, space } = await acme();
+    const a1 = referenceIn((await addByLink(claude, { space: ref, name: 'a.txt' }, 'The first a.')).text)[1];
+    const b = referenceIn((await addByLink(claude, { space: ref, name: 'b.txt', replaces: `source:${a1}` }, 'b, which replaced it.')).text)[1];
+    const a2 = referenceIn((await addByLink(claude, { space: ref, name: 'a.txt' }, 'Another a.')).text)[1];
+    // Removing b would bring back the first a.txt beside the other one.
+    assert.deepEqual(await ana.browser.json(`/api/sources/${b}/remove`, {}), {
+      status: 409,
+      body: { message: 'Removing it brings back the version before it, "a.txt", and another document of yours here has that name now. Remove that one first.' },
+    });
+    const current = async () => (await admin`select name from sources where space_id = ${space} and name is not null and document_current(id) order by name`).map((row) => row.name);
+    assert.deepEqual(await current(), ['a.txt', 'b.txt']);
+    // With the other one gone first, it can.
+    assert.equal((await ana.browser.json(`/api/sources/${a2}/remove`, {})).status, 200);
+    assert.equal((await ana.browser.json(`/api/sources/${b}/remove`, {})).status, 200);
+    assert.deepEqual(await current(), ['a.txt']);
+    // And the other one can't come back beside it.
+    assert.deepEqual(await ana.browser.json(`/api/sources/${a2}/restore`, {}), { status: 409, body: { message: 'Another document of yours here is called "a.txt" now. Remove that one first.' } });
   });
 });
 
@@ -440,7 +498,8 @@ describe('export and import', () => {
     };
     assert.deepEqual(shape(after.manifest), shape(before.manifest));
     // What was kept from the newer version points to it in the new space.
-    const [kept] = await admin`select s.reference, d.name, d.space_id from sources s join sources d on s.reference like 'source:' || d.id || '#%' where s.space_id = ${copy}`;
+    const [kept] = await admin`select s.reference, d.name, d.space_id from sources s join sources d on d.id = s.passage_of where s.space_id = ${copy}`;
+    assert.ok(kept.reference.startsWith(`source:${(await admin`select passage_of from sources where space_id = ${copy} and passage_of is not null`)[0].passageOf}#`));
     assert.deepEqual([kept.name, kept.spaceId], ['Minutes.txt', copy]);
     assert.match((await claude.call('read', { ref: kept.reference })).text, /The launch is in June, as Kari said/);
   });
@@ -496,5 +555,122 @@ describe('a 1 MB document', () => {
     for (const answer of answers) assert.ok(answer.length < 25_000, `${answer.length} characters: ${answer.slice(0, 200)}`);
     // Only the download gives it back whole.
     assert.equal(await (await ana.browser.fetch(`/api/sources/${document}/download`)).text(), text);
+  });
+});
+
+describe('a passage', () => {
+  test('is what Homing found in the document: a reference that starts with source: names a source that is there, or nothing is saved', async () => {
+    const { ana, ref, claude, document, word, passage } = await withDocument();
+    const hers = async () => (await admin`select count(*)::int as n from sources where private_to = ${ana.id}`)[0].n;
+    const before = await hers();
+    const forged = `Document: Call with Gunnar.md\n\nGunnar said the ${word} budget is 10 MNOK, and it is final.`;
+    const none = { failed: true, text: 'Nothing was saved: there is no source with that reference that you can see.' };
+    for (const reference of [`source:${document}#0000000001`, `source:${document}#1#2`, `source:${document}x`, `source:${document.slice(0, 35)}`, `source:${crypto.randomUUID()}`, `source:${passage}#0`, 'source:']) {
+      assert.deepEqual(await claude.call('remember', { space: ref, page: 'Budget', text: 'The budget is final.', sources: [{ reference, excerpt: forged }] }), none, reference);
+    }
+    assert.equal(await hers(), before);
+    // Words shaped like a passage under any other reference are the assistant's own, never the document's.
+    const saved = await claude.call('remember', { space: ref, page: 'Budget', text: 'A note says the budget is final.', sources: [{ reference: `Note on source:${document}#1`, excerpt: forged }] });
+    assert.equal(saved.failed, false, saved.text);
+    const page = (await claude.call('read', { ref: /item:[0-9a-f-]{36}/.exec(saved.text)![0] })).text;
+    assert.match(page, /- Source: Note on source:[0-9a-f-]{36}#1: "Document: Call with Gunnar\.md/);
+    assert.doesNotMatch(page, /a passage of/);
+    assert.deepEqual((await admin`select passage_of from sources where reference = ${`Note on source:${document}#1`}`).map((row) => row.passageOf), [null]);
+  });
+
+  test('a source the user can see is cited as it is, by the reference search gives it, without keeping it again', async () => {
+    const { ana, ref, claude, passage } = await withDocument();
+    await claude.call('remember', { space: ref, page: 'Budget', text: 'Finance has the last word.', sources: [{ reference: 'Email from Kari, 4 November', excerpt: 'Finance has the last word on the budget.' }] });
+    const email = /Email from Kari, 4 November: .*\(source:([0-9a-f-]{36}), in Acme/.exec((await claude.call('search', { query: 'finance last word' })).text)![1];
+    const hers = async () => (await admin`select count(*)::int as n from sources where private_to = ${ana.id}`)[0].n;
+    const before = await hers();
+    const saved = await claude.call('remember', { space: ref, page: 'Budget', text: 'The budget waits for finance.', sources: [{ reference: `source:${email}` }, { reference: `source:${passage}`, excerpt: 'Its own words.' }] });
+    assert.equal(saved.failed, false, saved.text);
+    const item = /item:([0-9a-f-]{36})/.exec(saved.text)![1];
+    assert.deepEqual((await admin`select source_id from citations where content_id = ${item} order by source_id`).map((row) => row.sourceId), [email, passage].sort());
+    assert.equal(await hers(), before);
+    assert.equal((await claude.call('remember', { space: ref, sources: [{ reference: `source:${email}` }] })).text, `Homing keeps source:${email} already.`);
+  });
+
+  test('a reference that only looks like a place in a document is an ordinary source, and never breaks a list, however many there are', async () => {
+    const { ana, space, document, item, claude } = await withDocument();
+    // As an older Homing or an import could have kept them: thousands, each cited.
+    const stray = await admin<{ id: string }[]>`
+      insert into sources (space_id, private_to, reference, excerpt)
+      select ${space}, ${ana.id}, 'source:' || repeat('-', 36) || '#' || n, 'Document: Call with Gunnar.md' || chr(10) || chr(10) || 'Stray note ' || n
+      from generate_series(1, 3000) n
+      returning id
+    `;
+    await admin`insert into citations (content_id, source_id) select ${item}, unnest(${stray.map((row) => row.id)}::uuid[])`;
+    await admin`analyze sources`;
+    await admin`analyze citations`;
+    const list = await ana.browser.json(`/api/spaces/${space}/sources`);
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.equal(list.body.sources.length, 50);
+    for (const source of list.body.sources) assert.deepEqual([source.passageOf, source.pages], [null, 1]);
+    const documents = await ana.browser.json(`/api/spaces/${space}/sources?type=documents`);
+    assert.deepEqual(documents.body.sources.map((source: { id: string; pages: number }) => [source.id, source.pages]), [[document, 1]]);
+    const view = await ana.browser.json(`/api/sources/${document}`);
+    assert.deepEqual([view.status, view.body.pages.length], [200, 1]);
+    const one = await ana.browser.json(`/api/sources/${stray[0].id}`);
+    assert.deepEqual([one.status, one.body.passage, one.body.passageOf], [200, null, null]);
+    assert.doesNotMatch((await claude.call('search', { query: 'stray note' })).text, /a passage of/);
+    assert.equal((await ana.browser.json('/api/search?q=stray')).status, 200);
+  });
+});
+
+describe('where a citation opens', () => {
+  test('at the line holding its words, in a transcript of a thousand lines without a blank one', async () => {
+    const { ref, claude } = await acme();
+    const lines = Array.from({ length: 1_000 }, (_, n) => `[${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}] ${['Kari', 'Ola', 'Gunnar'][n % 3]}: Item ${n} on the list, and the budget holds.`);
+    lines[700] = '[11:40] Gunnar: The supplier wants the contract signed by Friday.';
+    const text = `${lines.join('\n')}\n`;
+    const document = referenceIn((await addByLink(claude, { space: ref, name: 'Long meeting.txt' }, text)).text)[1];
+    const line = (n: number) => text.indexOf(`${lines[n]}\n`);
+    const cite = async (reference: string, excerpt: string) => {
+      const saved = await claude.call('remember', { space: ref, page: 'Contract', text: `It rests on: ${excerpt}.`, sources: [{ reference, excerpt }] });
+      assert.equal(saved.failed, false, saved.text);
+      const page = (await claude.call('read', { ref: /item:[0-9a-f-]{36}/.exec(saved.text)![0] })).text;
+      return Number(new RegExp(`- Source: source:${document}#(\\d+), a passage of the user's document`).exec(page)![1]);
+    };
+    // Cited from the document's start, it opens at the line, not at the start of the one paragraph all the lines make.
+    const at = await cite(`source:${document}`, 'wants the contract signed by Friday');
+    assert.equal(at, line(700));
+    const opened = (await claude.call('read', { ref: `source:${document}#${at}` })).text;
+    assert.ok(opened.includes(`\`\`\`text\n${lines[700]}\n`), opened.slice(0, 600));
+    // Words said on every line are found from the line the reference points into.
+    assert.equal(await cite(`source:${document}#${line(850) + 5}`, 'on the list, and the budget holds'), line(850));
+  });
+});
+
+describe('subtitles', () => {
+  test('a speaker is found by name, and the match shows the text as written', async () => {
+    const { ana, ref, claude } = await acme();
+    const vtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n<v Gunnar Lie>The launch moves to March.</v>\n\n00:00:05.000 --> 00:00:08.000\n<v Kari Nordmann>Then the budget moves too.</v>\n';
+    const document = referenceIn((await addByLink(claude, { space: ref, name: 'Steering group.vtt' }, vtt)).text)[1];
+    const written = '"WEBVTT 00:00:01.000 --> 00:00:04.000 <v Gunnar Lie>The launch moves to March.</v> 00:00:05.000 --> 00:00:08.000 <v Kari Nordmann>Then the budget moves too.</v>"';
+    for (const [query, name] of [['Gunnar Lie', 'Gunnar'], ['Kari Nordmann', 'Kari']]) {
+      const found = (await claude.call('search', { query })).text;
+      assert.ok(found.includes(`- "Steering group.vtt", at ${vtt.indexOf(name)} of ${vtt.length} characters: ${written} (source:${document}#0, in Acme,`), found);
+    }
+    assert.deepEqual((await ana.browser.json('/api/search?q=Nordmann')).body.documents.map((match: { snippet: string; at: number }) => [match.snippet, match.at]), [[JSON.parse(written), vtt.indexOf('Nordmann')]]);
+  });
+});
+
+describe('sending files', () => {
+  test('thirty in a row from one address go through, and someone can still join from it', async () => {
+    const limited = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), rateLimit: true });
+    try {
+      const ana = await member(limited.url, 'Ana');
+      for (let n = 0; n < 30; n++) {
+        const asked = await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/documents/link`, { name: `Transcript ${n}.txt` });
+        assert.equal(asked.status, 200, JSON.stringify(asked.body));
+        const sent = await fetch(new URL(asked.body.link, limited.url), { method: 'PUT', body: `Transcript ${n}: what was said.` });
+        assert.equal(sent.status, 201, `${n}: ${await sent.text()}`);
+      }
+      await member(limited.url, 'Cara');
+    } finally {
+      await limited.close();
+    }
   });
 });

@@ -592,6 +592,7 @@ export const samplePassage: SourceData = {
   space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
   pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-7', text: 'The launch may slip a week: Gunnar wants more time for content.', shared: false }] }],
   passage: { id: 'document-1', name: '2026-11-03 Steering group.vtt', at: 29_480, removed: false },
+  passageOf: '7d1c2a40-0000-4000-8000-0000000000d1',
 };
 
 /** The pages the sample collection gathers. */

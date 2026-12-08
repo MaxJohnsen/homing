@@ -342,8 +342,8 @@ function UsedOn({ source, document = false }: { source: SourceData; document?: b
 
 /**
  * One of your documents: who added it and how, its text a part at a time, as your assistant reads
- * it, and Download, a newer version, its earlier ones, and Remove, which asks first. A removed one
- * says so, with Put back.
+ * it, and Download, a newer version, its earlier ones, and Remove, for any version, which asks first.
+ * A removed one says so, with Put back.
  */
 function DocumentView({ source, document, actions }: { source: SourceData; document: DocumentData; actions?: DocumentActions }) {
   const [adding, setAdding] = useState(false);
@@ -389,14 +389,16 @@ function DocumentView({ source, document, actions }: { source: SourceData; docum
           {!removing && (
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
               {document.removedAt && <Button size="lg" disabled={busy} onClick={() => run(() => actions.restore(source.id))}>Put back</Button>}
-              <a href={`/api/sources/${source.id}/download`} download={document.name} className={buttonVariants({ variant: 'outline', size: 'lg' })}>Download</a>
+              <a href={`/api/sources/${source.id}/download`} download={document.name} className={cn(buttonVariants({ variant: 'outline', size: 'lg' }))}>Download</a>
               {document.current && <Button variant="outline" size="lg" onClick={() => setAdding(true)}>Add a newer version</Button>}
-              {document.current && <Button ref={opener} variant="outline" size="lg" onClick={() => setRemoving(true)}>Remove</Button>}
+              {!document.removedAt && <Button ref={opener} variant="outline" size="lg" onClick={() => setRemoving(true)}>Remove</Button>}
             </div>
           )}
           {removing && (
             <div role="group" aria-label="Remove" className="flex max-w-[44rem] flex-col gap-3 rounded-xl bg-muted p-4">
-              <p className="text-base">It leaves search and your assistants’ reach. It stays in Homing and in your exports of {where}, and only you can put it back.</p>
+              <p className="text-base">
+                {document.current ? 'It leaves search and your assistants’ reach.' : 'It leaves your assistants’ reach.'} It stays in Homing and in your exports of {where}, and only you can put it back.
+              </p>
               <div className="flex flex-wrap gap-2">
                 <Button variant="outline" size="lg" disabled={busy} autoFocus onClick={() => {
                   setRemoving(false);

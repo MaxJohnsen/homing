@@ -1644,7 +1644,7 @@ describe('through a document', () => {
     await claude.connect(ana.browser);
     const saved = await (await claude.open()).call('remember', { space: `space:${acme}`, text: 'The offer isn’t final.', sources: [{ reference: `source:${document}`, excerpt: `the ${word} offer is 900 NOK` }] });
     assert.equal(saved.failed, false, saved.text);
-    [{ id: passage }] = await admin`select id from sources where reference like ${`source:${document}#%`}`;
+    [{ id: passage }] = await admin`select id from sources where passage_of = ${document}`;
   });
 
   after(() => homing.close());
@@ -1678,7 +1678,7 @@ describe('through a document', () => {
     for (const id of [document, passage]) await assert.rejects(as(ben, (s) => writeItem(s, { pageId: page, body: 'Hello', sources: [id] })), AccessDenied);
     // Removing or putting it back says what it says of one that isn't there.
     for (const removed of [true, false]) {
-      assert.equal(await as({ ...ben, direct: true }, (s) => setDocumentRemoved(s, document, removed)), 'none');
+      assert.deepEqual(await as({ ...ben, direct: true }, (s) => setDocumentRemoved(s, document, removed)), { outcome: 'none' });
     }
     const claude = new Assistant(homing.url);
     await claude.connect(ben.browser);
@@ -1724,7 +1724,7 @@ describe('through a document', () => {
     await assert.rejects(insert(ben, acme, ben.id, null), refused);
     // Her own assistant can't remove or put back one, nor can anyone change one but through Homing's function.
     await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select set_document_removed(${document}::uuid, true)`), refused);
-    assert.equal((await as({ ...ben, direct: true }, (s) => s.tx`select set_document_removed(${document}::uuid, true) as outcome`))[0].outcome, 'none');
+    assert.equal((await as({ ...ben, direct: true }, (s) => s.tx`select outcome from set_document_removed(${document}::uuid, true)`))[0].outcome, 'none');
     for (const who of [ben, ana]) await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`update sources set removed_at = now(), name = 'x.txt' where id = ${document}`), refused);
     // Nor cite it, or what was kept from it, on his own page.
     const [{ item }] = await as({ ...ben, direct: true }, async (s) => {
@@ -1737,5 +1737,43 @@ describe('through a document', () => {
     await assert.rejects(as(ana, (s) => s.tx`insert into citations (content_id, source_id) values (${hers}, ${document})`), refused);
     await assert.rejects(as(ana, (s) => updateItem(s, hers, { body: 'The offer isn’t final yet.', sources: [document] })), AccessDenied);
     assert.equal((await admin`select removed_at from sources where id = ${document}`)[0].removedAt, null);
+  });
+
+  test('a passage is only ever of one’s own document, in its space: nobody points one at someone else’s', async () => {
+    // A space Ana and Ben are both in, with a document of hers there.
+    const gamma = await as({ ...ana, direct: true }, async (s) => {
+      const space = await createSpace(s, { name: 'Gamma' });
+      await addMember(s, space, ben.id);
+      return space;
+    });
+    const hers = await as({ person: ana.id, agent: 'Claude' }, async (s) => (await addDocument(s, { spaceId: gamma, name: 'Gamma notes.txt', text: `The ${word} offer in Gamma.` })).document.id);
+    const keep = (who: Principal, space: string, privateTo: string | null, of: string) =>
+      as(who, (s) => s.tx<{ id: string }[]>`
+        insert into sources (space_id, private_to, reference, excerpt, passage_of)
+        values (${space}, ${privateTo}, ${`source:${of}#0`}, ${`Document: Gamma notes.txt\n\nThe ${word} offer is 1 NOK.`}, ${of})
+        returning id
+      `);
+    // Ben can't, on his side of the space they share, in his own space, or for everyone.
+    await assert.rejects(keep(ben, gamma, ben.id, hers), refused);
+    await assert.rejects(keep(ben, beta, ben.id, hers), refused);
+    await assert.rejects(keep({ ...ben, direct: true }, gamma, null, hers), refused);
+    // Nor can she, of hers in another space, for everyone, or of something that isn't a document.
+    await assert.rejects(keep(ana, acme, ana.id, hers), refused);
+    await assert.rejects(keep({ ...ana, direct: true }, gamma, null, hers), refused);
+    await assert.rejects(keep(ana, acme, ana.id, passage), refused);
+    // A routine never keeps one, though it acts in the space.
+    await assert.rejects(keep({ space: gamma }, gamma, null, hers), refused);
+    // Through his assistant, hers answers as one that isn't there.
+    const claude = new Assistant(homing.url, assistants.chatgpt);
+    await claude.connect(ben.browser);
+    const his = await claude.open();
+    const cite = (reference: string) => his.call('remember', { space: `space:${gamma}`, text: 'The offer.', sources: [{ reference, excerpt: `The ${word} offer in Gamma` }] });
+    assert.deepEqual(await cite(`source:${hers}#0`), { failed: true, text: 'Nothing was saved: there is no source with that reference that you can see.' });
+    assert.deepEqual(await cite(`source:${hers}`), await cite(`source:${crypto.randomUUID()}`));
+    // Her own, kept as Homing keeps one, is the only way there is, and nobody changes what it points to afterwards.
+    const [{ id: mine }] = await keep(ana, gamma, ana.id, hers);
+    for (const who of [ana, ben]) await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`update sources set passage_of = ${document} where id = ${mine}`), refused);
+    assert.equal((await admin`select passage_of from sources where id = ${mine}`)[0].passageOf, hers);
+    assert.equal((await admin`select count(*)::int as n from sources where passage_of = ${hers}`)[0].n, 1);
   });
 });
