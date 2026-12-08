@@ -15,13 +15,14 @@
 // including what someone did with a page while it was theirs alone.
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { placesFor, placeToAct, readFor } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
-import { AccessDenied, authDatabaseUrl, type Session } from '../src/db.ts';
+import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { exportSpace, manifestOf } from '../src/export.ts';
 import { workFolder } from '../src/import.ts';
@@ -59,6 +60,7 @@ import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unkno
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { vault } from '../src/vault.ts';
+import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
 
 interface Client {
   name: string;
@@ -133,7 +135,7 @@ for (const [layer, sql] of [
           for (const space of [target.space, target.person.personalSpaceId]) {
             assert.equal((await listPages(s, space)).length, 0);
             assert.deepEqual(await pagesIn(s, space, { query: 'launch' }), { pages: [], total: 0, all: 0, types: [], archived: 0 });
-            assert.deepEqual(await sourcesIn(s, space), { sources: [], total: 0, all: 0 });
+            assert.deepEqual(await sourcesIn(s, space), { sources: [], total: 0, all: 0, documents: 0 });
           }
           assert.equal(await sourceView(s, target.source.id), undefined);
           for (const page of target.pages) {
@@ -1619,3 +1621,121 @@ async function assertUntouched() {
 function bodies(items: readonly { body: string }[]) {
   return items.map((item) => item.body);
 }
+
+describe('through a document', () => {
+  // Ana keeps a call's notes whole in Acme, and her Claude kept a note from them. Ben, at Beta,
+  // tries to find, read, cite, replace, remove and put back hers, and to make one that's shared.
+  let homing: Homing;
+  let ana: Member, ben: Member;
+  let acme: string, beta: string, document: string, passage: string;
+  const word = 'Fjordkraft';
+  const text = `Gunnar said the ${word} offer is 900 NOK a month, and it isn't final.\n`;
+
+  before(async () => {
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), ...testAssistants });
+    [ana, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben')];
+    acme = await as({ ...ana, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+    beta = await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    document = await as({ person: ana.id, agent: 'Claude' }, async (s) => {
+      const added = await addDocument(s, { spaceId: acme, name: 'Call with Gunnar.txt', text });
+      return added.document.id;
+    });
+    const claude = new Assistant(homing.url);
+    await claude.connect(ana.browser);
+    const saved = await (await claude.open()).call('remember', { space: `space:${acme}`, text: 'The offer isn’t final.', sources: [{ reference: `source:${document}`, excerpt: `the ${word} offer is 900 NOK` }] });
+    assert.equal(saved.failed, false, saved.text);
+    [{ id: passage }] = await admin`select id from sources where reference like ${`source:${document}#%`}`;
+  });
+
+  after(() => homing.close());
+
+  test('nobody finds, reads or counts someone else’s, through Homing', async () => {
+    for (const sql of [db, admin]) {
+      await as(ben, async (s) => {
+        assert.equal(await documentOf(s, document), undefined);
+        assert.equal(await documentText(s, document), undefined);
+        assert.deepEqual(await versionsOf(s, document), []);
+        assert.deepEqual(await searchDocuments(s, word), { found: [], total: 0 });
+        assert.deepEqual(await search(s, word, { documents: true }), []);
+        for (const space of [acme, beta]) {
+          assert.equal(await documentsIn(s, space), 0);
+          assert.deepEqual(await removedIn(s, space), []);
+          assert.deepEqual(await sourcesIn(s, space), { sources: [], total: 0, all: 0, documents: 0 });
+        }
+        assert.equal(await sourceView(s, document), undefined);
+        assert.equal(await sourceView(s, passage), undefined);
+      }, sql);
+    }
+  });
+
+  test('nobody cites, replaces, removes or puts back someone else’s, through Homing, his assistant or the app', async () => {
+    const nobodys = crypto.randomUUID();
+    const benAt = async (id: string) => as({ person: ben.id, agent: 'Claude' }, (s) => addDocument(s, { spaceId: beta, name: 'Offer.txt', text: 'A newer offer.', replaces: id }).catch((error: unknown) => error));
+    assert.deepEqual(await benAt(document), new DocumentRefused({ kind: 'missing' }));
+    assert.deepEqual(await benAt(document), await benAt(nobodys));
+    // His own page can't cite hers, nor what was kept from it.
+    const page = await as({ ...ben, direct: true }, (s) => createPage(s, { spaceId: beta, title: 'Offers' }));
+    for (const id of [document, passage]) await assert.rejects(as(ben, (s) => writeItem(s, { pageId: page, body: 'Hello', sources: [id] })), AccessDenied);
+    // Removing or putting it back says what it says of one that isn't there.
+    for (const removed of [true, false]) {
+      assert.equal(await as({ ...ben, direct: true }, (s) => setDocumentRemoved(s, document, removed)), 'none');
+    }
+    const claude = new Assistant(homing.url);
+    await claude.connect(ben.browser);
+    const his = await claude.open();
+    for (const reference of [`source:${document}`, `source:${document}#0`, `source:${passage}`]) {
+      assert.deepEqual(await his.call('read', { ref: reference }), { failed: true, text: 'There is no source with that reference that you can see.' });
+    }
+    assert.equal((await his.call('search', { query: word })).text, 'No matches.');
+    const cite = (id: string) => his.call('remember', { space: `space:${beta}`, text: 'The offer.', sources: [{ reference: `source:${id}`, excerpt: `the ${word} offer is 900 NOK` }] });
+    assert.deepEqual(await cite(document), await cite(nobodys));
+    const replace = (id: string) => his.call('act', { action: 'document.add', input: { space: `space:${beta}`, name: 'Offer.txt', replaces: `source:${id}` } });
+    assert.deepEqual(await replace(document), await replace(nobodys));
+    for (const path of [`/api/sources/${document}`, `/api/sources/${document}/download`, `/api/sources/${passage}`]) assert.equal((await ben.browser.json(path)).status, 404);
+    for (const path of [`/api/sources/${document}/remove`, `/api/sources/${document}/restore`]) assert.equal((await ben.browser.json(path, {})).status, 404);
+    assert.deepEqual((await ben.browser.json(`/api/search?q=${word}`)).body.documents, []);
+    assert.equal((await admin`select removed_at from sources where id = ${document}`)[0].removedAt, null);
+  });
+
+  test('straight against the database: nobody reads, cites, replaces, removes or shares one', async () => {
+    assert.equal((await as(ben, (s) => s.tx`select id from sources where id in ${s.tx([document, passage])}`)).length, 0);
+    const sha = createHash('sha256').update('A newer offer.').digest();
+    const insert = (who: Principal, space: string, privateTo: string | null, replaces: string | null, name = 'Offer.txt') =>
+      as(who, (s) => s.tx`
+        insert into sources (space_id, private_to, excerpt, name, sha256, replaces)
+        values (${space}, ${privateTo}, 'A newer offer.', ${name}, ${sha}, ${replaces})
+      `);
+    // A newer version of hers, in his space or hers.
+    await assert.rejects(insert(ben, beta, ben.id, document), refused);
+    await assert.rejects(insert(ben, acme, ben.id, document), refused);
+    // A document for everyone, which none ever is, even someone's in their own space: the trigger
+    // refuses it, and the table's constraint too.
+    await assert.rejects(insert({ ...ben, direct: true }, beta, null, null), refused);
+    await assert.rejects(admin`insert into sources (space_id, excerpt, name, sha256) values (${beta}, 'A newer offer.', 'Offer.txt', ${sha})`, refused);
+    // In a transaction that never commits, so the trigger is off for nobody else.
+    const withoutTrigger = admin.begin(async (tx) => {
+      await tx`alter table sources disable trigger check_document`;
+      await tx`insert into sources (space_id, excerpt, name, sha256) values (${beta}, 'A newer offer.', 'Offer.txt', ${sha})`;
+      throw new Error('it was kept');
+    });
+    await assert.rejects(withoutTrigger, { code: '23514' });
+    // One on someone else's side, or in a space he can't open.
+    await assert.rejects(insert(ben, beta, ana.id, null), refused);
+    await assert.rejects(insert(ben, acme, ben.id, null), refused);
+    // Her own assistant can't remove or put back one, nor can anyone change one but through Homing's function.
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select set_document_removed(${document}::uuid, true)`), refused);
+    assert.equal((await as({ ...ben, direct: true }, (s) => s.tx`select set_document_removed(${document}::uuid, true) as outcome`))[0].outcome, 'none');
+    for (const who of [ben, ana]) await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`update sources set removed_at = now(), name = 'x.txt' where id = ${document}`), refused);
+    // Nor cite it, or what was kept from it, on his own page.
+    const [{ item }] = await as({ ...ben, direct: true }, async (s) => {
+      const page = await createPage(s, { spaceId: beta, title: 'Notes' });
+      return s.tx`select id as item from content where page_id = ${page} limit 1`;
+    });
+    for (const id of [document, passage]) await assert.rejects(as({ ...ben, direct: true }, (s) => s.tx`insert into citations (content_id, source_id) values (${item}, ${id})`), refused);
+    // Not even she cites the document itself: only what was kept from it.
+    const [{ hers }] = await admin`select ci.content_id as hers from citations ci where ci.source_id = ${passage}`;
+    await assert.rejects(as(ana, (s) => s.tx`insert into citations (content_id, source_id) values (${hers}, ${document})`), refused);
+    await assert.rejects(as(ana, (s) => updateItem(s, hers, { body: 'The offer isn’t final yet.', sources: [document] })), AccessDenied);
+    assert.equal((await admin`select removed_at from sources where id = ${document}`)[0].removedAt, null);
+  });
+});

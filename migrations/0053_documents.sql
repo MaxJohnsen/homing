@@ -33,6 +33,18 @@ create index sources_replaces on sources (replaces) where replaces is not null;
 
 grant insert (name, sha256, replaces) on sources to homing_app;
 
+-- An item cites what was kept from a document, never the document itself.
+alter policy visible on citations
+using (exists (select from content where content.id = citations.content_id))
+with check (
+  exists (
+    select from content
+    where content.id = citations.content_id and content.kind = 'text' and content.written_by is not distinct from current_person_id()
+      and (content.private_to is not null or current_agent() is null or current_person_id() is null)
+  )
+  and exists (select from sources where sources.id = citations.source_id and sources.name is null)
+);
+
 -- The one definition of a current document: not removed, and no document that
 -- isn't removed replaces it. Removing a newer version makes the earlier one
 -- current again. It runs as its caller, who sees only their own.

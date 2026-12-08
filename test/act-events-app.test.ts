@@ -676,13 +676,13 @@ describe('what Homing won’t do', () => {
     await close(w);
   });
 
-  test('act’s description stays within 4,096 characters, with the calendar actions in its schema', async () => {
+  test('act’s description stays within 4,096 characters, with the calendar actions and document.add in its schema', async () => {
     const w = await world();
     const { tools } = await w.claude.client.listTools();
     const act = tools.find((tool) => tool.name === 'act')!;
     assert.ok((act.description ?? '').length <= 4096, `${act.description?.length} characters`);
     const actions = (act.inputSchema.properties as { action: { enum: string[] } }).action.enum;
-    for (const action of ['calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond']) assert.ok(actions.includes(action), action);
+    for (const action of ['calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'document.add']) assert.ok(actions.includes(action), action);
     await close(w);
   });
 });
