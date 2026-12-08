@@ -290,7 +290,7 @@ describe('versions', () => {
       failed: true,
       text: `That document was already replaced by source:${newer}: replace that one. Nothing was added.`,
     });
-    const listed = (await ana.browser.json(`/api/spaces/${(await acmeOf(ana))}/sources?kind=documents`)).body;
+    const listed = (await ana.browser.json(`/api/spaces/${(await acmeOf(ana))}/sources?type=documents`)).body;
     assert.deepEqual(listed.sources.map((source: { name: string }) => source.name), ['Minutes.txt', 'Agenda.txt']);
     const view = (await ana.browser.json(`/api/sources/${newer}`)).body;
     assert.deepEqual(view.document.versions.map((version: { id: string; current: boolean }) => [version.id, version.current]), [[earlier, false], [newer, true]]);

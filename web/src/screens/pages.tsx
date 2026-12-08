@@ -226,7 +226,7 @@ export function Pager({ total, from, onChange, noun = ['page', 'pages'] }: { tot
 }
 
 /** A short choice from a list, such as how to sort. */
-function Choose<T extends string>({ label, value, options, onChange }: {
+export function Choose<T extends string>({ label, value, options, onChange }: {
   label: string;
   value: T;
   options: { value: T; label: string }[];

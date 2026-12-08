@@ -14,7 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { entryName, grants, neverReadIn, placesFor } from './places.ts';
+import { entryName, grants, neverReadIn, placesFor, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -549,7 +549,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const found = await read(async (s) =>
           (await spaceView(s, route.id))
             ? {
-                ...(await sourcesIn(s, route.id, { query: query.get('q')?.slice(0, 200) ?? undefined, offset: clamp(offset), documents: query.get('kind') === 'documents' })),
+                ...(await sourcesIn(s, route.id, { query: query.get('q')?.slice(0, 200) ?? undefined, offset: clamp(offset), documents: query.get('type') === 'documents' })),
                 // The person's own documents they removed, which only they put back.
                 removed: (await removedIn(s, route.id)).map(documentData),
               }
@@ -639,6 +639,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           ...authorOf(names, person, source.writtenBy, source.agent, source.imported),
           readIn: source.readIn,
           readFrom: source.readFrom,
+          name: source.name,
           space: { id: space.id, name: space.name, personal: space.privateTo !== null && space.parentId === null, private: space.privateTo !== null },
           pages: [...pages.values()],
           document: found.document,
@@ -1277,7 +1278,8 @@ async function documentPart(s: Session, id: string, at: number) {
     length: text.length,
     current: document.current,
     removedAt: document.removedAt,
-    part: { index, count: parts.length, from, to, text: text.slice(from, to), previous: index > 0 ? parts[index - 1] : null, next: parts[index + 1] ?? null },
+    // Shown without what hides text or turns it around, as an assistant reads it.
+    part: { index, count: parts.length, from, to, text: withoutHidden(text.slice(from, to).replace(/\r\n?/g, '\n')), previous: index > 0 ? parts[index - 1] : null, next: parts[index + 1] ?? null },
     versions: (await versionsOf(s, id)).map((version) => ({ ...documentData(version), current: version.current, here: version.id === id })),
   };
 }

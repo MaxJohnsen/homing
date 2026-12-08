@@ -159,13 +159,39 @@ export function restsOn(readFrom: string | null | undefined): string | null {
 }
 
 /**
- * What a source is called: its reference, or, for an email Homing read in your mailbox, whose email
- * it is, since its reference is for assistants to open it again.
+ * What a source is called: a document's name, its reference, or, for an email Homing read in your
+ * mailbox, whose email it is, and for what was kept from one of your documents, which one, since
+ * their references are for assistants to open them again.
  */
-export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null }, unnamed = 'A source without a name'): string {
+export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null; name?: string | null }, unnamed = 'A source without a name'): string {
+  if (source.name) return source.name;
+  const document = passageOf(source);
+  if (document) return `A passage of ${document}`;
   if (source.readFrom !== 'mailbox') return source.reference ?? unnamed;
   const from = /^From: (.+?)(?: <[^>]*>)?$/m.exec(source.excerpt)?.[1];
   return from && from !== 'unknown' ? `${from}’s email` : 'An email';
+}
+
+/** For what was kept when knowledge cited one of your documents: the document's name, which its first line says. */
+export function passageOf(source: { reference: string | null; excerpt: string }): string | undefined {
+  if (!/^source:[0-9a-f-]{36}#\d+$/.test(source.reference ?? '')) return undefined;
+  return /^Document: (.+)\n\n/.exec(source.excerpt)?.[1];
+}
+
+/** What was kept of a source, without the line a passage of a document starts with to name it. */
+export function keptWords(source: { reference: string | null; excerpt: string }): string {
+  return passageOf(source) ? source.excerpt.slice(source.excerpt.indexOf('\n\n') + 2) : source.excerpt;
+}
+
+/** The kinds of file Homing keeps as a document for now, and how large one may be. */
+export const documentKinds = ['.txt', '.md', '.markdown', '.vtt', '.srt'];
+export const documentBytes = 1_048_576;
+
+/** A file's size as people say it: "840 bytes", "84 KB", "1.0 MB". */
+export function sizeOf(bytes: number): string {
+  if (bytes < 1000) return `${bytes.toLocaleString('en-US')} bytes`;
+  if (bytes < 1000 * 1000) return `${Math.round(bytes / 1000).toLocaleString('en-US')} KB`;
+  return `${(bytes / 1000 / 1000).toFixed(1)} MB`;
 }
 
 /** Whether a source Homing made from an email keeps words the email only quotes from an earlier one, which Homing says in its first lines. */
@@ -185,6 +211,20 @@ export interface SourceSummary {
   pages: number;
   /** The kind of place Homing read it in, such as a mailbox, when it read it itself. */
   readFrom: string | null;
+  /** For a document you keep: its file's name and its size in bytes. */
+  name?: string | null;
+  bytes?: number | null;
+}
+
+/** One of your documents, without its text. */
+export interface DocumentSummary {
+  id: string;
+  name: string;
+  bytes: number;
+  createdAt: string;
+  /** The assistant that added it for you, if one did. */
+  agent: string | null;
+  removedAt: string | null;
 }
 
 /** A space's sources, fifty at a time. */
@@ -194,6 +234,25 @@ export interface SourcesData {
   total: number;
   /** How many there are without searching. */
   all: number;
+  /** How many of those are your documents, for the filter that shows only them. */
+  documents?: number;
+  /** Your documents you removed here, which only you put back. */
+  removed?: DocumentSummary[];
+}
+
+/**
+ * One of your documents, a part at a time, as the same stretches your assistant reads: the part
+ * holding the place asked for, its versions, and whether it's current, replaced or removed.
+ */
+export interface DocumentData {
+  name: string;
+  bytes: number;
+  /** In characters. */
+  length: number;
+  current: boolean;
+  removedAt: string | null;
+  part: { index: number; count: number; from: number; to: number; text: string; previous: number | null; next: number | null };
+  versions: (DocumentSummary & { current: boolean; here: boolean })[];
 }
 
 /** A source: what Homing kept of it, who kept it, and the pages whose items rest on it. */
@@ -210,6 +269,12 @@ export interface SourceData {
   readFrom: string | null;
   space: { id: string; name: string; personal: boolean; private: boolean };
   pages: { id: string; title: string; items: { id: string; text: string; shared: boolean }[] }[];
+  /** For one of your documents: its text a part at a time, and its versions. */
+  document?: DocumentData | null;
+  /** For what was kept from one of your documents: which one, and where in it. */
+  passage?: { id: string; name: string; at: number; removed: boolean } | null;
+  /** A document's name. */
+  name?: string | null;
 }
 
 /** A change to knowledge, for what changed lately. */
