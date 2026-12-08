@@ -117,15 +117,16 @@ const agendaOf = (text: string) => linesOf(text, "The user's calendar");
 const mailOf = (text: string, place = '') => linesOf(text, `Mail sent or received in the user's mailbox ${place}`);
 /** The id each entry ends with: the email's, or its conversation's newest. */
 const idsOf = (lines: string[]) => lines.map((line) => /, (?:newest )?id ([A-Za-z0-9_=-]+)/.exec(line)![1]);
-/** How a mailbox's list goes on, as its answer gives it: before a moment, in that place alone. */
-function goesOn(text: string): { until: string; place: string } | undefined {
-  const [, until, place] = /It goes on before (\S+): search again with `until` set to that and `place` set to (place:[0-9a-f-]{36})\./.exec(text) ?? [];
-  return until ? { until, place } : undefined;
+/** How a mailbox's list goes on, as its answer gives it: before a moment, in that place alone, and in the time zone the search was given. */
+function goesOn(text: string): { until: string; place: string; timeZone?: string } | undefined {
+  const [, until, place, timeZone] = /It goes on before (\S+): search again with `until` set to that(?: and|,) `place` set to (place:[0-9a-f-]{36})(?: and `timeZone` set to ([\w/+-]+))?\./.exec(text) ?? [];
+  return until ? { until, place, ...(timeZone && { timeZone }) } : undefined;
 }
-/** How a calendar's agenda goes on: from a moment, in that place alone, and how many it shows again. */
-function goesOnFrom(text: string): { from: string; place: string; again: number } | undefined {
-  const [, from, place, again] = /It goes on after these: search again with `from` set to (\S+) and `place` set to (place:[0-9a-f-]{36})(?:, which shows again the (one|\d+) here still on then)?\./.exec(text) ?? [];
-  return from ? { from, place, again: again === undefined ? 0 : again === 'one' ? 1 : Number(again) } : undefined;
+/** How a calendar's agenda goes on: from a moment, in that place alone, in the time zone the search was given, and how many it shows again. */
+function goesOnFrom(text: string): { from: string; place: string; timeZone?: string; again: number } | undefined {
+  const [, from, place, timeZone, again] =
+    /It goes on after these: search again with `from` set to ([^\s,]+)(?: and|,) `place` set to (place:[0-9a-f-]{36})(?: and `timeZone` set to ([\w/+-]+))?(?:, which shows again the (one|\d+) here still on then)?\./.exec(text) ?? [];
+  return from ? { from, place, ...(timeZone && { timeZone }), again: again === undefined ? 0 : again === 'one' ? 1 : Number(again) } : undefined;
 }
 
 test('“what’s on today?” is one search with the day: the agenda, the mail sent or received and the tasks due, without words or act', async () => {
@@ -312,6 +313,36 @@ test('a second that alone holds more than one answer lists what fits and says ho
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
+test('newest first, a second that listing stopped in partway waits whole for the next part, so none of it is skipped', async () => {
+  const { account, me, claude, carasClaude } = await world();
+  // Eighteen emails never read, the newest; then three readable ones in one second, which pages of two split across the tenth page; then an older one.
+  for (let index = 0; index < 18; index++) {
+    microsoft.deliver(account, { from: { name: 'News', address: 'news@spam.test' }, to: [me], subject: `Growth hacking ${index}`, html: '<p>Buy.</p>', at: new Date(at('2027-01-06T12:00:00').getTime() + index * 60_000) });
+  }
+  const three = [1, 2, 3].map((index) => microsoft.deliver(account, { from: ben, to: [me], subject: `Figures ${index}`, html: '<p>Figures.</p>', at: at('2027-01-06T11:00:00') }));
+  const older = microsoft.deliver(account, { from: gunnar, to: [me], subject: 'Budget', html: '<p>Budget.</p>', at: at('2027-01-06T10:00:00') });
+  assert.ok(!(await claude.call('act', { action: 'mailbox.never_read', input: { sender: 'spam.test' } })).failed);
+
+  microsoft.shortPages(account, 2);
+  const seen: string[] = [];
+  const boxes: string[] = [];
+  let next: ReturnType<typeof goesOn>;
+  for (let calls = 0; calls < 5; calls++) {
+    const part = await claude.call('search', { from: '2027-01-06', ...next });
+    assert.ok(!part.failed, part.text);
+    seen.push(...idsOf(mailOf(part.text)));
+    boxes.push(section(part.text, 'Mail sent or received'));
+    next = goesOn(part.text);
+    if (!next) break;
+  }
+  microsoft.shortPages(account);
+  // Ten pages in, it stopped in the second of the three, and went on from just after it, showing none of it.
+  assert.match(boxes[0], /\nHoming found nothing it may show from 2027-01-06 11:00:01 on, leaving out what's on its never-read list, and stopped there\. It goes on before 2027-01-06T11:00:01Z: /);
+  assert.equal(new Set(seen).size, seen.length, 'no email shown twice');
+  assert.deepEqual([...seen].sort(), [...three, older].sort(), 'every email');
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
 test('with words, the mailbox’s search says when it gave all it gives, and when Homing stopped before it gave all it found', async () => {
   const { account, me, claude, carasClaude } = await world();
   const base = at('2027-01-06T06:00:00').getTime();
@@ -322,6 +353,15 @@ test('with words, the mailbox’s search says when it gave all it gives, and whe
   assert.ok(goesOn(capped.text));
   const week = await claude.call('search', { query: 'receipt', from: '2027-01-04', until: '2027-01-08' });
   assert.match(week.text, /so more may match from 2027-01-04 to 2027-01-08 than this lists: search fewer days, or with more words, to be sure of them all\./);
+  // The first three minutes hold nine receipts, older than the 1,000 newest the search gives: that's not nothing, and a shorter time can't help.
+  const early = { from: '2027-01-06T06:00:00Z', until: '2027-01-06T06:03:00Z' };
+  const none = section((await claude.call('search', { query: 'receipt', ...early })).text, 'Mail sent or received');
+  assert.match(
+    none,
+    /\nThe mailbox's search gave its 1,000 newest matches for "receipt" on those days, as many as it gives, and none of them were sent or received from 2027-01-06 06:00 until 2027-01-06 06:03, though more may match then: search with more words, or leave out `query`, since a list by days has no cap\./,
+  );
+  assert.doesNotMatch(none, /finds nothing|shorter time|1,000 emails at most/);
+  assert.equal(mailOf((await claude.call('search', early)).text).length, 9);
 
   microsoft.shortPages(account, 2);
   const stopped = await claude.call('search', { query: 'receipt', from: '2027-01-06' });
@@ -357,20 +397,23 @@ test('nothing in reading in order moves, before reading begins or after', async 
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
+/** A busy fortnight from 1 March 2027 in an account: 150 meetings, ten a day, and 150 emails, one each seven minutes. */
+function keepBusy(one: Account) {
+  const owner = { name: one.name, address: one.address };
+  for (let event = 0; event < 150; event++) {
+    const start = new Date(at('2027-03-01T07:00:00').getTime() + Math.floor(event / 10) * 24 * 60 * 60_000 + (event % 10) * 45 * 60_000);
+    microsoft.schedule(one, { subject: `Planning session ${event} for the Northwind budget and the 2027 roadmap`, start, end: new Date(start.getTime() + 30 * 60_000), where: 'Room 4, third floor', organizer: owner, attendees: [{ ...gunnar, answer: 'accepted' }, { ...ben, answer: 'none' }] });
+  }
+  for (let email = 0; email < 150; email++) {
+    microsoft.deliver(one, { from: gunnar, to: [owner, ben], subject: `Northwind budget, part ${email}, with the figures for the board`, html: `<p>Here are the figures for part ${email}, as discussed.</p>`, at: new Date(at('2027-03-01T06:00:00').getTime() + email * 7 * 60_000) });
+  }
+}
+
 test('two accounts with busy calendars and mailboxes share one answer fairly, each saying how to go on for itself', async () => {
-  const { ana, acme, account, me, claude, carasClaude } = await world();
+  const { ana, acme, account, claude, carasClaude } = await world();
   const other = work('Ana');
   await connect(ana, acme, other);
-  for (const [index, one] of [account, other].entries()) {
-    const owner = index === 0 ? me : { name: other.name, address: other.address };
-    for (let event = 0; event < 150; event++) {
-      const start = new Date(at('2027-03-01T07:00:00').getTime() + Math.floor(event / 10) * 24 * 60 * 60_000 + (event % 10) * 45 * 60_000);
-      microsoft.schedule(one, { subject: `Planning session ${event} for the Northwind budget and the 2027 roadmap`, start, end: new Date(start.getTime() + 30 * 60_000), where: 'Room 4, third floor', organizer: owner, attendees: [{ ...gunnar, answer: 'accepted' }, { ...ben, answer: 'none' }] });
-    }
-    for (let email = 0; email < 150; email++) {
-      microsoft.deliver(one, { from: gunnar, to: [owner, ben], subject: `Northwind budget, part ${email}, with the figures for the board`, html: `<p>Here are the figures for part ${email}, as discussed.</p>`, at: new Date(at('2027-03-01T06:00:00').getTime() + email * 7 * 60_000) });
-    }
-  }
+  for (const one of [account, other]) keepBusy(one);
   const fortnight = await claude.call('search', { from: '2027-03-01', until: '2027-03-15' });
   assert.ok(!fortnight.failed, fortnight.text);
   assert.ok(fortnight.text.length <= 37_000, `${fortnight.text.length} characters`);
@@ -393,6 +436,40 @@ test('two accounts with busy calendars and mailboxes share one answer fairly, ea
     assert.ok(!idsOf(entries(box)).some((id) => idsOf(entries(moreMail.text)).includes(id)), 'no email twice');
     assert.ok(moreMail.text.length <= 37_000 && moreEvents.text.length <= 37_000);
   }
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('a second whose mail takes more than a mailbox’s part of an answer of several places comes whole where it goes on alone, so none of it is skipped', async () => {
+  const { ana, acme, account, claude, carasClaude } = await world();
+  const [other, third] = [work('Ana'), work('Ana')];
+  await connect(ana, acme, other);
+  await connect(ana, acme, third);
+  for (const one of [account, other]) keepBusy(one);
+  // The third mailbox's newest mail is 25 alerts in one second, and there's one older email.
+  const owner = { name: third.name, address: third.address };
+  const alerts = Array.from({ length: 25 }, (_, index) =>
+    microsoft.deliver(third, { from: { name: 'Build server', address: 'alerts@builds.test' }, to: [owner], subject: `Disk ${index} on the build server is nearly full`, html: '<p>Clean it up.</p>', at: at('2027-03-10T09:00:00') }),
+  );
+  const older = microsoft.deliver(third, { from: gunnar, to: [owner], subject: 'Budget', html: '<p>Budget.</p>', at: at('2027-03-09T08:00:00') });
+
+  const fortnight = await claude.call('search', { from: '2027-03-01', until: '2027-03-15' });
+  assert.ok(!fortnight.failed, fortnight.text);
+  // Its part of this answer holds fewer than the 25, so it lists none of them, and goes on from just after their second.
+  assert.deepEqual(mailOf(fortnight.text, third.address), []);
+  const box = section(fortnight.text, `Mail sent or received in the user's mailbox ${third.address}`);
+  assert.match(box, /\nIts newest 25 emails came in one second, 2027-03-10 09:00, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone\. It goes on before 2027-03-10T09:00:01Z: /);
+  assert.doesNotMatch(box, /can't be listed/);
+  // Going on, in that mailbox alone, with the whole answer to itself: every email once.
+  const seen: string[] = [];
+  let next = goesOn(box);
+  for (let calls = 0; next && calls < 5; calls++) {
+    const part = await claude.call('search', { from: '2027-03-01', ...next });
+    assert.ok(!part.failed, part.text);
+    seen.push(...idsOf(mailOf(part.text)));
+    next = goesOn(part.text);
+  }
+  assert.equal(new Set(seen).size, seen.length, 'no email shown twice');
+  assert.deepEqual([...seen].sort(), [...alerts, older].sort(), 'every email');
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
@@ -431,7 +508,7 @@ test('a busy calendar goes on from the moment the first event left out starts, i
 });
 
 test('place takes one of the user’s own places, as an answer names it: anyone else’s, or none, answers the same and asks nothing', async () => {
-  const { account, places, mail, claude, carasClaude } = await world();
+  const { acme, account, places, mail, claude, carasClaude } = await world();
   const mine = `place:${places.mailbox}`;
   // With words alone, only that place's own search; with days, only that place.
   const words = await claude.call('search', { query: 'budget', place: mine });
@@ -448,6 +525,8 @@ test('place takes one of the user’s own places, as an answer names it: anyone 
   for (const [input, said] of [
     [{ place: mine }, 'place goes with from, or with query: give the days to list in it, or words to look for there.'],
     [{ from: '2027-01-05', place: mine, known: true }, "known is for what Homing knows, and place for one of the user's places: give one or the other."],
+    [{ from: '2027-01-05', place: mine, space: `space:${acme}` }, 'place names where to go on by itself, so it goes without space: give place alone.'],
+    [{ query: 'budget', place: mine, space: 'Acme' }, 'place names where to go on by itself, so it goes without space: give place alone.'],
     [{ from: '2027-01-05', place: account.address }, 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….'],
   ] as const) {
     assert.deepEqual(await claude.call('search', input), { failed: true, text: said }, JSON.stringify(input));
@@ -523,6 +602,99 @@ test('from and until take a moment too, which until ends before, and a moment fo
   const rest = await claude.call('search', { from: '2027-01-05T09:00:00+01:00' });
   assert.ok(rest.text.startsWith('From 2027-01-05 08:00 until 2027-01-06 00:00 in UTC ('), rest.text);
   assert.deepEqual(idsOf(mailOf(rest.text)), [mail.late]);
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('an all-day event is on its own days, by days or by moments, in any time zone, and not on a day next to them elsewhere', async () => {
+  const { account, me, claude, carasClaude } = await world();
+  const allDay = (subject: string, day: string, zone: string) =>
+    microsoft.schedule(account, { subject, start: at(`${day}T00:00:00`), end: new Date(at(`${day}T00:00:00`).getTime() + 24 * 60 * 60_000), allDay: true, zone, organizer: me });
+  const pacific = allDay('Pacific holiday', '2027-01-06', 'Pacific Standard Time');
+  const tokyo = allDay('Tokyo holiday', '2027-01-06', 'Tokyo Standard Time');
+  const osloFifth = allDay('Oslo holiday on the 5th', '2027-01-05', 'W. Europe Standard Time');
+  const osloSeventh = allDay('Oslo holiday on the 7th', '2027-01-07', 'W. Europe Standard Time');
+  const agenda = async (input: Record<string, string>) => idsOf(agendaOf((await claude.call('search', input)).text));
+
+  // 16:00 on the 6th in Los Angeles is midnight UTC on the 7th, and the Pacific holiday is still that day there.
+  assert.deepEqual(await agenda({ from: '2027-01-06T16:00:00-08:00', timeZone: 'America/Los_Angeles' }), [pacific]);
+  // Until 09:00 on the 6th in Tokyo, which is midnight UTC: Tokyo's holiday began that day.
+  assert.deepEqual(await agenda({ from: '2027-01-06', until: '2027-01-06T09:00:00+09:00', timeZone: 'Asia/Tokyo' }), [tokyo]);
+  // The 6th in Los Angeles reaches into Oslo's 7th, and in Tokyo back into Oslo's 5th, though neither holiday is on the 6th.
+  const losAngeles = await agenda({ from: '2027-01-06', timeZone: 'America/Los_Angeles' });
+  assert.ok(losAngeles.includes(pacific) && !losAngeles.includes(osloSeventh), losAngeles.join(', '));
+  const inTokyo = await agenda({ from: '2027-01-06', timeZone: 'Asia/Tokyo' });
+  assert.ok(inTokyo.includes(tokyo) && !inTokyo.includes(osloFifth), inTokyo.join(', '));
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('the calendar says how many it shows again where it goes on, and counts no all-day event that isn’t on the days it goes on in', async () => {
+  const { account, me, claude, carasClaude } = await world();
+  // A holiday all day on the 6th in Los Angeles lasts until 08:00 UTC on the 7th, which is busy from midnight UTC.
+  const holiday = microsoft.schedule(account, { subject: 'Pacific holiday', start: at('2027-01-06T00:00:00'), end: at('2027-01-07T00:00:00'), allDay: true, zone: 'Pacific Standard Time', organizer: me });
+  const meetings = Array.from({ length: 300 }, (_, index) => {
+    const start = new Date(at('2027-01-07T00:00:00').getTime() + index * 60_000);
+    return microsoft.schedule(account, { subject: `Stand shift ${index} at the Northwind conference`, start, end: new Date(start.getTime() + 30 * 60_000), organizer: me });
+  });
+  const counted = new Map<string, number>();
+  let shown: string[] = [];
+  let next: ReturnType<typeof goesOnFrom>;
+  let calls = 0;
+  do {
+    const part = await claude.call('search', { from: '2027-01-06', until: '2027-01-07', ...next });
+    assert.ok(!part.failed, part.text);
+    const ids = idsOf(agendaOf(part.text));
+    // What the last part said shows again is exactly what does.
+    if (next) assert.equal(ids.filter((id) => shown.includes(id)).length, next.again, `${calls}: ${part.text.slice(0, 600)}`);
+    for (const id of ids) counted.set(id, (counted.get(id) ?? 0) + 1);
+    [shown, next] = [ids, goesOnFrom(part.text)];
+    calls++;
+  } while (next && calls < 20);
+  assert.ok(calls > 1 && calls < 20, `${calls} calls`);
+  assert.equal(counted.get(holiday), 1);
+  assert.deepEqual([...counted.keys()].sort(), [holiday, ...meetings].sort());
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('going on repeats the time zone the search was given, so the next part reads its days the same', async () => {
+  const { account, me, claude, carasClaude } = await world();
+  // Wednesday in Los Angeles from its midnight, 08:00 UTC: 230 emails, a minute apart, and 200 meetings, five minutes apart.
+  const base = at('2027-01-06T08:00:00').getTime();
+  const emails = Array.from({ length: 230 }, (_, index) => microsoft.deliver(account, { from: ben, to: [me], subject: `Invoice ${index + 1}`, html: '<p>Invoice.</p>', at: new Date(base + index * 60_000) }));
+  const meetings = Array.from({ length: 200 }, (_, index) => {
+    const start = new Date(base + index * 5 * 60_000);
+    return microsoft.schedule(account, { subject: `Stand shift ${index} at the Northwind conference, with the team`, start, end: new Date(start.getTime() + 5 * 60_000), organizer: me });
+  });
+  const first = await claude.call('search', { from: '2027-01-06', timeZone: 'America/Los_Angeles' });
+  assert.ok(!first.failed, first.text);
+  for (const [read, all, on] of [
+    [mailOf, emails, goesOn(first.text)],
+    [agendaOf, meetings, goesOnFrom(first.text)],
+  ] as const) {
+    assert.equal(on?.timeZone, 'America/Los_Angeles', first.text.slice(0, 2_000));
+    // Each goes on in its place alone, in Los Angeles' days, to its end, with every one once.
+    const seen = idsOf(read(first.text));
+    let next: { timeZone?: string } | undefined = on;
+    for (let calls = 0; next && calls < 10; calls++) {
+      const part = await claude.call('search', { from: '2027-01-06', ...next });
+      assert.match(part.text.split('\n')[0], / in America\/Los_Angeles \(as asked\)\./);
+      seen.push(...idsOf(read(part.text)));
+      next = read === mailOf ? goesOn(part.text) : goesOnFrom(part.text);
+    }
+    assert.deepEqual([...new Set(seen)].sort(), [...all].sort());
+  }
+  // Not given a time zone, going on names none: the user's own, or UTC, is read the same way again.
+  const utc = await claude.call('search', { from: '2027-01-06' });
+  assert.ok(goesOn(utc.text) && goesOnFrom(utc.text) && !utc.text.includes('`timeZone` set to'), utc.text.slice(0, 2_000));
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('a time zone is kept and shown by its canonical name, as search is given it and as the app posts it', async () => {
+  const { ana, claude, carasClaude } = await world();
+  assert.match((await claude.call('search', { from: '2027-01-06', timeZone: 'asia/tokyo' })).text, /^On 2027-01-06, the whole day in Asia\/Tokyo \(as asked\)\./);
+  assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'europe/oslo' })).status, 200);
+  const [{ zone }] = await admin<{ zone: string }[]>`select time_zone as zone from people where id = ${ana.id}`;
+  assert.equal(zone, 'Europe/Oslo');
+  assert.match((await claude.call('search', { from: '2027-01-06' })).text, /^On 2027-01-06, the whole day in Europe\/Oslo \(the user's own, as Homing last saw it in the app\)\./);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
@@ -606,6 +778,11 @@ test('days that aren’t days, until before from, more than 62 days, and neither
     [{ from: 'today' }, notADay('today')],
     [{ from: '2027-01-05T09:00' }, notADay('2027-01-05T09:00')],
     [{ from: '2027-01-04', until: 'next week' }, notADay('next week')],
+    // Days Postgres doesn't take, given as days or as moments that fall on them.
+    [{ from: '0000-01-01' }, notADay('0000-01-01')],
+    [{ from: '0000-06-01T09:00:00Z' }, notADay('0000-06-01T09:00:00Z')],
+    [{ from: '0001-01-01T00:00:00+14:00' }, notADay('0001-01-01T00:00:00+14:00')],
+    [{ from: '2027-01-04', until: '0000-12-31' }, notADay('0000-12-31')],
     [{ from: '2027-01-10', until: '2027-01-04' }, 'until comes before from. Give the first day, or a moment, as from, and the last day, or the moment to end before, as until.'],
     [{ from: '2027-01-05T10:00:00Z', until: '2027-01-05T10:00:00Z' }, 'until comes before from. Give the first day, or a moment, as from, and the last day, or the moment to end before, as until.'],
     [{ from: '2027-01-01', until: '2027-03-05' }, "That's 64 days, and a search covers at most 62 at once. Ask for fewer days at a time."],
@@ -616,9 +793,11 @@ test('days that aren’t days, until before from, more than 62 days, and neither
     assert.deepEqual(await claude.call('search', input), { failed: true, text: said }, JSON.stringify(input));
   }
   assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
-  // 62 days is fine.
+  // 62 days is fine, and so is the last day Postgres takes.
   const most = await claude.call('search', { from: '2027-01-01', until: '2027-03-03' });
   assert.ok(!most.failed && most.text.startsWith('From 2027-01-01 to 2027-03-03, whole days in UTC ('), most.text);
+  const last = await claude.call('search', { from: '9999-12-31' });
+  assert.ok(!last.failed && last.text.startsWith('On 9999-12-31, the whole day in UTC ('), last.text);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 

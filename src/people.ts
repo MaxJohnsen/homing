@@ -5,7 +5,7 @@
 // time zone, as the app last saw it, which only they and their assistant read.
 
 import type { Pool } from 'pg';
-import { isZone } from './calendar.ts';
+import { canonicalZone } from './calendar.ts';
 import type { Session } from './db.ts';
 
 /** Someone with an account, found by their email. */
@@ -38,18 +38,20 @@ export function isEmail(text: string): boolean {
   return emailPattern.test(text.trim()) && text.trim().length <= 254;
 }
 
-/** The person's own time zone, by its IANA name, as the app last saw it, or undefined when it hasn't. */
+/** The person's own time zone, by its canonical IANA name, as the app last saw it, or undefined when it hasn't. */
 export async function ownTimeZone(s: Session): Promise<string | undefined> {
   const [{ zone }] = await s.tx<{ zone: string | null }[]>`select own_time_zone() as zone`;
-  return zone !== null && isZone(zone) ? zone : undefined;
+  return zone === null ? undefined : canonicalZone(zone);
 }
 
 /**
- * Keeps the time zone the person's own browser says they're in, as they use the app, and only
- * when it changed. Only the person, directly, which the database checks. Whether it's one.
+ * Keeps the time zone the person's own browser says they're in, as they use the app, by its
+ * canonical name, and only when it changed. Only the person, directly, which the database checks.
+ * Whether it's one.
  */
 export async function setTimeZone(s: Session, zone: string): Promise<boolean> {
-  if (!isZone(zone) || zone.length > 64) return false;
-  await s.tx`select set_time_zone(${zone})`;
+  const canonical = zone.length > 64 ? undefined : canonicalZone(zone);
+  if (!canonical) return false;
+  await s.tx`select set_time_zone(${canonical})`;
   return true;
 }

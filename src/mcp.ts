@@ -56,7 +56,7 @@ import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasks
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { calendar, eventHas, isZone, midnightIn, offsetIn, reachesOthers, unknownTime, wallTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import { calendar, canonicalZone, eventHas, isZone, midnightIn, offsetIn, reachesOthers, unknownTime, wallTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
 import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { inShare, linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
@@ -511,10 +511,12 @@ export function mcpServer(
       annotations: { readOnlyHint: true },
     },
     async ({ query, space, known, from, until, timeZone, place }) => {
-      const given = timeZone?.trim();
-      if (given !== undefined && !isZone(given)) return refusedWith(`"${plainLine(given)}" isn't a time zone. Give one by its IANA name, such as Europe/Oslo.`);
+      // Kept and shown as its canonical name, such as Europe/Oslo for europe/oslo.
+      const given = timeZone === undefined ? undefined : canonicalZone(timeZone.trim());
+      if (timeZone !== undefined && !given) return refusedWith(`"${plainLine(timeZone.trim())}" isn't a time zone. Give one by its IANA name, such as Europe/Oslo.`);
       if (place !== undefined && from === undefined && until === undefined && query === undefined) return refusedWith('place goes with from, or with query: give the days to list in it, or words to look for there.');
       if (place !== undefined && known) return refusedWith("known is for what Homing knows, and place for one of the user's places: give one or the other.");
+      if (place !== undefined && space !== undefined) return refusedWith('place names where to go on by itself, so it goes without space: give place alone.');
       const zone = () => zoneFor(sql, principal, given);
       const days = from === undefined && until === undefined ? undefined : spanOf(from, until, await zone());
       if (typeof days === 'string') return refusedWith(days);
@@ -2640,6 +2642,15 @@ const placeIdOf = (value: string) => /^place:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-
 /** A place's reference, which a search by days names to go on in it alone. */
 const placeRef = (place: Pick<Place, 'place'>) => `place:${place.place}`;
 
+/**
+ * What a search by days sets to go on in one place alone: the moment it gives, the place, and the
+ * time zone, when the search was given one, so the days it goes on in read the same.
+ */
+function goingOn(span: Span, place: Place, moment: string): string {
+  const set = [moment, `\`place\` set to ${placeRef(place)}`, ...(span.zoneFrom === 'given' ? [`\`timeZone\` set to ${span.zone}`] : [])];
+  return `${set.slice(0, -1).join(', ')} and ${set.at(-1)}`;
+}
+
 /** The time zone a search's days and times are in, and why: given, the user's own as the app last saw it, or UTC. */
 interface Zone {
   zone: string;
@@ -2706,7 +2717,7 @@ async function withDays(broker: Broker, principal: AgentPrincipal, own: string, 
   const parts = await Promise.all(
     found.map(async (one): Promise<Part> => {
       if ('agenda' in one) return agendaPart(one.place, spaces, span, one.agenda, words);
-      if ('between' in one) return mailPart(broker, principal, one.place, spaces, span, one.between);
+      if ('between' in one) return mailPart(broker, principal, one.place, spaces, span, one.between, Boolean(only));
       const said = one.problem === 'slow'
         ? `The user's ${wordsOf(links.connectors.get(one.place.connector), one.place.kind).place} ${placeName(one.place)} didn't answer within ${readTimeLimit / 1000} seconds, so this leaves it out. ` +
           (span.first === span.last ? 'Try again in a moment.' : 'Ask for fewer days at a time.')
@@ -3738,10 +3749,10 @@ async function ownChange(broker: Broker, principal: AgentPrincipal, links: Links
   return { content: [{ type: 'text', text: `${done} Recorded for the user with you as the assistant.` }] };
 }
 
-/** A day as the assistant gives it, YYYY-MM-DD, as the start of that day in UTC. */
+/** A day as the assistant gives it, YYYY-MM-DD, as the start of that day in UTC, from the year 1, as Postgres takes days. */
 function dayOf(value: string): Date | undefined {
   const at = new Date(`${value}T00:00:00Z`);
-  return Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== value ? undefined : at;
+  return Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== value || value.startsWith('0000') ? undefined : at;
 }
 
 const dayLength = 24 * 60 * 60 * 1000;
@@ -3769,22 +3780,25 @@ const isoMoment = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\
  */
 function spanOf(from: string | undefined, until: string | undefined, { zone, zoneFrom }: Zone): Span | string {
   if (from === undefined) return 'until goes with from: give the first day as from, and the last as until.';
+  const notADay = (value: string) =>
+    `"${plainLine(value)}" isn't a day or a moment. Give a day as YYYY-MM-DD, such as 2026-12-07, or a moment as an ISO time with its offset, such as 2026-12-07T09:30:00+01:00.`;
+  const real = (at: Date) => (Number.isNaN(at.getTime()) ? undefined : at);
   const moment = (value: string, end: boolean) => {
     const day = dayOf(value);
-    if (day) return midnightIn(end ? dayAfter(value) : value, zone);
+    if (day) return real(midnightIn(end ? dayAfter(value) : value, zone));
     const iso = isoMoment.exec(value);
     const at = iso && dayOf(iso[1]) ? new Date(value) : undefined;
     // Whole seconds, as a mailbox keeps when mail came: back to one for where it starts, on to one for where it ends.
-    return at && !Number.isNaN(at.getTime()) ? new Date((end ? Math.ceil : Math.floor)(at.getTime() / 1000) * 1000) : undefined;
+    return at && real(new Date((end ? Math.ceil : Math.floor)(at.getTime() / 1000) * 1000));
   };
   const start = moment(from.trim(), false);
   // Without until, to the end of the day from is on.
-  const end = until === undefined ? start && midnightIn(dayAfter(dayIn(start, zone)), zone) : moment(until.trim(), true);
-  if (!start || !end) {
-    return `"${plainLine(!start ? from : until!)}" isn't a day or a moment. Give a day as YYYY-MM-DD, such as 2026-12-07, or a moment as an ISO time with its offset, such as 2026-12-07T09:30:00+01:00.`;
-  }
+  const end = until === undefined ? start && real(midnightIn(dayAfter(dayIn(start, zone)), zone)) : moment(until.trim(), true);
+  if (!start || !end) return notADay(!start || until === undefined ? from : until);
   if (end <= start) return 'until comes before from. Give the first day, or a moment, as from, and the last day, or the moment to end before, as until.';
   const [first, last] = [dayIn(start, zone), dayIn(new Date(end.getTime() - 1), zone)];
+  // A moment may be on a day Postgres doesn't take in the time zone, such as one in the year 0.
+  if (!dayOf(first) || !dayOf(last)) return notADay(!dayOf(first) || until === undefined ? from : until);
   const days = Math.round((Date.parse(last) - Date.parse(first)) / dayLength) + 1;
   if (days > daysAtMost) return `That's ${days} days, and a search covers at most ${daysAtMost} at once. Ask for fewer days at a time.`;
   const whole = start.getTime() === midnightIn(first, zone).getTime() && end.getTime() === midnightIn(dayAfter(last), zone).getTime();
@@ -3856,8 +3870,13 @@ const withoutWords = 'leave out `query` to see everything on those days';
  * that have every one of them.
  */
 function agendaPart(place: Place, spaces: Space[], span: Span, agenda: Agenda, words: string | undefined): Part {
-  // An all-day event is on its own days, so one on a day next to these, in another time zone, is left out.
-  const onDays = (event: ShownEvent) => !event.allDay || !event.days || (event.days.first <= span.last && day(new Date(Date.parse(event.days.first) + (event.days.count - 1) * dayLength)) >= span.first);
+  // An all-day event is on its own days, as its calendar has them, so one the calendar gives for the
+  // hours it reaches into the search from a day before or after them, in another time zone, is left
+  // out. One that starts within the search never is, so going on from a moment skips none.
+  const onDays = (event: ShownEvent, { first, from }: Pick<Span, 'first' | 'from'> = span) =>
+    !event.allDay ||
+    !event.days ||
+    (event.days.first <= span.last && (day(new Date(Date.parse(event.days.first) + (event.days.count - 1) * dayLength)) >= first || (event.start !== null && event.start >= from)));
   const matching = agenda.events.filter((event) => onDays(event) && (words === undefined || eventHas(event, words)));
   const all = matching.map((event) => eventLine(event, span.zone));
   const said = spanSaid(span);
@@ -3872,12 +3891,16 @@ function agendaPart(place: Place, spaces: Space[], span: Span, agenda: Agenda, w
         used += line.length + 1;
       }
       // Where to go on, in this calendar alone: the moment the first left out starts, or, past what Homing
-      // read, the last it read. Those here still on then, or starting then, show again.
+      // read, the last it read. Those here still on then, or starting then, show again, but for an
+      // all-day event that isn't on the days it goes on in.
       const left = matching.slice(lines.length);
       const next = left.find((event) => event.start)?.start ?? (left.length || agenda.more ? agenda.events.findLast((event) => event.start)?.start : undefined);
-      const again = next ? matching.slice(0, lines.length).filter((event) => event.start && event.start <= next && ((event.end && event.end > next) || event.start.getTime() === next.getTime())).length : 0;
+      const onward = next && { first: dayIn(next, span.zone), from: next };
+      const again = onward
+        ? matching.slice(0, lines.length).filter((event) => event.start && event.start <= onward.from && ((event.end && event.end > onward.from) || event.start.getTime() === onward.from.getTime()) && onDays(event, onward)).length
+        : 0;
       const more = next && next > span.from
-        ? `It goes on after these: search again with \`from\` set to ${isoIn(next, span.zone)} and \`place\` set to ${placeRef(place)}` +
+        ? `It goes on after these: search again with ${goingOn(span, place, `\`from\` set to ${isoIn(next, span.zone)}`)}` +
           (again ? `, which shows again the ${again === 1 ? 'one' : again} here still on then.` : '.')
         : next
           ? 'More events come after these than fit in one answer, all on at its start, so they can’t be listed. Tell the user.'
@@ -3917,10 +3940,11 @@ const mailShown = 100;
 /**
  * What a mailbox gave a search with days, newest first, in a stretch's entries, as many as fit in its
  * share of the answer, never splitting a second, with how to go on: before the moment it was cut at.
+ * Unless it's alone in the answer, a second that takes more than its share comes whole where it goes on alone.
  */
-async function mailPart(broker: Broker, principal: AgentPrincipal, place: Place, spaces: Space[], span: Span, between: Between): Promise<Part> {
-  const share = await inShare(broker, principal, place, between, { from: span.from, most: mailShown }, (place, conversations) => framedStretch(place, conversations, span.zone));
-  return { whole: share.whole, text: (characters) => describeMail(place, spaces, span, between, share.fit(characters)) };
+async function mailPart(broker: Broker, principal: AgentPrincipal, place: Place, spaces: Space[], span: Span, between: Between, alone: boolean): Promise<Part> {
+  const listing = await inShare(broker, principal, place, between, { from: span.from, most: mailShown }, (place, conversations) => framedStretch(place, conversations, span.zone));
+  return { whole: listing.whole, text: (characters) => describeMail(place, spaces, span, between, listing.fit(characters, !alone)) };
 }
 
 /**
@@ -3931,29 +3955,39 @@ async function mailPart(broker: Broker, principal: AgentPrincipal, place: Place,
 function describeMail(place: Place, spaces: Space[], span: Span, between: Between, fit: Fitted & { conversations: number }): string {
   const said = spanSaid(span);
   const words = 'words' in between ? between.words : undefined;
-  const { shown, cut, unlisted } = fit;
-  const goesOn = cut > span.from ? `It goes on before ${isoIn(cut, span.zone)}: search again with \`until\` set to that and \`place\` set to ${placeRef(place)}.` : '';
+  const { shown, cut, unlisted, later } = fit;
+  const goesOn = cut > span.from ? `It goes on before ${isoIn(cut, span.zone)}: search again with ${goingOn(span, place, '`until` set to that')}.` : '';
   const found = words === undefined ? '' : ` that the mailbox's own search finds for ${quoted(words)}`;
   const emails = shown.length === 1 ? '1 email' : `${shown.length} emails`;
   const narrower = span.first === span.last ? 'search with more words, or a shorter time,' : 'search fewer days, or with more words,';
+  const capped = 'words' in between ? between.capped : undefined;
+  // The search gave all it gives, its newest, and none of them then: more words narrow it, and without words a list by days has no cap.
+  const noneThen = !shown.length && !later && !goesOn && capped !== undefined;
   const lists = shown.length
     ? `It lists ${emails} in ${fit.conversations === 1 ? '1 conversation' : `${fit.conversations} conversations`}, newest first, sent or received ${said}${found}, leaving out what's on its never-read list.`
-    : goesOn
-      ? `Homing found nothing it may show from ${momentIn(cut, span.zone)} on, leaving out what's on its never-read list, and stopped there.`
-      : words === undefined
-        ? `Nothing was sent or received in it ${said}, leaving out what's on its never-read list.`
-        : `The mailbox's own search finds nothing for ${quoted(words)} sent or received ${said}, leaving out what's on its never-read list: ${withoutWords}.`;
+    : later
+      ? `Its newest ${later.count === null ? 'emails' : `${later.count} emails`} came in one second, ${momentIn(later.at, span.zone)}, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone.`
+      : goesOn
+        ? `Homing found nothing it may show from ${momentIn(cut, span.zone)} on, leaving out what's on its never-read list, and stopped there.`
+        : noneThen
+          ? `The mailbox's search gave its ${capped.toLocaleString('en-US')} newest matches for ${quoted(words!)} on those days, as many as it gives, and none of them were sent or received ${said}, though more may match then: ` +
+            'search with more words, or leave out `query`, since a list by days has no cap.'
+          : words === undefined
+            ? `Nothing was sent or received in it ${said}, leaving out what's on its never-read list.`
+            : `The mailbox's own search finds nothing for ${quoted(words)} sent or received ${said}, leaving out what's on its never-read list: ${withoutWords}.`;
   const rest = !unlisted
     ? ''
     : unlisted.count === null
       ? `More emails came within one second, ${momentIn(unlisted.at, span.zone)}, than Homing gets through at once, and the rest of them can't be listed: tell the user.`
       : `${unlisted.count} more ${unlisted.count === 1 ? 'email' : 'emails'} came in the same second as the oldest here, ${momentIn(unlisted.at, span.zone)}, and can't be listed, since an answer holds only what can be read at once: tell the user.`;
-  const all = 'words' in between && between.capped
-    ? `The mailbox's search gives ${between.capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match ${said} than this lists: ${narrower} to be sure of them all.`
-    : 'words' in between && between.stopped
-      ? "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these. Ask again the same way first, since Homing then gets further; only if it says this again, " +
-        `${narrower.slice(0, -1)}.`
-      : '';
+  const all = noneThen
+    ? ''
+    : capped
+      ? `The mailbox's search gives ${capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match ${said} than this lists: ${narrower} to be sure of them all.`
+      : 'words' in between && between.stopped
+        ? "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these. Ask again the same way first, since Homing then gets further; only if it says this again, " +
+          `${narrower.slice(0, -1)}.`
+        : '';
   return [
     `# Mail sent or received in the user's mailbox ${placeName(place)}${connectedIn(spaces, place)}, ${said}`,
     [lists, rest, all, goesOn].filter(Boolean).join(' '),

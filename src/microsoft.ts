@@ -1334,7 +1334,8 @@ export async function readEvent(use: Calendar, id: string): Promise<ShownEvent |
  * series on its own, by when it starts, without anyone's text, following Graph's own next link.
  * Each event once, at most so many, within the requests one use makes; when there are more than
  * that, it says so. What's withheld shows only when it is, and one whose time Homing can't read
- * comes last.
+ * comes last. An all-day event comes for the hours it reaches into those moments, whatever its
+ * days, which Homing compares with the days asked about in their own time zone.
  */
 export async function listEvents(use: Calendar, { from, until }: Window): Promise<Agenda> {
   const query = `startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$orderby=${encodeURIComponent('start/dateTime')}&$top=${eventPage}&$select=${eventFields}`;
@@ -1353,8 +1354,6 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
     for (const entry of page.value) {
       // Every one an event, or it's no answer. One whose time Homing can't read is still one, shown last.
       const event = eventOf(eventIn(entry));
-      // Graph gives an all-day event by its own time zone's midnights, so one on a day just outside comes too.
-      if (event.days && (Date.parse(event.days.first) + event.days.count * dayLength <= from.getTime() || Date.parse(event.days.first) >= until.getTime())) continue;
       if (!events.has(event.id)) events.set(event.id, shownOf(event, use.never));
     }
     link = page.next;

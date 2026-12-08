@@ -137,26 +137,34 @@ function cutOf(listed: Listed[], through: Date, most: number, way = oldestFirst)
   return listed.length && !way.inside(listed[0].at!, cut) ? way.with(listed[0].at!) : cut;
 }
 
-/** What of a list fits in one answer: where it's cut, the emails shown and their entries, whether it ends sooner to fit, and what it can't list of a second that holds more. */
+/**
+ * What of a list fits in one answer: where it's cut, the emails shown and their entries, whether it
+ * ends sooner to fit, what it can't list of a second that holds more, and, in a place's share of an
+ * answer, a first second it left whole for where the place has the answer to itself, with how many
+ * emails that second holds, or null when the list got through it only partly.
+ */
 export interface Fitted {
   cut: Date;
   shown: Listed[];
   text: string;
   short: boolean;
   unlisted?: Unlisted;
+  later?: { at: Date; count: number | null };
 }
 
 /**
  * What fits in one answer of the emails listed on this side of a cut: a second sooner until their
  * entries fit in so many characters, unless the list stays whole, though never before its first
  * second; and of a first second that alone holds more, as many of its first emails as fit, saying how
- * many more. A list that got through only partly says that of the second it stopped in.
+ * many more. In a place's share of an answer, that second is left whole instead, and the list goes on
+ * from just after it, where the place has the whole answer. A list that got through only partly says
+ * that of the second it stopped in.
  */
 function fitted(
   listed: Listed[],
   cut: Date,
   framed: (some: Listed[]) => string,
-  { characters, most = linesAtMost, way = oldestFirst, partly = false, whole = false }: { characters: number; most?: number; way?: Way; partly?: boolean; whole?: boolean },
+  { characters, most = linesAtMost, way = oldestFirst, partly = false, whole = false, share = false }: { characters: number; most?: number; way?: Way; partly?: boolean; whole?: boolean; share?: boolean },
 ): Fitted {
   let lines = listed.filter((line) => way.inside(line.at!, cut));
   let text = framed(lines);
@@ -168,11 +176,15 @@ function fitted(
     if (fewer.length === 0) break;
     [cut, lines, text, short] = [sooner, fewer, framed(fewer), true];
   }
-  // A second that alone holds more than one answer may: as many of its first emails as fit.
+  // A second that alone holds more than one answer may: as many of its first emails as fit, or, when
+  // it's more than a place's share, none of them, so it comes first where the place has the whole answer.
   let shown = lines;
   if (lines.length > 1 && second(lines[0].at!).getTime() === second(lines.at(-1)!.at!).getTime()) {
     shown = lines.slice(0, most);
     text = framed(shown);
+    if (share && text.length > characters) {
+      return { cut: way.without(lines[0].at!), shown: [], text: '', short: true, later: { at: second(lines[0].at!), count: partly ? null : lines.length } };
+    }
     while (text.length > characters && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
   }
   const more = lines.length - shown.length;
@@ -378,8 +390,9 @@ function grouped(emails: Listed[], held: Map<string, Conversation['held']>, newe
  * search by days, in a stretch's entries, with what Homing already holds from each conversation: up
  * to most emails, as a stretch cuts them, never splitting a second, which takes how many characters
  * framed whole, and what of it fits in fewer, a second sooner until it does, with the cut, which is
- * where it goes on before. What a search found, in any order, is each once, newest first, through
- * from. It moves nothing in reading in order.
+ * where it goes on before, those characters being the place's share of an answer of several, or the
+ * whole answer. What a search found, in any order, is each once, newest first, through from. It
+ * moves nothing in reading in order.
  */
 export async function inShare(
   broker: Broker,
@@ -388,7 +401,7 @@ export async function inShare(
   between: Between,
   { from, most }: { from: Date; most: number },
   frame: Framing,
-): Promise<{ whole: number; fit(characters: number): Fitted & { conversations: number } }> {
+): Promise<{ whole: number; fit(characters: number, share: boolean): Fitted & { conversations: number } }> {
   const listed = 'words' in between
     ? [...new Map(between.listed.map((line) => [line.id, line])).values()].sort((a, b) => b.at!.getTime() - a.at!.getTime() || a.id.localeCompare(b.id))
     : between.listed;
@@ -398,8 +411,8 @@ export async function inShare(
   const framed = (some: Listed[]) => frame(place, grouped(some, held, true));
   return {
     whole: framed(lines).length,
-    fit: (characters) => {
-      const got = fitted(listed, cut, framed, { characters, most, way: newestFirst, partly: 'partly' in between && between.partly });
+    fit: (characters, share) => {
+      const got = fitted(listed, cut, framed, { characters, most, way: newestFirst, partly: 'partly' in between && between.partly, share });
       return { ...got, conversations: new Set(got.shown.map((line) => line.conversation ?? line.id)).size };
     },
   };

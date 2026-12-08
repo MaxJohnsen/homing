@@ -366,6 +366,11 @@ export function isZone(zone: string): boolean {
   }
 }
 
+/** A time zone by its canonical IANA name, such as Europe/Oslo for europe/oslo, or undefined when it isn't one. */
+export function canonicalZone(zone: string): string | undefined {
+  return isZone(zone) ? new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone : undefined;
+}
+
 /** The moment a day, YYYY-MM-DD, begins in a time zone. */
 export function midnightIn(day: string, zone: string): Date {
   const utc = new Date(`${day}T00:00:00Z`);
