@@ -3959,9 +3959,12 @@ function describeMail(place: Place, spaces: Space[], span: Span, between: Betwee
   const goesOn = cut > span.from ? `It goes on before ${isoIn(cut, span.zone)}: search again with ${goingOn(span, place, '`until` set to that')}.` : '';
   const found = words === undefined ? '' : ` that the mailbox's own search finds for ${quoted(words)}`;
   const emails = shown.length === 1 ? '1 email' : `${shown.length} emails`;
-  const narrower = span.first === span.last ? 'search with more words, or a shorter time,' : 'search fewer days, or with more words,';
+  // The mailbox's search takes whole days, so a shorter time within one never narrows it: more words
+  // or fewer days do, and without words a list by days has no cap.
+  const unlimited = 'search with more words, or leave out `query`, since a list by days has no cap';
+  const narrower = span.first === span.last ? unlimited : 'search fewer days, or with more words';
   const capped = 'words' in between ? between.capped : undefined;
-  // The search gave all it gives, its newest, and none of them then: more words narrow it, and without words a list by days has no cap.
+  // The search gave all it gives, its newest, and none of them then.
   const noneThen = !shown.length && !later && !goesOn && capped !== undefined;
   const lists = shown.length
     ? `It lists ${emails} in ${fit.conversations === 1 ? '1 conversation' : `${fit.conversations} conversations`}, newest first, sent or received ${said}${found}, leaving out what's on its never-read list.`
@@ -3970,8 +3973,7 @@ function describeMail(place: Place, spaces: Space[], span: Span, between: Betwee
       : goesOn
         ? `Homing found nothing it may show from ${momentIn(cut, span.zone)} on, leaving out what's on its never-read list, and stopped there.`
         : noneThen
-          ? `The mailbox's search gave its ${capped.toLocaleString('en-US')} newest matches for ${quoted(words!)} on those days, as many as it gives, and none of them were sent or received ${said}, though more may match then: ` +
-            'search with more words, or leave out `query`, since a list by days has no cap.'
+          ? `The mailbox's search gave its ${capped.toLocaleString('en-US')} newest matches for ${quoted(words!)} on those days, as many as it gives, and none of them were sent or received ${said}, though more may match then: ${unlimited}.`
           : words === undefined
             ? `Nothing was sent or received in it ${said}, leaving out what's on its never-read list.`
             : `The mailbox's own search finds nothing for ${quoted(words)} sent or received ${said}, leaving out what's on its never-read list: ${withoutWords}.`;
@@ -3983,10 +3985,10 @@ function describeMail(place: Place, spaces: Space[], span: Span, between: Betwee
   const all = noneThen
     ? ''
     : capped
-      ? `The mailbox's search gives ${capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match ${said} than this lists: ${narrower} to be sure of them all.`
+      ? `The mailbox's search gives ${capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match ${said} than it gives: ${unlimited}.`
       : 'words' in between && between.stopped
         ? "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these. Ask again the same way first, since Homing then gets further; only if it says this again, " +
-          `${narrower.slice(0, -1)}.`
+          `${narrower}.`
         : '';
   return [
     `# Mail sent or received in the user's mailbox ${placeName(place)}${connectedIn(spaces, place)}, ${said}`,

@@ -349,11 +349,13 @@ test('with words, the mailbox’s search says when it gave all it gives, and whe
   for (let index = 0; index < 1_010; index++) microsoft.deliver(account, { from: ben, to: [me], subject: `Receipt ${index}`, html: '<p>Receipt.</p>', at: new Date(base + index * 20_000) });
   const capped = await claude.call('search', { query: 'receipt', from: '2027-01-06' });
   assert.equal(mailOf(capped.text).length, 100);
-  assert.match(capped.text, /The mailbox's search gives 1,000 emails at most, and it gave that many, so more may match on 2027-01-06 than this lists: search with more words, or a shorter time, to be sure of them all\./);
+  // The mailbox's search takes whole days, so a shorter time never narrows it: more words do, and without words a list by days has no cap.
+  assert.match(capped.text, /The mailbox's search gives 1,000 emails at most, and it gave that many, so more may match on 2027-01-06 than it gives: search with more words, or leave out `query`, since a list by days has no cap\./);
   assert.ok(goesOn(capped.text));
   const week = await claude.call('search', { query: 'receipt', from: '2027-01-04', until: '2027-01-08' });
-  assert.match(week.text, /so more may match from 2027-01-04 to 2027-01-08 than this lists: search fewer days, or with more words, to be sure of them all\./);
-  // The first three minutes hold nine receipts, older than the 1,000 newest the search gives: that's not nothing, and a shorter time can't help.
+  assert.match(week.text, /so more may match from 2027-01-04 to 2027-01-08 than it gives: search with more words, or leave out `query`, since a list by days has no cap\./);
+  for (const text of [capped.text, week.text]) assert.doesNotMatch(text, /shorter time/);
+  // The first three minutes hold nine receipts, older than the 1,000 newest the search gives: that's not nothing.
   const early = { from: '2027-01-06T06:00:00Z', until: '2027-01-06T06:03:00Z' };
   const none = section((await claude.call('search', { query: 'receipt', ...early })).text, 'Mail sent or received');
   assert.match(
@@ -367,7 +369,8 @@ test('with words, the mailbox’s search says when it gave all it gives, and whe
   const stopped = await claude.call('search', { query: 'receipt', from: '2027-01-06' });
   microsoft.shortPages(account);
   assert.equal(mailOf(stopped.text).length, 20);
-  assert.match(stopped.text, /Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these\. Ask again the same way first, since Homing then gets further; only if it says this again, search with more words, or a shorter time\./);
+  assert.match(stopped.text, /Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these\. Ask again the same way first, since Homing then gets further; only if it says this again, search with more words, or leave out `query`, since a list by days has no cap\./);
+  assert.doesNotMatch(stopped.text, /shorter time/);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
