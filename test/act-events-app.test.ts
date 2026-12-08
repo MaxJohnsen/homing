@@ -560,7 +560,7 @@ describe('all-day events keep their own days', () => {
     assert.ok(away.text.startsWith(`Made "Away", all day on 2027-01-08 at once`), away.text);
     const kept = microsoft.events(account).find((one) => one.subject === 'Away')!;
     assert.deepEqual([kept.allDay, kept.zone, kept.start.toISOString(), kept.end.toISOString()], [true, 'Pacific/Auckland', '2027-01-08T00:00:00.000Z', '2027-01-09T00:00:00.000Z']);
-    assert.match((await claude.call('act', { action: 'calendar.list', input: { from: '2027-01-08', until: '2027-01-08' } })).text, /all day on 2027-01-08/);
+    assert.match((await claude.call('search', { from: '2027-01-08' })).text, /all day on 2027-01-08/);
 
     // Moved a day on, with Microsoft's answer lost, it's checked by its days there.
     microsoft.loseAnswerAfterSending();

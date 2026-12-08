@@ -6,11 +6,13 @@
 // a token and Homing's time limit. Everything it gives back is outside
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
-// assistant, and has actions, each with the permissions it needs, which
+// assistant, give what's in it between two days to a search, and has
+// actions, each with the permissions it needs, which
 // Homing checks before it asks the system anything. A kind where Homing does
 // what others would get, such as a mailbox's drafts or a calendar's
 // invitations, says how to send what its owner approved.
 
+import type { Agenda } from './calendar.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
@@ -125,7 +127,18 @@ export interface PlaceKind {
   file?(access: Access, id: string, name: string, most: number): Promise<Attached | 'withheld' | undefined>;
   /** For a kind whose items can be read in the order they came, such as a mailbox by when each email arrived. */
   inOrder?: InOrder;
-  /** What else Homing does there, through `act`, by the action's name after the kind's, such as list for calendar.list. */
+  /**
+   * For `search` with days, in a calendar: its events from one moment until another, each occurrence
+   * of a series once, by when each starts, without anyone's text, within the bounds of one use.
+   */
+  agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
+  /**
+   * For `search` with days, in a mailbox: what arrived from one moment until another, newest first,
+   * or with words what its own search finds for them then, as one page of the system's gives them,
+   * without what's never read, and whether more may have come than that page.
+   */
+  arrived?(access: Access, window: { from: Date; until: Date; words?: string }): Promise<{ listed: Listed[]; more: boolean }>;
+  /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
   sends?: Sends;

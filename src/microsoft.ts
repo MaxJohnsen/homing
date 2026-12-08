@@ -236,6 +236,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words) => searchInOrder(await boxOf(access), words),
         },
+        arrived: async (access, window) => arrivedMail(await boxOf(access), window),
         // Writing drafts and organizing mail, at once, and sending what its owner approves.
         actions: {
           send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
@@ -285,8 +286,9 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           const event = await readEvent(await calendarOf(access), id);
           return event && eventItem(event);
         },
+        // Personal accounts too, since the calendar view isn't the Search API.
+        agenda: async (access, window) => listEvents(await calendarOf(access), window),
         actions: {
-          list: { needs: ['Calendars.ReadWrite'], run: async (access, window) => listEvents(await calendarOf(access), window) } satisfies Action<Window, Agenda>,
           free: { needs: ['Calendars.ReadWrite'], run: async (access, asked) => freeBusy(await calendarOf(access), asked) } satisfies Action<{ people: string[] } & Window, Schedule[]>,
           // The event an action is about, as Homing shows it, and what it checks a change against.
           event: { needs: ['Calendars.ReadWrite'], run: async (access, id) => eventToActOn(await calendarOf(access), id) } satisfies Action<string, unknown>,
@@ -689,11 +691,15 @@ async function immutable(use: Asking & { untranslated(how: string): void }, foun
   return value;
 }
 
-/** Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when nothing's left of them. */
-function searchOf(words: string): string | undefined {
+/**
+ * Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when
+ * nothing's left of them. Within days, as KQL's received from one day to another goes before them.
+ */
+function searchOf(words: string, received?: { first: string; last: string }): string | undefined {
   // Whole characters, so an emoji is never cut in half, which no address can carry.
   const search = Array.from(words.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()).slice(0, 255).join('');
-  return search ? encodeURIComponent(`"${search.replace(/[\\"]/g, '\\$&')}"`) : undefined;
+  const kql = received ? `received:${received.first}..${received.last} ${search}` : search;
+  return search ? encodeURIComponent(`"${kql.replace(/[\\"]/g, '\\$&')}"`) : undefined;
 }
 
 /** How many emails Graph's search of a mailbox gives at most, however many match. */
@@ -920,6 +926,39 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
     if (link && Date.now() - started > askingFor) return stop(last);
   }
   return { listed, through: until };
+}
+
+/** How many emails the page of what arrived between two days holds, so a search can say how many more there are than it shows. */
+const arrivedPage = 100;
+
+/**
+ * What arrived in the account's mailbox from one moment until another, for `search` with days:
+ * one page, newest first, from every folder as the mailbox in order has them, without what's never
+ * read, each with its folder and first words. With words, it's the mailbox's own search within
+ * those days, by KQL's received from a day before to a day after, since Exchange may read days in
+ * the mailbox's own time zone, keeping only what arrived within the moments asked for, its ids
+ * translated as any search's are. More may have come when Graph's page leads on, or when Homing
+ * ran out of requests placing emails in their folders.
+ */
+export async function arrivedMail(box: Mailbox, { from, until, words }: { from: Date; until: Date; words?: string }): Promise<{ listed: Listed[]; more: boolean }> {
+  let page: { value: Record<string, unknown>[]; next?: string };
+  if (words === undefined) {
+    const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
+    page = pageOf(await box.get(`/v1.0/me/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${arrivedPage}&$select=${lineFields},bodyPreview`));
+  } else {
+    const day = (at: Date, days: number) => new Date(at.getTime() + days * dayLength).toISOString().slice(0, 10);
+    const search = searchOf(words, { first: day(from, -1), last: day(until, 0) });
+    if (!search) return { listed: [], more: false };
+    page = await searchPage(box, `/v1.0/me/messages?$search=${search}&$top=${arrivedPage}&$select=${lineFields},bodyPreview`);
+  }
+  // Every one an email, with its id and when it arrived, or it's no answer.
+  if (page.value.map(summaryOf).some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
+  const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
+  const listed = kept
+    .map(({ message, folder }) => listedOf(message, folder))
+    .filter((email) => email.at! >= from && email.at! < until)
+    .sort((a, b) => b.at!.getTime() - a.at!.getTime());
+  return { listed, more: page.next !== undefined || stoppedAt !== undefined };
 }
 
 /**

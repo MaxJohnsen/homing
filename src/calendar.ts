@@ -96,6 +96,19 @@ export interface Agenda {
   more: boolean;
 }
 
+/**
+ * Whether an event, as Homing shows it, has every word in its subject, where it is, or the name or
+ * address of its organizer or anyone invited, whatever their case. One Homing withholds shows none
+ * of those, so it never matches: not even that it would is told.
+ */
+export function eventHas(event: ShownEvent, words: string): boolean {
+  const flat = (value: string) => value.normalize('NFC').toLowerCase();
+  const people = [event.organizer, ...event.attendees].flatMap((party) => (party ? [party.name, party.address] : []));
+  const shown = flat([event.subject, event.where, ...people].filter((value) => value !== null).join('\n'));
+  const each = flat(words).split(/\s+/).filter(Boolean);
+  return event.shown === 'whole' && each.length > 0 && each.every((word) => shown.includes(word));
+}
+
 /** How many of an event's attendees its audience keeps. */
 const audienceKept = 100;
 

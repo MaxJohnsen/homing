@@ -8,6 +8,7 @@
 // even that it's there.
 
 import type { AgentPrincipal } from './assistants.ts';
+import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
 import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
@@ -219,31 +220,68 @@ export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundIn | undefined> => {
-      const connector = broker.connectors.get(place.connector);
-      const kind = kindOf(connector, place.kind);
+      const kind = kindOf(broker.connectors.get(place.connector), place.kind);
       const search = kind?.search;
-      if (!connector || !search || !searchable(kind, place)) return undefined;
-      if (place.status === 'needs attention') return { place, problem: 'needs attention' };
-      if (!connector.ready) return { place, problem: 'not set up' };
-      if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
-      const deadline = AbortSignal.timeout(searchTimeLimit);
-      const work = asOwner(broker, connector, principal, place, 'search', deadline, (access) => search(access, query, shown));
-      const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
-      try {
-        const result = await Promise.race([work, late]);
-        if (result === 'late') {
-          // What was under way finishes on its own, such as a refresh, whose new sign-in is kept.
-          work.catch(() => {});
-          return { place, problem: 'slow' };
-        }
-        return { place, found: result };
-      } catch (error) {
-        const problem = problemOf(connector, place, error);
-        return problem === 'gone' ? undefined : { place, problem };
-      }
+      if (!search || !searchable(kind, place)) return undefined;
+      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
+      return searched && ('problem' in searched ? { place, problem: searched.problem } : { place, found: searched.done });
     }),
   );
   return found.filter((one) => one !== undefined);
+}
+
+/** What a place gave a search with days: a calendar's agenda, what arrived in a mailbox, or why it gave nothing. */
+export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; arrived: { listed: Listed[]; more: boolean } } | { place: Place; problem: Problem };
+
+/**
+ * Lists the person's places between two moments, those whose kind gives what's in it by days, such
+ * as a calendar's agenda, in any account, and what arrived in a mailbox, with words what its own
+ * search finds then: each under the time limit, all at once, as searchPlaces does.
+ */
+export async function searchDays(broker: Broker, principal: AgentPrincipal, places: Place[], window: { from: Date; until: Date }, words?: string): Promise<FoundBetween[]> {
+  const found = await Promise.all(
+    places.map(async (place): Promise<FoundBetween | undefined> => {
+      const { agenda, arrived } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
+      if (agenda) {
+        const listed = await inTime(broker, principal, place, (access) => agenda(access, window));
+        return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, agenda: listed.done });
+      }
+      if (arrived) {
+        const listed = await inTime(broker, principal, place, (access) => arrived(access, { ...window, words }));
+        return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, arrived: listed.done });
+      }
+      return undefined;
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
+/**
+ * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
+ * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
+ * again, or undefined when it was revoked meanwhile. Never throws.
+ */
+async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>): Promise<{ done: T } | { problem: Problem } | undefined> {
+  const connector = broker.connectors.get(place.connector);
+  if (!connector) return undefined;
+  if (place.status === 'needs attention') return { problem: 'needs attention' };
+  if (!connector.ready) return { problem: 'not set up' };
+  if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
+  const deadline = AbortSignal.timeout(searchTimeLimit);
+  const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
+  const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
+  try {
+    const result = await Promise.race([work, late]);
+    if (result === 'late') {
+      // What was under way finishes on its own, such as a refresh, whose new sign-in is kept.
+      work.catch(() => {});
+      return { problem: 'slow' };
+    }
+    return { done: result };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return problem === 'gone' ? undefined : { problem };
+  }
 }
 
 /** What reading an item by its reference gives the person: the item, or why it can't be read. */
@@ -425,7 +463,7 @@ async function inOrder<T>(
 }
 
 /**
- * The user's place where an action of a kind is done, such as their calendar for calendar.list, by
+ * The user's place where an action of a kind is done, such as their calendar for calendar.free, by
  * its address, or their only one. Without any, the space of a place of theirs where they'd allow it,
  * through a connection to a system that has the kind, such as their mailbox's, if there is one.
  */
