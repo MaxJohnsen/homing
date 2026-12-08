@@ -117,8 +117,16 @@ const agendaOf = (text: string) => linesOf(text, "The user's calendar");
 const mailOf = (text: string, place = '') => linesOf(text, `Mail sent or received in the user's mailbox ${place}`);
 /** The id each entry ends with: the email's, or its conversation's newest. */
 const idsOf = (lines: string[]) => lines.map((line) => /, (?:newest )?id ([A-Za-z0-9_=-]+)/.exec(line)![1]);
-/** The moment a mailbox's list goes on before, as its answer gives it. */
-const goesOn = (text: string) => /It goes on before (\S+): search again with `until` set to that\./.exec(text)?.[1];
+/** How a mailbox's list goes on, as its answer gives it: before a moment, in that place alone. */
+function goesOn(text: string): { until: string; place: string } | undefined {
+  const [, until, place] = /It goes on before (\S+): search again with `until` set to that and `place` set to (place:[0-9a-f-]{36})\./.exec(text) ?? [];
+  return until ? { until, place } : undefined;
+}
+/** How a calendar's agenda goes on: from a moment, in that place alone, and how many it shows again. */
+function goesOnFrom(text: string): { from: string; place: string; again: number } | undefined {
+  const [, from, place, again] = /It goes on after these: search again with `from` set to (\S+) and `place` set to (place:[0-9a-f-]{36})(?:, which shows again the (one|\d+) here still on then)?\./.exec(text) ?? [];
+  return from ? { from, place, again: again === undefined ? 0 : again === 'one' ? 1 : Number(again) } : undefined;
+}
 
 test('“what’s on today?” is one search with the day: the agenda, the mail sent or received and the tasks due, without words or act', async () => {
   const { ana, acme, account, me, events, mail, places, claude, carasClaude } = await world();
@@ -233,20 +241,25 @@ test('a day with more mail than one answer holds goes on, a part at a time, to i
   }
   for (const query of [undefined, 'invoice']) {
     const seen: string[] = [];
-    let until: string | undefined;
+    let next: ReturnType<typeof goesOn>;
     let calls = 0;
     do {
-      const part = await claude.call('search', { ...(query && { query }), from: '2027-01-06', ...(until && { until }) });
+      const part = await claude.call('search', { ...(query && { query }), from: '2027-01-06', ...next });
       assert.ok(!part.failed, part.text);
       const ids = idsOf(mailOf(part.text));
       assert.ok(ids.length <= 100, `${ids.length} emails`);
       seen.push(...ids);
-      const next = goesOn(part.text);
-      // Each part goes back at least a second, and says so in the time zone of the search.
-      if (next) assert.ok(until === undefined || Date.parse(next) < Date.parse(until), `${next} after ${until}`);
-      until = next;
+      // Going on is in the mailbox alone: the calendar, the tasks and knowledge aren't listed again.
+      if (next) {
+        assert.ok(part.text.split('\n')[0].endsWith(`Only the user's mailbox ${account.address}, as asked: nothing else was searched.`), part.text.split('\n')[0]);
+        assert.ok(!part.text.includes("# The user's calendar") && !part.text.includes('## Tasks due') && !part.text.includes('No open task'), part.text.slice(0, 600));
+      }
+      const after = goesOn(part.text);
+      // Each part goes back at least a second.
+      if (after && next) assert.ok(Date.parse(after.until) < Date.parse(next.until), `${after.until} after ${next.until}`);
+      next = after;
       calls++;
-    } while (until && calls < 10);
+    } while (next && calls < 10);
     assert.equal(calls, 3, `${calls} calls`);
     assert.equal(new Set(seen).size, seen.length, 'no email shown twice');
     assert.deepEqual([...seen].sort(), [...all].sort(), 'every email');
@@ -271,14 +284,14 @@ test('a day whose newest 110 emails are never read still lists the readable ones
   // Two to a page, Homing gets through ten pages in one answer, and says where it stopped instead of saying nothing came.
   microsoft.shortPages(account, 2);
   const seen: string[] = [];
-  let until: string | undefined;
+  let next: ReturnType<typeof goesOn>;
   for (let calls = 0; calls < 10; calls++) {
-    const part = await claude.call('search', { from: '2027-01-06', ...(until && { until }) });
+    const part = await claude.call('search', { from: '2027-01-06', ...next });
     const box = section(part.text, 'Mail sent or received');
     assert.doesNotMatch(box, /Nothing was sent or received/);
     seen.push(...idsOf(mailOf(part.text)));
-    until = goesOn(part.text);
-    if (!until) break;
+    next = goesOn(part.text);
+    if (!next) break;
     if (!seen.length) assert.match(box, /^Homing found nothing it may show from 2027-01-06 \d\d:\d\d(:\d\d)? on, leaving out what's on its never-read list, and stopped there\. It goes on before /m);
   }
   microsoft.shortPages(account);
@@ -294,8 +307,8 @@ test('a second that alone holds more than one answer lists what fits and says ho
   const day = await claude.call('search', { from: '2027-01-06' });
   assert.equal(mailOf(day.text).length, 100);
   assert.match(day.text, /20 more emails came in the same second as the oldest here, 2027-01-06 09:00, and can't be listed, since an answer holds only what can be read at once: tell the user\./);
-  assert.equal(goesOn(day.text), '2027-01-06T09:00:00Z');
-  assert.deepEqual(idsOf(mailOf((await claude.call('search', { from: '2027-01-06', until: goesOn(day.text) })).text)), [older]);
+  assert.equal(goesOn(day.text)?.until, '2027-01-06T09:00:00Z');
+  assert.deepEqual(idsOf(mailOf((await claude.call('search', { from: '2027-01-06', ...goesOn(day.text) })).text)), [older]);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
@@ -361,14 +374,101 @@ test('two accounts with busy calendars and mailboxes share one answer fairly, ea
   const fortnight = await claude.call('search', { from: '2027-03-01', until: '2027-03-15' });
   assert.ok(!fortnight.failed, fortnight.text);
   assert.ok(fortnight.text.length <= 37_000, `${fortnight.text.length} characters`);
+  const entries = (text: string) => text.split('\n').filter((line) => line.startsWith('- '));
   for (const one of [account, other]) {
     const agenda = section(fortnight.text, `The user's calendar ${one.address}`);
     const box = section(fortnight.text, `Mail sent or received in the user's mailbox ${one.address}`);
-    assert.ok(linesOf(agenda, '').length === 0 && agenda.split('\n').filter((line) => line.startsWith('- ')).length > 10, agenda.slice(0, 500));
-    assert.match(agenda, /It goes on after these: search again with `from` set to 2027-03-\d\d, which shows that day again\./);
-    assert.ok(box.split('\n').filter((line) => line.startsWith('- ')).length > 10, box.slice(0, 500));
-    assert.ok(goesOn(box), box.slice(0, 500));
+    assert.ok(entries(agenda).length > 10 && entries(box).length > 10, `${agenda.slice(0, 500)}\n${box.slice(0, 500)}`);
+    // Each goes on in its own place alone, from where it stopped, with the whole answer to itself.
+    const calendarOn = goesOnFrom(agenda)!;
+    assert.equal(calendarOn.again, 0);
+    const moreEvents = await claude.call('search', { from: calendarOn.from, until: '2027-03-15', place: calendarOn.place });
+    assert.ok(!moreEvents.failed, moreEvents.text);
+    assert.deepEqual(moreEvents.text.split('\n\n# ').slice(1).map((part) => part.split(',')[0]), [`The user's calendar ${one.address} in Acme (space:${acme})`]);
+    assert.ok(entries(moreEvents.text).length > entries(agenda).length, `${entries(moreEvents.text).length} after ${entries(agenda).length}`);
+    assert.ok(!entries(agenda).some((line) => entries(moreEvents.text).includes(line)), 'no event twice');
+    const mailOn = goesOn(box)!;
+    const moreMail = await claude.call('search', { from: '2027-03-01', until: mailOn.until, place: mailOn.place });
+    assert.deepEqual(moreMail.text.split('\n\n# ').slice(1).map((part) => part.split(',')[0]), [`Mail sent or received in the user's mailbox ${one.address} in Acme (space:${acme})`]);
+    assert.ok(!idsOf(entries(box)).some((id) => idsOf(entries(moreMail.text)).includes(id)), 'no email twice');
+    assert.ok(moreMail.text.length <= 37_000 && moreEvents.text.length <= 37_000);
   }
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('a busy calendar goes on from the moment the first event left out starts, in it alone, to its end, saying what shows again', async () => {
+  const { account, me, events, claude, carasClaude } = await world();
+  // A conference on all week, and four meetings each half hour from 7:00 to 18:00 every day.
+  const conference = microsoft.schedule(account, { subject: 'Northwind conference', start: at('2027-02-01T06:00:00'), end: at('2027-02-05T18:00:00'), where: 'Oslo Spektrum, main hall', organizer: me });
+  const meetings: string[] = [];
+  for (let day = 0; day < 5; day++) {
+    for (let slot = 0; slot < 88; slot++) {
+      const start = new Date(at('2027-02-01T07:00:00').getTime() + day * 24 * 60 * 60_000 + Math.floor(slot / 4) * 30 * 60_000);
+      meetings.push(microsoft.schedule(account, { subject: `Stand at the conference, shift ${day}-${slot}, with the people from the Northwind team`, start, end: new Date(start.getTime() + 30 * 60_000), organizer: me }));
+    }
+  }
+  const counted = new Map<string, number>();
+  let next: ReturnType<typeof goesOnFrom>;
+  let again = 0;
+  let calls = 0;
+  do {
+    const part = await claude.call('search', { from: '2027-02-01', until: '2027-02-05', ...next });
+    assert.ok(!part.failed, part.text);
+    for (const id of idsOf(agendaOf(part.text))) counted.set(id, (counted.get(id) ?? 0) + 1);
+    // Mail and tasks come only in the first answer, before going on in the calendar alone.
+    if (next) assert.ok(!part.text.includes('Mail sent or received') && !part.text.includes('No open task'), part.text.slice(0, 600));
+    next = goesOnFrom(part.text);
+    again += next?.again ?? 0;
+    calls++;
+  } while (next && calls < 20);
+  assert.ok(calls > 2 && calls < 20, `${calls} calls`);
+  // Every event, and once each, but what an answer said shows again: the conference, still on at each moment it went on from.
+  assert.deepEqual([...counted.keys()].sort(), [conference, ...meetings].sort());
+  assert.ok(meetings.every((id) => counted.get(id) === 1));
+  assert.equal(counted.get(conference), 1 + again);
+  assert.ok(again > 0 && !counted.has(events.sync));
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('place takes one of the user’s own places, as an answer names it: anyone else’s, or none, answers the same and asks nothing', async () => {
+  const { account, places, mail, claude, carasClaude } = await world();
+  const mine = `place:${places.mailbox}`;
+  // With words alone, only that place's own search; with days, only that place.
+  const words = await claude.call('search', { query: 'budget', place: mine });
+  assert.ok(words.text.includes(mail.late) && !words.text.includes('Nothing in Homing matches') && !words.text.includes("The user's calendar"), words.text);
+  const calendarWords = await claude.call('search', { query: 'budget', place: `place:${places.calendar}` });
+  assert.ok(calendarWords.text.includes('Event in the user'), calendarWords.text);
+  const asked = microsoft.asked.graph;
+  const nobodys = await claude.call('search', { from: '2027-01-05', place: `place:${crypto.randomUUID()}` });
+  assert.deepEqual(nobodys, { failed: true, text: 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….' });
+  for (const input of [{ from: '2027-01-05', place: mine }, { query: 'budget', place: mine }, { query: 'budget', from: '2027-01-04', until: '2027-01-10', place: `place:${places.calendar}` }]) {
+    assert.deepEqual(await carasClaude.call('search', input), nobodys);
+  }
+  assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+  for (const [input, said] of [
+    [{ place: mine }, 'place goes with from, or with query: give the days to list in it, or words to look for there.'],
+    [{ from: '2027-01-05', place: mine, known: true }, "known is for what Homing knows, and place for one of the user's places: give one or the other."],
+    [{ from: '2027-01-05', place: account.address }, 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….'],
+  ] as const) {
+    assert.deepEqual(await claude.call('search', input), { failed: true, text: said }, JSON.stringify(input));
+  }
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
+test('a search by words shows the times it finds in one time zone, named once: the one asked for, or the user’s own', async () => {
+  const { ana, events, mail, claude, carasClaude } = await world();
+  const utc = await claude.call('search', { query: 'Northwind budget' });
+  assert.ok(utc.text.includes("\n\nEvery time below is in UTC (Homing doesn't know the user's time zone: give theirs as timeZone, such as Europe/Oslo).\n\n"), utc.text);
+  assert.ok(utc.text.includes(`, 2027-01-05 09:12, subject "Northwind budget, the numbers"`) && utc.text.includes(events.review), utc.text);
+  const oslo = await claude.call('search', { query: 'Northwind budget', timeZone: 'Europe/Oslo' });
+  assert.equal(oslo.text.split('Europe/Oslo').length, 2, oslo.text);
+  assert.ok(oslo.text.includes('Every time below is in Europe/Oslo (as asked).') && oslo.text.includes(`, 2027-01-05 10:12, subject "Northwind budget, the numbers" (`), oslo.text);
+  assert.ok(oslo.text.includes(mail.late));
+  assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Asia/Tokyo' })).status, 200);
+  const tokyo = await claude.call('search', { query: 'Northwind budget' });
+  assert.ok(tokyo.text.includes("Every time below is in Asia/Tokyo (the user's own, as Homing last saw it in the app).") && tokyo.text.includes(', 2027-01-05 18:12, subject'), tokyo.text);
+  // Nothing found live, no time zone said.
+  assert.doesNotMatch((await claude.call('search', { query: 'zebra crossing' })).text, /Every time below/);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 

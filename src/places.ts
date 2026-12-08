@@ -85,9 +85,9 @@ const shown = 5;
  * it, whose context it's in, or in a space below it, which search looks in too. Without a space, all
  * of them. One for each thing a connection reaches, at the place in the space itself if there is
  * one, or else the first added. Never anyone else's: Homing asks only for the person's, and
- * row-level security shows them nothing more.
+ * row-level security shows them nothing more. With an id, only that place, as its reference names it.
  */
-export async function placesFor(s: Session, spaceId?: string): Promise<Place[]> {
+export async function placesFor(s: Session, spaceId?: string, placeId?: string): Promise<Place[]> {
   const person = personOf(s.principal);
   if (!person) return [];
   const places = await s.tx<Place[]>`
@@ -99,6 +99,7 @@ export async function placesFor(s: Session, spaceId?: string): Promise<Place[]> 
         ${spaceId
           ? s.tx`and (p.space_id in (select space_subtree(${spaceId}::uuid)) or p.space_id in (select id from spaces_above(${spaceId}::uuid)))`
           : s.tx``}
+        ${placeId ? s.tx`and p.id = ${placeId}::uuid` : s.tx``}
       order by c.id, p.kind, p.resource, p.space_id = ${spaceId ?? null}::uuid desc nulls last, p.added_at, p.id
     ) places
     order by coalesce(name, address), connection, kind, resource

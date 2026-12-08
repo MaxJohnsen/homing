@@ -318,7 +318,7 @@ test('Ana’s assistant finds an event in her work calendar and reads it, with w
   assert.equal(microsoft.asked.eventSearches, searches + 1);
   const reference = `microsoft:${calendar}:${events.review}`;
   assert.match(found.text, new RegExp(`## Event in the user's calendar ${account.address.replace('.', '\\.')}\\nFound live`));
-  assert.ok(found.text.includes(`- Organized by "Gunnar Lie" <gunnar@northwind.test>, 2027-01-05 10:00 UTC, subject "Northwind budget review" (${reference})`), found.text);
+  assert.ok(found.text.includes(`- Organized by "Gunnar Lie" <gunnar@northwind.test>, 2027-01-05 10:00, subject "Northwind budget review" (${reference})`), found.text);
 
   const read = await claude.call('read', { ref: reference });
   assert.ok(!read.failed, read.text);
@@ -413,8 +413,9 @@ test('an agenda stays within its bounds: at most 200 events, what fits in one an
   assert.equal(microsoft.asked.calendarViews - views, 2);
   const lines = eventsIn(agenda.text);
   assert.ok(lines.length > 50 && lines.length < 200 && agenda.text.length < 40_000, `${lines.length} lines, ${agenda.text.length} characters`);
-  const dayOf = (index: number) => new Date(Date.UTC(2027, 2, 1 + Math.floor(index / 8))).toISOString().slice(0, 10);
-  assert.match(agenda.text, new RegExp(`It goes on after these: search again with \`from\` set to ${dayOf(lines.length)}, which shows that day again\\.`));
+  // It goes on in the calendar alone from when the first left out starts.
+  const startOf = (index: number) => new Date(Date.UTC(2027, 2, 1 + Math.floor(index / 8), 6 + (index % 8))).toISOString().replace('.000', '');
+  assert.match(agenda.text, new RegExp(`It goes on after these: search again with \`from\` set to ${startOf(lines.length)} and \`place\` set to place:[0-9a-f-]{36}\\.`));
 
   // Pages of two: Homing stops at the 40 requests one use may make, and says where to go on.
   microsoft.shortPages(account, 2);
@@ -422,7 +423,8 @@ test('an agenda stays within its bounds: at most 200 events, what fits in one an
   const short = await claude.call('search', { from: '2027-03-01', until: '2027-03-30' });
   assert.equal(microsoft.asked.calendarViews - asked, 40);
   assert.equal(eventsIn(short.text).length, 80);
-  assert.match(short.text, new RegExp(`It goes on after these: search again with \`from\` set to ${dayOf(79)}, which shows that day again\\.`));
+  // Past what Homing read, from when the last it read starts, which shows that one again.
+  assert.match(short.text, new RegExp(`It goes on after these: search again with \`from\` set to ${startOf(79)} and \`place\` set to place:[0-9a-f-]{36}, which shows again the one here still on then\\.`));
   microsoft.shortPages(account);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
