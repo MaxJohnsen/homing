@@ -8,6 +8,7 @@
 // even that it's there.
 
 import type { AgentPrincipal } from './assistants.ts';
+import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
 import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
@@ -72,8 +73,10 @@ export const placeName = (place: Pick<Place, 'name' | 'address'>) => (place.name
 
 /** How long a search waits for a place, so a slow one never holds up the rest of the answer. */
 export const searchTimeLimit = 2_500;
-/** How long reading one item may take. */
-const readTimeLimit = 10_000;
+/** How long reading one item may take, and listing a place by days, which may take a few requests in turn. */
+export const readTimeLimit = 10_000;
+/** How long listing a place by days keeps asking the system for more, so it answers within its time limit. */
+const daysAsking = 6_000;
 /** How many items a search shows from each place. */
 const shown = 5;
 
@@ -82,9 +85,9 @@ const shown = 5;
  * it, whose context it's in, or in a space below it, which search looks in too. Without a space, all
  * of them. One for each thing a connection reaches, at the place in the space itself if there is
  * one, or else the first added. Never anyone else's: Homing asks only for the person's, and
- * row-level security shows them nothing more.
+ * row-level security shows them nothing more. With an id, only that place, as its reference names it.
  */
-export async function placesFor(s: Session, spaceId?: string): Promise<Place[]> {
+export async function placesFor(s: Session, spaceId?: string, placeId?: string): Promise<Place[]> {
   const person = personOf(s.principal);
   if (!person) return [];
   const places = await s.tx<Place[]>`
@@ -96,6 +99,7 @@ export async function placesFor(s: Session, spaceId?: string): Promise<Place[]> 
         ${spaceId
           ? s.tx`and (p.space_id in (select space_subtree(${spaceId}::uuid)) or p.space_id in (select id from spaces_above(${spaceId}::uuid)))`
           : s.tx``}
+        ${placeId ? s.tx`and p.id = ${placeId}::uuid` : s.tx``}
       order by c.id, p.kind, p.resource, p.space_id = ${spaceId ?? null}::uuid desc nulls last, p.added_at, p.id
     ) places
     order by coalesce(name, address), connection, kind, resource
@@ -219,31 +223,81 @@ export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundIn | undefined> => {
-      const connector = broker.connectors.get(place.connector);
-      const kind = kindOf(connector, place.kind);
+      const kind = kindOf(broker.connectors.get(place.connector), place.kind);
       const search = kind?.search;
-      if (!connector || !search || !searchable(kind, place)) return undefined;
-      if (place.status === 'needs attention') return { place, problem: 'needs attention' };
-      if (!connector.ready) return { place, problem: 'not set up' };
-      if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
-      const deadline = AbortSignal.timeout(searchTimeLimit);
-      const work = asOwner(broker, connector, principal, place, 'search', deadline, (access) => search(access, query, shown));
-      const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
-      try {
-        const result = await Promise.race([work, late]);
-        if (result === 'late') {
-          // What was under way finishes on its own, such as a refresh, whose new sign-in is kept.
-          work.catch(() => {});
-          return { place, problem: 'slow' };
-        }
-        return { place, found: result };
-      } catch (error) {
-        const problem = problemOf(connector, place, error);
-        return problem === 'gone' ? undefined : { place, problem };
-      }
+      if (!search || !searchable(kind, place)) return undefined;
+      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
+      return searched && ('problem' in searched ? { place, problem: searched.problem } : { place, found: searched.done });
     }),
   );
   return found.filter((one) => one !== undefined);
+}
+
+/**
+ * What a place read in order gave a search with days, newest first: its items from the whole second
+ * it got back to, through, until the end, or, partly, of the second it got back to, or with words,
+ * what the system's own search found then, in any order, and whether that's all it found.
+ */
+export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { listed: Listed[]; words: string; capped?: number; stopped?: boolean };
+
+/** What a place gave a search with days: a calendar's agenda, what was in a place read in order, such as a mailbox, or why it gave nothing. */
+export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; problem: Problem };
+
+/**
+ * Lists the person's places from one moment until another, those whose kind gives what's in it by
+ * days: a calendar's agenda, in any account, and a kind read in order, such as a mailbox, newest
+ * first, at most so many, or with words what its own search finds then. Each as searchPlaces does,
+ * all at once, within the time reading an item has, since listing may take a few requests in turn.
+ */
+export async function searchDays(broker: Broker, principal: AgentPrincipal, places: Place[], window: { from: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundBetween[]> {
+  const found = await Promise.all(
+    places.map(async (place): Promise<FoundBetween | undefined> => {
+      const { agenda, inOrder } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
+      if (agenda) {
+        const listed = await inTime(broker, principal, place, (access) => agenda(access, window), readTimeLimit);
+        return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, agenda: listed.done });
+      }
+      if (!inOrder || (words !== undefined && !inOrder.search)) return undefined;
+      const asking = { ...window, asking: daysAsking };
+      const listed = await inTime<Between>(
+        broker,
+        principal,
+        place,
+        async (access) => (words === undefined ? inOrder.list(access, { ...asking, most, newest: true }) : { ...(await inOrder.search!(access, words, asking)), words }),
+        readTimeLimit,
+      );
+      return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, between: listed.done });
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
+/**
+ * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
+ * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
+ * again, or undefined when it was revoked meanwhile. Never throws.
+ */
+async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem } | undefined> {
+  const connector = broker.connectors.get(place.connector);
+  if (!connector) return undefined;
+  if (place.status === 'needs attention') return { problem: 'needs attention' };
+  if (!connector.ready) return { problem: 'not set up' };
+  if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
+  const deadline = AbortSignal.timeout(limit);
+  const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
+  const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
+  try {
+    const result = await Promise.race([work, late]);
+    if (result === 'late') {
+      // What was under way finishes on its own, such as a refresh, whose new sign-in is kept.
+      work.catch(() => {});
+      return { problem: 'slow' };
+    }
+    return { done: result };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return problem === 'gone' ? undefined : { problem };
+  }
 }
 
 /** What reading an item by its reference gives the person: the item, or why it can't be read. */
@@ -383,15 +437,16 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
   return row?.neverRead ?? null;
 }
 
-/** How long listing one stretch of a place in order, or searching it to follow a subject, may take. */
+/** How long listing one stretch of a place in order, or searching it to follow a subject, may take, and how long either keeps asking the system for more. */
 const listTimeLimit = 40_000;
+const listAsking = 25_000;
 
 /** What listing a place in order gave: its items and how far it got, or why it couldn't, with how long the system asked Homing to wait. */
 export type ListedIn = { listed: Listed[]; through: Date; partly?: boolean } | { problem: Problem; retryAfter?: number };
 
 /** Lists one of the person's places in order, from one moment until another, for their assistant, as searching and reading do. */
 export function listPlace(broker: Broker, principal: AgentPrincipal, place: Place, window: { from: Date; until: Date; most: number }): Promise<ListedIn> {
-  return inOrder(broker, principal, place, 'list', (kind) => (access) => kind.list(access, window));
+  return inOrder(broker, principal, place, 'list', (kind) => (access) => kind.list(access, { ...window, asking: listAsking }));
 }
 
 /** What the system's own search found in a place to list in order, and whether that's all, or why it couldn't search. */
@@ -399,7 +454,7 @@ export type SearchedIn = { listed: Listed[]; capped?: number; stopped?: boolean 
 
 /** Everything the system's own search finds for some words in one of the person's places, as listing it in order gives it, for their assistant. */
 export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: Place, words: string): Promise<SearchedIn> {
-  return inOrder(broker, principal, place, 'search', ({ search }) => search && ((access) => search(access, words)));
+  return inOrder(broker, principal, place, 'search', ({ search }) => search && ((access) => search(access, words, { asking: listAsking })));
 }
 
 /** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */
@@ -425,7 +480,7 @@ async function inOrder<T>(
 }
 
 /**
- * The user's place where an action of a kind is done, such as their calendar for calendar.list, by
+ * The user's place where an action of a kind is done, such as their calendar for calendar.free, by
  * its address, or their only one. Without any, the space of a place of theirs where they'd allow it,
  * through a connection to a system that has the kind, such as their mailbox's, if there is one.
  */

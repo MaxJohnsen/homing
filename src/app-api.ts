@@ -16,7 +16,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { entryName, grants, neverReadIn, placesFor, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
-import { accountFinder, isEmail } from './people.ts';
+import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
 import { addTask, changeTask, searchTasks, shareTask, TaskRefused, tasksIn, type Task } from './tasks.ts';
 import { archiveSpace, changeMember, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, SpaceRefused, spaceView, type Space } from './spaces.ts';
@@ -400,6 +400,15 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const limit = typeof body.limit === 'number' ? body.limit : typeof body.limit === 'string' ? Number(body.limit.replace(/^\$/, '').trim() || Number.NaN) : Number.NaN;
         if (!(Number.isFinite(limit) && limit >= 0 && limit <= 1_000_000)) return answer(res, 400, { field: 'limit', message: 'Write the limit in dollars, such as 20.' });
         await write((s) => setMonthlyLimit(s, Math.round(limit * 100) / 100));
+        json(res, 200, {});
+        break;
+      }
+
+      case 'time zone': {
+        // The time zone the person's own browser says they're in, which a search by days takes as theirs.
+        const body = await readJson(req);
+        const zone = typeof body.timeZone === 'string' ? body.timeZone.trim() : '';
+        if (!(await write((s) => setTimeZone(s, zone)))) return answer(res, 400, { message: 'That isn’t a time zone.' });
         json(res, 200, {});
         break;
       }
@@ -1305,7 +1314,7 @@ function answer(res: ServerResponse, status: number, body: unknown): true {
 }
 
 type Route =
-  | { name: 'spaces' | 'waiting' | 'admin' | 'requests' | 'search' | 'changes' | 'create space' | 'import' | 'import preview' | 'import progress' | 'preview progress' | 'accounts' | 'model use' | 'model limit' }
+  | { name: 'spaces' | 'waiting' | 'admin' | 'requests' | 'search' | 'changes' | 'create space' | 'import' | 'import preview' | 'import progress' | 'preview progress' | 'accounts' | 'model use' | 'model limit' | 'time zone' }
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
   | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
@@ -1350,6 +1359,7 @@ function routeOf(method: string, path: string): Route | undefined {
     if (path === '/api/import') return { name: 'import' };
     if (path === '/api/import/preview') return { name: 'import preview' };
     if (path === '/api/admin/model-limit') return { name: 'model limit' };
+    if (path === '/api/me/time-zone') return { name: 'time zone' };
     const member = new RegExp(`^/api/spaces/${uuid}/members/${uuid}$`, 'i').exec(path);
     if (member) return { name: 'change member', id: member[1].toLowerCase(), person: member[2].toLowerCase() };
     // Connecting an account of a system, such as Microsoft 365, in a space.

@@ -155,6 +155,25 @@ export async function searchTasks(s: Session, query: string, options: { spaceId?
   `;
 }
 
+/**
+ * The open tasks the person can see that are due from one day to another, both included, soonest
+ * due first and then the oldest: their own private ones, and the shared ones in spaces they can
+ * open. With words, only those whose title or description matches them. Optionally within a space
+ * and the spaces below it.
+ */
+export async function tasksDue(s: Session, first: string, last: string, options: { query?: string; spaceId?: string; limit?: number } = {}): Promise<Task[]> {
+  const terms = options.query === undefined ? undefined : await termsOf(s, options.query);
+  if (options.query !== undefined && !terms) return [];
+  const matching = terms ? s.tx`and search @@ to_tsquery('simple', ${terms})` : s.tx``;
+  const within = options.spaceId ? s.tx`and space_id in (select space_subtree(${options.spaceId}::uuid))` : s.tx``;
+  return s.tx<Task[]>`
+    select ${columns(s)} from tasks
+    where done_at is null and due between ${first}::date and ${last}::date and ${visible(s, 'tasks')} ${matching} ${within}
+    order by due, created_at
+    limit ${options.limit ?? 100}
+  `;
+}
+
 /** Shares one of your private tasks with everyone in its space. Only a person does, directly. */
 export async function shareTask(s: Session, taskId: string): Promise<boolean> {
   try {

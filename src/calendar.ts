@@ -42,8 +42,9 @@ export interface CalendarEvent {
   allDay: boolean;
   /** For an all-day event, its days, as its own time zone has them. */
   days: Days | null;
-  /** Its own time zone, as the system names it, such as W. Europe Standard Time. */
+  /** Its own time zone, as the system names it, such as W. Europe Standard Time, and by its IANA name, where Homing knows it. */
   zone: string | null;
+  iana?: string | null;
   where: string | null;
   organizer: Party | null;
   /** Who's invited, with their answers, whether each is only optional, and the rooms booked for it, which are invited as resources. */
@@ -80,8 +81,8 @@ export type ShownEvent = CalendarEvent & { shown: 'whole' | 'private' | 'busy' }
 export function shownOf(event: CalendarEvent, never: NeverRead): ShownEvent {
   const busy = neverReadSender([event.organizer, ...event.attendees].filter((party) => party !== null), never);
   if (!busy && !event.private) return { ...event, shown: 'whole' };
-  const { id, start, end, allDay, days, zone, series } = event;
-  return { id, start, end, allDay, days, zone, series, subject: null, where: null, organizer: null, attendees: [], showAs: null, answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
+  const { id, start, end, allDay, days, zone, iana, series } = event;
+  return { id, start, end, allDay, days, zone, iana, series, subject: null, where: null, organizer: null, attendees: [], showAs: null, answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
 }
 
 /** From one moment until another, such as the days of an agenda. */
@@ -94,6 +95,19 @@ export interface Window {
 export interface Agenda {
   events: ShownEvent[];
   more: boolean;
+}
+
+/**
+ * Whether an event, as Homing shows it, has every word in its subject, where it is, or the name or
+ * address of its organizer or anyone invited, whatever their case. One Homing withholds shows none
+ * of those, so it never matches: not even that it would is told.
+ */
+export function eventHas(event: ShownEvent, words: string): boolean {
+  const flat = (value: string) => value.normalize('NFC').toLowerCase();
+  const people = [event.organizer, ...event.attendees].flatMap((party) => (party ? [party.name, party.address] : []));
+  const shown = flat([event.subject, event.where, ...people].filter((value) => value !== null).join('\n'));
+  const each = flat(words).split(/\s+/).filter(Boolean);
+  return event.shown === 'whole' && each.length > 0 && each.every((word) => shown.includes(word));
 }
 
 /** How many of an event's attendees its audience keeps. */
@@ -140,15 +154,20 @@ export const unknownTime = "at a time Homing couldn't read";
 /**
  * When an event is, as Homing says it: in UTC to the minute, with its own time zone, or all day:
  * "2026-12-08 08:00 to 09:00 UTC (its own time zone: W. Europe Standard Time)", "all day on 2026-12-08".
+ * In a time zone an answer names once for every time in it, such as a search by days, its times are
+ * that zone's, without naming it, and its own only where that differs, or where Homing can't tell.
  */
-export function whenOf(event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'> & { days?: Days | null }): string {
+export function whenOf(event: Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'> & { days?: Days | null; iana?: string | null }, zone?: string): string {
   if (!event.start) return unknownTime;
   if (event.allDay) return `all day ${daysOf(event).includes(' to ') ? 'from' : 'on'} ${daysOf(event)}`;
-  const start = when(event.start).replace(' UTC', '');
-  const end = event.end ? when(event.end).replace(' UTC', '') : undefined;
+  const shown = (at: Date) => (zone ? wallTime(at, zone).slice(0, 16).replace('T', ' ') : when(at).replace(' UTC', ''));
+  const start = shown(event.start);
+  const end = event.end ? shown(event.end) : undefined;
   const to = end === undefined ? '' : end.slice(0, 10) === start.slice(0, 10) ? ` to ${end.slice(11)}` : ` to ${end}`;
+  const utc = !event.zone || /^(UTC|Etc\/UTC|tzone:\/\/Microsoft\/Utc)$/i.test(event.zone);
+  const same = zone ? (event.iana ?? (utc ? 'UTC' : null)) !== null && [event.start, event.end ?? event.start].every((at) => offsetIn(event.iana ?? 'UTC', at) === offsetIn(zone, at)) : utc;
   // Its time zone is the calendar's word for it, quoted like everything else from the calendar.
-  return `${start}${to} UTC${event.zone && !/^(UTC|Etc\/UTC|tzone:\/\/Microsoft\/Utc)$/i.test(event.zone) ? ` (its own time zone: ${quoted(event.zone, 60)})` : ''}`;
+  return `${start}${to}${zone ? '' : ' UTC'}${event.zone && !same ? ` (its own time zone: ${quoted(event.zone, 60)})` : ''}`;
 }
 
 /** How the user's own answer reads: "accepted", "they organize it". */
@@ -345,6 +364,11 @@ export function isZone(zone: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** A time zone by its canonical IANA name, such as Europe/Oslo for europe/oslo, or undefined when it isn't one. */
+export function canonicalZone(zone: string): string | undefined {
+  return isZone(zone) ? new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone : undefined;
 }
 
 /** The moment a day, YYYY-MM-DD, begins in a time zone. */

@@ -7,7 +7,8 @@
 // what is never read there, which Homing withholds wherever it reads the
 // place. One token is the whole of confirming a stretch: whoever asks with
 // it moves the place reached, and a stretch nobody confirms comes again.
-// Nothing here looks at what an email says.
+// A search by days lists the same entries, newest first, between two moments,
+// and moves nothing. Nothing here looks at what an email says.
 
 import postgres from 'postgres';
 import type { AgentPrincipal } from './assistants.ts';
@@ -15,7 +16,7 @@ import { kindOf, type Broker } from './connections.ts';
 import type { Connectors, Listed } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
-import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, type Place, type Problem } from './places.ts';
+import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, type Between, type Place, type Problem } from './places.ts';
 
 /** How many emails a stretch has unless the assistant asks for fewer or more, and the most it may ask for. */
 export const linesUsually = 100;
@@ -97,6 +98,21 @@ export interface Look {
 const second = (at: Date) => new Date(Math.floor(at.getTime() / 1000) * 1000);
 
 /**
+ * Which way a list runs: oldest first, as a stretch, whose cut is the moment it ends before, or
+ * newest first, as a search by days, whose cut is the moment it goes back to. Whether a moment is
+ * on the list's side of a cut; the cut that leaves out the whole second a moment is in, and the one
+ * that takes it in; and the second a list that got through only partly stopped in, by its cut.
+ */
+interface Way {
+  inside(at: Date, cut: Date): boolean;
+  without(at: Date): Date;
+  with(at: Date): Date;
+  partly(cut: Date): Date;
+}
+const oldestFirst: Way = { inside: (at, cut) => at < cut, without: second, with: (at) => new Date(second(at).getTime() + 1000), partly: (cut) => new Date(cut.getTime() - 1000) };
+const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new Date(second(at).getTime() + 1000), with: second, partly: (cut) => cut };
+
+/**
  * The user's place that the assistant names, of a kind read in order, such as their mailbox by its
  * address, or their only one. Only their own, as everywhere places are found.
  */
@@ -113,11 +129,67 @@ async function placeNamed(s: Session, broker: Broker, named: string | undefined)
 
 /**
  * The cut between two stretches: before the first second that takes the emails past most, so no
- * second is split, and when the first email's second alone holds more, after that second.
+ * second is split, and when the first email's second alone holds more, after that second. Newest
+ * first, the same the other way.
  */
-function cutOf(listed: Listed[], through: Date, most: number): Date {
-  const cut = listed.length > most ? second(listed[most].at!) : through;
-  return listed.length && cut <= listed[0].at! ? new Date(second(listed[0].at!).getTime() + 1000) : cut;
+function cutOf(listed: Listed[], through: Date, most: number, way = oldestFirst): Date {
+  const cut = listed.length > most ? way.without(listed[most].at!) : through;
+  return listed.length && !way.inside(listed[0].at!, cut) ? way.with(listed[0].at!) : cut;
+}
+
+/**
+ * What of a list fits in one answer: where it's cut, the emails shown and their entries, whether it
+ * ends sooner to fit, what it can't list of a second that holds more, and, in a place's share of an
+ * answer, a first second it left whole for where the place has the answer to itself, with how many
+ * emails that second holds, or null when the list got through it only partly.
+ */
+export interface Fitted {
+  cut: Date;
+  shown: Listed[];
+  text: string;
+  short: boolean;
+  unlisted?: Unlisted;
+  later?: { at: Date; count: number | null };
+}
+
+/**
+ * What fits in one answer of the emails listed on this side of a cut: a second sooner until their
+ * entries fit in so many characters, unless the list stays whole, though never before its first
+ * second; and of a first second that alone holds more, as many of its first emails as fit, saying how
+ * many more. In a place's share of an answer, that second is left whole instead, and the list goes on
+ * from just after it, where the place has the whole answer. A list that got through only partly says
+ * that of the second it stopped in.
+ */
+function fitted(
+  listed: Listed[],
+  cut: Date,
+  framed: (some: Listed[]) => string,
+  { characters, most = linesAtMost, way = oldestFirst, partly = false, whole = false, share = false }: { characters: number; most?: number; way?: Way; partly?: boolean; whole?: boolean; share?: boolean },
+): Fitted {
+  let lines = listed.filter((line) => way.inside(line.at!, cut));
+  let text = framed(lines);
+  let short = false;
+  // Too long to read in one answer: it ends a second sooner, until it fits or holds only one second.
+  while (!whole && text.length > characters) {
+    const sooner = way.without(lines.at(-1)!.at!);
+    const fewer = lines.filter((line) => way.inside(line.at!, sooner));
+    if (fewer.length === 0) break;
+    [cut, lines, text, short] = [sooner, fewer, framed(fewer), true];
+  }
+  // A second that alone holds more than one answer may: as many of its first emails as fit, or, when
+  // it's more than a place's share, none of them, so it comes first where the place has the whole answer.
+  let shown = lines;
+  if (lines.length > 1 && second(lines[0].at!).getTime() === second(lines.at(-1)!.at!).getTime()) {
+    shown = lines.slice(0, most);
+    text = framed(shown);
+    if (share && text.length > characters) {
+      return { cut: way.without(lines[0].at!), shown: [], text: '', short: true, later: { at: second(lines[0].at!), count: partly ? null : lines.length } };
+    }
+    while (text.length > characters && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
+  }
+  const more = lines.length - shown.length;
+  const unlisted = partly ? { at: way.partly(cut), count: null } : more ? { at: second(shown[0].at!), count: more } : undefined;
+  return { cut, shown, text, short, unlisted };
 }
 
 /** A day the assistant gives to begin from, or to look from, as YYYY-MM-DD, as the start of that day in UTC. */
@@ -204,28 +276,12 @@ export async function listStretch(
       text: `The stretch handed out now, from ${at(from)} to ${at(end)}, couldn't be listed again in full at once. Ask again without a token after it lapses at ${at(lapsesAt!)}, when it's handed out afresh.`,
     };
   }
-  let cut = how === 'again' ? end : from >= end ? from : cutOf(listed, through, most);
-  let lines = listed.filter((line) => line.at! < cut);
+  const first = how === 'again' ? end : from >= end ? from : cutOf(listed, through, most);
+  const lines = listed.filter((line) => line.at! < first);
   const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? [])));
   const framed = (some: Listed[]) => frame(place, grouped(some, held));
-  let text = framed(lines);
-  let short = false;
-  // Too long to read in one answer: it ends a second sooner, until it fits or holds only one second.
-  while (how !== 'again' && text.length > charactersAtMost) {
-    const sooner = second(lines.at(-1)!.at!);
-    const fewer = lines.filter((line) => line.at! < sooner);
-    if (fewer.length === 0) break;
-    [cut, lines, text, short] = [sooner, fewer, framed(fewer), true];
-  }
-  // A second that alone holds more than a stretch may: as many of its first emails as fit.
-  let shown = lines;
-  if (lines.length > 1 && second(lines[0].at!).getTime() === second(lines.at(-1)!.at!).getTime()) {
-    shown = lines.slice(0, linesAtMost);
-    text = framed(shown);
-    while (text.length > charactersAtMost && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
-  }
-  const more = lines.length - shown.length;
-  const unlisted = partly ? { at: new Date(cut.getTime() - 1000), count: null } : more ? { at: second(shown[0].at!), count: more } : undefined;
+  // Ended sooner to fit in one answer, unless it's the stretch handed out again.
+  const { cut, shown, text, short, unlisted } = fitted(listed, first, framed, { characters: charactersAtMost, partly, whole: how === 'again' });
   const beginning = how === 'began' || how === 'began again';
 
   // Nothing to read in it, as when all of it is never read: the place reached moves past it at once.
@@ -315,15 +371,51 @@ async function lookAbout(
   };
 }
 
-/** The emails grouped by conversation, in the order each first appears, with what Homing holds from each. */
-function grouped(emails: Listed[], held: Map<string, Conversation['held']>): Conversation[] {
+/**
+ * The emails grouped by conversation, in the order each first appears, with what Homing holds from
+ * each, each conversation's emails oldest first, whichever way they were listed.
+ */
+function grouped(emails: Listed[], held: Map<string, Conversation['held']>, newest = false): Conversation[] {
   const groups = new Map<string, Listed[]>();
   for (const email of emails) {
     const key = email.conversation ?? `email ${email.id}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(email);
   }
-  return [...groups.values()].map((group) => ({ emails: group, held: held.get(group[0].conversation ?? '') ?? { items: [], more: 0 } }));
+  return [...groups.values()].map((group) => ({ emails: newest ? group.toReversed() : group, held: held.get(group[0].conversation ?? '') ?? { items: [], more: 0 } }));
+}
+
+/**
+ * A place read in order, such as a mailbox, from one moment until another, newest first, for a
+ * search by days, in a stretch's entries, with what Homing already holds from each conversation: up
+ * to most emails, as a stretch cuts them, never splitting a second, which takes how many characters
+ * framed whole, and what of it fits in fewer, a second sooner until it does, with the cut, which is
+ * where it goes on before, those characters being the place's share of an answer of several, or the
+ * whole answer. What a search found, in any order, is each once, newest first, through from. It
+ * moves nothing in reading in order.
+ */
+export async function inShare(
+  broker: Broker,
+  principal: AgentPrincipal,
+  place: Place,
+  between: Between,
+  { from, most }: { from: Date; most: number },
+  frame: Framing,
+): Promise<{ whole: number; fit(characters: number, share: boolean): Fitted & { conversations: number } }> {
+  const listed = 'words' in between
+    ? [...new Map(between.listed.map((line) => [line.id, line])).values()].sort((a, b) => b.at!.getTime() - a.at!.getTime() || a.id.localeCompare(b.id))
+    : between.listed;
+  const cut = cutOf(listed, 'through' in between ? between.through : from, most, newestFirst);
+  const lines = listed.filter((line) => newestFirst.inside(line.at!, cut));
+  const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? [])));
+  const framed = (some: Listed[]) => frame(place, grouped(some, held, true));
+  return {
+    whole: framed(lines).length,
+    fit: (characters, share) => {
+      const got = fitted(listed, cut, framed, { characters, most, way: newestFirst, partly: 'partly' in between && between.partly, share });
+      return { ...got, conversations: new Set(got.shown.map((line) => line.conversation ?? line.id)).size };
+    },
+  };
 }
 
 /**

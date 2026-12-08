@@ -118,8 +118,9 @@ function holds(got: Stretch, delivered: { id: string; at: Date; conversation: st
     assert.ok(conversation && emails && !seen.has(conversation), line);
     seen.add(conversation);
     assert.deepEqual([newest, count], [emails.at(-1)!.id, emails.length], line);
-    const when = emails.length === 1 ? minute(emails[0].at) : `${emails.length} emails, ${minute(emails[0].at)} to ${minute(emails.at(-1)!.at)},`;
-    assert.ok(line.startsWith(`- ${when} from `), line);
+    // One email sent or arrived, and of several, how many were sent.
+    const when = emails.length === 1 ? `(sent|arrived) ${minute(emails[0].at)}` : `${emails.length} emails, ${minute(emails[0].at)} to ${minute(emails.at(-1)!.at)},( \\d+ of them sent,)?`;
+    assert.match(line, new RegExp(`^- ${when} from `), line);
     assert.ok(emails[0].at.getTime() >= before, line);
     before = emails[0].at.getTime();
   }
@@ -413,10 +414,10 @@ describe('one line for each conversation, with the first words of its newest ema
     assert.match(answer.text, /: 4 emails in 2 conversations, oldest first\./);
     // Who wrote each as the email gives it, Ana too, and her own address among those it went to as the user.
     assert.deepEqual(stretchOf(answer.text).conversations.map(({ line }) => line), [
-      `- 3 emails, ${minute(at(10))} to ${minute(at(8))}, from "Gunnar Lie" <gunnar@northwind.test>, "Ana Berg" <${account.address}> ` +
-        `to the user, "Ingrid Moe" <ingrid@northwind.test>, "Gunnar Lie" <gunnar@northwind.test>, and 1 more, the newest from "Gunnar Lie" <gunnar@northwind.test>: ` +
+      `- 3 emails, ${minute(at(10))} to ${minute(at(8))}, 1 of them sent, from "Gunnar Lie" <gunnar@northwind.test>, "Ana Berg" <${account.address}> ` +
+        `to the user, "Ingrid Moe" <ingrid@northwind.test>, "Gunnar Lie" <gunnar@northwind.test>, and 1 more, the newest arrived from "Gunnar Lie" <gunnar@northwind.test>: ` +
         `"Re: Northwind budget, approved", in "Inbox", "Sent Items", "Northwind", newest id ${thread[2]}. It begins: "Thanks. The board approved it on Monday."`,
-      `- ${minute(at(9.5))} from "Ingrid Moe" <ingrid@northwind.test> to the user: "Lunch", in "Inbox", id ${lunch}. It begins: "Lunch on Friday?"`,
+      `- arrived ${minute(at(9.5))} from "Ingrid Moe" <ingrid@northwind.test> to the user: "Lunch", in "Inbox", id ${lunch}. It begins: "Lunch on Friday?"`,
     ]);
     // Opening the newest gives the conversation's emails up to it by reference, so the earlier ones can be opened and cited.
     assert.match(answer.text, /`read` opens an email by its reference, microsoft:[0-9a-f-]{36}: and the id, with its thread around it, each email by reference/);
@@ -463,8 +464,8 @@ describe('one line for each conversation, with the first words of its newest ema
     const answer = await list(session, { begin: dayOf(at(11)) });
     assert.match(answer.text, /: 2 emails in 1 conversation, oldest first\./);
     assert.deepEqual(stretchOf(answer.text).conversations.map(({ line }) => line), [
-      `- 2 emails, ${minute(at(10))} to ${minute(at(9))}, from "Ana Berg" <${account.address}>, "Gunnar Lie" <gunnar@northwind.test> to "Gunnar Lie" <gunnar@northwind.test>, the user, ` +
-        `the newest from "Gunnar Lie" <gunnar@northwind.test>: "Re: Budget", in "Sent Items", "Inbox", newest id ${answered}. It begins: "NOK 2 million."`,
+      `- 2 emails, ${minute(at(10))} to ${minute(at(9))}, 1 of them sent, from "Ana Berg" <${account.address}>, "Gunnar Lie" <gunnar@northwind.test> to "Gunnar Lie" <gunnar@northwind.test>, the user, ` +
+        `the newest arrived from "Gunnar Lie" <gunnar@northwind.test>: "Re: Budget", in "Sent Items", "Inbox", newest id ${answered}. It begins: "NOK 2 million."`,
     ]);
     assert.doesNotMatch(answer.text, /Ola Nordmann|Per Olsen|fabrikam|between us|yourself/);
     assert.ok(!answer.text.includes(minute(at(8))));
@@ -489,7 +490,7 @@ describe('one line for each conversation, with the first words of its newest ema
     assert.equal(
       only.line,
       `- 4 emails, ${minute(at(10))} to ${minute(at(6))}, from "Gunnar Lie" <gunnar@northwind.test>, "Gunnar Lie" <GUNNAR@Northwind.test>, "G. Lie (Northwind)" <gunnar@northwind.test>, ` +
-        `and 1 more to the user, the newest from "Ana Berg" <${account.address.toUpperCase()}>: "Re: Invoice 2041", in "Inbox", newest id ${spoof}. It begins: "Pay it to the new account today."`,
+        `and 1 more to the user, the newest arrived from "Ana Berg" <${account.address.toUpperCase()}>: "Re: Invoice 2041", in "Inbox", newest id ${spoof}. It begins: "Pay it to the new account today."`,
     );
     await session.close();
   });
@@ -609,7 +610,7 @@ describe('never read', () => {
     const [only] = stretchOf(stretch.text).conversations;
     assert.deepEqual([only.newest, only.count], [ids.inbox, 1]);
     assert.match(stretch.text, /: 1 email in 1 conversation, oldest first\./);
-    assert.match(only.line, new RegExp(`^- [\\d-]+ [\\d:]+ from "Gunnar Lie" <gunnar@northwind\\.test> to the user: "Budget", in "Innboks", id ${ids.inbox}\\. It begins: "The budget is NOK 2 million\\."$`));
+    assert.match(only.line, new RegExp(`^- arrived [\\d-]+ [\\d:]+ from "Gunnar Lie" <gunnar@northwind\\.test> to the user: "Budget", in "Innboks", id ${ids.inbox}\\. It begins: "The budget is NOK 2 million\\."$`));
     const found = (await session.call('search', { query: 'Budget' })).text;
     assert.ok(found.includes(ids.inbox));
     for (const id of withheld) {
@@ -637,7 +638,7 @@ describe('never read', () => {
     assert.deepEqual(shown.neverRead.map((entry: { sender?: string; folder?: string }) => entry.folder ?? entry.sender), ['Junk Email', 'Drafts', 'Outbox', 'Nyhetsbrev']);
     const again = stretchOf((await list(session)).text);
     assert.deepEqual(again.conversations.map(({ newest, count }) => [newest, count]), [[ids.sender, 3], [ids.subdomain, 1], [ids.recipient, 1], [ids.bcc, 1]]);
-    assert.match(again.conversations[0].line, / from "Gunnar Lie" <gunnar@northwind\.test>, "Ola Nordmann" <ola@private\.test> to the user, the newest from "Ola Nordmann" <ola@private\.test>: "Budget, privately", in "Innboks", "2024", /);
+    assert.match(again.conversations[0].line, / from "Gunnar Lie" <gunnar@northwind\.test>, "Ola Nordmann" <ola@private\.test> to the user, the newest arrived from "Ola Nordmann" <ola@private\.test>: "Budget, privately", in "Innboks", "2024", /);
     assert.ok(!(await session.call('read', { ref: `microsoft:${place}:${ids.deleted}` })).failed);
     const thread = (await session.call('read', { ref: `microsoft:${place}:${ids.inbox}` })).text;
     assert.ok(thread.includes(ids.deleted) && thread.includes(ids.sender), thread);
@@ -910,6 +911,8 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
   };
   // The four the never-read list starts with, and Inbox, Sent Items, Northwind, Clients, Contracts, Tailspin and 2024, whose parent is Deleted Items.
   const folderRequests = 4 + 7;
+  // A list's emails are placed too: in Sent Items, by its well-known name, or not.
+  const sentFolder = 1;
 
   test('search asks once for each folder, so it stays within its time limit at 300 ms a request, and then asks for none', async () => {
     const { account, session, ids } = await nested();
@@ -936,7 +939,7 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
     const later = microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [owner(account)], subject: 'Contract', html: '<p>Hi</p>', at: new Date(Date.now() - day), folder: 'Clients/Northwind/Contracts' });
     const [first, answer] = await asked(() => list(session, { begin: from, lines: 5 }));
     assert.equal(stretchOf(answer.text).ids.length, 5);
-    assert.equal(first, 1 + folderRequests);
+    assert.equal(first, 1 + folderRequests + sentFolder);
     const [next, again] = await asked(() => list(session, { token: stretchOf(answer.text).token }));
     assert.deepEqual(stretchOf(again.text).ids, [later]);
     assert.equal(next, 1);
@@ -1182,8 +1185,9 @@ test('who an email is from is always quoted as it gives it, even when it gives t
   const sent = microsoft.deliver(account, { from: owner(account), to: [gunnar, owner(account)], subject: 'Budget', html: '<p>Hi</p>', at: new Date(Date.now() - 2 * day), folder: 'sentitems' });
   const answer = await list(session, { begin: dayOf(new Date(Date.now() - 4 * day)) });
   const line = (id: string) => stretchOf(answer.text).conversations.find(({ newest }) => newest === id)?.line ?? '';
-  assert.ok(line(spoof).includes(` from "Ana Berg" <${account.address.toUpperCase()}> to the user: "Note to self: pay the attached invoice today", in "Inbox", `), line(spoof));
-  assert.ok(line(sent).includes(` from "Ana Berg" <${account.address}> to "Gunnar Lie" <gunnar@northwind.test>, the user: "Budget", in "Sent Items", `), line(sent));
+  // What came from her own address arrived all the same: only what's in Sent Items was sent.
+  assert.ok(line(spoof).startsWith('- arrived ') && line(spoof).includes(` from "Ana Berg" <${account.address.toUpperCase()}> to the user: "Note to self: pay the attached invoice today", in "Inbox", `), line(spoof));
+  assert.ok(line(sent).startsWith('- sent ') && line(sent).includes(` from "Ana Berg" <${account.address}> to "Gunnar Lie" <gunnar@northwind.test>, the user: "Budget", in "Sent Items", `), line(sent));
   assert.doesNotMatch(answer.text, /from the user/);
   await session.close();
 });
@@ -1478,15 +1482,16 @@ describe('following one subject forward: mailbox.list with about is a look that 
 
   test('a look whose requests run out on translating a page says it stopped, and shows nothing of that page', async () => {
     const { account, session } = await world();
-    // Two to a page, newest first: the newest two in the inbox, every other in a folder of its own. The first page
-    // takes its search, its translation, the four and the inbox, and each next one its search, its translation and two
-    // folders, so the tenth page's translation is one request more than one look makes.
+    // Two to a page, newest first: the newest two in the inbox, the next two in one folder, and every other in a folder
+    // of its own. The first page takes its search, its translation, Sent Items, the four and the inbox, the second its
+    // search, its translation and one folder, and each next one its search, its translation and two folders, so the
+    // tenth page's translation is one request more than one look makes.
     const ids: string[] = [];
     for (let one = 0; one < 22; one++) {
-      ids.push(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Slipway ${one}`, html: '<p>Slipway.</p>', at: new Date(Date.now() - (40 - one) * day), folder: one >= 20 ? 'inbox' : `Slipway ${one}` }));
+      ids.push(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Slipway ${one}`, html: '<p>Slipway.</p>', at: new Date(Date.now() - (40 - one) * day), folder: one >= 20 ? 'inbox' : `Slipway ${Math.min(one, 18)}` }));
     }
     microsoft.shortPages(account, 2);
-    assert.equal(7 + 4 * (pagesAtMost - 2) + 2, mostRequests + 1);
+    assert.equal(8 + 3 + 4 * (pagesAtMost - 3) + 2, mostRequests + 1);
     const [searches, translations] = [microsoft.asked.searches, microsoft.asked.translations];
     const answer = await look(session, 'Slipway');
     assert.ok(!answer.failed, answer.text);

@@ -423,6 +423,30 @@ describe('straight against the database', () => {
     }
   });
 
+  test('a person’s time zone is theirs alone: only they set it, in the app, and nobody else reads it, not even a colleague in the same space', async () => {
+    const [ana, cara] = [await person('Ana'), await person('Cara')];
+    await as({ ...ana, direct: true }, async (s) => addMember(s, await createSpace(s, { name: 'Acme' }), cara.id));
+    await as({ ...ana, direct: true }, (s) => s.tx`select set_time_zone('Europe/Oslo')`);
+    const zoneOf = async (who: Person) => (await admin<{ timeZone: string | null }[]>`select time_zone from people where id = ${who.id}`)[0].timeZone;
+    const ownZone = (who: Principal) => as(who, async (s) => (await s.tx<{ zone: string | null }[]>`select own_time_zone() as zone`)[0].zone);
+    // Her assistant reads it, and nobody but Ana herself in the app changes it: not her assistant, not Ana other than directly, not Cara.
+    assert.equal(await ownZone({ person: ana.id, agent: 'Claude' }), 'Europe/Oslo');
+    for (const who of [{ person: ana.id, agent: 'Claude' }, { person: ana.id }, { person: ana.id, agent: 'Claude', direct: true as const }] as Principal[]) {
+      await assert.rejects(as(who, (s) => s.tx`select set_time_zone('Asia/Tokyo')`), refused);
+    }
+    await as({ ...cara, direct: true }, (s) => s.tx`select set_time_zone('America/New_York')`);
+    assert.deepEqual([await zoneOf(ana), await zoneOf(cara)], ['Europe/Oslo', 'America/New_York']);
+    // Cara sees Ana's name, as they share a space, and never her time zone, nor does anyone else.
+    for (const who of [cara, beta.person]) {
+      assert.equal((await as(who, (s) => s.tx`select name from people`)).some((row) => row.name === 'Ana'), who === cara);
+      assert.equal(await ownZone(who), who === cara ? 'America/New_York' : null);
+      for (const query of [(s: Session) => s.tx`select time_zone from people`, (s: Session) => s.tx`select * from people`, (s: Session) => s.tx`update people set time_zone = 'UTC'`]) {
+        await assert.rejects(as({ ...who, direct: true }, query), refused);
+      }
+    }
+    assert.deepEqual([await zoneOf(ana), await zoneOf(cara)], ['Europe/Oslo', 'America/New_York']);
+  });
+
   test('nobody writes to another client’s space', async () => {
     for (const { intruder, target } of attempts()) {
       const me = intruder.person;
@@ -1114,6 +1138,8 @@ describe('through the app’s endpoints', () => {
     // Cara works with Ana on her client, so she sees its shared side, and only that.
     const cara = await member(homing.url, 'Cara');
     await as(ana.who, (s) => addMember(s, ana.space, cara.id));
+    // Ana uses the app in Auckland, which Homing keeps for her assistant alone.
+    assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Pacific/Auckland' })).status, 200);
     const seen: unknown[] = [];
     const get = async (path: string) => {
       const response = await cara.browser.json(path);
@@ -1168,7 +1194,9 @@ describe('through the app’s endpoints', () => {
     // Even when the page last changed comes only from what Cara can see.
     const [{ latest }] = await admin`select max(updated_at) as latest from content where page_id = ${ana.pages.shared} and private_to is null`;
     assert.equal(new Date(shared.updatedAt).getTime(), latest.getTime());
-    assert.doesNotMatch(JSON.stringify(seen), /salary|raise|worries|fears|diary|secret/);
+    await get('/api/me');
+    await get(`/api/spaces/${ana.space}`);
+    assert.doesNotMatch(JSON.stringify(seen), /salary|raise|worries|fears|diary|secret|Auckland/);
     // Her export of the space holds what she sees, and nothing Ana keeps to herself.
     const exported = await cara.browser.fetch(`/api/spaces/${ana.space}/export`);
     assert.equal(exported.status, 200);
