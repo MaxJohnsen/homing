@@ -14,8 +14,8 @@ import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObje
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import {
-  calendar, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
-  type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent, type Window,
+  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
+  type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
 import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
@@ -1126,6 +1126,8 @@ const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,locatio
 const eventPlacing = 'id,start,end,isAllDay,originalStartTimeZone,organizer,attendees,sensitivity,type';
 /** Times in UTC, whatever the calendar's own time zone. */
 const inUtc = 'outlook.timezone="UTC"';
+/** An event's text as Microsoft turns its HTML into text. */
+const textBody = 'outlook.body-content-type="text"';
 /** How many events a page of an agenda holds, and how many an agenda gives at most. */
 const eventPage = 100;
 export const eventsAtMost = 200;
@@ -1165,7 +1167,7 @@ export async function readEvent(use: Calendar, id: string): Promise<ShownEvent |
     const placing = shownOf(eventOf(eventIn(await use.get(`${path}?$select=${eventPlacing}`, [immutableIds, inUtc]))), use.never);
     if (placing.shown !== 'whole') return placing;
     // Microsoft turns the HTML into text, so nothing in it is fetched or run.
-    return shownOf(eventOf(eventIn(await use.get(`${path}?$select=${eventFields},body`, [immutableIds, inUtc, 'outlook.body-content-type="text"']))), use.never);
+    return shownOf(eventOf(eventIn(await use.get(`${path}?$select=${eventFields},body`, [immutableIds, inUtc, textBody]))), use.never);
   } catch (error) {
     if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
     throw error;
@@ -1197,7 +1199,7 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
       // Every one an event, or it's no answer. One whose time Homing can't read is still one, shown last.
       const event = eventOf(eventIn(entry));
       // Graph gives an all-day event by its own time zone's midnights, so one on a day just outside comes too.
-      if (event.allDay && event.start && event.end && (event.end <= from || event.start >= until)) continue;
+      if (event.days && (Date.parse(event.days.first) + event.days.count * dayLength <= from.getTime() || Date.parse(event.days.first) >= until.getTime())) continue;
       if (!events.has(event.id)) events.set(event.id, shownOf(event, use.never));
     }
     link = page.next;
@@ -1215,23 +1217,50 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
 const eventIn = emailIn;
 
 /**
- * The IANA time zones Graph documents beside Windows' own names, one for each, which creating and
- * changing an event take (https://learn.microsoft.com/graph/api/resources/datetimetimezone). Graph says
- * those may not take every zone, so Homing names only these, or UTC.
+ * Windows' time zones, by the names Graph gives and takes for them, each with the one IANA time zone
+ * Graph documents beside it, which creating and changing an event take too
+ * (https://learn.microsoft.com/graph/api/resources/datetimetimezone). Graph says those may not take
+ * every zone, so Homing names only these, or UTC.
  */
-const graphZones = [
-  'Etc/GMT+12', 'Etc/GMT+11', 'Pacific/Honolulu', 'America/Anchorage', 'America/Santa_Isabel', 'America/Los_Angeles', 'America/Phoenix', 'America/Chihuahua', 'America/Denver',
-  'America/Guatemala', 'America/Chicago', 'America/Mexico_City', 'America/Regina', 'America/Bogota', 'America/New_York', 'America/Indiana/Indianapolis', 'America/Caracas',
-  'America/Asuncion', 'America/Halifax', 'America/Cuiaba', 'America/La_Paz', 'America/Santiago', 'America/St_Johns', 'America/Sao_Paulo', 'America/Argentina/Buenos_Aires',
-  'America/Cayenne', 'America/Godthab', 'America/Montevideo', 'America/Bahia', 'Etc/GMT+2', 'Atlantic/Azores', 'Atlantic/Cape_Verde', 'Africa/Casablanca', 'Etc/GMT',
-  'Europe/London', 'Atlantic/Reykjavik', 'Europe/Berlin', 'Europe/Budapest', 'Europe/Paris', 'Europe/Warsaw', 'Africa/Lagos', 'Africa/Windhoek', 'Europe/Bucharest',
-  'Asia/Beirut', 'Africa/Cairo', 'Asia/Damascus', 'Africa/Johannesburg', 'Europe/Kyiv', 'Europe/Istanbul', 'Asia/Jerusalem', 'Asia/Amman', 'Asia/Baghdad',
-  'Europe/Kaliningrad', 'Asia/Riyadh', 'Africa/Nairobi', 'Asia/Tehran', 'Asia/Dubai', 'Asia/Baku', 'Europe/Moscow', 'Indian/Mauritius', 'Asia/Tbilisi', 'Asia/Yerevan',
-  'Asia/Kabul', 'Asia/Karachi', 'Asia/Kolkata', 'Asia/Colombo', 'Asia/Kathmandu', 'Asia/Dhaka', 'Asia/Yekaterinburg', 'Asia/Bangkok', 'Asia/Novosibirsk', 'Asia/Shanghai',
-  'Asia/Krasnoyarsk', 'Asia/Singapore', 'Australia/Perth', 'Asia/Taipei', 'Asia/Ulaanbaatar', 'Asia/Irkutsk', 'Asia/Tokyo', 'Asia/Seoul', 'Australia/Adelaide',
-  'Australia/Darwin', 'Australia/Brisbane', 'Australia/Sydney', 'Pacific/Port_Moresby', 'Australia/Hobart', 'Asia/Yakutsk', 'Pacific/Guadalcanal', 'Asia/Vladivostok',
-  'Pacific/Auckland', 'Etc/GMT-12', 'Pacific/Fiji', 'Asia/Magadan', 'Pacific/Tongatapu', 'Pacific/Apia', 'Pacific/Kiritimati',
-].filter(isZone);
+const windowsZones: Record<string, string> = {
+  'Dateline Standard Time': 'Etc/GMT+12', 'UTC-11': 'Etc/GMT+11', 'Hawaiian Standard Time': 'Pacific/Honolulu', 'Alaskan Standard Time': 'America/Anchorage',
+  'Pacific Standard Time (Mexico)': 'America/Santa_Isabel', 'Pacific Standard Time': 'America/Los_Angeles', 'US Mountain Standard Time': 'America/Phoenix',
+  'Mountain Standard Time (Mexico)': 'America/Chihuahua', 'Mountain Standard Time': 'America/Denver', 'Central America Standard Time': 'America/Guatemala',
+  'Central Standard Time': 'America/Chicago', 'Central Standard Time (Mexico)': 'America/Mexico_City', 'Canada Central Standard Time': 'America/Regina',
+  'SA Pacific Standard Time': 'America/Bogota', 'Eastern Standard Time': 'America/New_York', 'US Eastern Standard Time': 'America/Indiana/Indianapolis',
+  'Venezuela Standard Time': 'America/Caracas', 'Paraguay Standard Time': 'America/Asuncion', 'Atlantic Standard Time': 'America/Halifax',
+  'Central Brazilian Standard Time': 'America/Cuiaba', 'SA Western Standard Time': 'America/La_Paz', 'Pacific SA Standard Time': 'America/Santiago',
+  'Newfoundland Standard Time': 'America/St_Johns', 'E. South America Standard Time': 'America/Sao_Paulo', 'Argentina Standard Time': 'America/Argentina/Buenos_Aires',
+  'SA Eastern Standard Time': 'America/Cayenne', 'Greenland Standard Time': 'America/Godthab', 'Montevideo Standard Time': 'America/Montevideo',
+  'Bahia Standard Time': 'America/Bahia', 'UTC-02': 'Etc/GMT+2', 'Azores Standard Time': 'Atlantic/Azores', 'Cape Verde Standard Time': 'Atlantic/Cape_Verde',
+  'Morocco Standard Time': 'Africa/Casablanca', UTC: 'Etc/GMT', 'GMT Standard Time': 'Europe/London', 'Greenwich Standard Time': 'Atlantic/Reykjavik',
+  'W. Europe Standard Time': 'Europe/Berlin', 'Central Europe Standard Time': 'Europe/Budapest', 'Romance Standard Time': 'Europe/Paris',
+  'Central European Standard Time': 'Europe/Warsaw', 'W. Central Africa Standard Time': 'Africa/Lagos', 'Namibia Standard Time': 'Africa/Windhoek',
+  'GTB Standard Time': 'Europe/Bucharest', 'Middle East Standard Time': 'Asia/Beirut', 'Egypt Standard Time': 'Africa/Cairo', 'Syria Standard Time': 'Asia/Damascus',
+  'South Africa Standard Time': 'Africa/Johannesburg', 'FLE Standard Time': 'Europe/Kyiv', 'Turkey Standard Time': 'Europe/Istanbul', 'Israel Standard Time': 'Asia/Jerusalem',
+  'Jordan Standard Time': 'Asia/Amman', 'Arabic Standard Time': 'Asia/Baghdad', 'Kaliningrad Standard Time': 'Europe/Kaliningrad', 'Arab Standard Time': 'Asia/Riyadh',
+  'E. Africa Standard Time': 'Africa/Nairobi', 'Iran Standard Time': 'Asia/Tehran', 'Arabian Standard Time': 'Asia/Dubai', 'Azerbaijan Standard Time': 'Asia/Baku',
+  'Russian Standard Time': 'Europe/Moscow', 'Mauritius Standard Time': 'Indian/Mauritius', 'Georgian Standard Time': 'Asia/Tbilisi', 'Caucasus Standard Time': 'Asia/Yerevan',
+  'Afghanistan Standard Time': 'Asia/Kabul', 'Pakistan Standard Time': 'Asia/Karachi', 'India Standard Time': 'Asia/Kolkata', 'Sri Lanka Standard Time': 'Asia/Colombo',
+  'Nepal Standard Time': 'Asia/Kathmandu', 'Bangladesh Standard Time': 'Asia/Dhaka', 'Ekaterinburg Standard Time': 'Asia/Yekaterinburg', 'SE Asia Standard Time': 'Asia/Bangkok',
+  'N. Central Asia Standard Time': 'Asia/Novosibirsk', 'China Standard Time': 'Asia/Shanghai', 'North Asia Standard Time': 'Asia/Krasnoyarsk',
+  'Singapore Standard Time': 'Asia/Singapore', 'W. Australia Standard Time': 'Australia/Perth', 'Taipei Standard Time': 'Asia/Taipei',
+  'Ulaanbaatar Standard Time': 'Asia/Ulaanbaatar', 'North Asia East Standard Time': 'Asia/Irkutsk', 'Tokyo Standard Time': 'Asia/Tokyo', 'Korea Standard Time': 'Asia/Seoul',
+  'Cen. Australia Standard Time': 'Australia/Adelaide', 'AUS Central Standard Time': 'Australia/Darwin', 'E. Australia Standard Time': 'Australia/Brisbane',
+  'AUS Eastern Standard Time': 'Australia/Sydney', 'West Pacific Standard Time': 'Pacific/Port_Moresby', 'Tasmania Standard Time': 'Australia/Hobart',
+  'Yakutsk Standard Time': 'Asia/Yakutsk', 'Central Pacific Standard Time': 'Pacific/Guadalcanal', 'Vladivostok Standard Time': 'Asia/Vladivostok',
+  'New Zealand Standard Time': 'Pacific/Auckland', 'UTC+12': 'Etc/GMT-12', 'Fiji Standard Time': 'Pacific/Fiji', 'Magadan Standard Time': 'Asia/Magadan',
+  'Tonga Standard Time': 'Pacific/Tongatapu', 'Samoa Standard Time': 'Pacific/Apia', 'Line Islands Standard Time': 'Pacific/Kiritimati',
+};
+const graphZones = Object.values(windowsZones).filter(isZone);
+
+/** A time zone as Graph names an event's, Windows' name or an IANA one, by its IANA name, or null when Homing doesn't know it. */
+function ianaOf(zone: string | null): string | null {
+  if (!zone) return null;
+  if (/^(tzone:\/\/Microsoft\/Utc|Etc\/UTC)$/i.test(zone)) return 'UTC';
+  const named = windowsZones[zone] ?? zone;
+  return isZone(named) ? named : null;
+}
 
 /**
  * The time zone Homing names to Graph for an event in a zone: the zone itself where Graph documents
@@ -1250,25 +1279,31 @@ export function graphZone(zone: string | undefined, start: Date, end: Date): str
 
 /**
  * An event as Graph takes it, made or changed: what the change says, each part left out staying as
- * it is. Its times as their wall time in its own zone, or in UTC, its text as plain text, which goes
- * as written, everyone invited by address alone, and a Teams link as Graph makes one.
+ * it is. Its times as their wall time in the zone the change names, or else in the event's own, as
+ * Graph named it, so moving a meeting keeps its zone, or in UTC; its text as plain text, which goes as
+ * written; everyone invited by address alone, with the rooms booked kept as rooms; and a Teams link as
+ * Graph makes one.
  */
-function eventBody(change: EventChange): Record<string, unknown> {
+function eventBody(change: EventChange, own: string | null = null): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (change.subject !== undefined) body.subject = change.subject;
   if (change.start !== undefined && change.end !== undefined) {
     const [start, end] = [new Date(change.start), new Date(change.end)];
-    const zone = graphZone(change.zone, start, end);
-    body.start = { dateTime: wallTime(start, zone === 'UTC' ? 'UTC' : zone), timeZone: zone };
-    body.end = { dateTime: wallTime(end, zone === 'UTC' ? 'UTC' : zone), timeZone: zone };
+    const kept = change.zone ? null : ianaOf(own);
+    let named = graphZone(change.zone ?? kept ?? undefined, start, end);
+    let zone = named;
+    // Graph takes Windows' names as they are, so an event keeps its own by name, with the wall time in the IANA zone beside it.
+    if (kept && own && windowsZones[own]) [named, zone] = [own, kept];
+    body.start = { dateTime: wallTime(start, zone), timeZone: named };
+    body.end = { dateTime: wallTime(end, zone), timeZone: named };
     body.isAllDay = change.allDay === true;
   }
   if (change.where !== undefined) body.location = { displayName: change.where };
   if (change.text !== undefined) body.body = { contentType: 'text', content: change.text };
   if (change.teams !== undefined) Object.assign(body, { isOnlineMeeting: change.teams }, change.teams && { onlineMeetingProvider: 'teamsForBusiness' });
   if (change.attendees !== undefined || change.optional !== undefined) {
-    const invited = (addresses: string[] | undefined, type: 'required' | 'optional') => (addresses ?? []).map((address) => ({ emailAddress: { address }, type }));
-    body.attendees = [...invited(change.attendees, 'required'), ...invited(change.optional, 'optional')];
+    const invited = (addresses: string[] | undefined, type: 'required' | 'optional' | 'resource') => (addresses ?? []).map((address) => ({ emailAddress: { address }, type }));
+    body.attendees = [...invited(change.attendees, 'required'), ...invited(change.optional, 'optional'), ...invited(change.rooms, 'resource')];
   }
   if (change.showAs !== undefined) body.showAs = change.showAs;
   return body;
@@ -1276,10 +1311,16 @@ function eventBody(change: EventChange): Record<string, unknown> {
 
 const eventPath = (id: string) => `/v1.0/me/events/${encodeURIComponent(id)}`;
 
-/** An event as it is now, read for acting on it, without its text, or undefined when it isn't there. */
+/**
+ * An event as it is now, read for acting on it, with its text and how the person shows, or undefined
+ * when it isn't there. Who's on it and whether it's private come first, as for `read`: of one Homing
+ * withholds, it reads nothing more.
+ */
 async function eventNow(use: Calendar, id: string): Promise<CalendarEvent | undefined> {
   try {
-    return eventOf(eventIn(await use.get(`${eventPath(id)}?$select=${eventFields}`, [immutableIds, inUtc])));
+    const placing = eventOf(eventIn(await use.get(`${eventPath(id)}?$select=${eventPlacing}`, [immutableIds, inUtc])));
+    if (shownOf(placing, use.never).shown !== 'whole') return placing;
+    return eventOf(eventIn(await use.get(`${eventPath(id)}?$select=${eventFields},showAs,body`, [immutableIds, inUtc, textBody])));
   } catch (error) {
     if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
     throw error;
@@ -1310,11 +1351,11 @@ async function sendEvent(use: Calendar, held: OutgoingEvent): Promise<Sent> {
   const id = held.event ?? '';
   if (!graphIds.test(id)) throw new MicrosoftRefused('graph_refused', 'ErrorInvalidIdMalformed');
   if (held.what === 'update') {
-    const changed = await use.change('PATCH', eventPath(id), eventBody(held.change ?? {}));
+    const changed = await use.change('PATCH', eventPath(id), eventBody(held.change ?? {}, held.zone));
     return { id, link: outlookLink(changed.webLink) ?? held.link };
   }
   if (held.what === 'cancellation') {
-    if (held.attendees.length + held.optional.length > 0) await use.change('POST', `${eventPath(id)}/cancel`, { comment: held.text });
+    if (held.attendees.length + held.optional.length + held.rooms.length > 0) await use.change('POST', `${eventPath(id)}/cancel`, { comment: held.text });
     else await use.change('DELETE', eventPath(id));
     return { id, link: null };
   }
@@ -1325,24 +1366,40 @@ async function sendEvent(use: Calendar, held: OutgoingEvent): Promise<Sent> {
 
 /**
  * Whether what Homing sent shows in the calendar, by looking, never by sending again: a new event by
- * the id Homing made it with, in a calendar view around when it is; a change once the event has it;
- * a cancellation once the event's gone; an answer once it's the person's. Undefined when Homing can't
- * tell, as when the event it changed or answered is gone.
+ * the id Homing made it with, in a calendar view around when it is, page by page up to a bound; a
+ * change once the event has it; a cancellation once the event's gone; an answer once it's the
+ * person's. While it doesn't show, Homing waits and then can't tell, never counting it as not sent,
+ * since a calendar may show what was sent late, or not as it went. Undefined when Homing can't tell
+ * now, as when the event it changed or answered is gone, or a change has a part it can't compare.
  */
-async function wentEvent(use: Calendar, held: OutgoingEvent): Promise<Sent | { waiting: string | null } | undefined> {
-  // Not there an hour after it was approved, it wasn't done.
-  const notYet = { waiting: 'it still didn’t show in your calendar an hour after you approved it, so Homing counts it as not sent' };
+async function wentEvent(use: Calendar, held: OutgoingEvent): Promise<Sent | { waiting: null } | undefined> {
+  const notYet = { waiting: null };
   if (held.what === 'invitation') {
     if (!held.start || !held.end) return undefined;
     const [from, until] = [new Date(Date.parse(held.start) - 60_000), new Date(Date.parse(held.end) + 60_000)];
-    const { value } = pageOf(await use.get(`/v1.0/me/calendarView?startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$top=${eventPage}&$select=id,transactionId,webLink`, [immutableIds, inUtc]));
-    const made = value.find((event) => event.transactionId === held.shown && typeof event.id === 'string' && graphIds.test(event.id));
-    return made ? { id: made.id as string, link: outlookLink(made.webLink) } : notYet;
+    let link: string | undefined = `/v1.0/me/calendarView?startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$top=${eventPage}&$select=id,transactionId,webLink`;
+    for (let pages = 0; link; pages++) {
+      if (pages === pagesAtMost) return undefined;
+      let page: ReturnType<typeof pageOf>;
+      try {
+        page = pageOf(await use.get(link, [immutableIds, inUtc]));
+      } catch (error) {
+        if (error instanceof AskedEnough) return undefined;
+        throw error;
+      }
+      const made = page.value.find((event) => event.transactionId === held.shown && typeof event.id === 'string' && graphIds.test(event.id));
+      if (made) return { id: made.id as string, link: outlookLink(made.webLink) };
+      link = page.next;
+    }
+    return notYet;
   }
   const id = held.event ?? '';
   const now = await eventNow(use, id);
   if (!now) return held.what === 'cancellation' || held.answer === 'decline' ? { id, link: null } : undefined;
-  if (held.what === 'update') return hasChange(now, held.change ?? {}) ? { id, link: now.link } : notYet;
+  if (held.what === 'update') {
+    const changed = hasChange(now, held.change ?? {});
+    return changed === undefined ? undefined : changed ? { id, link: now.link } : notYet;
+  }
   if (held.what === 'cancellation') return notYet;
   const answered: Record<string, Answer> = { accept: 'accepted', tentative: 'tentative', decline: 'declined' };
   return now.answer === answered[held.answer ?? 'accept'] ? { id, link: now.link } : notYet;
@@ -1401,7 +1458,8 @@ async function actAtOnce(use: Calendar, held: OutgoingEvent): Promise<Sent> {
  * The free and busy times of up to 20 people, as their organization's calendars give them to the
  * account, in UTC: when each is busy, tentatively, away or working elsewhere, never what or where,
  * even when Graph gives that. Someone it can't tell about, such as an address outside the
- * organization, has none.
+ * organization, has none, and so has someone with any time Homing can't read as one in UTC, or any
+ * status but those and free, so nobody shows as free when they may not be.
  */
 async function freeBusy(use: Calendar, { people, from, until }: { people: string[] } & Window): Promise<Schedule[]> {
   const answer = await use.post('/v1.0/me/calendar/getSchedule', {
@@ -1414,17 +1472,20 @@ async function freeBusy(use: Calendar, { people, from, until }: { people: string
   const statuses: Record<string, NonNullable<Schedule['busy']>[number]['status']> = { busy: 'busy', tentative: 'tentative', oof: 'away', workingElsewhere: 'elsewhere' };
   const at = (value: unknown) => {
     const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
-    const parsed = typeof dateTime === 'string' && (timeZone === 'UTC' || timeZone === undefined) ? new Date(`${dateTime.replace(/Z$/, '')}Z`) : null;
+    const parsed = typeof dateTime === 'string' && timeZone === 'UTC' ? new Date(`${dateTime.replace(/Z$/, '')}Z`) : null;
     return parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
   };
   return people.map((address) => {
     const found = (answer.value as Record<string, unknown>[]).find((one) => typeof one?.scheduleId === 'string' && one.scheduleId.toLowerCase() === address.toLowerCase());
     if (!found || found.error || !Array.isArray(found.scheduleItems)) return { address, busy: null };
-    const busy = (found.scheduleItems as Record<string, unknown>[]).flatMap((item) => {
+    const items = (found.scheduleItems as Record<string, unknown>[]).filter((item) => item?.status !== 'free');
+    const busy = items.flatMap((item) => {
       const status = typeof item?.status === 'string' ? statuses[item.status] : undefined;
       const [start, end] = [at(item?.start), at(item?.end)];
       return status && start && end ? [{ status, start, end }] : [];
     });
+    // One busy time Homing can't read and they may be busy whenever: it can't tell.
+    if (busy.length < items.length) return { address, busy: null };
     return { address, busy: busy.sort((a, b) => a.start.getTime() - b.start.getTime()) };
   });
 }
@@ -1435,37 +1496,45 @@ const dayLength = 24 * 60 * 60 * 1000;
 /**
  * An event as Graph gives it, with its times in UTC, as Homing asks for them, or none where a time
  * isn't one or comes in another zone. Graph gives an all-day event's days as midnight in its own time
- * zone, such as 2027-01-07T23:00Z for 8 January in W. Europe, so its days are the nearest midnights
- * in UTC, which holds for every zone within twelve hours of it.
+ * zone, such as 2027-01-07T23:00Z for 8 January in W. Europe, so its days are the dates there, where
+ * Homing knows that zone, and otherwise the nearest midnights in UTC, which holds for every zone within
+ * twelve hours of it.
  */
 function eventOf(body: Record<string, unknown>): CalendarEvent {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
   const allDay = body.isAllDay === true;
+  const zone = text(body.originalStartTimeZone);
+  const own = allDay ? ianaOf(zone) : null;
   const at = (value: unknown) => {
     const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
     if (typeof dateTime !== 'string' || timeZone !== 'UTC') return null;
     const parsed = new Date(`${dateTime.replace(/Z$/, '')}Z`);
     if (Number.isNaN(parsed.getTime())) return null;
-    return allDay ? new Date(Math.round(parsed.getTime() / dayLength) * dayLength) : parsed;
+    return allDay && !own ? new Date(Math.round(parsed.getTime() / dayLength) * dayLength) : parsed;
   };
+  const [start, end] = [at(body.start), at(body.end)];
   const answerOf = (value: unknown): Answer => {
     const response = (value as { response?: unknown } | null)?.response;
     return response === 'organizer' ? 'organizer' : response === 'accepted' ? 'accepted' : response === 'tentativelyAccepted' ? 'tentative' : response === 'declined' ? 'declined' : 'none';
   };
   const attendees = Array.isArray(body.attendees) ? body.attendees : [];
   const join = (body.onlineMeeting as { joinUrl?: unknown } | null)?.joinUrl;
+  const showAs = ['free', 'tentative', 'busy', 'oof', 'workingElsewhere'].includes(body.showAs as string) ? (body.showAs as ShowAs) : null;
   return {
     id: String(body.id ?? ''),
     subject: text(body.subject),
-    start: at(body.start),
-    end: at(body.end),
+    start,
+    end,
     allDay,
-    zone: text(body.originalStartTimeZone),
+    days: allDay && start ? daysIn(start, end, own) : null,
+    zone,
     where: text((body.location as { displayName?: unknown } | null)?.displayName),
     organizer: addressesOf([body.organizer])[0] ?? null,
-    attendees: attendees.flatMap((attendee) =>
-      addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status), ...((attendee as { type?: unknown }).type === 'optional' && { optional: true }) })),
-    ),
+    attendees: attendees.flatMap((attendee) => {
+      const type = (attendee as { type?: unknown }).type;
+      return addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status), ...(type === 'optional' && { optional: true }), ...(type === 'resource' && { room: true }) }));
+    }),
+    showAs,
     answer: answerOf(body.responseStatus),
     join: typeof join === 'string' && /^https:\/\//.test(join) ? { link: join, teams: body.onlineMeetingProvider === 'teamsForBusiness' } : null,
     text: (() => {

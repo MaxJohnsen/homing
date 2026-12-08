@@ -150,6 +150,8 @@ export interface EventSendData extends Sending {
   start: string | null;
   end: string | null;
   allDay: boolean;
+  /** For all day, its first day, YYYY-MM-DD, and how many, as its own time zone has them. */
+  days: { first: string; count: number } | null;
   /** Its own time zone, as the calendar names it. */
   zone: string | null;
   where: string | null;
@@ -157,6 +159,10 @@ export interface EventSendData extends Sending {
   organizer: Recipient | null;
   attendees: Recipient[];
   optional: Recipient[];
+  /** For a change: those it no longer invites, who are told it's cancelled for them. */
+  removed: Recipient[];
+  /** The rooms booked for it, which aren't people invited. */
+  rooms: Recipient[];
   text: string;
   /** For a change: what it changes. */
   changes: ('subject' | 'time' | 'where' | 'teams' | 'invited' | 'text')[];

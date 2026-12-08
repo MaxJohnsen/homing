@@ -593,16 +593,18 @@ function inList(parts: ReactNode[]): ReactNode {
 }
 
 /**
- * The question a decision asks about what waits to be sent, every address and name in it isolated:
- * "Send this email from ana.berg@acme.no?", "Decline this invitation from Gunnar Lie?"
+ * The question a decision asks about what waits to be sent, every address in it isolated, and an
+ * organizer by address, since a name can say anything: "Send this email from ana.berg@acme.no?",
+ * "Decline this invitation from gunnar@northwind.no?"
  */
 export function SendQuestion({ send }: { send: SendData }) {
   if (send.what === 'email') return <>Send this email from <bdi>{send.from}</bdi>?</>;
   if (send.what === 'invitation') return <>Send this invitation from <bdi>{send.from}</bdi>?</>;
-  if (send.what === 'update') return <>Send this change to everyone invited?</>;
+  // A change that leaves people out reaches them too, even when nobody's invited any more.
+  if (send.what === 'update') return send.removed.length ? <>Send this change to everyone it reaches?</> : <>Send this change to everyone invited?</>;
   if (send.what === 'cancellation') return <>Send this cancellation to everyone invited?</>;
   const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
-  return <>{answer} this invitation from <bdi>{send.organizer?.name ?? send.organizer?.address ?? 'its organizer'}</bdi>?</>;
+  return send.organizer?.address ? <>{answer} this invitation from <bdi>{send.organizer.address}</bdi>?</> : <>{answer} this invitation?</>;
 }
 
 /** What a change to a meeting changes, as the page says it. */
@@ -648,14 +650,14 @@ const wholeDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'sh
  * When an event is, in your own time zone: "Tue, Jan 5, 10:00 AM – 11:00 AM GMT+1", or for one all day,
  * its days as its calendar has them: "Fri, Jan 8, 2027 – Sun, Jan 10, 2027".
  */
-export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay'>): string {
+export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay' | 'days'>): string {
   if (!event.start) return 'At a time Homing couldn’t read';
   const [start, end] = [new Date(event.start), event.end ? new Date(event.end) : null];
   if (event.allDay) {
-    // Its days are the nearest midnights in UTC, as Homing reads them.
+    // Its days as its own time zone has them, or without them, the nearest midnights in UTC.
     const dayLength = 24 * 60 * 60 * 1000;
-    const first = new Date(Math.round(start.getTime() / dayLength) * dayLength);
-    const last = end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
+    const first = event.days ? new Date(`${event.days.first}T00:00:00Z`) : new Date(Math.round(start.getTime() / dayLength) * dayLength);
+    const last = event.days ? new Date(first.getTime() + (event.days.count - 1) * dayLength) : end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
     return last > first ? `${wholeDay.format(first)} – ${wholeDay.format(last)}, all day` : `${wholeDay.format(first)}, all day`;
   }
   if (!end) return dayAndTime.format(start);
@@ -664,9 +666,10 @@ export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay'>
 }
 
 /**
- * An event as it would go, or went, greyed once it's decided: when, where, its Teams link and who it
- * reaches, then its subject and the text that goes with it, set apart. Every name, address, subject
- * and place from outside is isolated, so none can turn the text around it.
+ * An event as it would go, or went, greyed once it's decided: when, where, its rooms, its Teams link
+ * and who it reaches, those a change no longer invites among them, then its subject and the text that
+ * goes with it, set apart. Every name, address, subject and place from outside is isolated, so none
+ * can turn the text around it.
  */
 function EventShown({ send, settled = false }: { send: EventSendData; settled?: boolean }) {
   const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
@@ -688,9 +691,18 @@ function EventShown({ send, settled = false }: { send: EventSendData; settled?: 
         {send.what === 'answer' && send.organizer && row('To', people([send.organizer]))}
         {row('When', eventWhen(send))}
         {send.where && row('Where', <bdi>{send.where}</bdi>)}
+        {send.rooms.length > 0 && row(send.rooms.length === 1 ? 'Room' : 'Rooms', people(send.rooms))}
         {row('Teams', send.teams ? 'With a Teams link' : 'No Teams link')}
         {send.attendees.length > 0 && row(send.what === 'invitation' ? 'To' : 'Invited', people(send.attendees))}
         {send.optional.length > 0 && row('Optional', people(send.optional))}
+        {send.removed.length > 0 &&
+          row(
+            'No longer invited',
+            <div className="flex flex-col gap-1">
+              {people(send.removed)}
+              <p className="text-sm text-muted-foreground">They’re told it’s cancelled for them.</p>
+            </div>,
+          )}
       </dl>
       <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
         <figcaption className="text-sm text-muted-foreground">Subject</figcaption>

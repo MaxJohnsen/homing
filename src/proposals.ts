@@ -1981,10 +1981,11 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
 
 /**
  * What goes from a calendar as its card and page show it: what it is, the account it goes from and whether it's a personal one, the
- * event as it will be, when in UTC, for the card to show in the reader's own time zone, where, whether
- * it has a Teams link, everyone it reaches by address, marked when they're outside the account's
- * organization, the text that goes with it, what a change changes, the answer, and once approved, how it
- * ended. While it waits, why it can't go any more, if it can't, and what approving checks it against.
+ * event as it will be, when in UTC, for the card to show in the reader's own time zone, or for all day
+ * its days, where, whether it has a Teams link, everyone it reaches by address, marked when they're
+ * outside the account's organization, those a change no longer invites, the rooms booked, the text that
+ * goes with it, what a change changes, the answer, and once approved, how it ended. While it waits,
+ * why it can't go any more, if it can't, and what approving checks it against.
  */
 function eventSendData(proposal: Proposal, event: OutgoingEvent) {
   const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
@@ -2005,12 +2006,15 @@ function eventSendData(proposal: Proposal, event: OutgoingEvent) {
     start: event.start,
     end: event.end,
     allDay: event.allDay,
+    days: event.days,
     zone: event.zone,
     where: event.where,
     teams: event.teams,
     organizer: event.organizer && person(event.organizer),
     attendees: event.attendees.map(person),
     optional: event.optional.map(person),
+    removed: event.removed.map(person),
+    rooms: event.rooms.map(person),
     text: event.text,
     changes: event.what === 'update' ? changes : [],
     answer: event.answer,

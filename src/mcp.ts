@@ -56,7 +56,7 @@ import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasks
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { calendar, isZone, midnightIn, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import { calendar, isZone, midnightIn, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
 import { attachmentName, mailbox, outside, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
@@ -2208,7 +2208,9 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
     const when = whenOf(timesOf(event));
     if (event.what === 'answer') return `Send the user's answer, ${answerSaid[event.answer ?? 'accept']}, to ${event.organizer ? recipientLine(event.organizer) : 'its organizer'}, for ${quoted(event.subject ?? '')}, ${when}${event.text ? ', with a message' : ''}`;
     const what = { invitation: 'an invitation', update: 'a change', cancellation: 'a cancellation' }[event.what];
-    return `Send ${what} from ${plainLine(event.from)} to ${who || 'nobody'}, for ${quoted(event.subject ?? '')}, ${when}`;
+    const removed = event.removed.length ? `, and a cancellation to ${peopleLine(event.removed, recipientsAtMost)}, no longer invited` : '';
+    const rooms = event.rooms.length ? `, with the room ${peopleLine(event.rooms, recipientsAtMost)}` : '';
+    return `Send ${what} from ${plainLine(event.from)} to ${who || 'nobody'}${removed}, for ${quoted(event.subject ?? '')}, ${when}${rooms}`;
   }
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
@@ -2402,7 +2404,7 @@ function wentSaid(proposal: Proposal): string {
   const event = proposal.change.event;
   if (!event) return `it was sent. The sent email is ${proposal.result}, which \`read\` opens.`;
   if (event.what === 'invitation') return `the event was made and the invitations sent. The event is ${proposal.result}, which \`read\` opens.`;
-  if (event.what === 'update') return `the change was made and sent to those invited. The event is ${proposal.result}, which \`read\` opens.`;
+  if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}. The event is ${proposal.result}, which \`read\` opens.`;
   if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
   return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer. The event is ${proposal.result}, which \`read\` opens.`;
 }
@@ -2979,10 +2981,10 @@ function marksSaid(marks: Marks): string {
 /** An answer to an invitation, as Homing says it. */
 const answerSaid: Record<NonNullable<OutgoingEvent['answer']>, string> = { accept: 'accepting', tentative: 'tentatively accepting', decline: 'declining' };
 
-/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, the nearest midnights in UTC, as Homing reads them. */
-const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'zone'>) => {
-  const at = (value: string | null) => (value === null ? null : new Date(event.allDay ? Math.round(Date.parse(value) / dayLength) * dayLength : Date.parse(value)));
-  return { start: at(event.start), end: at(event.end), allDay: event.allDay, zone: event.zone };
+/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, as its own time zone has them. */
+const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'days' | 'zone'>) => {
+  const at = (value: string | null) => (value === null ? null : new Date(value));
+  return { start: at(event.start), end: at(event.end), allDay: event.allDay, days: event.days, zone: event.zone };
 };
 
 /** Where the user lets Homing act, when a place to act in isn't there yet. */
@@ -3036,7 +3038,7 @@ async function freeAction(broker: Broker, principal: AgentPrincipal, links: Link
     if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
     const [first, end] = [day(from), day(last)];
     const lines = acted.done.map(({ address, busy }) => {
-      if (busy === null) return `- <${plainLine(address)}>: Microsoft couldn't tell, as for someone outside the user's organization.`;
+      if (busy === null) return `- <${plainLine(address)}>: Homing couldn't tell when they're busy, as for someone outside the user's organization, so don't count them free.`;
       if (busy.length === 0) return `- <${plainLine(address)}>: free throughout.`;
       const shown = busy.slice(0, busyShown).map((one) => `${busySaid[one.status]} ${whenOf({ start: one.start, end: one.end, allDay: false, zone: null }).replace(' UTC', '')}`);
       return `- <${plainLine(address)}>: ${shown.join('; ')}${busy.length > busyShown ? `; and ${busy.length - busyShown} more, which this leaves out` : ''}.`;
@@ -3097,6 +3099,9 @@ function invitedOf(addresses: string[] | undefined): string[] | undefined {
 
 const byAddress = (addresses: string[]): Party[] => addresses.map((address) => ({ name: null, address }));
 
+/** The days of an all-day event as the assistant gave them, or null for one at a time. */
+const daysAsked = (asked: { day?: string; days?: number }): Days | null => (asked.day === undefined ? null : { first: asked.day, count: asked.days ?? 1 });
+
 /**
  * Makes, changes, cancels or answers an event in the user's calendar, as the user (spec §6). What
  * only they get happens at once and is recorded: their own event nobody's invited to, a change to it,
@@ -3145,12 +3150,15 @@ async function eventAction(
         start: timing!.start!,
         end: timing!.end!,
         allDay: timing!.allDay === true,
+        days: daysAsked(fields),
         zone: timing!.zone ?? null,
         where: fields.where ?? null,
         teams: fields.teams === true,
         organizer: { name: null, address: place.address },
         attendees: byAddress(attendees ?? []),
         optional: byAddress(optional ?? []),
+        rooms: [],
+        removed: [],
         text: said,
         change: { subject: fields.subject, ...timing, where: fields.where, text: fields.text === undefined ? undefined : said, teams: fields.teams, attendees, optional, showAs: fields.showAs },
         answer: null,
@@ -3175,7 +3183,9 @@ async function eventAction(
       if (action === 'calendar.cancel' && !organizes) return refusedWith('The user is invited to that event, not its organizer, so only its organizer cancels it. Answer it with calendar.respond instead, such as declining. Nothing changed.');
       if (action === 'calendar.update' && !organizes) return refusedWith('Only its organizer changes that event, and the user is invited to it. Answer it with calendar.respond instead. Nothing changed.');
       before = event;
-      const invited = (onlyOptional: boolean) => event.attendees.filter((one) => Boolean(one.optional) === onlyOptional).map(({ name, address }) => ({ name, address }));
+      // Rooms are booked, not invited: they're kept as they are, and never shown as people.
+      const invited = (kind: 'required' | 'optional' | 'room') =>
+        event.attendees.filter((one) => (one.room ? 'room' : one.optional ? 'optional' : 'required') === kind).map(({ name, address }) => ({ name, address }));
       const common = {
         from: place.address,
         personal: personalIn(links, place),
@@ -3185,12 +3195,15 @@ async function eventAction(
         start: event.start?.toISOString() ?? null,
         end: event.end?.toISOString() ?? null,
         allDay: event.allDay,
+        days: event.days,
         zone: event.zone,
         where: event.where,
         teams: Boolean(event.join?.teams),
         organizer: event.organizer,
-        attendees: invited(false),
-        optional: invited(true),
+        attendees: invited('required'),
+        optional: invited('optional'),
+        rooms: invited('room'),
+        removed: [] as Party[],
         text: said,
         change: null,
         answer: null,
@@ -3204,21 +3217,31 @@ async function eventAction(
             where: fields.where,
             text: fields.text === undefined ? undefined : said,
             teams: fields.teams,
-            // Everyone invited is one list: the part left out stays as it is.
-            ...((attendees || optional) && { attendees: attendees ?? invited(false).map((one) => one.address ?? ''), optional: optional ?? invited(true).map((one) => one.address ?? '') }),
+            // Everyone invited is one list: the part left out stays as it is, and so do the rooms.
+            ...((attendees || optional) && {
+              attendees: attendees ?? common.attendees.map((one) => one.address ?? ''),
+              optional: optional ?? common.optional.map((one) => one.address ?? ''),
+              rooms: common.rooms.map((one) => one.address ?? ''),
+            }),
             showAs: fields.showAs,
           }).filter(([, value]) => value !== undefined),
         );
         if (Object.keys(change).length === 0) return refusedWith('Say what to change: any of subject, start and end or day, timeZone, where, text, teams, attendees, optional and showAs. Nothing changed.');
+        const stays = new Set([...(change.attendees ?? []), ...(change.optional ?? [])].map((address) => address.toLowerCase()));
+        // Someone invited before keeps the name the event gave them.
+        const named = (addresses: string[]) => addresses.map((address) => [...common.attendees, ...common.optional].find((one) => one.address?.toLowerCase() === address.toLowerCase()) ?? { name: null, address });
         held = {
           ...common,
           what: 'update',
           subject: change.subject ?? common.subject,
-          ...(timing && { start: timing.start!, end: timing.end!, allDay: timing.allDay === true, zone: timing.zone ?? null }),
+          // Moved without a time zone, it keeps its own.
+          ...(timing && { start: timing.start!, end: timing.end!, allDay: timing.allDay === true, days: daysAsked(fields), zone: timing.zone ?? common.zone }),
           where: change.where ?? common.where,
           teams: change.teams ?? common.teams,
-          attendees: change.attendees ? byAddress(change.attendees) : common.attendees,
-          optional: change.optional ? byAddress(change.optional) : common.optional,
+          attendees: change.attendees ? named(change.attendees) : common.attendees,
+          optional: change.optional ? named(change.optional) : common.optional,
+          // Whoever the change leaves out, required or optional, is told it's cancelled for them.
+          removed: change.attendees ? [...common.attendees, ...common.optional].filter((one) => !stays.has(one.address?.toLowerCase() ?? '')) : [],
           change,
         };
       } else if (action === 'calendar.cancel') {

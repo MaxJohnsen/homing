@@ -8,6 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { hasChange, type CalendarEvent } from '../src/calendar.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
@@ -155,8 +156,9 @@ describe('what only Ana gets happens at once', () => {
     const meeting = microsoft.schedule(account, { subject: 'Workshop planning', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }] });
 
     const moved = await claude.act('calendar.update', { event: ref(block), start: '2027-01-11T13:00:00Z', end: '2027-01-11T15:00:00Z' });
-    assert.ok(moved.text.startsWith('Changed "Focus", 2027-01-11 13:00 to 15:00 UTC at once'), moved.text);
-    assert.equal(microsoft.event(account, block)!.start.toISOString(), '2027-01-11T13:00:00.000Z');
+    assert.ok(moved.text.startsWith('Changed "Focus", 2027-01-11 13:00 to 15:00 UTC (its own time zone: "W. Europe Standard Time") at once'), moved.text);
+    // Moved without a time zone, it keeps its own.
+    assert.deepEqual([microsoft.event(account, block)!.start.toISOString(), microsoft.event(account, block)!.zone], ['2027-01-11T13:00:00.000Z', 'W. Europe Standard Time']);
 
     const proposed = await claude.act('calendar.update', { event: ref(meeting), start: '2027-01-12T13:00:00Z', end: '2027-01-12T14:00:00Z', text: 'Moved to the afternoon.' });
     assert.ok(!proposed.failed, proposed.text);
@@ -346,6 +348,212 @@ describe('what others get waits for Ana', () => {
   });
 });
 
+describe('a change reaches everyone it touches', () => {
+  test('replacing who’s invited tells whoever is left out, and a room stays a room', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const [someone, dora] = [ben(), `dora.${++n}@acme.test`];
+    const room = { name: 'Room 4', address: `room4.${n}@acme.test`, room: true };
+    const meeting = microsoft.schedule(account, {
+      subject: 'Workshop planning', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me,
+      attendees: [{ name: 'Ben Ek', address: someone }, { name: 'Cara Lund', address: 'cara@acme.test', optional: true }, room],
+    });
+    const proposed = await claude.act('calendar.update', { event: ref(meeting), attendees: [dora] });
+    assert.ok(proposed.text.includes(`: Send a change from ${account.address} to <${dora}>, "Cara Lund" <cara@acme.test>, and a cancellation to "Ben Ek" <${someone}>, no longer invited, for "Workshop planning"`), proposed.text);
+    const id = proposalIn(proposed.text)!;
+    const shown = (await claude.card('approval', { proposal: id })).proposal!.send;
+    assert.deepEqual(
+      { attendees: shown.attendees, optional: shown.optional, removed: shown.removed, rooms: shown.rooms, changes: shown.changes },
+      {
+        attendees: [{ name: null, address: dora, outside: false }],
+        optional: [{ name: 'Cara Lund', address: 'cara@acme.test', outside: false }],
+        removed: [{ name: 'Ben Ek', address: someone, outside: true }],
+        rooms: [{ name: 'Room 4', address: room.address, outside: false }],
+        changes: ['invited'],
+      },
+    );
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.deepEqual(microsoft.deliveredTo(someone).map((one) => one.meeting), ['cancellation']);
+    // The room is still booked as a room, never invited as a person, and wasn't told anything was cancelled.
+    assert.deepEqual(microsoft.event(account, meeting)!.attendees!.map((one) => [one.address, Boolean(one.optional), Boolean(one.room)]), [[dora, false, false], ['cara@acme.test', true, false], [room.address, false, true]]);
+    assert.ok(!microsoft.deliveredTo(room.address).some((one) => one.meeting === 'cancellation'));
+    assert.ok((await claude.call('read', { ref: `proposal:${id}` })).text.includes('and those no longer invited were told it’s cancelled for them'));
+    await close(w);
+  });
+
+  test('inviting nobody any more waits, and the card shows who’s left out', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const someone = ben();
+    const meeting = microsoft.schedule(account, { subject: 'Kickoff', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }] });
+    const id = proposalIn((await claude.act('calendar.update', { event: ref(meeting), attendees: [] })).text)!;
+    assert.ok(id, 'it waits');
+    const shown = (await claude.card('approval', { proposal: id })).proposal!.send;
+    assert.deepEqual([shown.attendees, shown.optional, shown.removed.map((one: { address: string }) => one.address)], [[], [], [someone]]);
+    assert.deepEqual(microsoft.deliveredTo(someone), []);
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.deepEqual(microsoft.deliveredTo(someone).map((one) => one.meeting), ['cancellation']);
+    await close(w);
+  });
+
+  test('a meeting with only optional people waits to be changed or cancelled', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const someone = ben();
+    const meeting = microsoft.schedule(account, { subject: 'Coffee', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T09:30:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone, optional: true }] });
+    const changes = microsoft.asked.eventChanges;
+    assert.match((await claude.act('calendar.update', { event: ref(meeting), where: 'Café' })).text, /^The change waits for the user to send it/);
+    assert.match((await claude.act('calendar.cancel', { event: ref(meeting) })).text, /^The cancellation waits for the user to send it/);
+    assert.equal(microsoft.asked.eventChanges, changes, 'nothing was changed');
+    assert.deepEqual(microsoft.deliveredTo(someone), []);
+    await close(w);
+  });
+});
+
+describe('approving checks the event is still as it was shown', () => {
+  test('an attendee added, or the agenda edited, in Outlook since stops the change', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const someone = ben();
+    const meeting = () => microsoft.schedule(account, { subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }], html: '<p>Agenda: the budget.</p>' });
+    const joined = meeting();
+    const added = proposalIn((await claude.act('calendar.update', { event: ref(joined), where: 'Room 4' })).text)!;
+    microsoft.changeInOutlook(account, joined, { attendees: [{ name: 'Ben Ek', address: someone }, { name: 'Dora Moe', address: 'dora@acme.test' }] });
+    const edited = meeting();
+    const agenda = proposalIn((await claude.act('calendar.update', { event: ref(edited), where: 'Room 4' })).text)!;
+    microsoft.changeInOutlook(account, edited, { html: '<p>Agenda: the budget, and hiring.</p>' });
+    for (const id of [added, agenda]) {
+      const refused = await sendOnCard(w, id);
+      assert.ok(refused.failed);
+      assert.match(refused.text, /It changed in Outlook after Claude proposed this, so Homing won’t send it/);
+      assert.equal((await stateOf(id)).state, 'open');
+    }
+    assert.deepEqual([microsoft.event(account, joined)!.where, microsoft.event(account, edited)!.where], [undefined, undefined]);
+    assert.deepEqual(microsoft.deliveredTo(someone), []);
+    await close(w);
+  });
+
+  test('an event that became private, or organized by someone never read, is refused at approval', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const someone = ben();
+    const meeting = microsoft.schedule(account, { subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }] });
+    const change = proposalIn((await claude.act('calendar.update', { event: ref(meeting), where: 'Room 4' })).text)!;
+    microsoft.changeInOutlook(account, meeting, { private: true });
+    const invite = microsoft.schedule(account, { subject: 'Partner lunch', start: at('2027-01-13T11:00:00'), end: at('2027-01-13T12:00:00'), organizer: { name: 'Pia Nord', address: 'pia@partner.test' }, attendees: [{ ...me }] });
+    const decline = proposalIn((await claude.act('calendar.respond', { event: ref(invite), answer: 'decline' })).text)!;
+    assert.ok(!(await claude.act('mailbox.never_read', { sender: 'partner.test' })).failed);
+    const changes = microsoft.asked.eventChanges;
+    for (const id of [change, decline]) {
+      const refused = await sendOnCard(w, id);
+      assert.ok(refused.failed);
+      assert.match(refused.text, /It’s private now, or organized by or with someone on your never-read list, so Homing won’t change or answer it\. Nothing was sent\./);
+      assert.equal((await stateOf(id)).state, 'open');
+    }
+    assert.equal(microsoft.asked.eventChanges, changes, 'nothing was changed');
+    assert.deepEqual([microsoft.deliveredTo(someone), microsoft.deliveredTo('pia@partner.test')], [[], []]);
+    await close(w);
+  });
+});
+
+describe('how a change ended is never claimed without knowing', () => {
+  test('a change to the text or how Ana shows is checked by looking when the answer is lost', async () => {
+    const w = await world();
+    const { account, me, claude, ref } = w;
+    const someone = ben();
+    const meeting = microsoft.schedule(account, { subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }], html: '<p>Agenda: the budget.</p>' });
+    const id = proposalIn((await claude.act('calendar.update', { event: ref(meeting), text: 'Agenda:\n- the budget\n- hiring' })).text)!;
+    microsoft.loseAnswerAfterSending();
+    const sent = await sendOnCard(w, id);
+    assert.equal(sent.proposal!.send.outcome, 'sent', sent.text);
+    assert.match(microsoft.event(account, meeting)!.html!, /hiring/);
+    assert.equal(microsoft.deliveredTo(someone).length, 1);
+
+    const block = microsoft.schedule(account, { subject: 'Focus', start: at('2027-01-13T08:00:00'), end: at('2027-01-13T10:00:00'), organizer: me });
+    microsoft.loseAnswerAfterSending();
+    const shown = await claude.act('calendar.update', { event: ref(block), showAs: 'oof' });
+    assert.ok(shown.text.startsWith('Changed "Focus"'), shown.text);
+    assert.equal(microsoft.event(account, block)!.showAs, 'oof');
+    await close(w);
+  });
+
+  test('whether a change shows is only yes when every part can be compared', () => {
+    const event: CalendarEvent = {
+      id: 'e', subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), allDay: false, days: null, zone: null, where: null,
+      organizer: null, attendees: [], showAs: 'busy', answer: 'organizer', join: null, text: 'Agenda:\r\n- the budget', preview: '', private: false, series: false, link: null,
+    };
+    assert.equal(hasChange(event, { text: 'Agenda:\n- the budget' }), true, 'the same words, spaced otherwise');
+    assert.equal(hasChange(event, { text: 'Agenda: hiring' }), undefined, 'text that differs may be the calendar’s own form of it');
+    assert.equal(hasChange({ ...event, text: null }, { text: 'Agenda' }), undefined, 'text Homing didn’t get');
+    assert.equal(hasChange({ ...event, showAs: null }, { showAs: 'oof' }), undefined);
+    assert.equal(hasChange(event, { showAs: 'oof' }), false);
+    assert.equal(hasChange(event, { subject: 'Hiring', text: 'Agenda: hiring' }), false, 'a part that plainly isn’t so');
+  });
+
+  test('an invitation, change or answer Homing can’t find is settled as unknown, never as not sent', async () => {
+    const w = await world();
+    const { account, me, ana, claude, ref } = w;
+    const someone = ben();
+    const meeting = microsoft.schedule(account, { subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }] });
+    const invite = microsoft.schedule(account, { subject: 'Partner lunch', start: at('2027-01-13T11:00:00'), end: at('2027-01-13T12:00:00'), organizer: gunnar, attendees: [{ ...me }] });
+    const ids = [
+      proposalIn((await claude.act('calendar.create', { subject: 'Kickoff', start: '2027-02-01T09:00:00Z', end: '2027-02-01T10:00:00Z', attendees: [someone] })).text)!,
+      proposalIn((await claude.act('calendar.update', { event: ref(meeting), where: 'Room 4' })).text)!,
+      proposalIn((await claude.act('calendar.cancel', { event: ref(meeting) })).text)!,
+      proposalIn((await claude.act('calendar.respond', { event: ref(invite), answer: 'decline' })).text)!,
+    ];
+    const changes = microsoft.asked.eventChanges;
+    for (const id of ids) {
+      // Ana approved it, and Homing stopped before it sent anything.
+      await as({ person: ana.id, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`);
+      await admin`update proposals set outcome_at = now() - interval '3 minutes' where id = ${id}`;
+      assert.equal((await claude.card('approval', { proposal: id })).proposal!.send.outcome, 'sending');
+      await admin`update proposals set outcome_at = now() - interval '61 minutes' where id = ${id}`;
+      assert.equal((await claude.card('approval', { proposal: id })).proposal!.send.outcome, 'unknown');
+      assert.deepEqual([(await stateOf(id)).outcome, (await stateOf(id)).result], ['unknown', null]);
+    }
+    assert.equal(microsoft.asked.eventChanges, changes, 'Homing never sent any itself');
+    await close(w);
+  });
+
+  test('an invitation whose answer is lost is found past the first page of the calendar', async () => {
+    const w = await world();
+    const { account, me, claude } = w;
+    const someone = ben();
+    for (let one = 0; one < 5; one++) microsoft.schedule(account, { subject: `Busy ${one}`, start: at('2027-02-01T08:30:00'), end: at('2027-02-01T11:00:00'), organizer: me });
+    microsoft.shortPages(account, 2);
+    const id = proposalIn((await claude.act('calendar.create', { subject: 'Kickoff', start: '2027-02-01T09:00:00Z', end: '2027-02-01T10:00:00Z', attendees: [someone] })).text)!;
+    microsoft.loseAnswerAfterSending();
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.equal(microsoft.events(account).filter((one) => one.subject === 'Kickoff').length, 1);
+    await close(w);
+  });
+});
+
+describe('all-day events keep their own days', () => {
+  test('in Pacific/Auckland in January, thirteen hours ahead of UTC', async () => {
+    const w = await world();
+    const { account, claude } = w;
+    const auckland = { day: '2027-01-08', timeZone: 'Pacific/Auckland' };
+    const away = await claude.act('calendar.create', { subject: 'Away', ...auckland, showAs: 'oof' });
+    assert.ok(away.text.startsWith(`Made "Away", all day on 2027-01-08 at once`), away.text);
+    const kept = microsoft.events(account).find((one) => one.subject === 'Away')!;
+    assert.deepEqual([kept.allDay, kept.zone, kept.start.toISOString(), kept.end.toISOString()], [true, 'Pacific/Auckland', '2027-01-08T00:00:00.000Z', '2027-01-09T00:00:00.000Z']);
+    assert.match((await claude.call('act', { action: 'calendar.list', input: { from: '2027-01-08', until: '2027-01-08' } })).text, /all day on 2027-01-08/);
+
+    // Moved a day on, with Microsoft's answer lost, it's checked by its days there.
+    microsoft.loseAnswerAfterSending();
+    const moved = await claude.act('calendar.update', { event: w.ref(kept.id), ...auckland, day: '2027-01-09' });
+    assert.ok(moved.text.startsWith('Changed "Away", all day on 2027-01-09'), moved.text);
+
+    const id = proposalIn((await claude.act('calendar.create', { subject: 'Offsite', ...auckland, days: 2, attendees: [ben()] })).text)!;
+    const shown = (await claude.card('approval', { proposal: id })).proposal!.send;
+    assert.deepEqual([shown.allDay, shown.days], [true, { first: '2027-01-08', count: 2 }]);
+    assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /all day from 2027-01-08 to 2027-01-09/);
+    await close(w);
+  });
+});
+
 describe('what Homing won’t do', () => {
   test('calendar.free finds a time for work accounts and is refused for personal', async () => {
     const w = await world();
@@ -359,10 +567,19 @@ describe('what Homing won’t do', () => {
     assert.ok(!free.failed, free.text);
     assert.ok(free.text.includes(`- <${account.address}>: busy 2027-01-11 08:00 to 08:30.`), free.text);
     assert.ok(free.text.includes(`- <${cara.address}>: busy 2027-01-11 09:00 to 10:00; tentative 2027-01-11 15:00 to 16:00.`), free.text);
-    assert.ok(free.text.includes(`- <${someone}>: Microsoft couldn't tell, as for someone outside the user's organization.`), free.text);
+    assert.ok(free.text.includes(`- <${someone}>: Homing couldn't tell when they're busy, as for someone outside the user's organization, so don't count them free.`), free.text);
     // Never what or where.
     assert.ok(!/Salary|HR office|gym/.test(free.text), free.text);
     assert.match((await claude.act('calendar.free', { people: [cara.address], from: '2027-01-01', until: '2027-01-31' })).text, /free and busy times cover at most 14 at once/);
+
+    // A busy time Homing can't read, or one in another zone than asked, never makes someone look free.
+    for (const badTime of ['another zone', 'not a time'] as const) {
+      const dora = work('Dora');
+      microsoft.schedule(dora, { subject: 'Board meeting', start: at('2027-01-11T09:00:00'), end: at('2027-01-11T10:00:00'), organizer: { name: dora.name, address: dora.address }, badTime });
+      microsoft.schedule(dora, { subject: 'Lunch', start: at('2027-01-11T11:00:00'), end: at('2027-01-11T12:00:00'), organizer: { name: dora.name, address: dora.address } });
+      const unread = await claude.act('calendar.free', { people: [dora.address], from: '2027-01-11', until: '2027-01-11' });
+      assert.ok(unread.text.includes(`- <${dora.address}>: Homing couldn't tell when they're busy`), unread.text);
+    }
 
     const p = await world({ account: personal('Ana') });
     const schedules = microsoft.asked.schedules;

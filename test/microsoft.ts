@@ -40,15 +40,16 @@
 // it lists as its calendar view does, each occurrence on its own, reads by
 // id, and searches with the Search API, only in work and school accounts. It
 // gives an all-day event from midnight to midnight in its own time zone, as
-// Graph does, and can give an event's times badly. It gives the free and busy
-// times of accounts in the same organization, never to a personal account.
+// Graph does, and can give an event's times badly, there and in free and busy
+// times. It gives the free and busy times of accounts in the same
+// organization, never to a personal account. A room is invited as a resource.
 //
 // A calendar can be written to, with Calendars.ReadWrite: an event made, once
 // for each transactionId, in UTC, a Windows time zone or one of the IANA ones
 // Graph documents, never another; changed, deleted, or cancelled by its
 // organizer; or an invitation answered. Invitations, changes and
-// cancellations reach everyone invited, and their calendars when they're
-// accounts here; answers reach the organizer, and the organizer's event. The
+// cancellations reach everyone invited, and a change everyone it leaves out,
+// and their calendars when they're accounts here; answers reach the organizer, and the organizer's event. The
 // answer to a change can be lost on the way back, as a send's can.
 
 import { execFileSync } from 'node:child_process';
@@ -161,7 +162,8 @@ export interface CalendarEntry {
   zone?: string;
   where?: string;
   organizer: { name: string; address: string };
-  attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none'; optional?: boolean }[];
+  /** Who's invited, each with their answer, as optional, or as a room booked for it. */
+  attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none'; optional?: boolean; room?: boolean }[];
   /** The account's own answer: organizer by default when it organizes it, and otherwise not answered. */
   answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded';
   /** A Teams meeting, with its link. */
@@ -206,7 +208,7 @@ const graphDateTime = (at: Date) => ({ dateTime: at.toISOString().replace(/\.\d+
 /** Outlook's names for the time zones tests use, as IANA names them. */
 const zones: Record<string, string> = { 'W. Europe Standard Time': 'Europe/Berlin', 'Pacific Standard Time': 'America/Los_Angeles', 'Tokyo Standard Time': 'Asia/Tokyo', UTC: 'UTC' };
 /** Some of the IANA time zones Graph documents for an event's times, one for each Windows zone, which it takes as they are. It refuses others, such as Europe/Oslo. */
-const documented = new Set(['Europe/Berlin', 'Europe/London', 'Europe/Paris', 'Europe/Warsaw', 'Africa/Lagos', 'America/New_York', 'America/Los_Angeles', 'Asia/Tokyo', 'Etc/GMT']);
+const documented = new Set(['Europe/Berlin', 'Europe/London', 'Europe/Paris', 'Europe/Warsaw', 'Africa/Lagos', 'America/New_York', 'America/Los_Angeles', 'Asia/Tokyo', 'Pacific/Auckland', 'Etc/GMT']);
 
 /** How many minutes a time zone, by its IANA name, is ahead of UTC at a moment. */
 function offsetIn(zone: string, at: Date): number {
@@ -1049,7 +1051,7 @@ export class MicrosoftStandIn {
       originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
       location: { displayName: event.where ?? '' },
       organizer: { emailAddress: event.organizer },
-      attendees: (event.attendees ?? []).map(({ answer, optional, ...emailAddress }) => ({ type: optional ? 'optional' : 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
+      attendees: (event.attendees ?? []).map(({ answer, optional, room, ...emailAddress }) => ({ type: room ? 'resource' : optional ? 'optional' : 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
       responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
       sensitivity: event.private ? 'private' : 'normal',
       showAs: event.showAs ?? 'busy',
@@ -1113,7 +1115,7 @@ export class MicrosoftStandIn {
     const invitedOf = (value: unknown) =>
       (Array.isArray(value) ? value : []).map((one) => {
         const { emailAddress, type } = one as { emailAddress?: { name?: string; address?: string }; type?: string };
-        return { name: emailAddress?.name ?? emailAddress?.address ?? '', address: emailAddress?.address ?? '', ...(type === 'optional' && { optional: true }) };
+        return { name: emailAddress?.name ?? emailAddress?.address ?? '', address: emailAddress?.address ?? '', ...(type === 'optional' && { optional: true }), ...(type === 'resource' && { room: true }) };
       });
     /** What the body says of an event, onto it, or why Graph refuses it. */
     const apply = (event: Partial<KeptEvent>): string | undefined => {
@@ -1223,8 +1225,9 @@ export class MicrosoftStandIn {
               status: event.showAs ?? (event.answer === 'tentativelyAccepted' ? 'tentative' : 'busy'),
               subject: event.subject,
               location: event.where ?? '',
-              start: graphDateTime(timesOf(event).start),
-              end: graphDateTime(timesOf(event).end),
+              // An event whose times Graph gives badly here gives them badly in free and busy times too.
+              start: event.badTime === 'not a time' ? { dateTime: 'soon', timeZone: 'UTC' } : { ...graphDateTime(timesOf(event).start), ...(event.badTime === 'another zone' && { timeZone: 'Pacific Standard Time' }) },
+              end: event.badTime === 'not a time' ? { dateTime: 'later', timeZone: 'UTC' } : { ...graphDateTime(timesOf(event).end), ...(event.badTime === 'another zone' && { timeZone: 'Pacific Standard Time' }) },
             }));
           return { scheduleId: address, availabilityView: '', scheduleItems: items, workingHours: { daysOfWeek: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday'], startTime: '08:00:00.0000000', endTime: '17:00:00.0000000', timeZone: { name: 'W. Europe Standard Time' } } };
         }),

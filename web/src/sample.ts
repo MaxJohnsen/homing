@@ -912,12 +912,15 @@ const sampleInvitation: EventSendData = {
   start: '2027-01-12T09:00:00Z',
   end: '2027-01-12T10:00:00Z',
   allDay: false,
+  days: null,
   zone: 'Europe/Oslo',
   where: 'Meeting room 4',
   teams: true,
   organizer: { name: null, address: 'ana.berg@acme.no', outside: false },
   attendees: [{ name: null, address: 'ben@beta.no', outside: true }, { name: null, address: 'cara.lund@acme.no', outside: false }],
   optional: [{ name: null, address: 'gunnar@northwind.no', outside: true }],
+  removed: [],
+  rooms: [],
   text: 'Hi both,\n\nLet’s plan the January workshop: agenda, who presents, and the room.\n\nAna',
   changes: [],
   answer: null,
@@ -952,7 +955,20 @@ export const declineProposal: ProposalData = {
 export const updateProposal: ProposalData = {
   ...invitationProposal,
   id: 'send-4',
-  send: { ...sampleInvitation, what: 'update', start: '2027-01-12T13:00:00Z', end: '2027-01-12T14:00:00Z', text: '', changes: ['time'], link: 'https://outlook.office365.com/calendar/item/sample' },
+  // Moved to the afternoon, without Gunnar, in the room it had booked.
+  send: {
+    ...sampleInvitation,
+    what: 'update',
+    start: '2027-01-12T13:00:00Z',
+    end: '2027-01-12T14:00:00Z',
+    where: 'Meeting room 4',
+    optional: [],
+    removed: [{ name: null, address: 'gunnar@northwind.no', outside: true }],
+    rooms: [{ name: 'Meeting room 4', address: 'room4@acme.no', outside: false }],
+    text: '',
+    changes: ['time', 'invited'],
+    link: 'https://outlook.office365.com/calendar/item/sample',
+  },
 };
 export const cancelProposal: ProposalData = {
   ...invitationProposal,
