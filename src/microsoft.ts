@@ -234,9 +234,8 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         inOrder: {
           standard,
           list: async (access, window) => listMail(await boxOf(access), window),
-          search: async (access, words) => searchInOrder(await boxOf(access), words),
+          search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),
         },
-        arrived: async (access, window) => arrivedMail(await boxOf(access), window),
         // Writing drafts and organizing mail, at once, and sending what its owner approves.
         actions: {
           send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
@@ -445,14 +444,13 @@ const standard: Record<string, string> = { junkemail: 'Junk Email', deleteditems
  * How many requests one use of a mailbox makes to Graph at most, such as one stretch of it in
  * order, a search or reading an email, so each stays well under a minute; how many at once, as
  * Graph takes them for one mailbox; how many emails a page of the mailbox in order holds; and how
- * many pages one stretch asks for at most, and for how long it asks for more, so it ends well
- * within its time limit however much of the mail is never read.
+ * many pages one stretch asks for at most, so it ends well within its time limit however much of
+ * the mail is never read. How long it asks for more is Homing's to say, by its time limit.
  */
 export const mostRequests = 40;
 const atOnce = 4;
 const pageSize = 250;
 export const pagesAtMost = 10;
-const askingFor = 25_000;
 
 /** One use of a mailbox has asked Graph as much as it may. */
 class AskedEnough extends Error {}
@@ -466,11 +464,13 @@ interface Asking {
   change(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<Record<string, unknown>>;
 }
 
-/** One use of the account's mailbox: what's never read there, and where its emails are. */
+/** One use of the account's mailbox: what's never read there, where its emails are, and the folder of what its owner sent. */
 interface Mailbox extends Asking {
   never: NeverRead;
   /** Where an email is, its own folder's name first, or undefined when Homing can't tell. */
   where(message: Record<string, unknown>): Promise<Where | undefined>;
+  /** The id of the folder Outlook keeps what its owner sent in, Sent Items in any language, or null when it has none. */
+  sent(): Promise<string | null>;
   /** Says, once, that Graph didn't translate ids a search found, and how. */
   untranslated(how: string): void;
   /** Records the email an action acted on, once Graph did it. */
@@ -494,13 +494,15 @@ interface Folder {
 
 /**
  * What Homing remembers of a mailbox's folders for ten minutes, so it reads each once in that time,
- * not for each email or use: each folder by its id, and the top of the mailbox, which the four the
- * never-read list starts with are in, with their names. A folder renamed or moved meanwhile shows
- * once it's forgotten. Of a hundred mailboxes at most, the oldest forgotten first, 2,000 folders each.
+ * not for each email or use: each folder by its id, the top of the mailbox, which the four the
+ * never-read list starts with are in, with their names, and the folder of what its owner sent. A
+ * folder renamed or moved meanwhile shows once it's forgotten. Of a hundred mailboxes at most, the
+ * oldest forgotten first, 2,000 folders each.
  */
 interface Known {
   until: number;
   top?: Promise<{ id: string | null; names: Set<string> }>;
+  sent?: Promise<string | null>;
   folders: Map<string, Promise<Folder | undefined>>;
 }
 const knownFor = 10 * 60_000;
@@ -541,7 +543,11 @@ async function asking(settings: MicrosoftSettings, access: Access): Promise<Aski
 async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
   const { get, post, change } = await asking(settings, access);
   const never = access.neverRead ?? [];
-  return { get, post, change, never, where: whereIn(get, knownOf(memory, access.connection), namesFolders(never), unplaced), untranslated, acted: access.acted };
+  const known = knownOf(memory, access.connection);
+  // The folder of what its owner sent, by its well-known name, read once while it's remembered.
+  const sent = () =>
+    (known.sent ??= get('/v1.0/me/mailFolders/sentitems?$select=id').then((body) => (typeof body.id === 'string' ? body.id : null), (error) => gone(error) ?? null));
+  return { get, post, change, never, where: whereIn(get, known, namesFolders(never), unplaced), sent: () => sent().catch((error) => ((known.sent = undefined), Promise.reject(error))), untranslated, acted: access.acted };
 }
 
 /** Graph doesn't have it. */
@@ -608,18 +614,21 @@ function whereIn(get: Mailbox['get'], known: Known, up: boolean, unplaced: () =>
  * The one place Homing reads mail for anyone: every email Graph gives goes through it before
  * anything else sees it, and what's never read is left out here, as the never-read list says, by
  * where it is and who it's from and to. Where each is, Homing finds out in their order, as many at
- * once as Graph takes. Emails it has no requests left to place, a list in order stops before;
- * anything else leaves them out.
+ * once as Graph takes, and with its folder's name, whether it's in the folder of what its owner
+ * sent. Emails it has no requests left to place, a list in order stops before; anything else leaves
+ * them out.
  */
 async function keptOf(box: Mailbox, messages: Record<string, unknown>[], { names = false, stop = false } = {}) {
-  const placed = names || namesFolders(box.never) ? await inTurn(messages, (message) => box.where(message).catch((error) => (error instanceof AskedEnough ? 'asked enough' : Promise.reject(error)))) : [];
-  const kept: { message: Record<string, unknown>; folder: string | null }[] = [];
+  const asked = (error: unknown) => (error instanceof AskedEnough ? 'asked enough' as const : Promise.reject(error));
+  const sent = names && messages.length ? await box.sent().catch(asked) : null;
+  const placed = names || namesFolders(box.never) ? await inTurn(messages, (message) => box.where(message).catch(asked)) : [];
+  const kept: { message: Record<string, unknown>; folder: string | null; sent: boolean }[] = [];
   for (const [index, message] of messages.entries()) {
     const where = placed[index] ?? null;
     if (where === 'asked enough' && stop) return { kept, stoppedAt: message as Record<string, unknown> | undefined };
     const parties = [...addressesOf([message.from]), ...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients), ...addressesOf(message.bccRecipients)];
     if (withheld({ parties, where: where === 'asked enough' ? null : where }, box.never)) continue;
-    kept.push({ message, folder: (where !== 'asked enough' && where?.names[0]) || null });
+    kept.push({ message, folder: (where !== 'asked enough' && where?.names[0]) || null, sent: typeof sent === 'string' && message.parentFolderId === sent });
   }
   return { kept };
 }
@@ -693,12 +702,15 @@ async function immutable(use: Asking & { untranslated(how: string): void }, foun
 
 /**
  * Words as one search in Outlook's syntax, quoted and encoded for a request, or undefined when
- * nothing's left of them. Within days, as KQL's received from one day to another goes before them.
+ * nothing's left of them. Within days, KQL's received from one day to another, both whole, and the
+ * words in parentheses after AND, without any of their own, so an OR among them can't reach past
+ * those days.
  */
 function searchOf(words: string, received?: { first: string; last: string }): string | undefined {
   // Whole characters, so an emoji is never cut in half, which no address can carry.
-  const search = Array.from(words.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()).slice(0, 255).join('');
-  const kql = received ? `received:${received.first}..${received.last} ${search}` : search;
+  const plain = received ? words.replace(/[()]/g, ' ') : words;
+  const search = Array.from(plain.toWellFormed().replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()).slice(0, 255).join('');
+  const kql = received ? `received:${received.first}..${received.last} AND (${search})` : search;
   return search ? encodeURIComponent(`"${kql.replace(/[\\"]/g, '\\$&')}"`) : undefined;
 }
 
@@ -707,19 +719,24 @@ export const searchGives = 1_000;
 
 /**
  * Every email the mailbox's own search finds for some words, as the mailbox in order lists them,
- * without what's never read, so one subject can be followed forward. Graph sorts what it finds by
- * when each was sent, in an order it doesn't document, so the caller puts them in order. It gives
- * a thousand at most, and Graph's own next link leads on, within the same bounds as the mailbox in
- * order: when Homing stops before Graph gave all it found, or Graph gave as many as it gives, it says
- * so, since more may match.
+ * without what's never read, so one subject can be followed forward, or, from one moment until
+ * another, so a search by days finds them then. Graph sorts what it finds by when each was sent, in
+ * an order it doesn't document, so the caller puts them in order. It gives a thousand at most, and
+ * Graph's own next link leads on, within the same bounds as the mailbox in order: when Homing stops
+ * before Graph gave all it found, or Graph gave as many as it gives, it says so, since more may
+ * match. Within moments, KQL's received takes whole days, which Exchange may read in the mailbox's
+ * own time zone, so it asks for the days those moments are on in any time zone, 12 hours behind UTC
+ * to 14 ahead, and keeps only what arrived within the moments asked for.
  */
-export async function searchInOrder(box: Mailbox, words: string): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }> {
-  const search = searchOf(words);
+export async function searchInOrder(box: Mailbox, words: string, { asking, from, until }: { asking: number; from?: Date; until?: Date }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }> {
+  const day = (at: Date, hours: number) => new Date(at.getTime() + hours * 60 * 60_000).toISOString().slice(0, 10);
+  const search = searchOf(words, from && until && { first: day(from, -12), last: day(until, 14) });
   if (!search) return { listed: [] };
   let link: string | undefined = `/v1.0/me/messages?$search=${search}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
   const listed: Listed[] = [];
   const started = Date.now();
   let given = 0;
+  const within = (found: Listed[]) => (from && until ? found.filter((email) => email.at! >= from && email.at! < until) : found);
   for (let pages = 1; link; pages++) {
     let page: Awaited<ReturnType<typeof searchPage>>;
     try {
@@ -731,17 +748,20 @@ export async function searchInOrder(box: Mailbox, words: string): Promise<{ list
     if (page.value.map(summaryOf).some((summary) => !summary.at)) throw new MicrosoftUnreachable('Graph');
     given += page.given;
     const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-    listed.push(...kept.map(({ message, folder }) => listedOf(message, folder)));
+    listed.push(...within(kept.map(listedOf)));
     if (stoppedAt) return { listed, stopped: true };
     link = page.next;
-    if (link && (pages >= pagesAtMost || Date.now() - started > askingFor)) return { listed, stopped: true };
+    if (link && (pages >= pagesAtMost || Date.now() - started > asking)) return { listed, stopped: true };
   }
   return given >= searchGives ? { listed, capped: searchGives } : { listed };
 }
 
-/** An email as the mailbox in order lists it: its envelope, with its To and Cc, its first words and its folder by name. */
-function listedOf(message: Record<string, unknown>, folder: string | null): Listed {
-  return { ...emailFound(summaryOf(message)), audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 }, where: folder };
+/**
+ * An email as the mailbox in order lists it: its envelope, with its To and Cc, its first words, its
+ * folder by name, and whether it's in the folder of what its owner sent.
+ */
+function listedOf({ message, folder, sent }: { message: Record<string, unknown>; folder: string | null; sent: boolean }): Listed {
+  return { ...emailFound(summaryOf(message)), audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 }, where: folder, ...(sent && { sent }) };
 }
 
 /**
@@ -878,31 +898,35 @@ const graphTime = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
 
 /**
  * The mailbox in order (connectors.ts): every email in every folder, what its owner sent too, by
- * when it arrived, oldest first, from one moment until another, without what's never read. Each
- * comes with who it's from and to, its subject, when it arrived, its conversation, its folder by name
- * and its first words, as Graph previews them, and never its text. Graph gives the first words of
- * what's never read too, as it does for search, and they're left out with the email. Graph's own
- * next link leads on, as its documentation asks, since a page may hold fewer than asked for. It
- * stops once it has more than most, past the first second, or, so each use gets further however
- * much of the mail is never read, after so many pages or so long, or at the most requests one use
- * makes. Then it got through to the second of the last email it looked at, since more may have
- * arrived in that same second. When that's the second it began at and that second alone filled the
- * pages it asks for, it got through that second, partly. When time or requests ran out there, it's
- * no answer: nothing moves, and the next use tries again.
+ * when it arrived, oldest first, or newest first, from one moment until another, without what's
+ * never read. Each comes with who it's from and to, its subject, when it arrived, its conversation,
+ * its folder by name, whether it's in the folder of what its owner sent, and its first words, as
+ * Graph previews them, and never its text. Graph gives the first words of what's never read too, as
+ * it does for search, and they're left out with the email. Graph's own next link leads on, as its
+ * documentation asks, since a page may hold fewer than asked for. It stops once it has more than
+ * most, past the first second, or, so each use gets further however much of the mail is never read,
+ * after so many pages or as long as it may ask, or at the most requests one use makes. Then it got
+ * through to the second of the last email it looked at, since more may have arrived in that same
+ * second. When that's the second it began at and that second alone filled the pages it asks for, it
+ * got through that second, partly. When time or requests ran out there, it's no answer: nothing
+ * moves, and the next use tries again. Newest first, it gets back to the second after the last it
+ * looked at, the same way.
  */
-export async function listMail(box: Mailbox, { from, until, most }: { from: Date; until: Date; most: number }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }> {
+export async function listMail(box: Mailbox, { from, until, most, asking, newest = false }: { from: Date; until: Date; most: number; asking: number; newest?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }> {
   const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
-  let link: string | undefined = `/v1.0/me/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime asc')}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
+  let link: string | undefined = `/v1.0/me/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
   const listed: Listed[] = [];
   const started = Date.now();
   let last: Date | undefined;
+  const after = (at: Date) => new Date(second(at).getTime() + 1000);
   const stop = (at: Date | undefined, crowded = false) => {
     // Pages without a single email, which Graph doesn't give, are no answer.
     if (!at) throw new MicrosoftUnreachable('Graph');
-    const through = second(at);
-    if (through > from) return { listed: listed.filter((line) => line.at! < through), through };
+    // Every email but those of the second of the last one looked at, which may go on.
+    const through = newest ? after(at) : second(at);
+    if (newest ? through < until : through > from) return { listed: listed.filter((line) => (newest ? line.at! >= through : line.at! < through)), through };
     if (!crowded) throw new MicrosoftUnreachable('in time');
-    return { listed, through: new Date(through.getTime() + 1000), partly: true };
+    return { listed, through: newest ? second(at) : after(at), partly: true };
   };
   for (let pages = 1; link; pages++) {
     let page: ReturnType<typeof pageOf>;
@@ -916,49 +940,16 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
     const summaries = page.value.map(summaryOf);
     if (summaries.some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
     const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-    for (const { message, folder } of kept) listed.push(listedOf(message, folder));
+    for (const one of kept) listed.push(listedOf(one));
     if (stoppedAt) return stop(summaryOf(stoppedAt).at!);
     // What's left out still counts for where the list got to.
     last = summaries.at(-1)?.at ?? last;
-    if (listed.length > most && last && second(last) > second(listed[0].at!)) return stop(last);
+    if (listed.length > most && last && second(last).getTime() !== second(listed[0].at!).getTime()) return stop(last);
     link = page.next;
     if (link && pages >= pagesAtMost) return stop(last, true);
-    if (link && Date.now() - started > askingFor) return stop(last);
+    if (link && Date.now() - started > asking) return stop(last);
   }
-  return { listed, through: until };
-}
-
-/** How many emails the page of what arrived between two days holds, so a search can say how many more there are than it shows. */
-const arrivedPage = 100;
-
-/**
- * What arrived in the account's mailbox from one moment until another, for `search` with days:
- * one page, newest first, from every folder as the mailbox in order has them, without what's never
- * read, each with its folder and first words. With words, it's the mailbox's own search within
- * those days, by KQL's received from a day before to a day after, since Exchange may read days in
- * the mailbox's own time zone, keeping only what arrived within the moments asked for, its ids
- * translated as any search's are. More may have come when Graph's page leads on, or when Homing
- * ran out of requests placing emails in their folders.
- */
-export async function arrivedMail(box: Mailbox, { from, until, words }: { from: Date; until: Date; words?: string }): Promise<{ listed: Listed[]; more: boolean }> {
-  let page: { value: Record<string, unknown>[]; next?: string };
-  if (words === undefined) {
-    const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
-    page = pageOf(await box.get(`/v1.0/me/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${arrivedPage}&$select=${lineFields},bodyPreview`));
-  } else {
-    const day = (at: Date, days: number) => new Date(at.getTime() + days * dayLength).toISOString().slice(0, 10);
-    const search = searchOf(words, { first: day(from, -1), last: day(until, 0) });
-    if (!search) return { listed: [], more: false };
-    page = await searchPage(box, `/v1.0/me/messages?$search=${search}&$top=${arrivedPage}&$select=${lineFields},bodyPreview`);
-  }
-  // Every one an email, with its id and when it arrived, or it's no answer.
-  if (page.value.map(summaryOf).some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
-  const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-  const listed = kept
-    .map(({ message, folder }) => listedOf(message, folder))
-    .filter((email) => email.at! >= from && email.at! < until)
-    .sort((a, b) => b.at!.getTime() - a.at!.getTime());
-  return { listed, more: page.next !== undefined || stoppedAt !== undefined };
+  return { listed, through: newest ? from : until };
 }
 
 /**
@@ -1668,7 +1659,8 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
   const allDay = body.isAllDay === true;
   const zone = text(body.originalStartTimeZone);
-  const own = allDay ? ianaOf(zone) : null;
+  const iana = ianaOf(zone);
+  const own = allDay ? iana : null;
   const at = (value: unknown) => {
     const { dateTime, timeZone } = (value ?? {}) as { dateTime?: unknown; timeZone?: unknown };
     if (typeof dateTime !== 'string' || timeZone !== 'UTC') return null;
@@ -1692,6 +1684,7 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     allDay,
     days: allDay && start ? daysIn(start, end, own) : null,
     zone,
+    iana,
     where: text((body.location as { displayName?: unknown } | null)?.displayName),
     organizer: addressesOf([body.organizer])[0] ?? null,
     attendees: attendees.flatMap((attendee) => {

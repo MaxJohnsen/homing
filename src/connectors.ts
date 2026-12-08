@@ -6,11 +6,11 @@
 // a token and Homing's time limit. Everything it gives back is outside
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
-// assistant, give what's in it between two days to a search, and has
-// actions, each with the permissions it needs, which
-// Homing checks before it asks the system anything. A kind where Homing does
-// what others would get, such as a mailbox's drafts or a calendar's
-// invitations, says how to send what its owner approved.
+// assistant, or newest first between two moments for a search by days, as a
+// calendar gives its agenda then, and has actions, each with the permissions
+// it needs, which Homing checks before it asks the system anything. A kind
+// where Homing does what others would get, such as a mailbox's drafts or a
+// calendar's invitations, says how to send what its owner approved.
 
 import type { Agenda } from './calendar.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
@@ -129,15 +129,10 @@ export interface PlaceKind {
   inOrder?: InOrder;
   /**
    * For `search` with days, in a calendar: its events from one moment until another, each occurrence
-   * of a series once, by when each starts, without anyone's text, within the bounds of one use.
+   * of a series once, by when each starts, without anyone's text, within the bounds of one use. A
+   * kind read in order gives what's in it by days through that instead, newest first.
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
-  /**
-   * For `search` with days, in a mailbox: what arrived from one moment until another, newest first,
-   * or with words what its own search finds for them then, as one page of the system's gives them,
-   * without what's never read, and whether more may have come than that page.
-   */
-  arrived?(access: Access, window: { from: Date; until: Date; words?: string }): Promise<{ listed: Listed[]; more: boolean }>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
@@ -189,8 +184,9 @@ export interface Sent {
 
 /**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
- * §8). Homing keeps where reading began, the place it reached and what is never read; the
- * connector lists, and withholds what's never read wherever it reads the place.
+ * §8), or newest first, for a search by days (§10). Homing keeps where reading began, the place it
+ * reached and what is never read; the connector lists, and withholds what's never read wherever it
+ * reads the place.
  */
 export interface InOrder {
   /**
@@ -201,23 +197,30 @@ export interface InOrder {
   /**
    * The items that came from one moment until another, oldest first, without what's never read:
    * every one up to the whole second it says it got through, which is until when nothing more came
-   * before it. It stops once it has more than most, or has asked the system as much or as long as
-   * it may at once, so through may be sooner, though always after from: when the second it begins
-   * at alone holds more than it ever asks for at once, it gives what it found of that second,
-   * through it, partly, and when time or requests ran out there, it fails, so the next tries again.
+   * before it. It stops once it has more than most, or has asked the system as much as it may at once
+   * or for as long as asking says, in milliseconds, so through may be sooner, though always after
+   * from: when the second it begins at alone holds more than it ever asks for at once, it gives what
+   * it found of that second, through it, partly, and when time or requests ran out there, it fails,
+   * so the next tries again. Newest first, the same the other way: every one from the whole second
+   * it got back to, which is from when nothing more came after it, until until.
    */
-  list(access: Access, window: { from: Date; until: Date; most: number }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }>;
+  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }>;
   /**
    * The items the system's own search finds for some words, as a list in order gives them, in any
-   * order, without what's never read, so Homing can follow one subject forward. Whether that's all
-   * it found: capped when its search gives so many at most and gave that many, stopped when it had
-   * asked the system as much or as long as it may at once. A kind without it is still read in order.
+   * order, without what's never read, so Homing can follow one subject forward, or, from one moment
+   * until another, look for them then. Whether that's all it found: capped when its search gives so
+   * many at most and gave that many, stopped when it had asked the system as much as it may at once,
+   * or for as long as asking says. A kind without it is still read in order.
    */
-  search?(access: Access, words: string): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }>;
+  search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }>;
 }
 
-/** An item as a list in order gives it: its envelope, its first words, and where it is there, such as an email's folder by name. */
-export type Listed = Found & { where: string | null };
+/**
+ * An item as a list in order gives it: its envelope, its first words, and where it is there, such
+ * as an email's folder by name, and whether its owner sent it, as the system keeps what they sent,
+ * never by who it says it's from, which anyone can write.
+ */
+export type Listed = Found & { where: string | null; sent?: boolean };
 
 /**
  * What's never read in a place, whoever asks, until its owner takes it off: senders by an address

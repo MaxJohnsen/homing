@@ -56,6 +56,12 @@ export function AppPage() {
   useEffect(() => {
     if (me && visited) opened(visited);
   }, [me, visited, opened]);
+  // The time zone you're in, so your assistant's search by days takes your days. Homing keeps it only when it changed.
+  const signedIn = Boolean(me);
+  useEffect(() => {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (signedIn && timeZone) api('/api/me/time-zone', { timeZone }).catch(() => {});
+  }, [signedIn]);
 
   if (!me || !spaces) {
     return failed(meLoad.error, spacesLoad.error) ? (

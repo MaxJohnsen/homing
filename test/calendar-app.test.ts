@@ -93,11 +93,11 @@ async function assistantOf(who: Member): Promise<Session> {
 /** Ana's week in Acme, from Monday 4 January 2027: a weekly meeting she runs, a budget review Gunnar runs, and more. */
 const week = { from: '2027-01-04', until: '2027-01-10' };
 
-/** The part of an answer under a heading that starts so, up to the next heading, or empty when there's none. */
+/** The part of an answer under a place's heading that starts so, up to the next place's, or empty when there's none. */
 function section(text: string, heading: string): string {
-  const at = text.indexOf(`\n## ${heading}`);
+  const at = text.indexOf(`\n# ${heading}`);
   if (at < 0) return '';
-  const end = text.indexOf('\n\n## ', at + 1);
+  const end = text.indexOf('\n\n# ', at + 1);
   return text.slice(at + 1, end < 0 ? undefined : end);
 }
 
@@ -378,20 +378,20 @@ test('a search with days gives the agenda between them, each occurrence of a ser
   const lines = eventsIn(agenda.text);
   const [sync] = microsoft.occurrences(account, events.sync);
   assert.deepEqual(lines, [
-    `- 2027-01-04 08:00 to 08:30 UTC (its own time zone: "W. Europe Standard Time"): "Weekly sync", at "Room 4", organized by "Ana Berg" <${account.address}>, 3 invited, the user organizes it, with a Teams link, id ${sync}`,
-    `- 2027-01-05 10:00 to 11:00 UTC (its own time zone: "W. Europe Standard Time"): "Northwind budget review", at "Northwind, floor 3", organized by "Gunnar Lie" <gunnar@northwind.test>, 2 invited, the user accepted, id ${events.review}`,
-    `- 2027-01-06 14:00 to 15:00 UTC (its own time zone: "W. Europe Standard Time"): private, id ${events.dentist}`,
-    `- 2027-01-07 12:00 to 13:00 UTC (its own time zone: "W. Europe Standard Time"): "Growth hacking webinar", organized by "Spammy News" <news@spam.test>, 1 invited, the user hasn't answered, id ${events.webinar}`,
+    `- 2027-01-04 08:00 to 08:30 (its own time zone: "W. Europe Standard Time"): "Weekly sync", at "Room 4", organized by "Ana Berg" <${account.address}>, 3 invited, the user organizes it, with a Teams link, id ${sync}`,
+    `- 2027-01-05 10:00 to 11:00 (its own time zone: "W. Europe Standard Time"): "Northwind budget review", at "Northwind, floor 3", organized by "Gunnar Lie" <gunnar@northwind.test>, 2 invited, the user accepted, id ${events.review}`,
+    `- 2027-01-06 14:00 to 15:00 (its own time zone: "W. Europe Standard Time"): private, id ${events.dentist}`,
+    `- 2027-01-07 12:00 to 13:00 (its own time zone: "W. Europe Standard Time"): "Growth hacking webinar", organized by "Spammy News" <news@spam.test>, 1 invited, the user hasn't answered, id ${events.webinar}`,
     `- all day from 2027-01-08 to 2027-01-09: "Team offsite", organized by "Ana Berg" <${account.address}>, nobody invited, the user organizes it, id ${events.offsite}`,
   ]);
-  assert.ok(agendaIn(agenda.text).startsWith(`## The user's calendar ${account.address} in Acme (space:${acme}), from 2027-01-04 to 2027-01-10\nIt lists 5 events from 2027-01-04 to 2027-01-10, in UTC`), agenda.text);
+  assert.ok(agendaIn(agenda.text).startsWith(`# The user's calendar ${account.address} in Acme (space:${acme}), from 2027-01-04 to 2027-01-10\nIt lists 5 events from 2027-01-04 to 2027-01-10, by when each starts`), agenda.text);
   assert.ok(agenda.text.includes(`\`read\` opens one by its reference, microsoft:${calendar}: and the id`));
 
   // The week after: the weekly meeting's next occurrence, alone.
   const next = await claude.call('search', { from: '2027-01-11', until: '2027-01-17' });
   assert.deepEqual(eventsIn(next.text).map((line) => line.split(', id ')[1]), [microsoft.occurrences(account, events.sync)[1]]);
   // Nothing at all in a week before.
-  assert.match(agendaIn((await claude.call('search', { from: '2026-11-02', until: '2026-11-08' })).text), /There's nothing in it from 2026-11-02 to 2026-11-08, in UTC\.$/m);
+  assert.match(agendaIn((await claude.call('search', { from: '2026-11-02', until: '2026-11-08' })).text), /There's nothing in it from 2026-11-02 to 2026-11-08\.$/m);
   const uses = await admin`select operation from connection_uses where place_id = ${calendar}`;
   assert.deepEqual([...new Set(uses.map((use) => use.operation))], ['search']);
   await Promise.all([claude.close(), carasClaude.close()]);
@@ -414,7 +414,7 @@ test('an agenda stays within its bounds: at most 200 events, what fits in one an
   const lines = eventsIn(agenda.text);
   assert.ok(lines.length > 50 && lines.length < 200 && agenda.text.length < 40_000, `${lines.length} lines, ${agenda.text.length} characters`);
   const dayOf = (index: number) => new Date(Date.UTC(2027, 2, 1 + Math.floor(index / 8))).toISOString().slice(0, 10);
-  assert.match(agenda.text, new RegExp(`More events come after these than Homing gives in one answer: search again from ${dayOf(lines.length)}, which shows that day again\\.`));
+  assert.match(agenda.text, new RegExp(`It goes on after these: search again with \`from\` set to ${dayOf(lines.length)}, which shows that day again\\.`));
 
   // Pages of two: Homing stops at the 40 requests one use may make, and says where to go on.
   microsoft.shortPages(account, 2);
@@ -422,7 +422,7 @@ test('an agenda stays within its bounds: at most 200 events, what fits in one an
   const short = await claude.call('search', { from: '2027-03-01', until: '2027-03-30' });
   assert.equal(microsoft.asked.calendarViews - asked, 40);
   assert.equal(eventsIn(short.text).length, 80);
-  assert.match(short.text, new RegExp(`More events come after these than Homing gives in one answer: search again from ${dayOf(79)}, which shows that day again\\.`));
+  assert.match(short.text, new RegExp(`It goes on after these: search again with \`from\` set to ${dayOf(79)}, which shows that day again\\.`));
   microsoft.shortPages(account);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
@@ -432,15 +432,15 @@ test('a private event shows only that it is, and when; one with someone never re
   assert.ok(!(await claude.call('act', { action: 'mailbox.never_read', input: { sender: 'spam.test' } })).failed);
 
   const agenda = agendaIn((await claude.call('search', week)).text);
-  assert.ok(agenda.includes(`- 2027-01-06 14:00 to 15:00 UTC (its own time zone: "W. Europe Standard Time"): private, id ${events.dentist}`));
-  assert.ok(agenda.includes('- 2027-01-07 12:00 to 13:00 UTC (its own time zone: "W. Europe Standard Time"): busy\n') || agenda.endsWith('busy'), agenda);
+  assert.ok(agenda.includes(`- 2027-01-06 14:00 to 15:00 (its own time zone: "W. Europe Standard Time"): private, id ${events.dentist}`));
+  assert.ok(agenda.includes('- 2027-01-07 12:00 to 13:00 (its own time zone: "W. Europe Standard Time"): busy\n') || agenda.endsWith('busy'), agenda);
   for (const withheld of ['Dentist', 'root canal', 'Growth hacking', 'Spammy', 'spam.test', events.webinar]) assert.ok(!agenda.includes(withheld), withheld);
 
   // Searching finds neither, so not even that they match, with days or without.
   for (const query of ['dentist', 'growth hacking', 'Spammy', 'spam.test']) {
     assert.doesNotMatch((await claude.call('search', { query })).text, /Event in the user's calendar/);
     const within = agendaIn((await claude.call('search', { query, ...week })).text);
-    assert.match(within, /^Nothing in it from 2027-01-04 to 2027-01-10, in UTC, has every word of /m);
+    assert.match(within, /^Nothing in it from 2027-01-04 to 2027-01-10 has every word of .*: leave out `query` to see everything on those days\.$/m);
     for (const withheld of [events.dentist, events.webinar]) assert.ok(!within.includes(withheld), withheld);
   }
   // Read by reference, each shows only when it is, and why.
@@ -504,7 +504,7 @@ describe('what context says Homing can do in each place, and where Ana allows ac
     );
     assert.ok(
       context.includes(
-        `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, \`read\` opens an email by its microsoft:… reference, ` +
+        `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` lists what was sent or received between two days, \`read\` opens an email by its microsoft:… reference, ` +
           'and `act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, which the user sends only by approving it on a card, or leave it in their Drafts.',
       ),
       context,

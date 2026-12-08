@@ -14,12 +14,13 @@
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
 // to follow, whose $skip counts items that aren't emails too, so only the
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
-// link too, takes KQL's received from one day to another among its words, and
-// refuses a filter or an order beside it, which Graph documents for neither,
-// so Homing is sure to send neither. An email's attachments are
-// listed by what's selected, each saying what it is, unless told to leave that
-// out or give it without its #, in pages with a next link too, never with their
-// content, which Graph gives only for one file fetched by its id, in base64. Its
+// link too, takes KQL's received from one day to another, AND words in
+// parentheses, among which OR means either, and refuses a filter or an order
+// beside it, which Graph documents for neither, so Homing is sure to send
+// neither. An email's attachments are listed by what's selected, each saying
+// what it is, unless told to leave that out or give it without its #, in pages
+// with a next link too, never with their content, which Graph gives only for
+// one file fetched by its id, in base64. Its
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
@@ -981,15 +982,17 @@ export class MicrosoftStandIn {
       this.asked.searches++;
       const words = search.slice(1, -1).replace(/\\(.)/g, '$1');
       this.lastSearch = words;
-      // KQL's received, from one day to another, both whole, as the days are in UTC; any other term is a word.
-      const received = /(?:^|\s)received:(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})(?=\s|$)/.exec(words);
+      // KQL's received, from one day to another, both whole, as the days are in UTC, AND the words in
+      // parentheses; without it, the words alone. Among the words, OR means either side.
+      const received = /^received:(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2}) AND \((.*)\)$/s.exec(words);
+      if (!received && /\breceived:/.test(words)) return bad;
       const days = received && { from: Date.parse(`${received[1]}T00:00:00Z`), until: Date.parse(`${received[2]}T00:00:00Z`) + 24 * 60 * 60 * 1000 };
       if (days && (Number.isNaN(days.from) || Number.isNaN(days.until))) return bad;
-      const terms = (received ? words.replace(received[0], ' ') : words).toLowerCase().split(/\s+/).filter(Boolean);
+      const either = (received ? received[3] : words).split(/\s+OR\s+/).map((side) => side.toLowerCase().split(/\s+/).filter(Boolean));
       const matches = mailbox.emails
         .filter((email) => {
           const text = `${email.from.name} ${email.from.address} ${email.subject} ${textOf(email.html)}`.toLowerCase();
-          return terms.every((term) => text.includes(term)) && (!days || (email.at.getTime() >= days.from && email.at.getTime() < days.until));
+          return either.some((terms) => terms.every((term) => text.includes(term))) && (!days || (email.at.getTime() >= days.from && email.at.getTime() < days.until));
         })
         .sort((a, b) => b.at.getTime() - a.at.getTime())
         // As Graph: a search gives 1,000 at most, however many match.
