@@ -411,6 +411,27 @@ describe('a change reaches everyone it touches', () => {
 });
 
 describe('approving checks the event is still as it was shown', () => {
+  test('Send sends only what was shown: an invitation decided without it, or with another’s, isn’t made', async () => {
+    const w = await world();
+    const { account, ana, claude } = w;
+    const someone = ben();
+    const invite = (subject: string) => claude.act('calendar.create', { subject, start: '2027-03-01T09:00:00Z', end: '2027-03-01T10:00:00Z', attendees: [someone] });
+    const id = proposalIn((await invite('Shown')).text)!;
+    const other = proposalIn((await invite('Other')).text)!;
+    const otherShown = (await claude.card('approval', { proposal: other })).proposal!.send.shown as string;
+    const changes = microsoft.asked.eventChanges;
+    for (const shown of [undefined, otherShown]) {
+      const onPage = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, ...(shown && { shown }) });
+      assert.deepEqual([onPage.status, onPage.body.message], [409, 'This changed after you opened it. Check it again before sending it.']);
+      const onCard = await claude.card('decide', { proposal: id, approve: true, ...(shown && { shown }) });
+      assert.deepEqual([onCard.failed, onCard.text], [true, 'This changed after you opened it. Check it again before sending it.']);
+    }
+    assert.equal(microsoft.asked.eventChanges, changes, 'nothing was asked of Microsoft');
+    assert.deepEqual([microsoft.events(account), microsoft.deliveredTo(someone)], [[], []]);
+    assert.equal((await stateOf(id)).state, 'open');
+    await close(w);
+  });
+
   test('an attendee added, or the agenda edited, in Outlook since stops the change', async () => {
     const w = await world();
     const { account, me, claude, ref } = w;

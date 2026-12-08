@@ -93,7 +93,8 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
                 </Button>
               )}
             </div>
-            {problem && problem.field !== 'name' && <FieldError>{problem.message}</FieldError>}
+            {/* Why a send can't go is said once, above the buttons, where it stays. */}
+            {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && <FieldError>{problem.message}</FieldError>}
             {/* Someone who can't be added is only declined, so there's no approving to explain. */}
             {!(declineOnly && action === 'members') && <p className="text-sm text-muted-foreground">
               {proposal.plan

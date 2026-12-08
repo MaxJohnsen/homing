@@ -49,7 +49,7 @@ import {
 } from './knowledge.ts';
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
+import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, type FindAccount } from './people.ts';
 import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasksIn, type Task } from './tasks.ts';
@@ -58,7 +58,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, isZone, midnightIn, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
-import { attachmentName, mailbox, outside, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
@@ -2318,10 +2318,9 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
-  // An email whose draft changed in Outlook can only be declined.
-  if (proposal.state === 'open' && proposal.action === 'send' && proposal.result) {
-    return `It can't be sent: ${proposal.result} It waits for the user only to decline it, until ${day(proposal.expiresAt)}. Nothing has been sent.`;
-  }
+  // An email whose draft changed in Outlook, or that Homing can't check, can only be declined.
+  const cant = proposal.action === 'send' ? cantSend(proposal) : null;
+  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${day(proposal.expiresAt)}. Nothing has been sent.`;
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {
@@ -2835,11 +2834,11 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'mailbox', 'send', asked.mailbox));
       if ('refused' in found) return refusedWith(found.refused);
       place = found;
-      compose = { kind: 'new', to, cc, bcc, subject, text };
+      compose = { kind: 'new', from: place.address, to, cc, bcc, subject, text };
     } else {
       const email = await mailboxOfEmail(broker, principal, asked.email);
       place = email.place;
-      compose = asked.kind === 'forward' ? { kind: 'forward', email: email.id, to, cc, bcc, text } : { kind: asked.kind, email: email.id, cc, bcc, text };
+      compose = asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email.id, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email.id, cc, bcc, text };
     }
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
@@ -2856,7 +2855,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       draft.cc.length ? `cc ${draft.cc.map(recipientLine).join(', ')}` : '',
       draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
     ].filter(Boolean).join(', ');
-    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(draft.attachments.map((attachment) => (attachment.name ? quoted(attachment.name) : attachmentName(attachment))))}` : ''}.`;
+    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(takesAlong(draft.attachments, quoted))}` : ''}.`;
     if (asked.draft) {
       return {
         content: [{
@@ -2875,7 +2874,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     const mail: OutgoingMail = {
       kind: compose.kind,
       draft: draft.id,
-      changeKey: draft.changeKey,
+      shown: draft.shown,
       from: place.address,
       personal: kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.personal(place.tenant) ?? false,
       to: draft.to,

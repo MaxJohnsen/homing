@@ -1974,9 +1974,21 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
     outcome: proposal.outcome,
     endedAt: proposal.outcomeAt,
     // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
-    problem: proposal.outcome === 'sent' ? null : proposal.result,
-    shown: mail.changeKey,
+    problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
+    shown: mail.shown,
   };
+}
+
+/**
+ * Why what a send proposal holds can't be sent, while it waits, or null: for an email proposed before
+ * Homing kept its draft's fingerprint, that there's nothing to check the draft against, whatever
+ * Homing found before; otherwise what it found when the person pressed Send, such as that the draft
+ * changed in Outlook.
+ */
+export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change'>): string | null {
+  if (proposal.state !== 'open') return null;
+  if (proposal.change.mail && !proposal.change.mail.shown) return 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
+  return proposal.result;
 }
 
 /**

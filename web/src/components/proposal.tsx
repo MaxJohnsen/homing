@@ -574,12 +574,22 @@ function EmailShown({ send, settled = false }: { send: EmailSendData; settled?: 
         )}
         {send.attachments.length > 0 && (
           <p className="text-sm text-muted-foreground">
-            It takes along {inList(send.attachments.map((attachment, index) => (attachment.name ? <bdi key={index}>{attachment.name}</bdi> : attachment.inline ? 'an image in the text' : 'a file without a name')))}.
+            It takes along {inList(takesAlong(send.attachments))}.
           </p>
         )}
       </figure>
     </div>
   );
+}
+
+/**
+ * What an email takes along, as the card says it: each file by its name, isolated, or without one,
+ * what it is, then how many images are in its text, never their names, which Outlook makes up.
+ */
+function takesAlong(attachments: EmailSendData['attachments']): ReactNode[] {
+  const files = attachments.filter((one) => !one.inline).map((one, index) => (one.name ? <bdi key={index}>{one.name}</bdi> : 'a file without a name'));
+  const images = attachments.filter((one) => one.inline).length;
+  return images ? [...files, images === 1 ? 'an image in the text' : `${images} images in the text`] : files;
 }
 
 /** "a, b and c", of parts that may be elements. */
