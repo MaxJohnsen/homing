@@ -253,6 +253,8 @@ export interface DocumentData {
   length: number;
   current: boolean;
   removedAt: string | null;
+  /** The kind of your own place Homing fetched it from, such as your mailbox, when it did. */
+  keptFrom: string | null;
   part: { index: number; count: number; from: number; to: number; text: string; previous: number | null; next: number | null };
   versions: (DocumentSummary & { current: boolean; here: boolean })[];
 }

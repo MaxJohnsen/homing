@@ -9,7 +9,7 @@
 
 import type { AgentPrincipal } from './assistants.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
+import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
@@ -268,6 +268,35 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
     const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read(access, ref.id, { related }));
     if (item === 'withheld') return { place, problem: 'never read' };
     return item ? { place, item } : { place, problem: 'not there' };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'removed' : problem };
+  }
+}
+
+/** What fetching a file attached to an item gives the person: what the connector found, or why it can't be fetched. */
+export type Fetched = { place: Place; file: Attached } | { place: Place; problem: Problem | 'removed' | 'not there' | 'never read' };
+
+/**
+ * Fetches a file attached to an item by its reference, such as an email's attachment, by its name,
+ * for the person whose place it's in, as reading does, and records it as a read, within the time a
+ * stretch has, since a file takes longer than an email. Undefined when the reference names no place
+ * of theirs, or one whose kind has no files, so the answer is the same whoever's it is, and comes
+ * before anything is asked of the system. A file larger than most is never fetched.
+ */
+export async function fileFor(broker: Broker, principal: AgentPrincipal, ref: Reference, name: string, most: number): Promise<Fetched | undefined> {
+  const place = await withPrincipal(broker.sql, principal, (s) => placeOf(s, ref));
+  const connector = place && broker.connectors.get(place.connector);
+  const kind = place && kindOf(connector, place.kind);
+  if (!place || !connector || !kind?.file) return undefined;
+  if (place.removed) return { place, problem: 'removed' };
+  if (place.status === 'needs attention') return { place, problem: 'needs attention' };
+  if (!connector.ready) return { place, problem: 'not set up' };
+  if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
+  try {
+    const found = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(listTimeLimit), (access) => kind.file!(access, ref.id, name, most));
+    if (found === 'withheld') return { place, problem: 'never read' };
+    return found ? { place, file: found } : { place, problem: 'not there' };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { place, problem: problem === 'gone' ? 'removed' : problem };

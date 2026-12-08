@@ -3,7 +3,8 @@
 // of its own, read a stretch at a time, and cited by the words knowledge rests on. A place in one is
 // a character offset in its text as stored, so a reference to it, source:<id>#<offset>, opens there
 // whatever stretch length a later Homing picks. The file never passes through an assistant: it
-// comes to a link that works once (`Uploads`), or from the app, which uses the same link.
+// comes to a link that works once (`Uploads`), or from the app, which uses the same link, or Homing
+// fetches it itself, from an email's attachment in the person's connected mailbox.
 
 import { createHash, randomBytes } from 'node:crypto';
 import postgres from 'postgres';
@@ -39,6 +40,11 @@ export interface Document {
   agent: string | null;
   /** Where it came from, such as an email, if Homing fetched it. */
   reference: string | null;
+  /**
+   * The kind of the person's own place Homing fetched it from, such as their mailbox: the place its
+   * reference names, never what the reference starts with. Null for any other.
+   */
+  keptFrom: string | null;
   /** The earlier document it's a newer version of. */
   replaces: string | null;
   removedAt: Date | null;
@@ -114,17 +120,55 @@ export function problemSaid(problem: Problem, space: string, to: 'assistant' | '
   }
 }
 
+/**
+ * What adding a file the person already keeps in a space says, naming the document they have: one
+ * they removed, only they put back. In words for an assistant, about the user, or for the person.
+ */
+export function alreadySaid(document: Document, where: string, to: 'assistant' | 'person'): string {
+  const assistant = to === 'assistant';
+  if (document.removedAt) {
+    return assistant
+      ? `The user removed this document on ${day(document.removedAt)}. Only they put it back, in Homing. Nothing was added.`
+      : `You removed this file from ${where} on ${document.removedAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' })}. Put it back from Removed, in its sources.`;
+  }
+  return assistant
+    ? `Homing already has this file in ${where}, as ${quoted(document.name)} (source:${document.id}). Nothing was added.`
+    : `You already have this file in ${where}, as ${quoted(document.name)}.`;
+}
+
+/**
+ * A file's bytes as the text Homing keeps, exactly as they are, a byte order mark too, or why they
+ * aren't one: empty, or not plain text, that is, not UTF-8, or holding a NUL. Every way a file comes
+ * to Homing checks it here.
+ */
+export function fileText(bytes: Uint8Array): { text: string } | { refused: 'empty' | 'not text' } {
+  if (bytes.length === 0) return { refused: 'empty' };
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return { refused: 'not text' };
+  }
+  return text.includes('\0') ? { refused: 'not text' } : { text };
+}
+
 /** Whether a file's name is one Homing keeps: on one line, of a kind it keeps, at most 200 characters, hiding nothing. */
 export function nameProblem(name: string): Problem | undefined {
   if (!name || name.length > 200 || name !== name.trim() || /\p{Cc}/u.test(name) || hides(name)) return { kind: 'name' };
+  if (name.lastIndexOf('.') <= 0) return { kind: 'name' };
+  return keptKind(name) ? undefined : { kind: 'type' };
+}
+
+/** Whether a file's name says it's of a kind Homing keeps as a document, such as transcript.txt. */
+export function keptKind(name: string): boolean {
   const dot = name.lastIndexOf('.');
-  if (dot <= 0) return { kind: 'name' };
-  return documentKinds.includes(name.slice(dot).toLowerCase()) ? undefined : { kind: 'type' };
+  return dot > 0 && documentKinds.includes(name.slice(dot).toLowerCase());
 }
 
 const documentColumns = (s: Session, table = 'd') => {
   const t = s.tx(table);
   return s.tx`${t}.id, ${t}.space_id, ${t}.name, octet_length(${t}.excerpt) as bytes, ${t}.created_at, ${t}.written_by, ${t}.agent, ${t}.reference,
+              (select p.kind from places p where p.private_to = ${t}.private_to and p.id::text = lower(substring(${t}.reference from '^[a-z][a-z0-9]*:([0-9a-fA-F-]{36}):'))) as kept_from,
               ${t}.replaces, ${t}.removed_at, document_current(${t}.id) as current, ${t}.imported`;
 };
 
@@ -232,8 +276,8 @@ export async function newDocumentProblem(s: Session, input: { spaceId: string; n
 
 /**
  * Keeps a whole file as one of the person's documents in a space, on their private side, exactly as
- * it was sent: the one function every way of adding a document ends in, from a link or, later, an
- * email's attachment. The same file there already, theirs, removed or not, adds nothing and says which
+ * it was sent: the one function every way of adding a document ends in, from a link or an email's
+ * attachment. The same file there already, theirs, removed or not, adds nothing and says which
  * it is. Anything else that's wrong is refused (DocumentRefused).
  */
 export async function addDocument(

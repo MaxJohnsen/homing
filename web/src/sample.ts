@@ -552,6 +552,7 @@ export const sampleDocument: SourceData = {
     length: 84_211,
     current: true,
     removedAt: null,
+    keptFrom: null,
     part: {
       index: 3,
       count: 9,
