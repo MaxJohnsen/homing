@@ -8,6 +8,7 @@ import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
 import { finishConnecting } from './connections.ts';
 import { connectorsFor, type Connector } from './connectors.ts';
+import { uploads } from './documents.ts';
 import { authDatabaseUrl, connect, type Sql } from './db.ts';
 import { smtpMailer, type Mailer } from './email.ts';
 import { keepTidy } from './import.ts';
@@ -29,7 +30,7 @@ export interface ServerOptions {
   authDatabase?: string;
   /** Proxies whose X-Forwarded-For Homing believes, as addresses or ranges. By default HOMING_TRUSTED_PROXIES. */
   trustedProxies?: string;
-  /** Whether sign-in limits how often each client tries. By default on, except for a local install. */
+  /** Whether sign-in, and sending files to links, limit how often each client tries. By default on, except for a local install. */
   rateLimit?: boolean;
   /** Fetches assistants' client metadata documents. Tests replace it. */
   fetchClientMetadata?: AuthSettings['fetchClientMetadata'];
@@ -136,9 +137,11 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const cards = new Set(options.cardClients ?? cardClients);
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
   const broker = { sql, vault: vault(secret), connectors };
+  // Links to send a document's file to, kept in sign-in's own store.
+  const links = uploads({ authPool: pool, url });
   const handler = createMcpHandler(({ authInfo }) => {
     const principal = authInfo?.extra?.principal as AgentPrincipal;
-    return mcpServer(sql, principal, url, { card: cards.has(principal.clientId), notifier: { sql, authPool: pool, url, mailer }, broker });
+    return mcpServer(sql, principal, url, { card: cards.has(principal.clientId), notifier: { sql, authPool: pool, url, mailer }, broker, uploads: links });
   });
   mcp = toNodeHandler({
     fetch: async (request, context) => {
@@ -152,7 +155,10 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   // Refuses requests addressed to other host names, which protects a local install from DNS rebinding.
   validateHost = hostHeaderValidation(isLocal(url) ? localhostAllowedHostnames() : [url.hostname]);
   const model = modelSettings && modelOf(modelSettings);
-  app = { sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, model };
+  app = {
+    sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, model,
+    uploads: links, uploadLimit: rateLimit ? limiter(200, 10 * 60_000) : () => true,
+  };
   // What imports left on the way, when Homing stopped during one, goes, and keeps going.
   const stopTidying = keepTidy(sql);
 
@@ -303,7 +309,7 @@ if (import.meta.main) {
 
 /**
  * At most this many tries from one address in a window, such as joining with an invite, so an
- * invite link can't be used to check many email addresses for accounts.
+ * invite link can't be used to check many email addresses for accounts, or sending files to links.
  */
 function limiter(tries: number, windowMs: number): (address: string) => boolean {
   const seen = new Map<string, number[]>();

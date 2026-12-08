@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { importLimits, lists, rewriteReferences, safePath, type Header, type ListName } from './export.ts';
+import { documentBytes, nameProblem } from './documents.ts';
 import { oneLineTitle } from './knowledge.ts';
 import { frontmatter } from './skills.ts';
 import { cleanName, sameName } from './spaces.ts';
@@ -87,7 +88,8 @@ const imported = z.strictObject({ id: id.optional(), from: text(2000).optional()
 
 const headerSchema = z.strictObject({
   format: z.literal('homing-export'),
-  version: z.literal(2),
+  // 3 since documents came along, which version 2 has none of.
+  version: z.union([z.literal(2), z.literal(3)]),
   instance: text(2000),
   exportedAt: moment,
   exportedBy: z.strictObject({ person: key, name: text(longest.name) }),
@@ -111,7 +113,11 @@ const lineSchemas = {
     archived: z.strictObject({ at: moment, by: key.nullable() }).nullable(), file: text(10_000).nullable(), imported,
   }),
   sources: z.strictObject({
-    id, space: id, visibility: side, reference: text(longest.excerpt).nullable(), excerpt: text(longest.excerpt), author: authorSchema, createdAt: moment, imported,
+    // A document's text is its whole file, which take() holds to its own bound.
+    id, space: id, visibility: side, reference: text(longest.excerpt).nullable(), excerpt: text(documentBytes), author: authorSchema, createdAt: moment,
+    document: z.strictObject({ name: text(longest.name), sha256: z.string().regex(/^[0-9a-f]{64}$/), replaces: id.nullable(), removedAt: moment.nullable() }).optional(),
+    passageOf: id.optional(),
+    imported,
   }),
   items: z.strictObject({
     id, page: id, space: id, kind: z.enum(['title', 'text', 'requirement', 'preference', 'file', 'removed']),
@@ -205,10 +211,10 @@ export class Bundle {
       const value = parse(raw);
       const head = value as { format?: unknown; version?: unknown };
       if (head?.format !== 'homing-export') throw new ImportRefused('That zip isn’t an export from Homing.');
-      if (head.version !== 2) {
+      if (head.version !== 2 && head.version !== 3) {
         throw new ImportRefused(typeof head.version !== 'number'
           ? 'That export is in a format this Homing doesn’t know.'
-          : head.version > 2
+          : head.version > 3
             ? `That export is from a newer Homing, in version ${head.version} of the format. Update this Homing to import it.`
             : `That export is from an earlier Homing, in version ${head.version} of the format, which this Homing no longer imports. Export the space again to import it.`);
       }
@@ -361,6 +367,8 @@ export class Reader {
   private readonly titles = new Map<string, string>();
   private readonly items = new Map<string, number>();
   private readonly sourceIds = new Set<string>();
+  /** Each document's space, so a newer version replaces only one before it there. */
+  private readonly documents = new Map<string, number>();
   private readonly taskIds = new Set<string>();
   private readonly gatherings = new Set<string>();
   private readonly skills = new Map<string, SkillParts>();
@@ -546,13 +554,24 @@ export class Reader {
         const source = line as Line<'sources'>;
         if (this.sourceIds.has(source.id)) throw apart(`${source.id} appears twice`);
         this.sourceIds.add(source.id);
-        this.sources[this.space(source.space, source.id)]++;
+        const space = this.space(source.space, source.id);
+        this.sources[space]++;
         this.author(source.author);
-        if (this.mentioned.has(source.id)) this.found(source.id, oneLineTitle(source.reference ?? source.excerpt));
+        const { document, passageOf } = source;
+        if (document) this.document(source.id, space, source.visibility, source.excerpt, document);
+        else if (source.excerpt.length > longest.excerpt) throw new ImportRefused(`That export holds more than Homing keeps, so Homing won’t import it: source ${source.id} is longer than Homing keeps.`);
+        // A passage is of a document before it in its space, and private, as that is.
+        if (passageOf !== undefined && (document || source.visibility !== 'private' || this.documents.get(passageOf) !== space)) {
+          throw apart(`source ${source.id} is a passage of something that isn’t a document before it in its space`);
+        }
+        if (this.mentioned.has(source.id)) this.found(source.id, oneLineTitle(document?.name ?? source.reference ?? source.excerpt));
         if (to) {
           add('sources', {
             id: to(source.id), space: to(source.space), private: source.visibility === 'private', reference: source.reference && this.words(source.reference),
-            excerpt: this.words(source.excerpt), createdAt: this.inOrder('sources', source.createdAt), imported: { id: source.id, author: this.by(source.author) },
+            // A document comes back exactly as it was: nothing in it is followed or rewritten.
+            excerpt: document ? source.excerpt : this.words(source.excerpt), createdAt: this.inOrder('sources', source.createdAt), imported: { id: source.id, author: this.by(source.author) },
+            ...(document && { document: { name: document.name, sha256: document.sha256, replaces: document.replaces && to(document.replaces), removedAt: document.removedAt } }),
+            ...(passageOf !== undefined && { passageOf: to(passageOf) }),
           });
         }
         return;
@@ -625,6 +644,21 @@ export class Reader {
     }
   }
 
+  /**
+   * A document, as Homing keeps one: in an export of version 3, the exporter's own, at most 1 MB of
+   * text, matching its fingerprint, under a name Homing takes, and a newer version only of one that
+   * came before it in its space. What it says is never checked or followed.
+   */
+  private document(id: string, space: number, visibility: string, text: string, document: NonNullable<Line<'sources'>['document']>) {
+    if (this.header.version < 3) throw apart(`source ${id} is a document, which an export of version 2 has none of`);
+    if (visibility !== 'private') throw apart(`document ${id} is shared, which a document never is`);
+    if (!text || Buffer.byteLength(text) > documentBytes) throw new ImportRefused(`That export holds more than Homing keeps, so Homing won’t import it: document ${id} is larger than 1 MB.`);
+    if (createHash('sha256').update(text, 'utf8').digest('hex') !== document.sha256) throw apart(`document ${id} doesn’t match its fingerprint`);
+    if (nameProblem(document.name)) throw apart(`document ${id} has a name Homing doesn’t take`);
+    if (document.replaces !== null && this.documents.get(document.replaces) !== space) throw apart(`document ${id} replaces something that isn’t a document before it in its space`);
+    this.documents.set(id, space);
+  }
+
   private page(page: Line<'pages'>, add: (name: keyof Batch, row: unknown) => void) {
     if (this.pages.has(page.id)) throw apart(`${page.id} appears twice`);
     const space = this.space(page.space, page.id);
@@ -680,6 +714,7 @@ export class Reader {
     if (item.sources.length && item.kind !== 'text') throw apart(`item ${item.id} cites sources, which only knowledge does`);
     if (new Set(item.sources).size !== item.sources.length) throw apart(`item ${item.id} cites a source twice`);
     if (item.sources.some((source) => !this.sourceIds.has(source))) throw apart(`item ${item.id} cites a source that isn’t in the export`);
+    if (item.sources.some((source) => this.documents.has(source))) throw apart(`item ${item.id} cites a document itself, rather than what was kept from it`);
     // A page has one title on each side.
     const side = item.visibility === 'private' ? 1 : 2;
     if (item.kind === 'title' && this.pageTitled[pageAt] & side) throw apart(`page ${item.page} has two titles`);
@@ -873,9 +908,9 @@ export class Reader {
       for (const line of this.bundle.raw(list, true)) {
         if (!pending.size) return;
         if (!idsIn(line).some((id) => pending.has(id))) continue;
-        const entry = parse(line) as { id?: string; reference?: string | null; excerpt?: string; body?: string; title?: string };
+        const entry = parse(line) as { id?: string; reference?: string | null; excerpt?: string; body?: string; title?: string; document?: { name?: string } };
         if (entry.id === undefined || !pending.has(entry.id)) continue;
-        this.found(entry.id, oneLineTitle(entry.title ?? entry.reference ?? entry.excerpt ?? entry.body ?? ''));
+        this.found(entry.id, oneLineTitle(entry.document?.name ?? entry.title ?? entry.reference ?? entry.excerpt ?? entry.body ?? ''));
         pending.delete(entry.id);
       }
     }

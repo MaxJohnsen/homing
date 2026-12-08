@@ -7,7 +7,7 @@ import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 import { cancelProposal, changedSendProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
-import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
+import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
 import { CardPreview } from '@/screens/card-preview';
@@ -24,7 +24,8 @@ import { Pages, type PageFilters } from '@/screens/pages';
 import { Changes } from '@/screens/changes';
 import { Overview } from '@/screens/overview';
 import { Search } from '@/screens/search';
-import { Source, Sources } from '@/screens/sources';
+import { Source, Sources, type DocumentActions } from '@/screens/sources';
+import type { SearchKind } from '@/lib/search';
 import { Skill } from '@/screens/skill';
 import { NewSpace, type CreateSpace } from '@/screens/new-space';
 import { Tasks } from '@/screens/tasks';
@@ -79,6 +80,9 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/spaces/sources': { label: 'A space’s sources', render: () => <InApp spaceId="northwind"><Space space={sampleSpace.closed} view="sources"><SampleSources /></Space></InApp> },
   '/spaces/sources/empty': { label: 'A space with no sources yet', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="sources"><Sources space={sampleSpace.root} data={{ sources: [], total: 0, all: 0 }} filters={{ q: '', type: '', from: 0 }} onFilters={() => {}} /></Space></InApp> },
   '/source': { label: 'A source, and the pages using it', render: () => <InApp spaceId="northwind"><Source source={sampleSource} /></InApp> },
+  '/source/document': { label: 'A document you keep, a part at a time', render: () => <InApp spaceId="northwind"><Source source={sampleDocument} actions={sampleDocumentActions} /></InApp> },
+  '/source/document/removed': { label: 'A document you removed', render: () => <InApp spaceId="northwind"><Source source={{ ...sampleDocument, document: { ...sampleDocument.document!, current: false, removedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() } }} actions={sampleDocumentActions} /></InApp> },
+  '/source/passage': { label: 'What was kept from a document', render: () => <InApp spaceId="northwind"><Source source={samplePassage} /></InApp> },
   '/source/unused': { label: 'A source not on a page yet', render: () => <InApp spaceId="northwind"><Source source={{ ...sampleSource, reference: 'https://northwind.example/notes/steering-october-9', shared: false, by: { name: 'Ana Berg', you: true }, agent: null, pages: [] }} /></InApp> },
   '/page': { label: 'A collection, with an update only you see', render: () => <InApp spaceId="northwind"><Page page={samplePage} actions={samplePageActions} gathered={sampleGathered} /></InApp> },
   '/page/archived': { label: 'An archived page', render: () => <InApp spaceId="northwind"><Page page={{ ...samplePage, gathers: 0, archived: { at: '2026-09-30T14:00:00+02:00', by: { name: 'Cara Lund', you: false }, since: false } }} actions={samplePageActions} /></InApp> },
@@ -368,11 +372,18 @@ const samplePageActions = {
 
 function SampleSources() {
   const [filters, setFilters] = useState<PageFilters>({ q: '', type: '', from: 0 });
-  return <Sources space={sampleSpace.closed} data={sampleSources} filters={filters} onFilters={setFilters} />;
+  return <Sources space={sampleSpace.closed} data={sampleSources} filters={filters} onFilters={setFilters} actions={sampleDocumentActions} />;
 }
 
+/** Nothing is sent from the samples: adding says why it can't here. */
+const sampleDocumentActions: DocumentActions = {
+  add: async () => ({ problem: 'Samples don’t keep files.' }),
+  remove: async () => undefined,
+  restore: async () => undefined,
+};
+
 function SampleSearch() {
-  const [kind, setKind] = useState<'all' | 'pages' | 'tasks' | 'sources' | 'rules' | 'skills' | 'spaces'>('all');
+  const [kind, setKind] = useState<SearchKind>('all');
   return <Search data={sampleSearch} query="launch" kind={kind} from={0} onKind={setKind} onFrom={() => {}} />;
 }
 

@@ -91,7 +91,7 @@ test('search shows each person only what they can see', async () => {
 });
 
 test('an empty search finds nothing, and a long one is cut short', async () => {
-  assert.deepEqual(await find(ana, ''), { spaces: [], pages: [], rules: [], skills: [], sources: [], tasks: [] });
+  assert.deepEqual(await find(ana, ''), { spaces: [], pages: [], rules: [], skills: [], sources: [], tasks: [], documents: [], moreDocuments: 0 });
   // Only the first 200 characters count, so the launch is still found.
   assert.equal((await find(ana, `launch ${'x'.repeat(500)}`)).pages.length, 2);
 });

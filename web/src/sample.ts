@@ -499,11 +499,15 @@ export const samplePage: PageData = {
   ],
 };
 
-/** Northwind's sources, as Ana sees them. */
+/** Northwind's sources, as Ana sees them, with two documents of her own and one she removed. */
 export const sampleSources: SourcesData = {
   total: 12_400,
   all: 12_400,
+  documents: 2,
+  removed: [{ id: 'document-3', name: 'Old minutes.txt', bytes: 4_210, createdAt: daysAgo(30), agent: null, removedAt: daysAgo(2) }],
   sources: [
+    { id: 'document-1', reference: null, excerpt: 'WEBVTT', createdAt: daysAgo(0, 2), onlyYou: true, readFrom: null, pages: 1, name: '2026-11-03 Steering group.vtt', bytes: 84_211 },
+    { id: 'document-2', reference: null, excerpt: 'Interview', createdAt: daysAgo(6), onlyYou: true, readFrom: null, pages: 0, name: 'Interview with Marte.md', bytes: 12_800 },
     { id: 'source-2', reference: 'Call with Gunnar, October 16', excerpt: 'Gunnar wants another week for content. New launch date November 20, but he hasn’t told his team yet.', createdAt: daysAgo(0, 5), onlyYou: true, readFrom: null, pages: 1 },
     { id: 'source-4', reference: 'Steering group notes, October 9', excerpt: 'Design is signed off. Content is late, and Northwind’s team asks for help with the booking texts.', createdAt: daysAgo(11), onlyYou: false, readFrom: null, pages: 0 },
     { id: 'source-1', reference: 'Kickoff deck, September 2', excerpt: 'Goal: customers book service appointments online. Acme: design and build. Northwind: content.', createdAt: daysAgo(48), onlyYou: false, pages: 2, readFrom: null },
@@ -528,6 +532,69 @@ export const sampleSource: SourceData = {
   ],
 };
 
+/** A transcript Ana keeps whole in Northwind, its fourth part of nine, a newer version of the one before. */
+export const sampleDocument: SourceData = {
+  id: 'document-1',
+  reference: null,
+  excerpt: 'WEBVTT',
+  name: '2026-11-03 Steering group.vtt',
+  shared: false,
+  keptAt: daysAgo(0, 2),
+  by: { name: 'Ana Berg', you: true },
+  agent: 'Claude',
+  readIn: null,
+  readFrom: null,
+  space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
+  pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-7', text: 'The launch may slip a week: Gunnar wants more time for content.', shared: false }] }],
+  document: {
+    name: '2026-11-03 Steering group.vtt',
+    bytes: 84_211,
+    length: 84_211,
+    current: true,
+    removedAt: null,
+    part: {
+      index: 3,
+      count: 9,
+      from: 29_480,
+      to: 39_402,
+      previous: 19_610,
+      next: 39_402,
+      text: [
+        '00:31:02.000 --> 00:31:09.000',
+        'Kari: So the design is signed off, and the developers start on Monday.',
+        '',
+        '00:31:10.000 --> 00:31:21.000',
+        'Gunnar: I want another week for content. The texts for the booking flow are late, and Marte is away until Thursday.',
+        '',
+        '00:31:22.000 --> 00:31:30.000',
+        'Ola: Then we move the launch to November 20, and tell the users in the weekly update.',
+      ].join('\n'),
+    },
+    versions: [
+      { id: 'document-0', name: '2026-11-03 Steering group.vtt', bytes: 80_102, createdAt: daysAgo(1), agent: 'Claude', removedAt: null, current: false, here: false },
+      { id: 'document-1', name: '2026-11-03 Steering group.vtt', bytes: 84_211, createdAt: daysAgo(0, 2), agent: 'Claude', removedAt: null, current: true, here: true },
+    ],
+  },
+  passage: null,
+};
+
+/** What Ana's assistant kept from the transcript, citing where Gunnar asked for another week. */
+export const samplePassage: SourceData = {
+  id: 'passage-1',
+  reference: 'source:7d1c2a40-0000-4000-8000-0000000000d1#29480',
+  excerpt: 'Document: 2026-11-03 Steering group.vtt\n\n00:31:10.000 --> 00:31:21.000 Gunnar: I want another week for content. The texts for the booking flow are late, and Marte is away until Thursday.',
+  shared: false,
+  keptAt: daysAgo(0, 1),
+  by: { name: 'Ana Berg', you: true },
+  agent: 'Claude',
+  readIn: null,
+  readFrom: null,
+  space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
+  pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-7', text: 'The launch may slip a week: Gunnar wants more time for content.', shared: false }] }],
+  passage: { id: 'document-1', name: '2026-11-03 Steering group.vtt', at: 29_480, removed: false },
+  passageOf: '7d1c2a40-0000-4000-8000-0000000000d1',
+};
+
 /** The pages the sample collection gathers. */
 export const sampleGathered: PagesData = {
   total: 3,
@@ -550,6 +617,7 @@ export const sampleSearch: SearchData = {
   rules: [{ id: 'rule-1', text: 'Never announce a launch date before the client does.', kind: 'requirement', onlyYou: false, space: { id: 'acme', name: 'Acme', within: null } }],
   skills: [{ id: 'skill-1', name: 'launch-checklist', onlyYou: false, space: { id: 'acme', name: 'Acme', within: null } }],
   sources: [{ id: 'source-2', reference: 'Call with Gunnar, October 16', excerpt: 'New launch date November 20, but he hasn’t told his team yet.', readFrom: null, onlyYou: true, space: { id: 'northwind', name: 'Northwind', within: 'Acme' } }],
+  documents: [{ id: 'document-1', name: '2026-11-03 Steering group.vtt', snippet: '… Ola: Then we move the launch to November 20, and tell the users in the weekly update. …', at: 31_102, space: { id: 'northwind', name: 'Northwind', within: 'Acme' } }],
   tasks: [
     { id: 't5', title: 'Book the venue for the launch', due: '2026-11-03', done: false, onlyYou: false, space: { id: 'northwind', name: 'Northwind', within: 'Acme' } },
     { id: 't6', title: 'Draft the launch plan', due: null, done: true, onlyYou: false, space: { id: 'northwind', name: 'Northwind', within: 'Acme' } },

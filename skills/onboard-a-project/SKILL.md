@@ -15,6 +15,7 @@ One home for each thing. Don't copy into Homing what stays in the folder. What m
 - **Goes to Homing:** what the project is and where it stands; the people; agreements, prices, decisions and their reasons; what meetings decided; estimates and how they turned out; open questions; lessons; how the user wants the work done.
 - **Rules**, such as what must never happen, language and tone: proposed as rules in the project's space, all in one plan, for the user to approve. Only people change rules.
 - **Routines**, such as slash commands or skills in the folder, stay in the folder for now: an assistant can't add a skill to Homing. Tell the user which ones run the folder's scripts, and which are only judgment and could become a skill in Homing later.
+- **Transcripts and other records kept to look things up in**, such as a meeting's transcript or a long interview, as text: go into Homing whole, as the user's documents, not as items. Ask `act` with `document.add` for a link and send the file to it as it is, one file a link; never read it into the conversation or paste it into `remember`. Write what matters from it on the pages, citing the document's reference with the words each fact rests on, as `search` and `read` give it. A PDF or Word file stays in the folder for now.
 - **Places others work in**, such as a client's Notion or shared drive: they stay as they are. Keep in Homing what an assistant needs to work with them, such as where things are and how they are organised.
 
 ## Steps

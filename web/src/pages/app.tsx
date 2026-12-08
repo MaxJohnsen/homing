@@ -8,6 +8,7 @@ import { reload, useLoad } from '@/lib/load';
 import type { PublicationData, RequestData, WaitingData } from '@/lib/proposals';
 import { useRecent } from '@/lib/recent';
 import { navigate, routeOf, useAddress, type Route, type SpaceView } from '@/lib/router';
+import { sourceName } from '@/lib/knowledge';
 import type { SearchData, SearchKind } from '@/lib/search';
 import type { SpaceData, SpaceSummary } from '@/lib/spaces';
 import { AccountPage } from '@/pages/account';
@@ -21,7 +22,7 @@ import { Pages, type PageFilters } from '@/screens/pages';
 import { Changes } from '@/screens/changes';
 import { Overview } from '@/screens/overview';
 import { Search } from '@/screens/search';
-import { Source, Sources } from '@/screens/sources';
+import { Source, Sources, type DocumentActions } from '@/screens/sources';
 import { Skill } from '@/screens/skill';
 import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
@@ -390,7 +391,7 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
           {view === 'overview' && overview.data && <Overview space={space} data={overview.data} write={writeOverview(id)} />}
           {view === 'pages' && <Pages space={space} data={pages.data} filters={pages.filters} onFilters={pages.change} create={newPage(id)} />}
           {view === 'collections' && <Pages space={space} data={collections.data} filters={collections.filters} onFilters={collections.change} collections />}
-          {view === 'sources' && <Sources space={space} data={sources.data} filters={sources.filters} onFilters={sources.change} />}
+          {view === 'sources' && <Sources space={space} data={sources.data} filters={sources.filters} onFilters={sources.change} actions={documentActions(id, () => reload(sources.path))} />}
           {(view === 'rules' || (space.private && view === 'members')) && rules && <Rules space={space} rules={rules} includes={rulesLoad.data?.includes} includable={includable} actions={ruleActions(id)} />}
           {view === 'skills' && skills && <Skills space={space} skills={skills} hidden={skillsLoad.data?.hidden} waiting={skillsLoad.data?.waiting} includable={includable} actions={ruleActions(id)} />}
           {view === 'members' && !space.private && <Members space={space} actions={memberActions(id)} />}
@@ -445,14 +446,54 @@ function useList<T>(path: string | undefined, fixed: Record<string, string> = {}
 }
 
 function SourcePage({ id }: { id: string }) {
-  const { data, error } = useLoad<SourceData>(`/api/sources/${id}`);
+  // A document opens at the part holding the place asked for, such as where a passage is.
+  const at = Number.parseInt(new URLSearchParams(useAddress().split('?')[1] ?? '').get('at') ?? '', 10);
+  const path = `/api/sources/${id}${Number.isFinite(at) && at > 0 ? `?at=${at}` : ''}`;
+  const { data: loaded, error } = useLoad<SourceData>(path);
+  // While another part is on its way, the last one stays.
+  const last = useRef<SourceData>(undefined);
+  if (loaded) last.current = loaded;
+  const data = loaded ?? (last.current?.id === id ? last.current : undefined);
   return (
-    <Titled title={data?.reference ?? 'Source'}>
+    <Titled title={data ? sourceName(data) : 'Source'}>
       {error?.status === 404 && <ScreenHeader title="There’s no source here" meta="It may have been removed, or you can’t open it." />}
-      {failed(error) && <LoadFailed paths={[`/api/sources/${id}`]} />}
-      {data && !error && <Source source={data} />}
+      {failed(error) && <LoadFailed paths={[path]} />}
+      {data && !error && <Source source={data} actions={data.document ? documentActions(data.space.id, () => reload(path)) : undefined} />}
     </Titled>
   );
+}
+
+/**
+ * Your documents in a space: a file sent to a link of its own, the same way an assistant sends
+ * one, then opened; and removing one, or putting it back, directly, then showing it as it is now.
+ */
+function documentActions(spaceId: string, fresh: () => Promise<void>): DocumentActions {
+  const run = async (action: () => Promise<unknown>) => {
+    try {
+      await action();
+      await fresh();
+    } catch (error) {
+      if (error instanceof ApiError && [404, 409].includes(error.status)) await fresh();
+      return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+    }
+  };
+  return {
+    add: async (file, replaces) => {
+      try {
+        const { link } = await api<{ link: string }>(`/api/spaces/${spaceId}/documents/link`, { name: file.name, ...(replaces && { replaces }) });
+        const sent = await fetch(link, { method: 'PUT', body: file });
+        const said = (await sent.text()).trim();
+        const kept = sent.headers.get('location');
+        // Kept, or the same file there already: either way it opens.
+        if (sent.ok && kept) return { id: kept.split('/').at(-1)! };
+        return { problem: said || 'Something went wrong. Try again.' };
+      } catch (error) {
+        return { problem: error instanceof ApiError ? error.message : 'Homing can’t be reached right now. Check your connection and try again.' };
+      }
+    },
+    remove: (id) => run(() => api(`/api/sources/${id}/remove`, {})),
+    restore: (id) => run(() => api(`/api/sources/${id}/restore`, {})),
+  };
 }
 
 function PagePage({ id }: { id: string }) {
@@ -507,7 +548,7 @@ function ChangesPage() {
 function SearchPage() {
   const search = new URLSearchParams(location.search);
   const query = search.get('q')?.trim() ?? '';
-  const kind = (['pages', 'tasks', 'sources', 'rules', 'skills', 'spaces'] as const).find((candidate) => candidate === search.get('kind')) ?? 'all';
+  const kind = (['pages', 'tasks', 'documents', 'sources', 'rules', 'skills', 'spaces'] as const).find((candidate) => candidate === search.get('kind')) ?? 'all';
   const from = Math.max(0, Number.parseInt(search.get('from') ?? '0', 10) || 0);
   const { data, error } = useLoad<SearchData>(query ? `/api/search?q=${encodeURIComponent(query)}` : '');
   const go = (next: { kind?: SearchKind; from?: number }) => {

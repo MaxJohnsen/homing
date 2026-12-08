@@ -24,6 +24,8 @@ Claude.ai and ChatGPT reach Homing at a public HTTPS address, and passkeys need 
 
 Then set `HOMING_TRUSTED_PROXIES` to the proxy's address, so sign-in's rate limits count each client by its own address. A proxy on the same machine reaches Homing through Docker's network, which `172.16.0.0/12` usually covers.
 
+The proxy has to let a request body of 1 MB through, so people and their assistants can send a document to Homing: nginx allows exactly that by default (`client_max_body_size 1m`), and Caddy has no limit unless you set one. Importing a space's export takes up to 2 GB. A document is sent to a link that works once, so a used one in the proxy's access log is of no use to anyone, but keep that log as private as Homing's own.
+
 ## Settings
 
 Put them in `.env`, next to `compose.yaml`.
