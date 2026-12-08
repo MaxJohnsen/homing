@@ -110,6 +110,7 @@ export function emailItem(email: Email, thread: EmailSummary[], moreInThread: It
     text: email.body,
     related: thread.map((summary) => envelopeOf(summary)),
     moreRelated: moreInThread,
+    files: email.attachments,
     excerpt: (words) => emailExcerpt(email, words),
   };
 }

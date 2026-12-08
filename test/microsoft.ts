@@ -15,7 +15,9 @@
 // to follow, whose $skip counts items that aren't emails too, so only the
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
 // link too, and refuses a filter or an order beside it, which Graph documents
-// for neither, so Homing is sure to send neither. Its
+// for neither, so Homing is sure to send neither. An email's attachments are
+// listed by what's selected, each saying what it is, never with their content,
+// which Graph gives only for one file fetched by its id, in base64. Its
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
@@ -92,8 +94,13 @@ export interface Email {
    * email that quotes nothing, or null when Exchange gives none.
    */
   unique?: string | null;
-  /** Its attachments, by name, or without one, whether each is shown in its text, such as an image, and its size, by default 2,048 bytes. */
-  attachments?: { name: string | null; inline?: boolean; size?: number }[];
+  /**
+   * Its attachments, by name, or without one, whether each is shown in its text, such as an image, and
+   * its size, by default 2,048 bytes, or a little more than its content, as Graph counts it. Each is a
+   * file, unless it's another email attached or a link to a file kept elsewhere, and a file may have
+   * content, which Graph gives in base64.
+   */
+  attachments?: Attachment[];
   bcc?: { name: string; address: string }[];
   /** Where answers go, when it says. */
   replyTo?: { name: string; address: string }[];
@@ -103,6 +110,15 @@ export interface Email {
   draft?: boolean;
   /** Read already. */
   read?: boolean;
+}
+
+/** Something attached to an email. */
+export interface Attachment {
+  name: string | null;
+  inline?: boolean;
+  size?: number;
+  kind?: 'file' | 'item' | 'reference';
+  content?: string | Uint8Array;
 }
 
 /** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, what changes whenever it does, and its flag. */
@@ -269,6 +285,22 @@ export function makeCertificate(): string {
 /** A new change key, as Exchange gives an email each time it changes. */
 const changeKey = () => `CQAAAB${randomBytes(9).toString('base64url')}`;
 
+/**
+ * Something attached to an email as Graph says it, without its content: what it is, its id, its name,
+ * its size, which for a file counts a little more than its content, as Graph's does, and whether it's
+ * shown in the email's text.
+ */
+function attachmentOf(email: Kept, attachment: Attachment, index: number): Record<string, unknown> {
+  const kind = attachment.kind ?? 'file';
+  return {
+    '@odata.type': `#microsoft.graph.${{ file: 'fileAttachment', item: 'itemAttachment', reference: 'referenceAttachment' }[kind]}`,
+    id: `${email.id.replace(/=+$/, '')}AAABEgAQ${index}`,
+    name: attachment.name,
+    size: attachment.size ?? (attachment.content === undefined ? 2048 : Buffer.from(attachment.content).length + 140),
+    isInline: attachment.inline ?? false,
+  };
+}
+
 /** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles, and an image in it as its content id. */
 function textOf(html: string): string {
   return html
@@ -291,9 +323,13 @@ export class MicrosoftStandIn {
   /**
    * What it was asked: codes redeemed, refreshes, calls to Graph, and assertions it accepted, and of
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
-   * and anything that would change a mailbox, which it refuses.
+   * lists of an email's attachments and attachments fetched with their content, and anything that
+   * would change a mailbox, which it refuses.
    */
-  readonly asked = { codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0 };
+  readonly asked = {
+    codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0,
+    changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0,
+  };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
@@ -821,9 +857,26 @@ export class MicrosoftStandIn {
     if (attachments) {
       const email = found(decodeURIComponent(attachments[1]));
       if (!email) return notFound;
-      // Homing asks for names only, never the files themselves.
+      // Homing lists them by what it selects, never with the files themselves, which a list without a selection would give.
       if (!select.includes('name') || select.includes('contentBytes')) return bad;
-      return { status: 200, body: { value: (email.attachments ?? []).map((attachment) => ({ name: attachment.name, isInline: attachment.inline ?? false })) } };
+      this.asked.attachments++;
+      const top = Number(url.searchParams.get('$top') ?? 1000);
+      const value = (email.attachments ?? []).slice(0, top).map((attachment, index) => {
+        const all = attachmentOf(email, attachment, index);
+        // As Graph: what each is comes along whatever is selected, since a list of attachments holds files, emails and links.
+        return Object.fromEntries(Object.entries(all).filter(([name]) => name === '@odata.type' || select.includes(name)));
+      });
+      return { status: 200, body: { value } };
+    }
+    const attachment = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (attachment) {
+      const email = found(decodeURIComponent(attachment[1]));
+      const index = (email?.attachments ?? []).findIndex((one, at) => attachmentOf(email!, one, at).id === decodeURIComponent(attachment[2]));
+      if (!email || index < 0) return notFound;
+      this.asked.fetched++;
+      const one = email.attachments![index];
+      const content = one.content === undefined ? undefined : Buffer.from(one.content);
+      return { status: 200, body: { ...attachmentOf(email, one, index), ...((one.kind ?? 'file') === 'file' && { contentBytes: (content ?? Buffer.alloc(one.size ?? 2048, 'a')).toString('base64') }) } };
     }
     const one = /^\/v1\.0\/me\/messages\/([^/]+)$/.exec(url.pathname);
     if (one) {

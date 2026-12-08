@@ -20,7 +20,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { placesFor, placeToAct, readFor } from '../src/places.ts';
+import { fileFor, placesFor, placeToAct, readFor } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -283,6 +283,8 @@ for (const [layer, sql] of [
         const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({}) };
         for (const place of [target.connection.place, target.connection.calendar]) {
           assert.equal(await readFor(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, { connector: 'microsoft', place, id: 'AAkALg' }), undefined);
+          // Nor keeps an attachment of the other's email as a document of their own.
+          assert.equal(await fileFor(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, { connector: 'microsoft', place, id: 'AAkALg' }, 'transcript.txt', 1_048_576), undefined);
         }
         // Nor lists it in order, or looks at one subject in it.
         for (const input of [{ mailbox: target.connection.address, begin: '2026-01-01' }, { mailbox: target.connection.address, about: target.name }]) {

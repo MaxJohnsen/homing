@@ -7,8 +7,9 @@
 // Connect, Homing proving it is its app registration with a certificate, or a
 // client secret where a self-hoster has no certificate. Then two calls to
 // Microsoft Graph confirm what was connected. Later, Graph searches and reads
-// the person's mail and calendar, when they ask for it. What's about email in
-// general is in mail.ts, and about calendars in calendar.ts.
+// the person's mail and calendar, and fetches an attachment for Homing to
+// keep, when they ask for it. What's about email in general is in mail.ts, and
+// about calendars in calendar.ts.
 
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -17,7 +18,7 @@ import {
   calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
-import type { Access, Action, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
+import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
 import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 
@@ -229,6 +230,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           const read = await readMail(await boxOf(access), id, { thread: related });
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
         },
+        file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
         inOrder: {
           standard,
           list: async (access, window) => listMail(await boxOf(access), window),
@@ -791,6 +793,44 @@ export async function readMail(box: Mailbox, id: string, { thread: withThread = 
     thread: thread.sort((a, b) => (a.at?.getTime() ?? 0) - (b.at?.getTime() ?? 0)),
     moreInThread: { earlier: before?.next !== undefined, later: after?.next !== undefined },
   };
+}
+
+/** What Graph calls an attachment that's a file, as against an attached email, contact or event, or a link to a file kept elsewhere. */
+const fileAttachment = '#microsoft.graph.fileAttachment';
+
+/**
+ * One file attached to an email, by its name as `read` gives it, for Homing to keep: the email is
+ * placed as reading places it first, so nothing of one on the never-read list is asked for. Then its
+ * attachments are listed, by id, name, size, whether it's in the text and what it is, never their
+ * content, and an image in the text isn't one, as `read` leaves it out. Only then is the one file asked
+ * for, by its id, once Graph's size for it is no more than most, and its bytes are checked against
+ * most again. Undefined when the email isn't in the mailbox, or went meanwhile.
+ */
+async function attachedFile(box: Mailbox, id: string, name: string, most: number): Promise<Attached | 'withheld' | undefined> {
+  const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
+  const shown = (value: unknown) => (typeof value === 'string' ? oneLine(value).normalize('NFC') : '');
+  try {
+    const placing = emailIn(await box.get(`${path}?$select=id,${placingFields}`));
+    if ((await keptOf(box, [placing])).kept.length === 0) return 'withheld';
+    const listed = pageOf(await box.get(`${path}/attachments?$select=id,name,size,isInline&$top=${listLength}`)).value.filter((one) => one.isInline !== true && shown(one.name));
+    const named = listed.filter((one) => shown(one.name) === shown(name));
+    if (named.length === 0) return { none: listed.map((one) => (one.name as string).trim()) };
+    if (named.length > 1) return { several: named.length };
+    const [found] = named;
+    if (found['@odata.type'] !== fileAttachment) return { notFile: true };
+    if (typeof found.id !== 'string' || !graphIds.test(found.id) || typeof found.size !== 'number') throw new MicrosoftUnreachable('Graph');
+    if (found.size > most) return { larger: found.size };
+    const file = await box.get(`${path}/attachments/${encodeURIComponent(found.id)}`);
+    const content = file.contentBytes;
+    if (file['@odata.type'] !== fileAttachment || typeof content !== 'string' || content.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw new MicrosoftUnreachable('Graph');
+    // Four characters of base64 for each three bytes, so one that says it's small but isn't is never decoded whole.
+    if (content.length > Math.ceil(most / 3) * 4) return { larger: Math.floor((content.length * 3) / 4) };
+    const bytes = Buffer.from(content, 'base64');
+    return bytes.length > most ? { larger: bytes.length } : { bytes };
+  } catch (error) {
+    if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
+    throw error;
+  }
 }
 
 /** A moment to the whole second before it, as Graph keeps when an email arrived. */

@@ -116,6 +116,13 @@ export interface PlaceKind {
    * any more, or withheld when it's on the place's never-read list.
    */
   read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | undefined>;
+  /**
+   * For a kind whose items have files attached, such as an email's attachments: one of an item's
+   * files, by its name as `read` gives it, with its bytes once it's no larger than most, for Homing to
+   * keep as a document. Undefined when the item isn't there any more, and withheld when it's on the
+   * place's never-read list, whose files Homing never asks for.
+   */
+  file?(access: Access, id: string, name: string, most: number): Promise<Attached | 'withheld' | undefined>;
   /** For a kind whose items can be read in the order they came, such as a mailbox by when each email arrived. */
   inOrder?: InOrder;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as list for calendar.list. */
@@ -283,6 +290,8 @@ export interface Item {
   text: string | null;
   /** What it's read with, itself among them, oldest first, such as its thread around it. */
   related: Envelope[];
+  /** The names of what's attached to it, for a kind whose `file` fetches one by name, such as an email's attachments. */
+  files?: string[];
   /** Whether there's more of that than Homing read, before what it read and after. */
   moreRelated: { earlier: boolean; later: boolean };
   /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
@@ -290,6 +299,14 @@ export interface Item {
   /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
   excerpt?(words?: string): string;
 }
+
+/**
+ * A file attached to an item, as `file` gives it: its bytes, once it's a file no larger than asked
+ * for, or else why not: how large it is, by the system's own count, which Homing never fetches; that
+ * it isn't a file but another item, or a link to a file kept elsewhere; how many attached things have
+ * that name; or, when none has, the names of what is attached.
+ */
+export type Attached = { bytes: Uint8Array } | { larger: number } | { notFile: true } | { several: number } | { none: string[] };
 
 /** A field's value, by what it holds, so Homing frames each the right way. */
 export type Value = { text: string | null } | { texts: string[] } | { party: Party | null } | { parties: Party[] } | { at: Date | null };
