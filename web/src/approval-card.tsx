@@ -175,7 +175,8 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
             )}
             <Button variant="outline" className="h-10 px-4" disabled={busy} onClick={() => choose(false)}>{buttons!.reject}</Button>
           </div>
-          {problem && problem.field !== 'name' && <FieldError>{problem.message}</FieldError>}
+          {/* Why a send can't go is said once, above the buttons, where it stays. */}
+          {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && <FieldError>{problem.message}</FieldError>}
           {proposal.plan && (
             <p className="text-sm text-muted-foreground">
               {planBlocked(proposal.plan)

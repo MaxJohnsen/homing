@@ -3,7 +3,8 @@
 // assistant files and flags her email at once, and writes drafts at once, in her own mailbox. What
 // would reach other people waits for her: she sees exactly what goes, to whom, from which account,
 // and only her Send sends it, once. A draft she changed, deleted or sent in Outlook meanwhile is
-// never sent, and when Homing can't tell whether a send went, it checks, and never sends again.
+// never sent, though one Exchange or Outlook only saved again is, and when Homing can't tell
+// whether a send went, it checks, and never sends again.
 // Ben works for Beta, outside Acme; Gunnar for Northwind, a client; Cara is Ana's colleague, whose
 // assistant learns nothing of Ana's mailbox. Microsoft is a stand-in that keeps Microsoft's side of
 // the rules.
@@ -472,6 +473,92 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /It can't be sent: It was changed in Outlook after Claude wrote it.* It waits for the user only to decline it/);
     assert.equal((await claude.card('decide', { proposal: id, approve: false })).proposal!.state, 'rejected');
     assert.equal(microsoft.asked.sends, sends);
+    assert.equal(microsoft.email(account, await draftOf(id))?.draft, true, 'the draft stays');
+    await close(w);
+  });
+
+  test('a draft whose change key moved, with nothing in it changed, is sent', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Agenda', text: 'Agenda attached tomorrow.' })).text)!;
+    // Exchange goes over the new draft, as it does on its own, and gives it a new change key.
+    microsoft.editInOutlook(account, await draftOf(id), {});
+    const sent = await sendOnPage(ana, id);
+    assert.deepEqual([sent.status, sent.body.proposal?.send.outcome], [200, 'sent'], JSON.stringify(sent.body));
+    assert.equal(microsoft.deliveredTo(ben).length, 1);
+    await close(w);
+  });
+
+  test('a draft Outlook saved again, with other HTML and spacing around the same words, is sent', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const written = proposalIn((await claude.act('mail.send', { to: [ben, 'cara@acme.test'], subject: 'Workshop', text: 'Hi Ben,\n\nDoes 14 January suit you?\n\nAna' })).text)!;
+    const forward = proposalIn((await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'For your review.' })).text)!;
+    // Ana opens both drafts in Outlook, which saves them again, saying what they said.
+    for (const id of [written, forward]) microsoft.touchInOutlook(account, await draftOf(id));
+    for (const id of [written, forward]) {
+      const sent = await sendOnPage(ana, id);
+      assert.deepEqual([sent.status, sent.body.proposal?.send.outcome], [200, 'sent'], JSON.stringify(sent.body));
+    }
+    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Workshop', 'FW: Northwind budget 2027']);
+    await close(w);
+  });
+
+  test('a change to the text, the subject, a recipient or an attachment isn’t sent, and the journal names only which', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const changes: [string, Parameters<MicrosoftStandIn['editInOutlook']>[2]][] = [
+      ['text', { html: '<p>Our price is 950.</p>' }],
+      ['subject', { subject: 'Price, final' }],
+      ['recipients', { cc: [{ name: 'Cara Lund', address: 'cara@acme.test' }] }],
+      // A newer file under the same name.
+      ['attachments', { attachments: [{ name: 'Budget 2027.xlsx', size: 4096 }, { name: 'logo.png', inline: true }] }],
+    ];
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (...said: unknown[]) => void warned.push(said.join(' '));
+    try {
+      for (const [part, change] of changes) {
+        const id = proposalIn((part === 'attachments'
+          ? await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'Our price is 900.' })
+          : await claude.act('mail.send', { to: [ben], subject: 'Price', text: 'Our price is 900.' })).text)!;
+        microsoft.editInOutlook(account, await draftOf(id), change);
+        const sends = microsoft.asked.sends;
+        warned.length = 0;
+        const tried = await sendOnPage(ana, id);
+        assert.deepEqual([tried.status, tried.body.message], [409, 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.'], part);
+        assert.deepEqual([(await page(ana, id)).body.proposal.send.problem], [tried.body.message], part);
+        assert.equal(microsoft.asked.sends, sends, part);
+        assert.deepEqual(warned, [`send: draft changed (${part})`]);
+      }
+    } finally {
+      console.warn = warn;
+    }
+    assert.deepEqual(microsoft.deliveredTo(ben), []);
+    await close(w);
+  });
+
+  test('an email proposed before Homing kept what its draft says can only be declined, saying why', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Old', text: 'From before.' })).text)!;
+    // As a proposal from before held it: the draft's change key, and nothing of what it says.
+    await admin`update proposals set change = jsonb_set(change #- '{mail,shown}', '{mail,changeKey}', '"CQAAABold"') where id = ${id}`;
+    const said = 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
+    assert.equal((await page(ana, id)).body.proposal.send.problem, said);
+    assert.equal((await claude.card('approval', { proposal: id })).proposal!.send.problem, said);
+    const sends = microsoft.asked.sends;
+    const tried = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true });
+    assert.deepEqual([tried.status, tried.body.message], [409, said]);
+    assert.ok((await claude.card('decide', { proposal: id, approve: true })).failed);
+    assert.equal(microsoft.asked.sends, sends);
+    assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /It can't be sent: Homing can’t check this draft any more\. Ask your assistant to write it again, or send it from Outlook\. It waits for the user only to decline it/);
+    assert.equal((await claude.card('decide', { proposal: id, approve: false })).proposal!.state, 'rejected');
+    assert.deepEqual(microsoft.deliveredTo(ben), []);
     assert.equal(microsoft.email(account, await draftOf(id))?.draft, true, 'the draft stays');
     await close(w);
   });

@@ -891,7 +891,7 @@ async function mailbox(who: { id: string }, space: string, address: string) {
     await s.tx`update connection_uses set item = ${`AAkDraft${address}`}, link = ${`https://outlook.office365.com/owa/?ItemID=${address}`} where id = ${use}`;
     const [{ send }] = await s.tx<{ send: string }[]>`
       insert into proposals (space_id, private_to, action, place_id, change)
-      values (${space}, ${who.id}, 'send', ${placeId}, ${s.tx.json({ mail: { kind: 'reply', draft: `AAkDraft${address}`, changeKey: 'CQ', from: address, to: [{ name: 'Gunnar', address: `gunnar@${address.split('@')[1]}` }], cc: [], bcc: [], subject: `RE: ${address} prices`, text: `Our price for ${address} is 900.`, quoting: null, attachments: [], link: null } })})
+      values (${space}, ${who.id}, 'send', ${placeId}, ${s.tx.json({ mail: { kind: 'reply', draft: `AAkDraft${address}`, shown: 'CQ', from: address, to: [{ name: 'Gunnar', address: `gunnar@${address.split('@')[1]}` }], cc: [], bcc: [], subject: `RE: ${address} prices`, text: `Our price for ${address} is 900.`, quoting: null, attachments: [], link: null } })})
       returning id as send
     `;
     const [{ name }] = await s.tx<{ name: string }[]>`select name from people where id = ${who.id}::uuid`;

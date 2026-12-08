@@ -49,7 +49,7 @@ import {
 } from './knowledge.ts';
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
+import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, type FindAccount } from './people.ts';
 import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasksIn, type Task } from './tasks.ts';
@@ -2318,10 +2318,9 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
-  // An email whose draft changed in Outlook can only be declined.
-  if (proposal.state === 'open' && proposal.action === 'send' && proposal.result) {
-    return `It can't be sent: ${proposal.result} It waits for the user only to decline it, until ${day(proposal.expiresAt)}. Nothing has been sent.`;
-  }
+  // An email whose draft changed in Outlook, or that Homing can't check, can only be declined.
+  const cant = proposal.action === 'send' ? cantSend(proposal) : null;
+  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${day(proposal.expiresAt)}. Nothing has been sent.`;
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {
@@ -2875,7 +2874,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     const mail: OutgoingMail = {
       kind: compose.kind,
       draft: draft.id,
-      changeKey: draft.changeKey,
+      shown: draft.shown,
       from: place.address,
       personal: kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.personal(place.tenant) ?? false,
       to: draft.to,

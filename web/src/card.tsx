@@ -83,7 +83,7 @@ function applyHost(context: McpUiHostContext) {
 /** The card outside an assistant, deciding on sample data, or showing a change made without a decision. */
 function Preview() {
   const [shown, setShown] = useState(
-    params.get('sample') === 'long' ? longProposal : params.get('sample') === 'request' ? requestProposal : params.get('sample') === 'space' ? suggestedSpace : params.get('sample') === 'members' ? memberProposal : params.get('sample') === 'publish' ? publishProposal : params.get('sample') === 'task' ? taskProposal : params.get('sample') === 'archive' ? archiveProposal : params.get('sample') === 'convert' ? convertProposal : params.get('sample') === 'page-archive' ? pageArchiveProposal : params.get('sample') === 'include' ? includeProposal : params.get('sample') === 'plan' ? planProposal : params.get('sample') === 'plan-blocked' ? blockedPlanProposal : params.get('sample') === 'send' ? sendProposal : params.get('sample') === 'send-changed' ? changedSendProposal : params.get('sample') === 'invitation' ? invitationProposal : params.get('sample') === 'decline' ? declineProposal : params.get('sample') === 'update' ? updateProposal : sample,
+    params.get('sample') === 'long' ? longProposal : params.get('sample') === 'request' ? requestProposal : params.get('sample') === 'space' ? suggestedSpace : params.get('sample') === 'members' ? memberProposal : params.get('sample') === 'publish' ? publishProposal : params.get('sample') === 'task' ? taskProposal : params.get('sample') === 'archive' ? archiveProposal : params.get('sample') === 'convert' ? convertProposal : params.get('sample') === 'page-archive' ? pageArchiveProposal : params.get('sample') === 'include' ? includeProposal : params.get('sample') === 'plan' ? planProposal : params.get('sample') === 'plan-blocked' ? blockedPlanProposal : params.get('sample') === 'send' || params.get('sample') === 'send-changed' ? sendProposal : params.get('sample') === 'invitation' ? invitationProposal : params.get('sample') === 'decline' ? declineProposal : params.get('sample') === 'update' ? updateProposal : sample,
   );
   const sending = Boolean(shown.request && !shown.request.sent);
   if (params.get('sample') === 'done') {
@@ -93,9 +93,14 @@ function Preview() {
   return (
     <ApprovalCard
       proposal={shown}
-      decide={async (approve) =>
-        void setShown(sending && approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: approve ? 'approved' : 'rejected' })
-      }
+      decide={async (approve) => {
+        // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile.
+        if (approve && params.get('sample') === 'send-changed' && !shown.send?.problem) {
+          setShown(changedSendProposal);
+          return changedSendProposal.send?.problem ?? undefined;
+        }
+        setShown(sending && approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: approve ? 'approved' : 'rejected' });
+      }}
     />
   );
 }

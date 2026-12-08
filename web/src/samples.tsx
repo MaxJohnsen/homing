@@ -165,7 +165,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/remove': { label: 'Confirm removing a rule', render: () => <SampleConfirm proposal={removeProposal} /> },
   '/confirm/send': { label: 'Confirm sending a reply Claude wrote', render: () => <SampleConfirm proposal={sendProposal} /> },
   '/confirm/send/forward': { label: 'Confirm sending a forward, with what it takes along', render: () => <SampleConfirm proposal={forwardProposal} /> },
-  '/confirm/send/changed': { label: 'A draft changed in Outlook, which can only be declined', render: () => <SampleConfirm proposal={changedSendProposal} /> },
+  '/confirm/send/changed': { label: 'A draft changed in Outlook, just after pressing Send, which can only be declined', render: () => <SampleConfirm proposal={changedSendProposal} message={changedSendProposal.send?.problem ?? undefined} /> },
   '/confirm/send/sent': { label: 'An email sent', render: () => <SampleConfirm proposal={sentProposal} /> },
   '/confirm/invitation': { label: 'Confirm sending a Teams meeting Claude prepared', render: () => <SampleConfirm proposal={invitationProposal} /> },
   '/confirm/invitation/passed': { label: 'An invitation whose start passed, which can only be declined', render: () => <SampleConfirm proposal={passedInvitationProposal} /> },

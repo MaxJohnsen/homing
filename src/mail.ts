@@ -274,8 +274,8 @@ export type Compose =
 /** A draft Homing wrote in the mailbox, as the mailbox gives it back, never its text. */
 export interface Draft {
   id: string;
-  /** What changes whenever the draft does, in the mailbox or anywhere else. */
-  changeKey: string;
+  /** A fingerprint of what its recipients would get, which sending it checks the draft against, so a change made since is never sent. */
+  shown: string;
   to: Party[];
   cc: Party[];
   bcc: Party[];
@@ -312,15 +312,16 @@ export type Quoting = { from: Party | null; at: Date | null; subject: string | n
 export type Composed = { draft: Draft; quoting: Quoting | null } | { hidden: string[] };
 
 /**
- * An email waiting to be sent, as a send proposal holds it: what it is, the draft and its change
- * key when it was shown, the account it goes from and whether that's a personal one, its
+ * An email waiting to be sent, as a send proposal holds it: what it is, the draft and its
+ * fingerprint when it was shown, the account it goes from and whether that's a personal one, its
  * recipients and subject, the text the assistant wrote, the email it quotes, the attachments it
  * takes along, and where the draft opens.
  */
 export interface OutgoingMail {
   kind: Compose['kind'];
   draft: string;
-  changeKey: string;
+  /** None for an email proposed before Homing kept it, which can't be checked, so can't be sent. */
+  shown?: string;
   from: string;
   /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
   personal: boolean;

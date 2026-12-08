@@ -14,7 +14,7 @@ import type { Access, Sends, Sent } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import type { OutgoingMail } from './mail.ts';
 import { asOwner, grants, placeById, problemOf, referenceTo, type Place } from './places.ts';
-import { readProposal, Undecidable, type Proposal, type ProposalView } from './proposals.ts';
+import { cantSend, readProposal, Undecidable, type Proposal, type ProposalView } from './proposals.ts';
 import { accessibleSpaces } from './spaces.ts';
 
 /** How long checking what waits may take, and sending it. */
@@ -24,11 +24,8 @@ const sendTimeLimit = 30_000;
 const settleAfter = 2 * 60_000;
 const giveUpAfter = 60 * 60_000;
 
-/** What a send proposal holds: an email's draft, or what goes from a calendar. */
+/** What a send proposal holds, with what approving it is checked against: an email's draft, or what goes from a calendar. */
 type Held = OutgoingMail | OutgoingEvent;
-
-/** What approving it is checked against: the draft's change key, or what the calendar's was shown with. */
-export const shownBy = (held: Held) => ('changeKey' in held ? held.changeKey : held.shown);
 
 /** How a send ended: sent, with the reference of what it sent or changed, refused, with why, or unknown. */
 type Ended = { outcome: 'sent'; result: string } | { outcome: 'refused'; result: string } | { outcome: 'unknown'; result: null };
@@ -86,11 +83,12 @@ const isSent = (went: Sent | { waiting: string | null } | undefined | { problem:
 /**
  * Approves sending what a send proposal holds, as the person, from its card or its page, and sends it
  * (spec §6). First, outside any transaction, Homing checks it can send from the place, and that it can
- * still go as it was shown: a draft changed, deleted or sent in Outlook since, an event changed or
- * gone, or an invitation whose start passed, is never sent, and the proposal stays open, saying why,
- * to be declined. Then, in one transaction, the person's decision, exactly as shown, marks it approved
- * and sending. Then Homing sends it once, outside any transaction, and records how it ended. 'not a
- * send' for any other proposal, and undefined for none of theirs.
+ * still go as it was shown: a draft changed, deleted or sent in Outlook since, or one Homing can't
+ * check, an event changed or gone, or an invitation whose start passed, is never sent, and the
+ * proposal stays open, saying why, to be declined. Then, in one transaction, the person's decision,
+ * exactly as shown, marks it approved and sending. Then Homing sends it once, outside any
+ * transaction, and records how it ended. 'not a send' for any other proposal, and undefined for none
+ * of theirs.
  */
 export async function approveSend(
   broker: Broker,
@@ -103,8 +101,9 @@ export async function approveSend(
   if (found.state === 'expired') throw new Undecidable('expired', 'This expired, so nothing was sent.');
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');
-  if (found.result) throw new Undecidable('changed', found.result);
-  if (decision.shown !== shownBy(found.held)) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
+  const cant = cantSend(found);
+  if (cant) throw new Undecidable('changed', cant);
+  if (decision.shown !== found.held.shown) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
 
   const why = await looking(broker, person, found.place, (sends, access) => sends.check(access, found.held, found.agent ?? 'your assistant'));
   if (typeof why === 'object') throw new Undecidable('changed', why.problem);
