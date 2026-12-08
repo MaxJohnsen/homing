@@ -134,7 +134,7 @@ export interface EmailSendData extends Sending {
   subject: string | null;
   text: string;
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
-  /** What it takes along, those shown in its text included: each by its name, if it has one. */
+  /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
 }
 

@@ -58,7 +58,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, isZone, midnightIn, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
-import { attachmentName, mailbox, outside, plainAddress, quotesEarlier, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
@@ -2834,11 +2834,11 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'mailbox', 'send', asked.mailbox));
       if ('refused' in found) return refusedWith(found.refused);
       place = found;
-      compose = { kind: 'new', to, cc, bcc, subject, text };
+      compose = { kind: 'new', from: place.address, to, cc, bcc, subject, text };
     } else {
       const email = await mailboxOfEmail(broker, principal, asked.email);
       place = email.place;
-      compose = asked.kind === 'forward' ? { kind: 'forward', email: email.id, to, cc, bcc, text } : { kind: asked.kind, email: email.id, cc, bcc, text };
+      compose = asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email.id, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email.id, cc, bcc, text };
     }
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
@@ -2855,7 +2855,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       draft.cc.length ? `cc ${draft.cc.map(recipientLine).join(', ')}` : '',
       draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
     ].filter(Boolean).join(', ');
-    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(draft.attachments.map((attachment) => (attachment.name ? quoted(attachment.name) : attachmentName(attachment))))}` : ''}.`;
+    const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(takesAlong(draft.attachments, quoted))}` : ''}.`;
     if (asked.draft) {
       return {
         content: [{

@@ -95,6 +95,8 @@ export interface Email {
   /** Its attachments, by name, or without one, whether each is shown in its text, such as an image, and its size, by default 2,048 bytes. */
   attachments?: { name: string | null; inline?: boolean; size?: number }[];
   bcc?: { name: string; address: string }[];
+  /** Where answers go, when it says. */
+  replyTo?: { name: string; address: string }[];
   /** The folder it's in: a well-known one, such as sentitems or junkemail, or one of the owner's own by its path, such as Clients/Northwind, where an empty name is a folder without one. By default the inbox. */
   folder?: string;
   /** A draft, not sent. */
@@ -110,6 +112,8 @@ export interface Kept extends Email {
   conversation: string;
   changeKey: string;
   flag?: 'flagged' | 'complete' | 'notFlagged';
+  /** A draft made through Graph, which, as Graph may give it, says no From until Outlook saves it or it's sent. */
+  noFrom?: boolean;
 }
 
 /** An email as it reached someone, once sent: who sent it, its recipients, subject, text as HTML and attachments. */
@@ -265,10 +269,11 @@ export function makeCertificate(): string {
 /** A new change key, as Exchange gives an email each time it changes. */
 const changeKey = () => `CQAAAB${randomBytes(9).toString('base64url')}`;
 
-/** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles. */
+/** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles, and an image in it as its content id. */
 function textOf(html: string): string {
   return html
     .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<img\b[^>]*\bsrc="cid:([^"]*)"[^>]*>/gi, '[cid:$1]')
     .replace(/<br\s*\/?>|<\/p>|<\/div>/gi, '\n')
     .replace(/<[^>]*>/g, '')
     .replace(/&lt;/g, '<')
@@ -327,6 +332,8 @@ export class MicrosoftStandIn {
   private readonly deliveries = new Map<string, Delivered[]>();
   /** Whether the answer to Homing's next send is lost on the way back, after the email went. */
   private loseSendAnswer = false;
+  /** Whether Graph leaves emails' text out of its answers. */
+  private bodiesLeftOut = false;
   /** Events deleted or cancelled, which Outlook keeps in Deleted Items. */
   readonly deletedEvents: CalendarEntry[] = [];
   /** Accounts whose sends Graph refuses, with its code for why. */
@@ -490,29 +497,41 @@ export class MicrosoftStandIn {
     return email && { ...email, folderName: folder?.name ?? '', wellKnown: folder?.wellKnown };
   }
 
-  /** The account's owner changes an email in Outlook, by default a draft's text, or its subject, recipients or attachments, which gives it a new change key. */
-  editInOutlook(account: Account, id: string, change: Partial<Pick<Email, 'html' | 'subject' | 'to' | 'cc' | 'bcc' | 'attachments'>> = { html: '<p>Edited in Outlook.</p>' }) {
+  /** The account's owner changes an email in Outlook, by default a draft's text, or its subject, who it's from or to, where answers go, or its attachments, which gives it a new change key. */
+  editInOutlook(account: Account, id: string, change: Partial<Pick<Email, 'html' | 'subject' | 'from' | 'to' | 'cc' | 'bcc' | 'replyTo' | 'attachments'>> = { html: '<p>Edited in Outlook.</p>' }) {
     const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
-    if (email) Object.assign(email, change, { changeKey: changeKey() });
+    if (email) Object.assign(email, change, { changeKey: changeKey() }, change.from && { noFrom: false });
+  }
+
+  /** Graph leaves emails' text out of its answers, as an answer cut short might, or gives it again. */
+  leaveOutBodies(leftOut = true) {
+    this.bodiesLeftOut = leftOut;
   }
 
   /**
    * Outlook saves an email again without anyone changing what it says, as when the owner opens a
    * draft: other HTML around the same words, spaced and broken into lines its own way, recipients
-   * and attachments in another order, the recipients named and cased as the directory has them, and
-   * a new change key.
+   * and attachments in another order, the recipients named and cased as the directory has them, its
+   * From filled in with the account itself, the images in its text renamed, re-encoded to another
+   * size and given new content ids, and a new change key.
    */
   touchInOutlook(account: Account, id: string) {
     const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
     if (!email) return;
-    const html = email.html.replace(/ /g, '  ').replace(/<p>/g, '<div class="MsoNormal">').replace(/<\/p>/g, '</div>\r\n<div>&nbsp;</div>\r\n').replace(/<br>/g, '<br />\r\n');
+    let images = 0;
+    const html = email.html
+      .replace(/ /g, '  ').replace(/<p>/g, '<div class="MsoNormal">').replace(/<\/p>/g, '</div>\r\n<div>&nbsp;</div>\r\n').replace(/<br>/g, '<br />\r\n')
+      .replace(/cid:[^"]*/g, () => `cid:image${String(++images).padStart(3, '0')}.png@01DB${randomBytes(4).toString('hex').toUpperCase()}`);
     const resolved = (people?: { name: string; address: string }[]) => people?.map(({ name, address }) => ({ name: name.toUpperCase(), address: address.replace(/^./, (first) => first.toUpperCase()) })).reverse();
+    let image = 0;
+    const saved = (one: NonNullable<Email['attachments']>[number]) => (one.inline ? { ...one, name: `image${String(++image).padStart(3, '0')}.png`, size: (one.size ?? 2048) + 731 } : one);
     Object.assign(email, {
       html: `<html><head><meta charset="utf-8"></head><body>\r\n${html}\r\n<br><br></body></html>`,
       to: resolved(email.to),
       cc: resolved(email.cc),
       bcc: resolved(email.bcc),
-      attachments: email.attachments && [...email.attachments].reverse(),
+      attachments: email.attachments && email.attachments.map(saved).reverse(),
+      noFrom: false,
       changeKey: changeKey(),
     });
   }
@@ -548,7 +567,7 @@ export class MicrosoftStandIn {
   /** Sends a draft: to Sent Items, with the same immutable id, no longer a draft, and to each recipient once. */
   private sent(account: Account, email: Kept) {
     const mailbox = this.mailboxOf(account);
-    Object.assign(email, { draft: false, folder: this.folderOf(mailbox, 'sentitems').id, at: new Date(), changeKey: changeKey() });
+    Object.assign(email, { draft: false, folder: this.folderOf(mailbox, 'sentitems').id, at: new Date(), changeKey: changeKey(), noFrom: false });
     const from = { name: account.name, address: account.address };
     for (const recipient of [...(email.to ?? []), ...(email.cc ?? []), ...(email.bcc ?? [])]) {
       const address = recipient.address.toLowerCase();
@@ -830,7 +849,8 @@ export class MicrosoftStandIn {
         id: immutable ? email.id : ordinaryId(email),
         conversationId: email.conversation,
         subject: email.subject,
-        from: { emailAddress: email.from },
+        from: email.noFrom ? null : { emailAddress: email.from },
+        replyTo: (email.replyTo ?? []).map((emailAddress) => ({ emailAddress })),
         toRecipients: (email.to ?? []).map((emailAddress) => ({ emailAddress })),
         ccRecipients: (email.cc ?? []).map((emailAddress) => ({ emailAddress })),
         bccRecipients: (email.bcc ?? []).map((emailAddress) => ({ emailAddress })),
@@ -842,8 +862,8 @@ export class MicrosoftStandIn {
         parentFolderId: account.otherFolderIds ? `AAkF${email.folder}` : email.folder,
         isDraft: email.draft === true || email.folder === drafts.id,
         // Microsoft gives the text when asked to, and the HTML otherwise.
-        body: content(email.html),
-        ...(email.unique !== null && { uniqueBody: content(email.unique ?? email.html) }),
+        ...(!this.bodiesLeftOut && { body: content(email.html) }),
+        ...(email.unique !== null && !this.bodiesLeftOut && { uniqueBody: content(email.unique ?? email.html) }),
         changeKey: email.changeKey,
         isRead: email.read ?? false,
         flag: { flagStatus: email.flag ?? 'notFlagged' },
@@ -959,7 +979,7 @@ export class MicrosoftStandIn {
     const found = (id: string) => mailbox.emails.find((email) => email.id === id || ordinaryId(email) === id);
     const newDraft = (draft: Omit<Kept, 'id' | 'folder' | 'changeKey' | 'conversation'> & { conversation?: string }) => {
       const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A${randomBytes(24).toString('base64url')}=`;
-      const kept: Kept = { ...draft, id, folder: this.folderOf(mailbox, 'drafts').id, conversation: draft.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=`, changeKey: changeKey(), draft: true };
+      const kept: Kept = { ...draft, id, folder: this.folderOf(mailbox, 'drafts').id, conversation: draft.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=`, changeKey: changeKey(), draft: true, noFrom: true };
       mailbox.emails.push(kept);
       return kept;
     };

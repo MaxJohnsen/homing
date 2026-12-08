@@ -320,21 +320,21 @@ describe('writing and sending', () => {
     await close(w);
   });
 
-  test('a forward names the attachments that go along', async () => {
+  test('a forward names the files that go along, and counts the images in its text', async () => {
     const w = await world();
     const { budget, ref, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
     const proposed = await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'For your review.' });
-    assert.ok(proposed.text.includes('taking along "Budget 2027.xlsx" and "logo.png".'), proposed.text);
+    assert.ok(proposed.text.includes('taking along "Budget 2027.xlsx" and an image in the text.'), proposed.text);
     const id = proposalIn(proposed.text)!;
     const shown = (await claude.card('approval', { proposal: id })).proposal!.send;
-    assert.deepEqual([shown.kind, shown.subject, shown.attachments], ['forward', 'FW: Northwind budget 2027', [{ name: 'Budget 2027.xlsx', inline: false }, { name: 'logo.png', inline: true }]]);
+    assert.deepEqual([shown.kind, shown.subject, shown.attachments], ['forward', 'FW: Northwind budget 2027', [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }]]);
     assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
     assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.attachments), [['Budget 2027.xlsx', 'logo.png']]);
     await close(w);
   });
 
-  test('a forward names every attachment that goes along, an image in the text without a name too', async () => {
+  test('a forward names every file that goes along, and only counts the images in its text, whatever they’re called', async () => {
     const w = await world();
     const { account, ref, claude } = w;
     const photos = microsoft.deliver(account, {
@@ -342,12 +342,13 @@ describe('writing and sending', () => {
       subject: 'Site photos',
       html: '<p>Photos attached.</p>',
       at: new Date('2026-12-03T09:00:00Z'),
-      attachments: [{ name: 'Site plan.pdf' }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }],
+      // An image's name, which Outlook makes up, is never shown, so one that hides characters doesn't stop it.
+      attachments: [{ name: 'Site plan.pdf' }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }, { name: 'image\u202egnp.exe', inline: true }],
     });
     const proposed = await claude.act('mail.forward', { email: ref(photos), to: ['ben@beta.test'] });
-    assert.ok(proposed.text.includes('taking along "Site plan.pdf", "photo.jpg" and an image in the text.'), proposed.text);
+    assert.ok(proposed.text.includes('taking along "Site plan.pdf" and 3 images in the text.'), proposed.text);
     const shown = (await claude.card('approval', { proposal: proposalIn(proposed.text)! })).proposal!.send;
-    assert.deepEqual(shown.attachments, [{ name: 'Site plan.pdf', inline: false }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }]);
+    assert.deepEqual(shown.attachments, [{ name: 'Site plan.pdf', inline: false }, ...Array(3).fill({ name: null, inline: true })]);
     await close(w);
   });
 
@@ -495,18 +496,26 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     const { account, budget, ref, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
     const written = proposalIn((await claude.act('mail.send', { to: [ben, 'cara@acme.test'], subject: 'Workshop', text: 'Hi Ben,\n\nDoes 14 January suit you?\n\nAna' })).text)!;
-    const forward = proposalIn((await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'For your review.' })).text)!;
-    // Ana opens both drafts in Outlook, which saves them again, saying what they said.
+    const site = microsoft.deliver(account, {
+      from: gunnar,
+      subject: 'Site',
+      html: '<p>The site as it is:</p><p><img src="cid:photo.jpg@01DB5A00"></p>',
+      at: new Date('2026-12-03T09:00:00Z'),
+      attachments: [{ name: 'Site plan.pdf', size: 90_000 }, { name: 'photo.jpg', inline: true, size: 40_000 }],
+    });
+    const forward = proposalIn((await claude.act('mail.forward', { email: ref(site), to: [ben], text: 'For your review.' })).text)!;
+    // Ana opens both drafts in Outlook, which saves them again, saying what they said, with its own
+    // From filled in and the image renamed, re-encoded and given a new content id.
     for (const id of [written, forward]) microsoft.touchInOutlook(account, await draftOf(id));
     for (const id of [written, forward]) {
       const sent = await sendOnPage(ana, id);
       assert.deepEqual([sent.status, sent.body.proposal?.send.outcome], [200, 'sent'], JSON.stringify(sent.body));
     }
-    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Workshop', 'FW: Northwind budget 2027']);
+    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Workshop', 'FW: Site']);
     await close(w);
   });
 
-  test('a change to the text, the subject, a recipient or an attachment isn’t sent, and the journal names only which', async () => {
+  test('a change to the text, the subject, a recipient, the sender or an attachment isn’t sent, and the journal names only which', async () => {
     const w = await world();
     const { account, budget, ref, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
@@ -514,8 +523,14 @@ describe('a draft that changed, and a send that didn’t answer', () => {
       ['text', { html: '<p>Our price is 950.</p>' }],
       ['subject', { subject: 'Price, final' }],
       ['recipients', { cc: [{ name: 'Cara Lund', address: 'cara@acme.test' }] }],
-      // A newer file under the same name.
+      // The same person, moved from To to Bcc.
+      ['recipients', { to: [], bcc: [{ name: ben, address: ben }] }],
+      ['sender', { from: { name: 'Acme Sales', address: 'sales@acme.test' } }],
+      ['sender', { replyTo: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.test' }] }],
+      // A newer file under the same name, an image added to the text, and the image taken out.
       ['attachments', { attachments: [{ name: 'Budget 2027.xlsx', size: 4096 }, { name: 'logo.png', inline: true }] }],
+      ['attachments', { attachments: [{ name: 'Budget 2027.xlsx' }, { name: 'logo.png', inline: true }, { name: 'image002.png', inline: true }] }],
+      ['attachments', { attachments: [{ name: 'Budget 2027.xlsx' }] }],
     ];
     const warned: string[] = [];
     const warn = console.warn;
@@ -546,8 +561,10 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     const { account, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
     const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Old', text: 'From before.' })).text)!;
-    // As a proposal from before held it: the draft's change key, and nothing of what it says.
+    // As a proposal from before held it: the draft's change key, and nothing of what it says, and
+    // refused as changed in Outlook, as the change key had Homing say.
     await admin`update proposals set change = jsonb_set(change #- '{mail,shown}', '{mail,changeKey}', '"CQAAABold"') where id = ${id}`;
+    await as({ person: ana.id }, (s) => s.tx`update proposals set result = 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' where id = ${id}`);
     const said = 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
     assert.equal((await page(ana, id)).body.proposal.send.problem, said);
     assert.equal((await claude.card('approval', { proposal: id })).proposal!.send.problem, said);
@@ -560,6 +577,35 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     assert.equal((await claude.card('decide', { proposal: id, approve: false })).proposal!.state, 'rejected');
     assert.deepEqual(microsoft.deliveredTo(ben), []);
     assert.equal(microsoft.email(account, await draftOf(id))?.draft, true, 'the draft stays');
+    await close(w);
+  });
+
+  test('a draft Graph gives back without its text is never taken as unchanged', async () => {
+    const w = await world();
+    const { claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    microsoft.leaveOutBodies();
+    try {
+      // Writing it: Graph's answer is no answer, so nothing is offered to send.
+      const written = await claude.act('mail.send', { to: [ben], subject: 'Lunch', text: 'Lunch on Friday?' });
+      assert.ok(written.failed, written.text);
+      assert.equal(proposalIn(written.text), undefined);
+    } finally {
+      microsoft.leaveOutBodies(false);
+    }
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Dinner', text: 'Dinner on Friday?' })).text)!;
+    const sends = microsoft.asked.sends;
+    microsoft.leaveOutBodies();
+    try {
+      // Sending it: Homing can't tell it's unchanged, so nothing goes, and Send stays.
+      const tried = await sendOnPage(ana, id);
+      assert.deepEqual([tried.status, tried.body.message], [409, 'Microsoft didn’t answer, so nothing was sent. Try again in a moment.']);
+      assert.deepEqual([(await page(ana, id)).body.proposal.send.problem, microsoft.asked.sends], [null, sends]);
+    } finally {
+      microsoft.leaveOutBodies(false);
+    }
+    assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Dinner']);
     await close(w);
   });
 

@@ -246,7 +246,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           needs: composing,
           personal: (tenant) => tenant.toLowerCase() === personalAccounts,
           check: async (access, mail, assistant) => {
-            const now = await checkDraft(await asking(set(), access), mail.draft);
+            const now = await checkDraft(await asking(set(), access), mail.draft, mail.from);
             if (!now) return 'It was deleted in Outlook, so there’s nothing to send.';
             if (!now.draft) return 'It was sent from Outlook already, so Homing won’t send it again.';
             if (now.shown !== mail.shown) {
@@ -262,7 +262,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
             return { id: mail.draft, link: null };
           },
           went: async (access, mail) => {
-            const now = await checkDraft(await asking(set(), access), mail.draft);
+            const now = await checkDraft(await asking(set(), access), mail.draft, mail.from);
             if (!now) return undefined;
             if (!now.draft) return { id: mail.draft, link: null };
             // A draft still where drafts wait wasn't sent; one elsewhere, such as in the Outbox, may still go.
@@ -851,11 +851,11 @@ export async function listMail(box: Mailbox, { from, until, most }: { from: Date
 }
 
 /**
- * How Homing reads a draft it wrote: where it is, its recipients, subject and link, its text, only to
- * fingerprint it, with Microsoft turning it into text, and the attachments it takes along by name and
- * size, never the files.
+ * How Homing reads a draft it wrote: where it is, who it's from and to, its subject and link, its
+ * text, only to fingerprint it, with Microsoft turning it into text, and the attachments it takes
+ * along by name and size, never the files.
  */
-const readDraft = (id: string) => `/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,isDraft,parentFolderId,toRecipients,ccRecipients,bccRecipients,subject,body,webLink&$expand=attachments($select=name,isInline,size)`;
+const readDraft = (id: string) => `/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,isDraft,parentFolderId,from,replyTo,toRecipients,ccRecipients,bccRecipients,subject,body,webLink&$expand=attachments($select=name,isInline,size)`;
 
 /** How Homing asks for the attachments an email takes along: their names only, never the files. */
 const attachmentNames = '$expand=attachments($select=name,isInline)';
@@ -926,7 +926,7 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
       bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
     });
   }
-  const draft = draftOf(await box.get(readDraft(id), [immutableIds, textBody]));
+  const draft = draftOf(await box.get(readDraft(id), [immutableIds, textBody]), input.from);
   await box.acted(draft.id, draft.link);
   return { draft, quoting };
 }
@@ -934,9 +934,9 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
 /**
  * A draft as Graph gives it back, with its id and fingerprint, never its text, or it's no answer.
  * Names and its subject come without characters that hide or turn text around, as reading gives
- * them, and an address or attachment name that has them is said, since it wouldn't go as shown.
+ * them, and an address or file name that has them is said, since it wouldn't go as shown.
  */
-function draftOf(body: Record<string, unknown>): Draft {
+function draftOf(body: Record<string, unknown>, account: string): Draft {
   if (typeof body.id !== 'string' || !graphIds.test(body.id)) throw new MicrosoftUnreachable('Graph');
   const attachments = attachmentsOf(body);
   const addresses = [body.toRecipients, body.ccRecipients, body.bccRecipients].flatMap((value) => (Array.isArray(value) ? value : []))
@@ -945,7 +945,7 @@ function draftOf(body: Record<string, unknown>): Draft {
     .map((address) => `the address <${oneLine(address)}>`);
   return {
     id: body.id,
-    shown: fingerprintOfDraft(body),
+    shown: fingerprintOfDraft(body, account),
     to: addressesOf(body.toRecipients),
     cc: addressesOf(body.ccRecipients),
     bcc: addressesOf(body.bccRecipients),
@@ -957,28 +957,39 @@ function draftOf(body: Record<string, unknown>): Draft {
 }
 
 /** The parts of what a draft's recipients would get, in the order its fingerprint has them. */
-const draftParts = ['recipients', 'subject', 'text', 'attachments'] as const;
+const draftParts = ['recipients', 'sender', 'subject', 'text', 'attachments'] as const;
 
 /**
  * A draft's fingerprint: what its recipients would get, each part a SHA-256 hash of its own, so a
  * change in Outlook is told apart from Exchange or Outlook saving the draft again as it was, which
- * moves its change key: who it goes to, on To, Cc and Bcc, by address in any order or case, its
- * subject and its text by their words, however they're spaced, and its attachments by name and size.
- * Its text is only hashed, never kept.
+ * moves its change key: who it goes to, on To, Cc and Bcc, by address in any order or case; who it's
+ * from, the account itself when it doesn't say, and who answers go to; its subject and its text by
+ * their words, however they're spaced; and its files by name and size, with how many images are in
+ * its text, not their names, sizes or placeholders in the text, which Outlook renames and re-encodes
+ * whenever it saves a draft. Graph's answer without any of them is no answer. Its text is only
+ * hashed, never kept.
  */
-function fingerprintOfDraft(body: Record<string, unknown>): string {
-  const words = (value: unknown) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
-  const addresses = (value: unknown) => (Array.isArray(value) ? value : [])
-    .map((recipient) => String((recipient as { emailAddress?: { address?: unknown } } | null)?.emailAddress?.address ?? '').toLowerCase())
-    .sort();
-  const attachments = (Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; size?: unknown } | null)[]) : [])
-    .map((one) => JSON.stringify([one?.name ?? null, one?.size ?? null]))
-    .sort();
+function fingerprintOfDraft(body: Record<string, unknown>, account: string): string {
+  const text = body.body as { content?: unknown; contentType?: unknown } | null | undefined;
+  const lists = [body.toRecipients, body.ccRecipients, body.bccRecipients, body.replyTo, body.attachments];
+  if (typeof text?.content !== 'string' || String(text.contentType).toLowerCase() !== 'text' || !lists.every(Array.isArray)) throw new MicrosoftUnreachable('Graph');
+  const addressOf = (party: unknown) => {
+    const address = (party as { emailAddress?: { address?: unknown } } | null)?.emailAddress?.address;
+    if (typeof address !== 'string') throw new MicrosoftUnreachable('Graph');
+    return address.toLowerCase();
+  };
+  const addresses = (value: unknown) => (value as unknown[]).map(addressOf).sort();
+  const words = (value: string) => value.replace(/\s+/g, ' ').trim();
+  const attachments = body.attachments as ({ name?: unknown; size?: unknown; isInline?: unknown } | null)[];
   const parts = [
     [addresses(body.toRecipients), addresses(body.ccRecipients), addresses(body.bccRecipients)],
-    words(body.subject),
-    words((body.body as { content?: unknown } | null | undefined)?.content),
-    attachments,
+    [body.from ? addressOf(body.from) : account.toLowerCase(), addresses(body.replyTo)],
+    typeof body.subject === 'string' ? words(body.subject) : null,
+    words(text.content.replace(/\[cid:[^\]]*\]/gi, ' ')),
+    {
+      files: attachments.filter((one) => one?.isInline !== true).map((one) => JSON.stringify([one?.name ?? null, one?.size ?? null])).sort(),
+      images: attachments.filter((one) => one?.isInline === true).length,
+    },
   ];
   return parts.map((part) => createHash('sha256').update(JSON.stringify(part)).digest('base64url').slice(0, 22)).join('.');
 }
@@ -987,18 +998,22 @@ function fingerprintOfDraft(body: Record<string, unknown>): string {
 const changedIn = (was: string, now: string) => draftParts.filter((_, at) => was.split('.')[at] !== now.split('.')[at]);
 
 /**
- * The attachments an email takes along, as Graph gives them when asked, those shown in its text
- * included: each by its name, without characters that hide or turn text around, or without a name,
- * and the names that have such characters.
+ * The attachments an email takes along, as Graph gives them when asked: each file by its name,
+ * without characters that hide or turn text around, or without a name, and the names that have such
+ * characters; and each image shown in its text, never by its name, which Outlook makes up.
  */
 function attachmentsOf(body: Record<string, unknown>): { all: Attachment[]; hidden: string[] } {
   const given = Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; isInline?: unknown } | null)[]) : [];
   const all: Attachment[] = [];
   const hidden: string[] = [];
   for (const one of given) {
+    if (one?.isInline === true) {
+      all.push({ name: null, inline: true });
+      continue;
+    }
     const name = typeof one?.name === 'string' ? one.name.trim() : '';
     if (hides(name)) hidden.push(`the attachment ${quoted(name)}`);
-    all.push({ name: oneLine(name) || null, inline: one?.isInline === true });
+    all.push({ name: oneLine(name) || null, inline: false });
   }
   return { all, hidden };
 }
@@ -1076,13 +1091,13 @@ async function markMail(box: Mailbox, { email, ...marks }: { email: string } & M
  * whether it's in the Drafts folder, where it waits for nothing, rather than somewhere such as the
  * Outbox, where it may be on its way. Undefined once it's gone.
  */
-async function checkDraft(use: Asking, id: string): Promise<{ shown: string; draft: boolean; inDrafts: boolean } | undefined> {
+async function checkDraft(use: Asking, id: string, account: string): Promise<{ shown: string; draft: boolean; inDrafts: boolean } | undefined> {
   const found = await use.get(readDraft(id), [immutableIds, textBody]).catch(gone);
   if (!found) return undefined;
   if (typeof found.isDraft !== 'boolean') throw new MicrosoftUnreachable('Graph');
   // Only the Drafts folder's own id counts; a folder Graph names another way is somewhere else.
   const drafts = found.isDraft && typeof found.parentFolderId === 'string' ? await use.get('/v1.0/me/mailFolders/drafts?$select=id').catch(gone) : undefined;
-  return { shown: fingerprintOfDraft(found), draft: found.isDraft, inDrafts: typeof drafts?.id === 'string' && drafts.id === found.parentFolderId };
+  return { shown: fingerprintOfDraft(found, account), draft: found.isDraft, inDrafts: typeof drafts?.id === 'string' && drafts.id === found.parentFolderId };
 }
 
 /**

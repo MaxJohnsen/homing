@@ -138,8 +138,9 @@ export interface Action<Input = never, Output = unknown> {
  * Sending what its owner approved (spec §6): an email Homing wrote as a draft, or a change in a
  * calendar others get, such as an invitation or an answer, as its send proposal holds it. What it
  * needs, which Homing checks before it asks the system anything; whether an account is a personal
- * one; whether it can still go as it was shown; sending it, once; and, when the system didn't answer, whether it went, by looking, never by
- * sending again. Homing never reads a draft's text.
+ * one; whether it can still go as it was shown; sending it, once; and, when the system didn't
+ * answer, whether it went, by looking, never by sending again. Homing never learns what a draft
+ * says: it reads the text only to tell whether it changed, and keeps only a fingerprint.
  */
 export interface Sends<Held = never> {
   needs: string[];
