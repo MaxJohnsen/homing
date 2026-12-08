@@ -21,6 +21,7 @@ import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
 import { addTask, changeTask, searchTasks, shareTask, TaskRefused, tasksIn, type Task } from './tasks.ts';
 import { archiveSpace, changeMember, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, SpaceRefused, spaceView, type Space } from './spaces.ts';
 import { json, readJson, type App } from './web.ts';
+import { documentOf, documentText, newDocumentProblem, parseDocumentReference, partsOf, passageName, problemSaid, removedIn, searchDocuments, setDocumentRemoved, versionsOf, type Document } from './documents.ts';
 
 const uuid = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})';
 /**
@@ -547,7 +548,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const offset = Number.parseInt(query.get('offset') ?? '0', 10);
         const found = await read(async (s) =>
           (await spaceView(s, route.id))
-            ? sourcesIn(s, route.id, { query: query.get('q')?.slice(0, 200) ?? undefined, offset: clamp(offset) })
+            ? {
+                ...(await sourcesIn(s, route.id, { query: query.get('q')?.slice(0, 200) ?? undefined, offset: clamp(offset), documents: query.get('kind') === 'documents' })),
+                // The person's own documents they removed, which only they put back.
+                removed: (await removedIn(s, route.id)).map(documentData),
+              }
             : undefined,
         );
         if (!found) return answer(res, 404, noSpace);
@@ -555,14 +560,66 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
+      case 'document link': {
+        // A link to send a file to, as an assistant gets one: the app sends the file to it, the same path.
+        const body = await readJson(req);
+        const name = typeof body.name === 'string' ? body.name : '';
+        const replaces = typeof body.replaces === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.replaces) ? body.replaces.toLowerCase() : null;
+        const found = await read(async (s) => {
+          const space = await spaceView(s, route.id);
+          if (!space) return undefined;
+          const where = space.privateTo !== null && space.parentId === null ? 'your personal space' : space.name;
+          return { where, problem: await newDocumentProblem(s, { spaceId: route.id, name, replaces }) };
+        });
+        if (!found) return answer(res, 404, noSpace);
+        if (found.problem) return answer(res, found.problem.kind === 'space' ? 404 : 409, { message: problemSaid(found.problem, found.where, 'person') });
+        const link = await app.uploads.issue({ person, space: route.id, name, replaces, agent: null });
+        if (link === 'too many') return answer(res, 429, { message: problemSaid({ kind: 'links' }, found.where, 'person') });
+        json(res, 200, { link: new URL(link).pathname });
+        break;
+      }
+
+      case 'download': {
+        // The file as it was sent, byte for byte, to its owner only.
+        const found = await read(async (s) => {
+          const document = await documentOf(s, route.id);
+          return document && { document, text: (await documentText(s, route.id))! };
+        });
+        if (!found) return answer(res, 404, { message: 'There’s no document here that you can open.' });
+        const bytes = Buffer.from(found.text, 'utf8');
+        const ascii = found.document.name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+        res.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': bytes.length,
+          'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(found.document.name)}`,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(bytes);
+        break;
+      }
+
+      case 'remove document':
+      case 'restore document': {
+        // Only the person, here: an assistant has no way to, and the database refuses one.
+        const outcome = await write((s) => setDocumentRemoved(s, route.id, route.name === 'remove document'));
+        if (outcome === 'none') return answer(res, 404, { message: 'There’s no document of yours here.' });
+        if (outcome === 'not current') return answer(res, 409, { message: 'A newer version of it is there now. Remove that one instead.' });
+        if (outcome === 'replaced') return answer(res, 409, { message: 'The version it’s newer than was removed or replaced since. Put that one back first, or remove the newer one.' });
+        if (outcome === 'name') return answer(res, 409, { message: 'Another document of yours there has its name now. Remove that one first.' });
+        json(res, 200, {});
+        break;
+      }
+
       case 'source': {
+        const at = Number.parseInt(new URL(req.url ?? '', 'http://homing').searchParams.get('at') ?? '0', 10);
         const found = await read(async (s) => {
           const source = await sourceView(s, route.id);
           if (!source) return undefined;
           const space = await spaceView(s, source.spaceId);
           if (!space) return undefined;
           const names = await peopleNames(s, [source.writtenBy]);
-          return { source, space, names };
+          return { source, space, names, document: source.name === null ? null : await documentPart(s, route.id, Number.isFinite(at) ? at : 0), passage: await passageFrom(s, source) };
         });
         if (!found) return answer(res, 404, { message: 'There’s no source here that you can open.' });
         const { source, space, names } = found;
@@ -584,6 +641,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           readFrom: source.readFrom,
           space: { id: space.id, name: space.name, personal: space.privateTo !== null && space.parentId === null, private: space.privateTo !== null },
           pages: [...pages.values()],
+          document: found.document,
+          passage: found.passage,
         });
         break;
       }
@@ -605,11 +664,12 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
 
       case 'search': {
         const query = (new URL(req.url ?? '', 'http://homing').searchParams.get('q') ?? '').slice(0, 200).trim();
-        const { spaces, hits, tasks } = await read(async (s) => ({
+        const { spaces, hits, tasks, documents } = await read(async (s) => ({
           spaces: await listSpaces(s),
           // The same search assistants get, as many results as a person would look through, of each kind.
-          hits: query ? [...(await search(s, query, { limit: 200, only: 'content' })), ...(await search(s, query, { limit: 200, only: 'sources' }))] : [],
+          hits: query ? [...(await search(s, query, { limit: 200, only: 'content' })), ...(await search(s, query, { limit: 200, only: 'sources', documents: true }))] : [],
           tasks: query ? await searchTasks(s, query, { limit: 200 }) : [],
+          documents: query ? await searchDocuments(s, query) : { found: [], total: 0 },
         }));
         const where = placeIn(spaces);
         const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -648,6 +708,9 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             .map((hit) => ({ id: hit.id, reference: hit.title, excerpt: hit.text, readFrom: hit.readFrom, onlyYou: hit.private, space: where(hit.spaceId) })),
           // Best match first, open before done, as assistants find them.
           tasks: tasks.map((task) => ({ id: task.id, title: task.title, due: task.due, done: task.doneAt !== null, onlyYou: task.privateTo !== null, space: where(task.spaceId) })),
+          // Inside your documents, each opening at the part where it matches.
+          documents: documents.found.map((match) => ({ id: match.document.id, name: match.document.name, snippet: match.snippet, at: match.at, space: where(match.document.spaceId) })),
+          moreDocuments: documents.total - documents.found.length,
         });
         break;
       }
@@ -1189,6 +1252,45 @@ function connectionData(connectors: Connectors, connection: Connection) {
   return { id, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
 }
 
+/** One of the person's documents as the app lists it. */
+function documentData(document: Document) {
+  return { id: document.id, name: document.name, bytes: document.bytes, createdAt: document.createdAt, agent: document.agent, removedAt: document.removedAt };
+}
+
+/**
+ * A document as its source view shows it: a part at a time, the part holding the place asked for,
+ * as the same stretches `read` gives assistants, run from its start. Its versions, and whether it's
+ * current, removed or replaced. Never more of its text than one part.
+ */
+async function documentPart(s: Session, id: string, at: number) {
+  const document = await documentOf(s, id);
+  if (!document) return null;
+  const text = (await documentText(s, id)) ?? '';
+  const parts = partsOf(text);
+  let index = 0;
+  for (const [n, start] of parts.entries()) if (start <= Math.max(0, at)) index = n;
+  const from = parts[index];
+  const to = parts[index + 1] ?? text.length;
+  return {
+    name: document.name,
+    bytes: document.bytes,
+    length: text.length,
+    current: document.current,
+    removedAt: document.removedAt,
+    part: { index, count: parts.length, from, to, text: text.slice(from, to), previous: index > 0 ? parts[index - 1] : null, next: parts[index + 1] ?? null },
+    versions: (await versionsOf(s, id)).map((version) => ({ ...documentData(version), current: version.current, here: version.id === id })),
+  };
+}
+
+/** For what was kept from one of the person's documents: which document, and where in it. */
+async function passageFrom(s: Session, source: { reference: string | null; excerpt: string; name: string | null }) {
+  const name = source.name === null && source.reference ? passageName(source.excerpt) : undefined;
+  const place = name === undefined ? undefined : parseDocumentReference(source.reference!);
+  if (!place || place.at === undefined) return null;
+  const document = await documentOf(s, place.id);
+  return document ? { id: document.id, name: document.name, at: place.at, removed: document.removedAt !== null } : null;
+}
+
 function answer(res: ServerResponse, status: number, body: unknown): true {
   json(res, status, body);
   return true;
@@ -1198,7 +1300,7 @@ type Route =
   | { name: 'spaces' | 'waiting' | 'admin' | 'requests' | 'search' | 'changes' | 'create space' | 'import' | 'import preview' | 'import progress' | 'preview progress' | 'accounts' | 'model use' | 'model limit' }
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1224,6 +1326,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['export', `/api/spaces/${uuid}/export`],
       ['tasks', `/api/spaces/${uuid}/tasks`],
       ['source', `/api/sources/${uuid}`],
+      ['download', `/api/sources/${uuid}/download`],
       ['rules', `/api/spaces/${uuid}/rules`],
       ['includable', `/api/spaces/${uuid}/includable`],
       ['skills', `/api/spaces/${uuid}/skills`],
@@ -1269,6 +1372,9 @@ function routeOf(method: string, path: string): Route | undefined {
       ['remove place', `/api/places/${uuid}/remove`],
       ['never read', `/api/places/${uuid}/never-read`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
+      ['document link', `/api/spaces/${uuid}/documents/link`],
+      ['remove document', `/api/sources/${uuid}/remove`],
+      ['restore document', `/api/sources/${uuid}/restore`],
     ] as const) {
       const id = match(pattern);
       if (id) return { name, id };

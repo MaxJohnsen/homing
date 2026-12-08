@@ -205,7 +205,7 @@ test('a member downloads everything they see in a space, readable and ready to i
 
   // The manifest says what it is, where it came from, and who exported it, by name.
   assert.equal(manifest.format, 'homing-export');
-  assert.equal(manifest.version, 2);
+  assert.equal(manifest.version, 3);
   assert.equal(manifest.instance, homing.url.origin);
   assert.equal(manifest.exportedBy.name, 'Ana');
   assert.deepEqual(manifest.spaces.map((space) => [space.name, space.parent && 'in Acme', space.folder]), [['Acme', null, ''], ['Website', 'in Acme', 'website']]);

@@ -10,12 +10,13 @@ import { setImmediate } from 'node:timers/promises';
 import { stringify } from 'yaml';
 import { personOf, type Session } from './db.ts';
 import { includeSeen } from './guidance.ts';
-import { current, importedAuthor, itemColumns, visible, type Imported, type ImportedAuthor, type ImportedPerson, type Item } from './knowledge.ts';
+import { current, excerptOf, importedAuthor, itemColumns, visible, type Imported, type ImportedAuthor, type ImportedPerson, type Item } from './knowledge.ts';
 import { modelProcessingOf } from './model.ts';
 import { frontmatter } from './skills.ts';
 import { accessibleSpaces, listSpaces, peopleNames, type Space } from './spaces.ts';
 import type { Task } from './tasks.ts';
 import { ZipWriter } from './zip.ts';
+import { documentText } from './documents.ts';
 
 /** What a space that came in an import keeps of where it came from: who created it there, and who archived it. */
 type SpaceImported = Imported & { creator?: ImportedAuthor; archivedBy?: ImportedPerson };
@@ -53,7 +54,8 @@ export interface ImportedFrom {
 /** homing.json: everything an import needs, by the ids things have now. Times are ISO 8601. */
 export interface Manifest {
   format: 'homing-export';
-  version: 2;
+  /** 3 since documents came along; an import takes 2 and 3. */
+  version: 3;
   /** The Homing it came from. */
   instance: string;
   exportedAt: string;
@@ -126,7 +128,19 @@ export interface Manifest {
     imported?: ImportedFrom;
   }[];
   revisions: { item: string; visibility: Visibility; body: string; author: Author; writtenAt: string; replacedAt: string; imported?: ImportedFrom }[];
-  sources: { id: string; space: string; visibility: Visibility; reference: string | null; excerpt: string; author: Author; createdAt: string; imported?: ImportedFrom }[];
+  sources: {
+    id: string;
+    space: string;
+    visibility: Visibility;
+    reference: string | null;
+    /** What it keeps, or for a document, its whole text, exactly as it was sent. */
+    excerpt: string;
+    author: Author;
+    createdAt: string;
+    /** For a document the exporter keeps: its file's name, the SHA-256 of its text in UTF-8, the earlier one it replaces, and when they removed it. */
+    document?: { name: string; sha256: string; replaces: string | null; removedAt: string | null };
+    imported?: ImportedFrom;
+  }[];
   /** Pages that mention other pages, as page:… in an item. */
   links: { item: string; from: string; to: string }[];
   /** Pages gathered into collections. */
@@ -732,8 +746,10 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
     // Each next thousand starts after the last, to the microsecond, which a Date doesn't keep.
     let after: { at: string; id: string } | undefined;
     for (;;) {
-      const sources = await s.tx<{ id: string; spaceId: string; privateTo: string | null; reference: string | null; excerpt: string; writtenBy: string | null; agent: string | null; createdAt: Date; at: string; imported: Imported | null }[]>`
-        select src.id, src.space_id, src.private_to, src.reference, src.excerpt, src.written_by, src.agent, src.created_at, src.created_at::text as at, src.imported
+      // A document's text is read one at a time below, not a thousand of them at once.
+      const sources = await s.tx<{ id: string; spaceId: string; privateTo: string | null; reference: string | null; excerpt: string; writtenBy: string | null; agent: string | null; createdAt: Date; at: string; imported: Imported | null; name: string | null; sha256: string | null; replaces: string | null; removedAt: Date | null }[]>`
+        select src.id, src.space_id, src.private_to, src.reference, ${excerptOf(s, 'src')} as excerpt, src.written_by, src.agent, src.created_at, src.created_at::text as at, src.imported,
+               src.name, encode(src.sha256, 'hex') as sha256, src.replaces, src.removed_at
         from sources src
         where src.space_id = ${here}::uuid and ${visible(s, 'src')}
           and ${after ? s.tx`(src.created_at, src.id) > (${after.at}::text::timestamptz, ${after.id}::uuid)` : s.tx`true`}
@@ -746,20 +762,33 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
         select distinct ci.source_id, c.page_id from citations ci
         join content c on c.id = ci.content_id
         where ci.source_id in ${s.tx(sources.map((source) => source.id))} and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
+        union
+        select distinct d.id, c.page_id from sources d
+        join sources k on k.space_id = d.space_id and k.reference like 'source:' || d.id || '#%' and ${visible(s, 'k')}
+        join citations ci on ci.source_id = k.id
+        join content c on c.id = ci.content_id
+        where d.id in ${s.tx(sources.filter((source) => source.name !== null).map((source) => source.id).concat('00000000-0000-0000-0000-000000000000'))}
+          and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
       `;
-      const clean = await cleaner(sources.flatMap((source) => [source.reference, source.excerpt]));
+      // A document comes word for word: nothing in it is a reference Homing follows.
+      const clean = await cleaner(sources.flatMap((source) => [source.reference, source.name === null ? source.excerpt : null]));
       await importsOf(sources);
       await nameAll(sources.map((source) => source.writtenBy));
+      // A document is used where what was kept from it is.
       const usedOn = groupBy(uses, (use) => use.sourceId);
       for (const source of sources) {
+        const whole = source.name === null ? null : await documentText(s, source.id);
         const entry: Manifest['sources'][number] = {
           id: source.id,
           space: source.spaceId,
           visibility: side(source.privateTo),
           reference: source.reference && clean(source.reference),
-          excerpt: clean(source.excerpt),
+          excerpt: whole ?? clean(source.excerpt),
           author: author(source.writtenBy, source.agent, source.imported),
           createdAt: time(source.createdAt),
+          ...(source.name !== null && {
+            document: { name: source.name, sha256: source.sha256!, replaces: source.replaces, removedAt: source.removedAt && time(source.removedAt) },
+          }),
           ...from(source.imported),
         };
         await sink.line('sources', entry);
@@ -773,7 +802,7 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
   await nameAll([...keys.keys()]);
   return {
     format: 'homing-export',
-    version: 2,
+    version: 3,
     instance: instance.origin,
     exportedAt: time(now),
     exportedBy: { person: key(me)!, name: names.get(me) ?? '' },
@@ -1050,6 +1079,16 @@ function readableSpace(space: Manifest['spaces'][number], spacePages: Manifest['
 
   const folder = layout.folders.get(space.id)!;
   const here = (path: string) => `knowledge/${join(folder, path)}`;
+  // Each document under its own name in the space's folder of documents, and later versions of one name beside it.
+  const documentNames = new Set<string>();
+  const documentFile = (name: string) => {
+    const safe = name.replace(/[\\/:*?"<>|\p{Cc}]/gu, '_');
+    const dot = safe.lastIndexOf('.');
+    let file = safe;
+    for (let n = 2; documentNames.has(file.toLowerCase()); n++) file = `${safe.slice(0, dot)} (${n})${safe.slice(dot)}`;
+    documentNames.add(file.toLowerCase());
+    return `documents/${join(folder, file)}`;
+  };
   const local = (path: string) => (folder ? path.slice(folder.length + 1) : path);
   const named = oneLine(space.name, 200);
 
@@ -1190,11 +1229,35 @@ function readableSpace(space: Manifest['spaces'][number], spacePages: Manifest['
       }
     },
 
-    /** One of its sources, with the pages anywhere in the export that use it. */
+    /** One of its sources, with the pages anywhere in the export that use it. A document is a file of its own, as it was sent. */
     async source(source: Manifest['sources'][number], usedOn: string[]) {
       await breathe();
       const label = oneLine(labelOf(source), 120);
       const uses = [...new Set(usedOn)].filter((page) => layout.knowledge.has(page)).sort((a, b) => (ctx.pageOrder.get(a) ?? 0) - (ctx.pageOrder.get(b) ?? 0));
+      if (source.document) {
+        const file = documentFile(source.document.name);
+        await sink.file(file, source.excerpt);
+        const removed = source.document.removedAt && `Removed on ${day(source.document.removedAt)}.`;
+        await sink.file(here(`sources/${source.id}.md`), concept(
+          {
+            type: 'Document',
+            title: label,
+            homing: { id: source.id, private: true, ...(source.document.replaces && { replaces: source.document.replaces }), ...(removed && { removed: true }) },
+            generated: { by: actor(source.author), at: source.createdAt },
+          },
+          [
+            `# ${label}`,
+            '',
+            `The whole file, word for word, is ${file} in this export.`,
+            '',
+            `_${Privately}.${removed ? ` ${removed}` : ''}_`,
+            ...(uses.length ? ['', `Cited on ${uses.map(link).join(', ')}.`] : []),
+          ],
+        ));
+        kept.push({ id: source.id, label, createdAt: source.createdAt, private: true });
+        log.add({ at: source.createdAt, word: 'Source', verb: 'Kept', counted: 'source', private: true });
+        return;
+      }
       await sink.file(here(`sources/${source.id}.md`), concept(
         {
           type: 'Source',
@@ -1391,9 +1454,9 @@ function concept(front: Record<string, unknown>, lines: string[]): string {
 }
 
 
-/** What a source is called: its reference, or how its excerpt starts. */
-function labelOf(source: { reference: string | null; excerpt: string }): string {
-  return source.reference?.trim() || source.excerpt.trim() || 'Source';
+/** What a source is called: a document's name, its reference, or how its excerpt starts. */
+function labelOf(source: { reference: string | null; excerpt: string; document?: { name: string } }): string {
+  return source.document?.name ?? (source.reference?.trim() || source.excerpt.trim().slice(0, 1000) || 'Source');
 }
 
 function oneLine(text: string, length: number): string {

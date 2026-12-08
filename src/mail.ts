@@ -5,6 +5,7 @@
 // as finding places and framing, is in places.ts and mcp.ts.
 
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import { around } from './knowledge.ts';
 import { oneLine, SourceRefused, when } from './places.ts';
 
 /** How Homing words a mailbox and the emails in it. */
@@ -115,8 +116,6 @@ export function emailItem(email: Email, thread: EmailSummary[], moreInThread: It
 
 /** The fewest and most characters an assistant may quote from an email for a source. */
 const quoteLength = { least: 12, most: 600 };
-/** How much of the paragraph around the quoted words a source keeps, on each side. */
-const contextLength = 200;
 /** What a source keeps of an email when no words are given: its opening. */
 const openingLength = 500;
 
@@ -226,28 +225,6 @@ export function splitQuoted(body: string): { own: string[]; earlier: string[] } 
     own: paragraphs(before.map((line) => (quotes(line) ? '' : line)).join('\n')),
     earlier: paragraphs([...before.map((line) => (quotes(line) ? line : '')), '', ...(first < 0 ? [] : lines.slice(first))].join('\n')),
   };
-}
-
-/**
- * The words, found in one paragraph, or across them, with up to a little of what's around them
- * there on each side, cut at a word. Undefined when they aren't there.
- */
-function around(text: string[], words: string): string | undefined {
-  const within = text.find((paragraph) => paragraph.includes(words)) ?? (text.join(' ').includes(words) ? text.join(' ') : undefined);
-  if (within === undefined) return undefined;
-  const at = within.indexOf(words);
-  const end = at + words.length;
-  let start = 0;
-  let stop = within.length;
-  if (at > contextLength) {
-    const space = within.indexOf(' ', at - contextLength);
-    start = space >= 0 && space < at ? space + 1 : at - contextLength;
-  }
-  if (within.length - end > contextLength) {
-    const space = within.lastIndexOf(' ', end + contextLength);
-    stop = space > end ? space : end + contextLength;
-  }
-  return `${start > 0 ? '…' : ''}${within.slice(start, stop).trim()}${stop < within.length ? '…' : ''}`;
 }
 
 /** "Gunnar Lie <gunnar@minus1.no>", or whichever of the two the email gives. */

@@ -97,9 +97,12 @@ export interface Source {
   spaceId: string;
   privateTo: string | null;
   reference: string | null;
+  /** What it says, or for a document, the start of it: only `documentText` reads a document whole. */
   excerpt: string;
   /** The connection Homing read it through, when it read it itself, such as an email in the person's mailbox. */
   readThrough: string | null;
+  /** For a document the person keeps whole, such as a transcript, its file's name (spec §3). */
+  name: string | null;
 }
 
 export type Citation = Pick<Source, 'id' | 'reference' | 'excerpt' | 'readThrough'> & { readFrom: string | null };
@@ -211,7 +214,7 @@ export async function addSource(
   await checkSpace(s, input.spaceId, input.shared);
   const [existing] = await s.tx<Source[]>`
     select ${sourceColumns(s)} from sources
-    where space_id = ${input.spaceId}::uuid and private_to is not distinct from ${privateTo}::uuid
+    where space_id = ${input.spaceId}::uuid and private_to is not distinct from ${privateTo}::uuid and name is null
       and excerpt = ${input.excerpt} and reference is not distinct from ${input.reference ?? null}
       and read_through is not distinct from ${input.readThrough ?? null}::uuid
   `;
@@ -616,7 +619,7 @@ export async function publicationOf(s: Session, itemId: string): Promise<Publica
   `;
   if (!item) return undefined;
   const hidden = await s.tx<{ reference: string | null; excerpt: string; space: string | null }[]>`
-    select src.reference, src.excerpt, case when src.private_to is null then sp.name end as space
+    select src.reference, ${excerptOf(s, 'src')} as excerpt, case when src.private_to is null then sp.name end as space
     from citations ci
     join sources src on src.id = ci.source_id
     left join spaces sp on sp.id = src.space_id
@@ -1112,46 +1115,60 @@ export interface SourceSummary {
   pages: number;
   /** The kind of place Homing read it in, such as a mailbox, when it read it itself. */
   readFrom: string | null;
+  /** For a document the viewer keeps: its file's name, and its size in bytes. */
+  name: string | null;
+  bytes: number | null;
 }
 
 /**
  * The sources kept in a space that the viewer can see, newest first or best match, fifty at a
- * time, with how many pages use each. Also says how many there are in all.
+ * time, with how many pages use each, or only the viewer's documents. A document lists only while
+ * it's current: a newer version takes its place, and one they removed shows apart. Also says how
+ * many there are in all, and how many of those are documents.
  */
 export async function sourcesIn(
   s: Session,
   spaceId: string,
-  options: { query?: string; offset?: number; limit?: number } = {},
-): Promise<{ sources: SourceSummary[]; total: number; all: number }> {
+  options: { query?: string; offset?: number; limit?: number; documents?: boolean } = {},
+): Promise<{ sources: SourceSummary[]; total: number; all: number; documents: number }> {
   const terms = await termsOf(s, options.query ?? '');
   const limit = options.limit ?? 50;
   const matching = terms ? s.tx`and src.search @@ to_tsquery('simple', ${terms})` : s.tx``;
   const order = terms ? s.tx`ts_rank(src.search, to_tsquery('simple', ${terms}), 1) desc, src.created_at desc` : s.tx`src.created_at desc`;
+  const listed = s.tx`(src.name is null or document_current(src.id))`;
+  const kind = options.documents ? s.tx`and src.name is not null` : s.tx``;
   const list = (offset: number) => s.tx<(Omit<SourceSummary, 'pages'> & { total: number })[]>`
-    select src.id, src.reference, src.excerpt, src.created_at, src.private_to is not null as only_you, ${readFrom(s, 'src')} as read_from, count(*) over ()::int as total
+    select src.id, src.reference, ${excerptOf(s, 'src')} as excerpt, src.created_at, src.private_to is not null as only_you, ${readFrom(s, 'src')} as read_from,
+           src.name, case when src.name is not null then octet_length(src.excerpt) end as bytes, count(*) over ()::int as total
     from sources src
-    where src.space_id = ${spaceId}::uuid and ${visible(s, 'src')} ${matching}
+    where src.space_id = ${spaceId}::uuid and ${visible(s, 'src')} and ${listed} ${kind} ${matching}
     order by ${order}, src.id
     limit ${limit} offset ${offset}
   `;
   let rows = await list(Math.max(0, options.offset ?? 0));
   if (rows.length === 0 && (options.offset ?? 0) > 0) rows = await list(0);
-  // Counted only for the ones shown, from the items the viewer sees now.
+  // Counted only for the ones shown, from the items the viewer sees now. A document is used where
+  // what's kept from it is.
   const used = rows.length === 0 ? [] : await s.tx<{ sourceId: string; pages: number }[]>`
-    select ci.source_id, count(distinct c.page_id)::int as pages
+    select coalesce(d.id, ci.source_id) as source_id, count(distinct c.page_id)::int as pages
     from citations ci
+    join sources cited on cited.id = ci.source_id
+    left join sources d on d.id = ${documentOfPassage(s, 'cited')} and d.name is not null
     join content c on c.id = ci.content_id
     join pages p on p.id = c.page_id
-    where ci.source_id in ${s.tx(rows.map((row) => row.id))} and ${knowledge(s, 'p')} and ${visible(s, 'c')} and ${current(s, 'c')}
-    group by ci.source_id
+    where (ci.source_id in ${s.tx(rows.map((row) => row.id))} or d.id in ${s.tx(rows.map((row) => row.id))})
+      and ${visible(s, 'cited')} and ${knowledge(s, 'p')} and ${visible(s, 'c')} and ${current(s, 'c')}
+    group by coalesce(d.id, ci.source_id)
   `;
-  const [{ all }] = await s.tx<{ all: number }[]>`
-    select count(*)::int as all from sources src where src.space_id = ${spaceId}::uuid and ${visible(s, 'src')}
+  const [{ all, documents }] = await s.tx<{ all: number; documents: number }[]>`
+    select count(*)::int as all, (count(*) filter (where src.name is not null))::int as documents
+    from sources src where src.space_id = ${spaceId}::uuid and ${visible(s, 'src')} and ${listed}
   `;
   return {
-    sources: rows.map(({ total: _, ...row }) => ({ ...row, pages: used.find((entry) => entry.sourceId === row.id)?.pages ?? 0 })),
+    sources: rows.map(({ total: _, ...row }) => ({ ...row, bytes: row.bytes === null ? null : Number(row.bytes), pages: used.find((entry) => entry.sourceId === row.id)?.pages ?? 0 })),
     total: rows[0]?.total ?? 0,
     all,
+    documents,
   };
 }
 
@@ -1179,7 +1196,11 @@ export async function sourceView(s: Session, sourceId: string) {
         order by copy.published_at desc limit 1
       ), cited.id)
       join pages p on p.id = c.page_id
-      where ci.source_id = ${sourceId}::uuid and ${knowledge(s, 'p')} and ${visible(s, 'cited')} and ${visible(s, 'c')} and ${current(s, 'c')}
+      where (ci.source_id = ${sourceId}::uuid or ci.source_id in (
+          -- A document is cited by what's kept from it, never itself.
+          select k.id from sources k where ${source.name === null ? s.tx`false` : s.tx`k.reference like ${`source:${sourceId}#%`} and ${visible(s, 'k')}`}
+        ))
+        and ${knowledge(s, 'p')} and ${visible(s, 'cited')} and ${visible(s, 'c')} and ${current(s, 'c')}
     ) uses
     order by created_at
   `;
@@ -1283,12 +1304,14 @@ export function wordsIn(text: string, words: string): number {
  * Longer words match by how they start, so "launch" finds "launches"; short
  * ones match only whole words. Shorter texts rank higher, and items that are
  * no longer true come last, or not at all when only current knowledge is
- * wanted.
+ * wanted. Documents are never among them: searchDocuments looks inside them.
+ * What's kept from one is among them only with documents, so context, which
+ * never passes it, can't draw from either.
  */
 export async function search(
   s: Session,
   query: string,
-  options: { spaceId?: string; limit?: number; current?: boolean; knowledge?: boolean; only?: 'content' | 'sources'; active?: boolean } = {},
+  options: { spaceId?: string; limit?: number; current?: boolean; knowledge?: boolean; only?: 'content' | 'sources'; active?: boolean; documents?: boolean } = {},
 ): Promise<Hit[]> {
   const terms = await termsOf(s, query);
   if (!terms) return [];
@@ -1333,10 +1356,12 @@ export async function search(
       where c.search @@ to_tsquery('simple', ${terms}) and ${visibleContent(s, 'c')} ${contentWithin}
         and ${options.only !== 'sources'}
       union all
-      select 'source', src.id, src.space_id, null, null, src.reference, src.excerpt, src.private_to is not null, false, false, false, false,
+      select 'source', src.id, src.space_id, null, null, src.reference, ${excerptOf(s, 'src')}, src.private_to is not null, false, false, false, false,
              ts_rank(src.search, to_tsquery('simple', ${terms}), 1), null, false, null, null, null, null, src.read_through is not null, ${readFrom(s, 'src')}
       from sources src
       where src.search @@ to_tsquery('simple', ${terms}) and ${visible(s, 'src')} ${within('src')} and ${options.only !== 'content'}
+        -- Documents have a section of their own (searchDocuments), and what's kept from them shows only where that does.
+        and src.name is null ${options.documents ? s.tx`` : s.tx`and not ${passage(s, 'src')}`}
       -- Keeps the filters below out of this query, where they'd be run over every item first.
       offset 0
     ) hits
@@ -1369,9 +1394,18 @@ const longestWord = 80;
  * any, when none of them matched.
  */
 export async function snippets(s: Session, query: string, texts: string[]): Promise<string[]> {
+  const { marked, telling } = await markedFor(s, query, texts);
+  return marked.map((text) => snippetOf(text, telling));
+}
+
+/**
+ * Each text with its matches for the query between the characters 1 and 2, which nothing else in
+ * it is, as search matched them, and the query's telling words, for cutting snippets from them.
+ * A text keeps its length, so a place in it is a place in the text as written.
+ */
+export async function markedFor(s: Session, query: string, texts: string[]): Promise<{ marked: string[]; telling: string[] }> {
   const terms = await termsOf(s, query);
   const telling = (await tellingWords(s, query)).toLowerCase().split(' ').filter(Boolean);
-  // Each match between the characters 1 and 2, which nothing else in the text is.
   const clean = texts.map((text) => text.replace(/[\x01\x02]/g, ' '));
   const marked = terms && texts.length
     ? await s.tx<{ marked: string }[]>`
@@ -1380,7 +1414,7 @@ export async function snippets(s: Session, query: string, texts: string[]): Prom
         order by n
       `
     : [];
-  return clean.map((text, index) => snippetOf(marksOn(text, marked[index]?.marked ?? text), telling));
+  return { marked: clean.map((text, index) => marksOn(text, marked[index]?.marked ?? text)), telling };
 }
 
 /**
@@ -1413,10 +1447,26 @@ const graphemes = new Intl.Segmenter();
  * link, to 80 of them, around a match in it, so never inside a character. A shorter text is whole.
  */
 export function snippetOf(marked: string, telling: string[] = []): string {
+  return snippetIn(marked, telling).text;
+}
+
+/**
+ * A snippet as `snippetOf` cuts it, with where it is in the text without its marks: where its
+ * first word starts, where the first of the words it's about starts, if any, and where each word
+ * with a match starts, in order.
+ */
+export function snippetIn(marked: string, telling: string[] = []): { text: string; from: number; at: number | null; matches: number[] } {
   const tells = (match: string) => telling.some((word) => (word.length >= 4 ? match.startsWith(word) : match === word));
-  const words = [...marked.matchAll(/\S+/g)].map(([word]) => {
-    const found = [...word.matchAll(/\x01([^\x02]*)\x02/g)].map(([, match]) => match.normalize('NFC').toLowerCase());
-    return { text: shortened(word.replace(/[\x01\x02]/g, ''), word.indexOf('\x01')), found, tells: found.some(tells) };
+  // Where each word starts in the text without the marks, counting the marks passed on the way.
+  let marks = 0;
+  let passed = 0;
+  const words = [...marked.matchAll(/\S+/g)].map((match) => {
+    const [word] = match;
+    for (; passed < match.index; passed++) if (marked[passed] === '\x01' || marked[passed] === '\x02') marks++;
+    const start = match.index - marks;
+    for (; passed < match.index + word.length; passed++) if (marked[passed] === '\x01' || marked[passed] === '\x02') marks++;
+    const found = [...word.matchAll(/\x01([^\x02]*)\x02/g)].map(([, one]) => one.normalize('NFC').toLowerCase());
+    return { text: shortened(word.replace(/[\x01\x02]/g, ''), word.indexOf('\x01')), found, tells: found.some(tells), start };
   });
   const counts = words.some((word) => word.tells) ? (word: (typeof words)[number]) => word.tells : (word: (typeof words)[number]) => word.found.length > 0;
   // Where each word starts on one line, and where the line would end after it.
@@ -1428,19 +1478,49 @@ export function snippetOf(marked: string, telling: string[] = []): string {
     while (to < words.length && span(from, to + 1) <= snippetLength) to++;
     return to;
   };
-  let best = { from: 0, to: fit(0, 0), count: 0 };
+  let best = { from: 0, to: fit(0, 0), count: 0, first: -1 };
   for (const [index, word] of words.entries()) {
     if (!counts(word)) continue;
     let from = index;
     while (from > 0 && span(from - 1, index + 1) - word.text.length <= snippetLead) from--;
     const to = fit(from, index + 1);
     const count = new Set(words.slice(from, to).filter(counts).flatMap((one) => one.found)).size;
-    if (count > best.count) best = { from, to, count };
+    if (count > best.count) best = { from, to, count, first: index };
   }
   // Near the end, the room left goes before.
   while (best.from > 0 && span(best.from - 1, best.to) <= snippetLength) best.from--;
   const shown = words.slice(best.from, best.to).map((word) => word.text).join(' ');
-  return `${best.from > 0 ? '… ' : ''}${shown}${best.to < words.length ? ' …' : ''}`;
+  return {
+    text: `${best.from > 0 ? '… ' : ''}${shown}${best.to < words.length ? ' …' : ''}`,
+    from: words[best.from]?.start ?? 0,
+    at: best.first < 0 ? null : words[best.first].start,
+    matches: words.filter((word) => word.found.length > 0).map((word) => word.start),
+  };
+}
+
+/** How much of the paragraph around the quoted words a source keeps, on each side. */
+const contextLength = 200;
+
+/**
+ * The words, found in one paragraph, or across them, with up to a little of what's around them
+ * there on each side, cut at a word. Undefined when they aren't there.
+ */
+export function around(text: string[], words: string): string | undefined {
+  const within = text.find((paragraph) => paragraph.includes(words)) ?? (text.join(' ').includes(words) ? text.join(' ') : undefined);
+  if (within === undefined) return undefined;
+  const at = within.indexOf(words);
+  const end = at + words.length;
+  let start = 0;
+  let stop = within.length;
+  if (at > contextLength) {
+    const space = within.indexOf(' ', at - contextLength);
+    start = space >= 0 && space < at ? space + 1 : at - contextLength;
+  }
+  if (within.length - end > contextLength) {
+    const space = within.lastIndexOf(' ', end + contextLength);
+    stop = space > end ? space : end + contextLength;
+  }
+  return `${start > 0 ? '…' : ''}${within.slice(start, stop).trim()}${stop < within.length ? '…' : ''}`;
 }
 
 /** A word of at most 80 characters as a reader counts them, from a little before a match in it, with an ellipsis where it's cut. */
@@ -1461,7 +1541,30 @@ export function itemColumns(s: Session, table?: string) {
 }
 
 function sourceColumns(s: Session) {
-  return s.tx`id, space_id, private_to, reference, excerpt, read_through`;
+  return s.tx`id, space_id, private_to, reference, ${excerptOf(s, 'sources')} as excerpt, read_through, name`;
+}
+
+/** How much of a document a reader of excerpt gets: its start, never the whole. */
+export const documentShown = 500;
+
+/**
+ * A source's excerpt as every reader of it gets it, the one rule: what it keeps, or for a document,
+ * which can be a whole file of up to 1 MB, its first 500 characters. Only `documentText` and the
+ * search of documents read a document whole.
+ */
+export function excerptOf(s: Session, table: string) {
+  const t = s.tx(table);
+  return s.tx`(case when ${t}.name is not null then left(${t}.excerpt, ${documentShown}) else ${t}.excerpt end)`;
+}
+
+/** A source an assistant cited a passage of a document with: its reference is source:<the document>#<where>. */
+export function passage(s: Session, table: string) {
+  return s.tx`coalesce(${s.tx(table)}.reference ~ '^source:[0-9a-f-]{36}#[0-9]+$', false)`;
+}
+
+/** The document a passage is kept from, by its reference, or null for any other source. */
+export function documentOfPassage(s: Session, table: string) {
+  return s.tx`(case when ${passage(s, table)} then substring(${s.tx(table)}.reference from 8 for 36)::uuid end)`;
 }
 
 export async function insertItem(
@@ -1574,9 +1677,10 @@ async function copyOf(s: Session, itemId: string): Promise<string | undefined> {
   return copy?.id;
 }
 
+/** Adds sources to an item. A document is never cited itself, only what's kept from it. */
 async function cite(s: Session, itemId: string, sourceIds: string[] = []) {
   if (sourceIds.length === 0) return;
-  const found = await s.tx`select id from sources where id in ${s.tx(sourceIds)} and ${visible(s, 'sources')}`;
+  const found = await s.tx`select id from sources where id in ${s.tx(sourceIds)} and ${visible(s, 'sources')} and name is null`;
   if (found.length !== new Set(sourceIds).size) {
     throw new AccessDenied('One of the sources has no reference that you can see.');
   }
@@ -1681,7 +1785,7 @@ function titleOf(s: Session, pageId: ReturnType<Session['tx']>) {
  */
 function citationsOf(s: Session, withOrigin = false) {
   return s.tx`coalesce((
-    select json_agg(json_build_object('id', src.id, 'reference', src.reference, 'excerpt', src.excerpt, 'shared', src.private_to is null, 'readThrough', src.read_through, 'readFrom', ${readFrom(s, 'src')})
+    select json_agg(json_build_object('id', src.id, 'reference', src.reference, 'excerpt', ${excerptOf(s, 'src')}, 'shared', src.private_to is null, 'readThrough', src.read_through, 'readFrom', ${readFrom(s, 'src')})
                     order by src.created_at)
     from sources src
     where src.id in (

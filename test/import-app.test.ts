@@ -421,7 +421,7 @@ test('an export that’s damaged, changed or too big is refused, with nothing cr
   const refusals: [string, Buffer | Promise<Buffer>, RegExp][] = [
     ['not a zip', Buffer.from('Just some text, not a zip.'), /isn’t a zip/],
     ['no homing.json', zip([['knowledge/index.md', '# Acme\n']]), /no homing\.json/],
-    ['a newer format', bundle((m) => Object.assign(m, { version: 3 })), /newer Homing, in version 3/],
+    ['a newer format', bundle((m) => Object.assign(m, { version: 4 })), /newer Homing, in version 4/],
     ['an earlier format', zip([['homing.json', JSON.stringify({ ...manifest, version: 1 })]]), /earlier Homing, in version 1 of the format, which this Homing no longer imports/],
     ['another format', bundle((m) => Object.assign(m, { format: 'something-else' })), /isn’t an export from Homing/],
     ['a path out of its skill', bundle((m) => { m.items.find((item) => item.path === 'references/tone.md')!.path = '../../../etc/passwd'; }), /outside its skill/],

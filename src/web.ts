@@ -7,17 +7,19 @@ import type { Pool } from 'pg';
 import postgres from 'postgres';
 import { connectedAssistants, disconnectAssistant } from './assistants.ts';
 import { clientAddressHeader, joinWithPassword, mcpResource, saveTicket, signedInRecently, type Auth } from './auth.ts';
-import { AccessDenied, withPrincipal, type Sql } from './db.ts';
+import { AccessDenied, withPrincipal, type Principal, type Sql } from './db.ts';
 import { emails, type Mailer } from './email.ts';
 import { createInvite, findInvite, newTicket } from './invites.ts';
 import { handleAppApi } from './app-api.ts';
 import type { Connectors } from './connectors.ts';
+import { addDocument, documentBytes, DocumentRefused, problemSaid, type Problem, type Uploads } from './documents.ts';
+import { quoted } from './framing.ts';
 import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
 import { decide, proposalData, readProposal, Undecidable, withdraw } from './proposals.ts';
 import { approveSend, settleSend } from './sending.ts';
 import { accountFinder } from './people.ts';
-import { SpaceRefused, type Who } from './spaces.ts';
+import { accessibleSpaces, SpaceRefused, type Who } from './spaces.ts';
 import type { Vault } from './vault.ts';
 
 /** What the web app's requests need from the server. */
@@ -37,6 +39,8 @@ export interface App {
   connectors: Connectors;
   /** Homing's own model, for learning, if it has one. */
   model?: Model;
+  /** Links to send a document's file to, once each. */
+  uploads: Uploads;
 }
 
 // One plain address, nothing a mail program could read as a name and another address.
@@ -45,6 +49,10 @@ const emailPattern = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\
 /** Homing's own endpoints for its pages. Sign-in itself is Better Auth's, under /api/auth. */
 export async function handleApi(app: App, req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
   const headers = fromNodeHeaders(req.headers);
+
+  // A document's file, sent to the link Homing gave for it, by an assistant or the app: no cookie.
+  const document = /^\/api\/documents\/([\w-]+)$/.exec(path);
+  if (document && req.method === 'PUT') return receiveDocument(app, req, res, document[1]);
 
   if (req.method === 'POST' && headers.get('origin') !== app.url.origin) {
     return json(res, 403, { message: 'Requests must come from Homing itself.' });
@@ -361,4 +369,106 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
   } catch {
     return {};
   }
+}
+
+/** How long a file may take to arrive. */
+const arrivalTime = 60_000;
+
+/**
+ * A file sent to a link: `PUT /api/documents/<token>`, without a cookie. It's checked in this order:
+ * how often the address tries, the size it says it has, which leaves the link unused, then the link
+ * is used up, the file is read into memory, never more than one byte past the bound, within a
+ * minute, and must be text in UTF-8. Then it's kept as the person, with the assistant that asked, if
+ * any, which checks again that they can still open the space. Every answer is one plain sentence,
+ * never anything from the file.
+ */
+async function receiveDocument(app: App, req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
+  const say = (status: number, text: string, headers: Record<string, string> = {}) => {
+    res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...headers }).end(`${text}\n`);
+  };
+  if (!app.limit(String(req.headers[clientAddressHeader] ?? ''))) return say(429, 'Too many tries. Wait a few minutes and try again.');
+  const tooLarge = 'That file is larger than Homing keeps as a document, 1 MB. Nothing was kept.';
+  if (Number(req.headers['content-length'] ?? 0) > documentBytes) {
+    res.setHeader('connection', 'close');
+    return say(413, tooLarge);
+  }
+  const link = await app.uploads.take(token);
+  if (!link) {
+    res.setHeader('connection', 'close');
+    return say(410, 'This link has expired or was already used. Ask for a new one with document.add.');
+  }
+  const assistant = link.agent !== null;
+  const body = await readBody(req);
+  if (body === 'gone') return;
+  if (body === 'too large' || body === 'too slow') {
+    res.setHeader('connection', 'close');
+    return body === 'too large' ? say(413, tooLarge) : say(408, 'That file took too long to arrive. Try again on a steadier connection.');
+  }
+  if (body.length === 0) return say(422, 'That file is empty. Nothing was kept.');
+  let text: string;
+  try {
+    // Kept exactly as it was sent, a byte order mark too.
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body);
+    if (text.includes('\0')) throw new Error('not text');
+  } catch {
+    return say(422, 'That isn’t plain text. Homing keeps text files in UTF-8 for now, not PDF, Word or other formats: save its text as .txt, as UTF-8, and ask for a new link. Nothing was kept.');
+  }
+  const principal: Principal = link.agent ? { person: link.person, agent: link.agent } : { person: link.person };
+  const to = assistant ? 'assistant' : 'person';
+  type Kept = { where: string } & ({ refused: Problem } | Awaited<ReturnType<typeof addDocument>>);
+  const kept = await withPrincipal(app.sql, principal, async (s): Promise<Kept> => {
+    const [space] = await s.tx<{ name: string; personal: boolean }[]>`
+      select name, private_to is not null and parent_id is null as personal from spaces where id = ${link.space}::uuid and id in (${accessibleSpaces(s)})
+    `;
+    if (!space) return { refused: { kind: 'space' }, where: '' };
+    const where = space.personal ? (assistant ? 'the user’s personal space' : 'your personal space') : space.name;
+    try {
+      return { where, ...(await addDocument(s, { spaceId: link.space, name: link.name, text, replaces: link.replaces })) };
+    } catch (error) {
+      if (error instanceof DocumentRefused) return { refused: error.problem, where };
+      throw error;
+    }
+  });
+  if ('refused' in kept) {
+    const { kind } = kept.refused;
+    return say(kind === 'space' ? 403 : kind === 'words' || kind === 'name' || kind === 'type' ? 422 : 409, `${problemSaid(kept.refused, kept.where, to)} Nothing was kept.`);
+  }
+  const { document, where } = kept;
+  const location = { location: `/sources/${document.id}` };
+  if (kept.added) {
+    return say(201, assistant
+      ? `Kept ${quoted(document.name)} in ${where} as source:${document.id}, ${kept.length.toLocaleString('en-US')} characters, private to the user. \`search\` finds what’s in it, and \`read\` opens it.`
+      : `Kept ${quoted(document.name)} in ${where}, only for you.`, location);
+  }
+  if (document.removedAt) {
+    return say(409, assistant
+      ? `The user removed this document on ${document.removedAt.toISOString().slice(0, 10)}. Only they put it back, in Homing. Nothing was added.`
+      : `You removed this file from ${where} on ${document.removedAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' })}. Put it back from Removed, in its sources.`, location);
+  }
+  return say(200, assistant
+    ? `Homing already has this file in ${where}, as ${quoted(document.name)} (source:${document.id}). Nothing was added.`
+    : `You already have this file in ${where}, as ${quoted(document.name)}.`, location);
+}
+
+/** A request's body in memory, stopping one byte past what a document holds, within a minute, or why not. */
+function readBody(req: IncomingMessage): Promise<Buffer | 'too large' | 'too slow' | 'gone'> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const stop = (why: Buffer | 'too large' | 'too slow' | 'gone') => {
+      clearTimeout(timer);
+      req.off('data', data).off('end', end).off('error', gone);
+      if (!Buffer.isBuffer(why)) req.pause();
+      resolve(why);
+    };
+    const data = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > documentBytes) return stop('too large');
+      chunks.push(chunk);
+    };
+    const end = () => stop(Buffer.concat(chunks));
+    const gone = () => stop('gone');
+    const timer = setTimeout(() => stop('too slow'), arrivalTime);
+    req.on('data', data).once('end', end).once('error', gone);
+  });
 }
