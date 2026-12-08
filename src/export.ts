@@ -635,13 +635,19 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
         where c.space_id = ${here}::uuid and c.page_id in ${pagesHere} and ${visible(s, 'c')}
         order by c.created_at, c.id
       `;
-      // The sources an item rests on that the person sees: in the export, or kept somewhere else.
+      // The sources an item rests on that the person sees: in the export, or kept somewhere else. Each
+      // is looked up by its key, so a planner that doesn't know the tables yet, as after a big import,
+      // never joins the batch's items to every source first.
       const citations = await s.tx<{ contentId: string; sourceId: string; here: boolean; spaceId: string; reference: string | null; excerpt: string }[]>`
-        select ci.content_id, ci.source_id, src.space_id in ${s.tx(ids)} as here, src.space_id, src.reference, left(src.excerpt, 400) as excerpt
+        select ci.content_id, ci.source_id, src.space_id in ${s.tx(ids)} as here, src.space_id, src.reference, src.excerpt
         from citations ci
         join content c on c.id = ci.content_id
-        join sources src on src.id = ci.source_id
-        where c.space_id = ${here}::uuid and c.page_id in ${pagesHere} and ${visible(s, 'c')} and ${visible(s, 'src')}
+        cross join lateral (
+          select k.id, k.space_id, k.reference, left(k.excerpt, 400) as excerpt, k.created_at from sources k
+          where k.id = ci.source_id and ${visible(s, 'k')}
+          offset 0
+        ) src
+        where c.space_id = ${here}::uuid and c.page_id in ${pagesHere} and ${visible(s, 'c')}
         order by src.created_at, src.id
       `;
       const revisions = await s.tx<{ contentId: string; privateTo: string | null; body: string; writtenBy: string | null; agent: string | null; editAgent: string | null; writtenAt: Date; replacedAt: Date; imported: Imported | null }[]>`
@@ -760,16 +766,18 @@ async function exportTo(s: Session, spaceId: string, instance: URL, now: Date, s
       `;
       if (!sources.length) break;
       after = { at: sources.at(-1)!.at, id: sources.at(-1)!.id };
+      // Each item citing them looked up by its key, as above.
       const uses = await s.tx<{ sourceId: string; pageId: string }[]>`
-        select distinct ci.source_id, c.page_id from citations ci
-        join content c on c.id = ci.content_id
-        where ci.source_id in ${s.tx(sources.map((source) => source.id))} and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
-        union
-        select distinct k.passage_of, c.page_id from sources k
-        join citations ci on ci.source_id = k.id
-        join content c on c.id = ci.content_id
-        where k.passage_of in ${s.tx(sources.filter((source) => source.name !== null).map((source) => source.id).concat('00000000-0000-0000-0000-000000000000'))}
-          and ${visible(s, 'k')} and c.space_id in ${s.tx(ids)} and ${visible(s, 'c')}
+        select distinct cited.source_id, c.page_id from (
+          select ci.source_id, ci.content_id from citations ci where ci.source_id in ${s.tx(sources.map((source) => source.id))}
+          union all
+          select k.passage_of, ci.content_id from sources k join citations ci on ci.source_id = k.id
+          where k.passage_of in ${s.tx(sources.filter((source) => source.name !== null).map((source) => source.id).concat('00000000-0000-0000-0000-000000000000'))}
+            and ${visible(s, 'k')}
+        ) cited
+        cross join lateral (
+          select item.page_id from content item where item.id = cited.content_id and item.space_id in ${s.tx(ids)} and ${visible(s, 'item')} offset 0
+        ) c
       `;
       // A document comes word for word: nothing in it is a reference Homing follows.
       const clean = await cleaner(sources.flatMap((source) => [source.reference, source.name === null ? source.excerpt : null]));
