@@ -433,7 +433,7 @@ const summaryFields = 'id,conversationId,subject,from,receivedDateTime,sentDateT
 const placingFields = 'parentFolderId,isDraft,from,toRecipients,ccRecipients,bccRecipients';
 /** What a thread lists of each email, never its text. The mailbox in order adds its first words. */
 const lineFields = `id,conversationId,subject,receivedDateTime,sentDateTime,${placingFields}`;
-/** How many emails of a thread on each side of the one read, itself among those before, and how many attachments of an email, Homing reads. */
+/** How many emails of a thread on each side of the one read, itself among those before, and how many attachments of an email to a page, Homing reads. */
 const listLength = 25;
 
 /** The folders Outlook makes that the never-read list starts with, by their well-known names, and Outlook's English name for each. */
@@ -768,7 +768,7 @@ export async function readMail(box: Mailbox, id: string, { thread: withThread = 
   const [before, after, attachments] = await Promise.all([
     conversation ? side('le', 'desc') : undefined,
     conversation ? side('gt', 'asc') : undefined,
-    withThread && message.hasAttachments === true ? box.get(`${path}/attachments?$select=name,isInline&$top=${listLength}`).then(pageOf) : undefined,
+    withThread && message.hasAttachments === true ? attachmentsOn(box, path) : undefined,
   ]);
   const thread = (await keptOf(box, [...(before?.value ?? []).reverse(), ...(after?.value ?? [])])).kept.map(({ message }) => summaryOf(message));
   // Itself, even when more of its thread arrived in that same second than Homing reads.
@@ -795,16 +795,47 @@ export async function readMail(box: Mailbox, id: string, { thread: withThread = 
   };
 }
 
+/** How many pages of an email's attachments Homing lists at most, 25 to a page. */
+const attachmentPages = 4;
+
+/**
+ * An email's attachments, as Graph lists them, for `read` and for keeping one alike: by id, name,
+ * size, whether it's shown in the text and, where Graph says so, what it is, never their content,
+ * which a list without a selection gives. Graph's own next link leads on, for a few pages, within the
+ * requests one use makes; whether Homing stopped with more to list comes along.
+ */
+async function attachmentsOn(box: Mailbox, path: string): Promise<{ value: Record<string, unknown>[]; more: boolean }> {
+  let link: string | undefined = `${path}/attachments?$select=id,name,size,isInline&$top=${listLength}`;
+  const value: Record<string, unknown>[] = [];
+  for (let pages = 0; link && pages < attachmentPages; pages++) {
+    let page: ReturnType<typeof pageOf>;
+    try {
+      page = pageOf(await box.get(link));
+    } catch (error) {
+      if (error instanceof AskedEnough && pages > 0) break;
+      throw error;
+    }
+    value.push(...page.value);
+    link = page.next;
+  }
+  return { value, more: link !== undefined };
+}
+
 /** What Graph calls an attachment that's a file, as against an attached email, contact or event, or a link to a file kept elsewhere. */
-const fileAttachment = '#microsoft.graph.fileAttachment';
+const fileAttachment = 'microsoft.graph.fileAttachment';
+/** What Graph says an attachment is, with its leading # or without, or undefined when it doesn't say. */
+const typeOf = (attachment: Record<string, unknown>) => (typeof attachment['@odata.type'] === 'string' ? attachment['@odata.type'].replace(/^#/, '') : undefined);
+/** How much more than a file's own bytes Graph's size for it may count, so a file of the most Homing keeps is fetched, and its exact size decides. */
+const sizeMargin = 64 * 1024;
 
 /**
  * One file attached to an email, by its name as `read` gives it, for Homing to keep: the email is
  * placed as reading places it first, so nothing of one on the never-read list is asked for. Then its
- * attachments are listed, by id, name, size, whether it's in the text and what it is, never their
- * content, and an image in the text isn't one, as `read` leaves it out. Only then is the one file asked
- * for, by its id, once Graph's size for it is no more than most, and its bytes are checked against
- * most again. Undefined when the email isn't in the mailbox, or went meanwhile.
+ * attachments are listed as `read` lists them, and an image in the text isn't one, as `read` leaves it
+ * out. One Graph says is something else, such as an attached email, isn't a file, and nor is one
+ * fetched without its content. Only once Graph's size for it is within most and a little more is the
+ * one file asked for, by its id, and its exact size, counted before it's decoded, decides. Undefined
+ * when the email isn't in the mailbox, or went meanwhile.
  */
 async function attachedFile(box: Mailbox, id: string, name: string, most: number): Promise<Attached | 'withheld' | undefined> {
   const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
@@ -812,21 +843,22 @@ async function attachedFile(box: Mailbox, id: string, name: string, most: number
   try {
     const placing = emailIn(await box.get(`${path}?$select=id,${placingFields}`));
     if ((await keptOf(box, [placing])).kept.length === 0) return 'withheld';
-    const listed = pageOf(await box.get(`${path}/attachments?$select=id,name,size,isInline&$top=${listLength}`)).value.filter((one) => one.isInline !== true && shown(one.name));
+    const { value, more } = await attachmentsOn(box, path);
+    const listed = value.filter((one) => one.isInline !== true && shown(one.name));
     const named = listed.filter((one) => shown(one.name) === shown(name));
-    if (named.length === 0) return { none: listed.map((one) => (one.name as string).trim()) };
+    if (named.length === 0) return { none: listed.map((one) => (one.name as string).trim()), ...(more && { looked: value.length }) };
     if (named.length > 1) return { several: named.length };
     const [found] = named;
-    if (found['@odata.type'] !== fileAttachment) return { notFile: true };
+    if (typeOf(found) !== undefined && typeOf(found) !== fileAttachment) return { notFile: true };
     if (typeof found.id !== 'string' || !graphIds.test(found.id) || typeof found.size !== 'number') throw new MicrosoftUnreachable('Graph');
-    if (found.size > most) return { larger: found.size };
+    if (found.size > most + sizeMargin) return { larger: found.size };
     const file = await box.get(`${path}/attachments/${encodeURIComponent(found.id)}`);
     const content = file.contentBytes;
-    if (file['@odata.type'] !== fileAttachment || typeof content !== 'string' || content.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw new MicrosoftUnreachable('Graph');
-    // Four characters of base64 for each three bytes, so one that says it's small but isn't is never decoded whole.
-    if (content.length > Math.ceil(most / 3) * 4) return { larger: Math.floor((content.length * 3) / 4) };
-    const bytes = Buffer.from(content, 'base64');
-    return bytes.length > most ? { larger: bytes.length } : { bytes };
+    if (typeof content !== 'string' || (typeOf(file) !== undefined && typeOf(file) !== fileAttachment)) return { notFile: true };
+    if (content.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw new MicrosoftUnreachable('Graph');
+    // Three bytes for each four characters of base64, less its padding, so one larger than Graph said is never decoded.
+    const size = (content.length / 4) * 3 - (content.endsWith('==') ? 2 : content.endsWith('=') ? 1 : 0);
+    return size > most ? { larger: size } : { bytes: Buffer.from(content, 'base64') };
   } catch (error) {
     if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
     throw error;

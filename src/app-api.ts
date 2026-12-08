@@ -1285,6 +1285,8 @@ async function documentPart(s: Session, id: string, at: number) {
     length: text.length,
     current: document.current,
     removedAt: document.removedAt,
+    // The kind of the person's own place Homing fetched it from, such as their mailbox.
+    keptFrom: document.keptFrom,
     // Shown without what hides text or turns it around, as an assistant reads it.
     part: { index, count: parts.length, from, to, text: withoutHidden(text.slice(from, to).replace(/\r\n?/g, '\n')), previous: index > 0 ? parts[index - 1] : null, next: parts[index + 1] ?? null },
     versions: (await versionsOf(s, id)).map((version) => ({ ...documentData(version), current: version.current, here: version.id === id })),

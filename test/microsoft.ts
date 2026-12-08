@@ -16,8 +16,9 @@
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
 // link too, and refuses a filter or an order beside it, which Graph documents
 // for neither, so Homing is sure to send neither. An email's attachments are
-// listed by what's selected, each saying what it is, never with their content,
-// which Graph gives only for one file fetched by its id, in base64. Its
+// listed by what's selected, each saying what it is, unless told to leave that
+// out or give it without its #, in pages with a next link too, never with their
+// content, which Graph gives only for one file fetched by its id, in base64. Its
 // folders go by their well-known names in any language. When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
@@ -157,7 +158,7 @@ interface Mailbox {
   folders: Folder[];
   emails: Kept[];
   others: { at: Date; folder: string; id: string }[];
-  /** The most emails a page of a list holds, whatever was asked for. */
+  /** The most emails, or attachments, a page of a list holds, whatever was asked for. */
   pageCap?: number;
 }
 
@@ -285,15 +286,18 @@ export function makeCertificate(): string {
 /** A new change key, as Exchange gives an email each time it changes. */
 const changeKey = () => `CQAAAB${randomBytes(9).toString('base64url')}`;
 
+/** How Graph says what an attachment is: as it documents it, without the leading #, or, in a list, not at all. */
+export type AttachmentTypes = 'as documented' | 'without #' | 'left out';
+
 /**
  * Something attached to an email as Graph says it, without its content: what it is, its id, its name,
  * its size, which for a file counts a little more than its content, as Graph's does, and whether it's
  * shown in the email's text.
  */
-function attachmentOf(email: Kept, attachment: Attachment, index: number): Record<string, unknown> {
+function attachmentOf(email: Kept, attachment: Attachment, index: number, types: AttachmentTypes = 'as documented'): Record<string, unknown> {
   const kind = attachment.kind ?? 'file';
   return {
-    '@odata.type': `#microsoft.graph.${{ file: 'fileAttachment', item: 'itemAttachment', reference: 'referenceAttachment' }[kind]}`,
+    '@odata.type': `${types === 'without #' ? '' : '#'}microsoft.graph.${{ file: 'fileAttachment', item: 'itemAttachment', reference: 'referenceAttachment' }[kind]}`,
     id: `${email.id.replace(/=+$/, '')}AAABEgAQ${index}`,
     name: attachment.name,
     size: attachment.size ?? (attachment.content === undefined ? 2048 : Buffer.from(attachment.content).length + 140),
@@ -370,6 +374,10 @@ export class MicrosoftStandIn {
   private loseSendAnswer = false;
   /** Whether Graph leaves emails' text out of its answers. */
   private bodiesLeftOut = false;
+  /** How Graph says what each attachment is. */
+  private attachmentTypes: AttachmentTypes = 'as documented';
+  /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
+  private onFetch?: () => Promise<void>;
   /** Events deleted or cancelled, which Outlook keeps in Deleted Items. */
   readonly deletedEvents: CalendarEntry[] = [];
   /** Accounts whose sends Graph refuses, with its code for why. */
@@ -545,6 +553,19 @@ export class MicrosoftStandIn {
   }
 
   /**
+   * Graph says what each attachment is another way from now on: without the # its documentation
+   * shows, or, in a list of them, not at all, as a list may when it isn't selected. Or as documented again.
+   */
+  sayAttachmentTypes(how: AttachmentTypes = 'as documented') {
+    this.attachmentTypes = how;
+  }
+
+  /** Runs this once, the next time Homing fetches an attachment's content, before Graph answers, as when something changes meanwhile. */
+  whenFetched(what: () => Promise<void>) {
+    this.onFetch = what;
+  }
+
+  /**
    * Outlook saves an email again without anyone changing what it says, as when the owner opens a
    * draft: other HTML around the same words, spaced and broken into lines its own way, recipients
    * and attachments in another order, the recipients named and cased as the directory has them, its
@@ -627,7 +648,7 @@ export class MicrosoftStandIn {
     mailbox.others.push({ at, folder: this.folderOf(mailbox, folder).id, id: `AAkOther${randomBytes(9).toString('base64url')}` });
   }
 
-  /** A page of the mailbox's lists holds at most so many emails, with a link to the next when there are more, or as many as asked for again without a number. */
+  /** A page of the mailbox's lists, of emails or of an email's attachments, holds at most so many, with a link to the next when there are more, or as many as asked for again without a number. */
   shortPages(account: Account, most?: number) {
     this.mailboxOf(account).pageCap = most;
   }
@@ -765,6 +786,11 @@ export class MicrosoftStandIn {
         if (translating || writing) for await (const chunk of req) text += chunk;
         const prefer = [req.headers.prefer ?? ''].flat().join(', ');
         if (writing) return this.write(held.account, method, url, text, prefer);
+        if (this.onFetch && /^\/v1\.0\/me\/messages\/[^/]+\/attachments\/[^/]+$/.test(url.pathname)) {
+          const what = this.onFetch;
+          this.onFetch = undefined;
+          await what();
+        }
         const answer = translating
           ? this.translate(held.account, String(req.headers['content-type'] ?? ''), text)
           : folders
@@ -860,13 +886,19 @@ export class MicrosoftStandIn {
       // Homing lists them by what it selects, never with the files themselves, which a list without a selection would give.
       if (!select.includes('name') || select.includes('contentBytes')) return bad;
       this.asked.attachments++;
+      // Pages that may hold fewer than asked for, and a next link of its own to follow.
       const top = Number(url.searchParams.get('$top') ?? 1000);
-      const value = (email.attachments ?? []).slice(0, top).map((attachment, index) => {
-        const all = attachmentOf(email, attachment, index);
+      const skip = Number(url.searchParams.get('$skip') ?? 0);
+      const end = skip + Math.min(top, mailbox.pageCap ?? top);
+      const all = email.attachments ?? [];
+      const value = all.slice(skip, end).map((attachment, at) => {
+        const { '@odata.type': type, ...rest } = attachmentOf(email, attachment, skip + at, this.attachmentTypes);
         // As Graph: what each is comes along whatever is selected, since a list of attachments holds files, emails and links.
-        return Object.fromEntries(Object.entries(all).filter(([name]) => name === '@odata.type' || select.includes(name)));
+        return { ...(this.attachmentTypes !== 'left out' && { '@odata.type': type }), ...Object.fromEntries(Object.entries(rest).filter(([name]) => select.includes(name))) };
       });
-      return { status: 200, body: { value } };
+      const next = new URL(url);
+      next.searchParams.set('$skip', String(end));
+      return { status: 200, body: { value, ...(end < all.length && { '@odata.nextLink': next.toString() }) } };
     }
     const attachment = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments\/([^/]+)$/.exec(url.pathname);
     if (attachment) {
@@ -876,7 +908,9 @@ export class MicrosoftStandIn {
       this.asked.fetched++;
       const one = email.attachments![index];
       const content = one.content === undefined ? undefined : Buffer.from(one.content);
-      return { status: 200, body: { ...attachmentOf(email, one, index), ...((one.kind ?? 'file') === 'file' && { contentBytes: (content ?? Buffer.alloc(one.size ?? 2048, 'a')).toString('base64') }) } };
+      // A file with its content in base64; an attached email or a link to a file kept elsewhere without.
+      const typed = attachmentOf(email, one, index, this.attachmentTypes === 'without #' ? 'without #' : 'as documented');
+      return { status: 200, body: { ...typed, ...((one.kind ?? 'file') === 'file' && { contentBytes: (content ?? Buffer.alloc(one.size ?? 2048, 'a')).toString('base64') }) } };
     }
     const one = /^\/v1\.0\/me\/messages\/([^/]+)$/.exec(url.pathname);
     if (one) {

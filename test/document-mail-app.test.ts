@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
-import { addMember, createSpace } from '../src/spaces.ts';
+import { addMember, createSpace, removeMember } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account, type Attachment } from './microsoft.ts';
@@ -140,11 +140,108 @@ describe('keeping a transcript from an email', () => {
     // Nothing of what was said went into Homing's log.
     assert.doesNotMatch(log, /innholdet|Kari|Gunnar/);
 
-    // Search finds what Gunnar said, in the document, and where.
+    // Search finds what Gunnar said, in the document, and where, and says it came from an email.
     const found = (await claude.call('search', { query: 'en uke til på innholdet' })).text;
     const section = found.slice(found.indexOf("## In the user's documents"));
-    assert.match(section, new RegExp(`^- "2026-12-08 Arbeidsmøte 13\\.txt", at [\\d,]+ of ${text.length.toLocaleString('en-US')} characters: ".*uke til på innholdet.*" \\(source:${id}#\\d+, in Website, private, added `, 'm'));
+    assert.match(section, new RegExp(`^- "2026-12-08 Arbeidsmøte 13\\.txt", at [\\d,]+ of ${text.length.toLocaleString('en-US')} characters: ".*uke til på innholdet.*" \\(source:${id}#\\d+, in Website, private, added \\d{4}-\\d{2}-\\d{2}, from an email\\)`, 'm'));
+    // Reading it says which email it was kept from, and so does the app.
+    assert.match((await claude.call('read', { ref: `source:${id}` })).text, new RegExp(`^source:${id}#0, private to the user, kept on \\d{4}-\\d{2}-\\d{2} through Claude, from an attachment of the email ${ref(meeting)}\\. Characters `, 'm'));
+    assert.equal((await ana.browser.json(`/api/sources/${id}`)).body.document.keptFrom, 'mailbox');
     assert.ok(microsoft.email(account, meeting), 'the email is where it was');
+    await close(w);
+  });
+
+  test('a newer version of a transcript replaces the one kept before, which still opens', async () => {
+    const w = await world();
+    const { ana, account, website, ref, meeting, claude } = w;
+    const first = /source:([0-9a-f-]{36})/.exec((await claude.keep({ email: ref(meeting), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' })).text)![1];
+    // The recorder sends the transcript again, corrected.
+    const corrected = recording(account, 13, [{ name: 'transcript.txt', content: transcript(13).replace('Ola:', 'Ole:') }]);
+    const kept = await claude.keep({ email: ref(corrected), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt', replaces: `source:${first}` });
+    assert.equal(kept.failed, false, kept.text);
+    const second = /source:([0-9a-f-]{36})/.exec(kept.text)![1];
+    const [row] = await admin`select replaces from sources where id = ${second}`;
+    assert.equal(row.replaces, first);
+    assert.deepEqual(await documentsOf(ana), ['Arbeidsmøte 13.txt', 'Arbeidsmøte 13.txt']);
+    // Search finds the newer one only, and the earlier one says what replaced it.
+    const found = (await claude.call('search', { query: 'en uke til på innholdet' })).text;
+    assert.ok(found.includes(`source:${second}#`) && !found.includes(`source:${first}#`), found);
+    assert.match((await claude.call('read', { ref: `source:${first}` })).text, new RegExp(`This is an earlier version: source:${second} replaced it`));
+    await close(w);
+  });
+
+  test('a file of exactly 1 MB is kept, and one a byte over is refused once Homing sees its size', async () => {
+    const w = await world();
+    const { ana, account, website, ref, claude } = w;
+    // Plain text, a line at a time, cut to the byte.
+    const line = 'Kari: Vi gikk gjennom planen for vaaren, og omfanget holder.\n';
+    const of = (bytes: number) => line.repeat(Math.ceil(bytes / line.length)).slice(0, bytes);
+    const email = recording(account, 13, [{ name: 'Whole day.txt', content: of(1_048_576) }, { name: 'Whole day and a byte.txt', content: `${of(1_048_576)}.` }]);
+    const kept = await claude.keep({ email: ref(email), attachment: 'Whole day.txt', space: `space:${website}` });
+    assert.match(kept.text, /^Kept "Whole day\.txt" in Website as source:[0-9a-f-]{36}, 1,048,576 characters, /);
+    const fetched = microsoft.asked.fetched;
+    assert.deepEqual(await claude.keep({ email: ref(email), attachment: 'Whole day and a byte.txt', space: `space:${website}` }), {
+      failed: true,
+      text: '"Whole day and a byte.txt" is 1,048,577 bytes, more than Homing keeps as a document, 1 MB. Nothing was kept.',
+    });
+    assert.equal(microsoft.asked.fetched, fetched + 1, 'fetched, since Microsoft counts a little more than the file');
+    assert.deepEqual(await documentsOf(ana), ['Whole day.txt']);
+    await close(w);
+  });
+
+  test('a transcript after 27 images in the text is found on the next page, for read and for keeping', async () => {
+    const w = await world();
+    const { ana, account, website, ref, claude } = w;
+    const images = Array.from({ length: 27 }, (_, at): Attachment => ({ name: `image${String(at + 1).padStart(3, '0')}.png`, inline: true }));
+    const email = recording(account, 13, [...images, { name: 'transcript.txt', content: transcript(13) }]);
+    const read = (await claude.call('read', { ref: ref(email) })).text;
+    assert.match(read, /Attachments, by name only: "transcript\.txt"\n/);
+    assert.match(read, /\nIts attachment "transcript\.txt" is a text file Homing can keep whole/);
+    assert.match((await claude.keep({ email: ref(email), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' })).text, /^Kept "Arbeidsmøte 13\.txt" in Website/);
+    // Two of one name a page apart are two.
+    const twice = recording(account, 14, [{ name: 'minutes.txt', content: 'First draft.' }, ...images, { name: 'minutes.txt', content: 'Second draft.' }]);
+    assert.deepEqual(await claude.keep({ email: ref(twice), attachment: 'minutes.txt', space: `space:${website}` }), {
+      failed: true,
+      text: 'That email has 2 attachments called "minutes.txt", so Homing can’t tell which. The user can add the right one in Homing. Nothing was kept.',
+    });
+    // When Homing stops listing before the end, it says how many it looked at.
+    microsoft.shortPages(account, 5);
+    const later = recording(account, 15, [...images, { name: 'transcript.txt', content: transcript(15) }]);
+    assert.deepEqual(await claude.keep({ email: ref(later), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 15.txt' }), {
+      failed: true,
+      text: 'That email has no attachment called "transcript.txt" among the first 20 Homing looked at. Nothing was kept.',
+    });
+    assert.deepEqual(await documentsOf(ana), ['Arbeidsmøte 13.txt']);
+    await close(w);
+  });
+
+  test('what an attachment is decides only when Microsoft says it: a file without a type is kept, and an attached email is still refused', async () => {
+    const w = await world();
+    const { ana, account, website, ref, claude } = w;
+    const email = recording(account, 13, [
+      { name: 'transcript.txt', content: transcript(13) },
+      { name: 'Referat.txt', kind: 'item' },
+      { name: 'Notater.md', kind: 'reference' },
+      { name: 'notes.txt', content: 'Notes from the meeting.' },
+    ]);
+    const keep = (attachment: string) => claude.keep({ email: ref(email), attachment, space: `space:${website}` });
+    const notFile = (attachment: string) => ({ failed: true, text: `"${attachment}" isn’t a file: it’s another email, or a link to a file kept elsewhere. Nothing was kept.` });
+    try {
+      // A list that doesn't say what each is: fetching it tells.
+      microsoft.sayAttachmentTypes('left out');
+      assert.match((await keep('transcript.txt')).text, /^Kept "transcript\.txt" in Website/);
+      const fetched = microsoft.asked.fetched;
+      assert.deepEqual(await keep('Referat.txt'), notFile('Referat.txt'));
+      assert.equal(microsoft.asked.fetched, fetched + 1);
+      // Without the # Graph's documentation shows, it's the same type.
+      microsoft.sayAttachmentTypes('without #');
+      assert.match((await keep('notes.txt')).text, /^Kept "notes\.txt" in Website/);
+      assert.deepEqual(await keep('Notater.md'), notFile('Notater.md'));
+      assert.equal(microsoft.asked.fetched, fetched + 2, 'a link the list calls one isn’t fetched');
+    } finally {
+      microsoft.sayAttachmentTypes();
+    }
+    assert.deepEqual(await documentsOf(ana), ['transcript.txt', 'notes.txt']);
     await close(w);
   });
 
@@ -174,8 +271,16 @@ describe('keeping a transcript from an email', () => {
     const fetched = microsoft.asked.fetched;
     const named = await claude.keep({ email: ref(next), attachment: 'transcript.txt', space: `space:${website}` });
     assert.equal(named.failed, true);
-    assert.match(named.text, new RegExp(`^Website already has a document of the user’s called "transcript\\.txt" \\(source:${id}, added \\d{4}-\\d{2}-\\d{2}\\)\\. For a newer version of it, give replaces with that reference; to keep both, give this one another name\\. Nothing was kept\\.$`));
+    assert.match(named.text, new RegExp(
+      `^Website already has a document of the user’s called "transcript\\.txt" \\(source:${id}, added \\d{4}-\\d{2}-\\d{2}\\)\\. ` +
+        'Give this one a name of its own with name, one that says which meeting it is, such as "2026-12-08 Steering group\\.txt"\\. Nothing was kept\\.$',
+    ));
     assert.equal(microsoft.asked.fetched, fetched);
+    // A name the assistant gives that isn't a text file's is the name to fix.
+    assert.deepEqual(await claude.keep({ email: ref(next), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 14.pdf' }), {
+      failed: true,
+      text: 'Give the file’s name on one line, ending in .txt, .md, .vtt or .srt, at most 200 characters, without characters that hide or turn text around. Nothing was kept.',
+    });
     assert.deepEqual(await documentsOf(ana), ['transcript.txt']);
     await close(w);
   });
@@ -198,6 +303,121 @@ describe('what Homing doesn’t keep', () => {
     assert.deepEqual([microsoft.asked.attachments, microsoft.asked.fetched], [asked.attachments, asked.fetched], 'no attachment of theirs was asked for');
     // The transcript kept before the recorder went on the list is still there, and found.
     assert.match((await claude.call('search', { query: 'en uke til på innholdet', space: `space:${website}` })).text, /- "Arbeidsmøte 13\.txt", at /);
+    await close(w);
+  });
+
+  test('nor of an email to someone Ana never wants read, or in a folder she never wants read', async () => {
+    const w = await world();
+    const { ana, account, website, ref, claude } = w;
+    for (const input of [{ sender: 'lawyer.test' }, { folder: 'Private' }]) {
+      assert.equal((await claude.call('act', { action: 'mailbox.never_read', input })).failed, false);
+    }
+    const copied = microsoft.deliver(account, {
+      from: plaud,
+      to: [{ name: account.name, address: account.address }],
+      cc: [{ name: 'Lise Lund', address: 'lise@lawyer.test' }],
+      subject: 'Your recording "Settlement" is ready',
+      html: '<p>Your transcript is attached.</p>',
+      at: new Date('2026-12-02T09:00:00Z'),
+      attachments: [{ name: 'transcript.txt', content: transcript(20) }],
+    });
+    const filed = microsoft.deliver(account, {
+      from: plaud,
+      to: [{ name: account.name, address: account.address }],
+      subject: 'Your recording "Appraisal" is ready',
+      html: '<p>Your transcript is attached.</p>',
+      at: new Date('2026-12-03T09:00:00Z'),
+      folder: 'Private',
+      attachments: [{ name: 'transcript.txt', content: transcript(21) }],
+    });
+    const asked = { ...microsoft.asked };
+    for (const email of [copied, filed]) {
+      assert.deepEqual(await claude.keep({ email: ref(email), attachment: 'transcript.txt', space: `space:${website}`, name: 'Meeting.txt' }), {
+        failed: true,
+        text: `That email is on the never-read list of the user's mailbox ${account.address}. Nothing was kept.`,
+      });
+    }
+    assert.deepEqual([microsoft.asked.attachments, microsoft.asked.fetched], [asked.attachments, asked.fetched], 'no attachment of theirs was asked for');
+    assert.deepEqual(await documentsOf(ana), []);
+    await close(w);
+  });
+
+  test('an empty file, text with a NUL in it, and one larger than Microsoft listed it are refused once fetched', async () => {
+    const w = await world();
+    const { ana, account, website, ref, claude } = w;
+    const email = recording(account, 13, [
+      { name: 'empty.txt', content: '' },
+      { name: 'nul.txt', content: 'abc\0def' },
+      // Microsoft lists it at 2 KB, and it's 1.2 MB.
+      { name: 'notes.txt', size: 2048, content: 'Notes.\n'.repeat(179_756) },
+    ]);
+    const keep = (attachment: string) => claude.keep({ email: ref(email), attachment, space: `space:${website}` });
+    const fetched = microsoft.asked.fetched;
+    assert.deepEqual(await keep('empty.txt'), { failed: true, text: '"empty.txt" is empty. Nothing was kept.' });
+    assert.deepEqual(await keep('nul.txt'), { failed: true, text: '"nul.txt" isn’t plain text in UTF-8, which is all Homing keeps for now. Nothing was kept.' });
+    assert.deepEqual(await keep('notes.txt'), { failed: true, text: '"notes.txt" is 1.2 MB, more than Homing keeps as a document, 1 MB. Nothing was kept.' });
+    assert.equal(microsoft.asked.fetched, fetched + 3);
+    assert.deepEqual(await documentsOf(ana), []);
+    await close(w);
+  });
+
+  test('a transcript Ana removed doesn’t come back through her assistant', async () => {
+    const w = await world();
+    const { ana, website, ref, meeting, claude } = w;
+    const id = /source:([0-9a-f-]{36})/.exec((await claude.keep({ email: ref(meeting), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' })).text)![1];
+    assert.equal((await ana.browser.json(`/api/sources/${id}/remove`, {})).status, 200);
+    const again = await claude.keep({ email: ref(meeting), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13 again.txt' });
+    assert.equal(again.failed, true);
+    assert.match(again.text, /^The user removed this document on \d{4}-\d{2}-\d{2}\. Only they put it back, in Homing\. Nothing was added\.$/);
+    const [row] = await admin`select count(*)::int as kept, count(removed_at)::int as removed from sources where private_to = ${ana.id} and name is not null`;
+    assert.deepEqual({ ...row }, { kept: 1, removed: 1 });
+    await close(w);
+  });
+
+  test('read offers to keep only text attachments, naming three at most', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const pdf = recording(account, 13, [{ name: 'Board pack.pdf', content: '%PDF-1.7\n' }, { name: 'Budget.xlsx', content: 'PK' }]);
+    const read = (await claude.call('read', { ref: ref(pdf) })).text;
+    assert.match(read, /Attachments, by name only: "Board pack\.pdf", "Budget\.xlsx"/);
+    assert.doesNotMatch(read, /document\.keep|text file/);
+    const long = `${'Referat fra styremøtet om lanseringen av den nye nettsiden, '.repeat(2)}uke 49.txt`;
+    const many = recording(account, 14, ['a.txt', long, 'c.md', 'd.vtt', 'e.srt', 'f.pdf'].map((name) => ({ name, content: `${name}\n` })));
+    assert.match((await claude.call('read', { ref: ref(many) })).text, new RegExp(
+      `\\nIts attachments "a\\.txt", "${Array.from(long).slice(0, 80).join('')}…", "c\\.md" and 2 more are text files Homing can keep whole as the user's document`,
+    ));
+    await close(w);
+  });
+
+  test('an email without the attachment asked for names ten of its own at most, each cut short', async () => {
+    const w = await world();
+    const { account, website, ref, claude } = w;
+    const names = Array.from({ length: 12 }, (_, at) => `${'Referat fra styremøtet om lanseringen av den nye nettsiden, '.repeat(2)}${at + 1}.pdf`);
+    const email = recording(account, 13, names.map((name) => ({ name, content: '%PDF-1.7\n' })));
+    const shown = names.slice(0, 10).map((name) => JSON.stringify(`${Array.from(name).slice(0, 80).join('')}…`));
+    assert.deepEqual(await claude.keep({ email: ref(email), attachment: 'transcript.txt', space: `space:${website}` }), {
+      failed: true,
+      text: `That email has no attachment called "transcript.txt". It has ${shown.join(', ')} and 2 more. Nothing was kept.`,
+    });
+    await close(w);
+  });
+
+  test('a space Ana loses while Homing fetches the file is said as such', async () => {
+    const w = await world();
+    const { ana, cara, ref, meeting, claude } = w;
+    const northwind = await as(cara, async (s) => {
+      const space = await createSpace(s, { name: 'Northwind' });
+      await addMember(s, space, ana.id);
+      return space;
+    });
+    microsoft.whenFetched(async () => {
+      await as(cara, (s) => removeMember(s, northwind, ana.id));
+    });
+    assert.deepEqual(await claude.keep({ email: ref(meeting), attachment: 'transcript.txt', space: `space:${northwind}`, name: 'Arbeidsmøte 13.txt' }), {
+      failed: true,
+      text: 'The user can’t open that space any more. Nothing was kept.',
+    });
+    assert.deepEqual(await documentsOf(ana), []);
     await close(w);
   });
 
@@ -224,10 +444,7 @@ describe('what Homing doesn’t keep', () => {
     const keep = (attachment: string) => claude.keep({ email: ref(board), attachment, space: `space:${website}` });
     const before = { ...microsoft.asked };
     // A PDF by its name, before Microsoft is asked anything.
-    assert.deepEqual(await keep('Board pack.pdf'), {
-      failed: true,
-      text: 'Homing keeps plain text for now: .txt, .md, .vtt and .srt files. PDF and Word files come later: until then, save its text as .txt. Nothing was kept.',
-    });
+    assert.deepEqual(await keep('Board pack.pdf'), { failed: true, text: 'Homing keeps only text attachments for now: .txt, .md, .vtt and .srt files. Nothing was kept.' });
     assert.equal(microsoft.asked.graph, before.graph);
     // Over 1 MB, by the size Microsoft lists, never fetched.
     assert.deepEqual(await keep('Full recording.txt'), { failed: true, text: '"Full recording.txt" is 3.2 MB, more than Homing keeps as a document, 1 MB. Nothing was kept.' });

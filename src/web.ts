@@ -12,7 +12,7 @@ import { emails, type Mailer } from './email.ts';
 import { createInvite, findInvite, newTicket } from './invites.ts';
 import { handleAppApi } from './app-api.ts';
 import type { Connectors } from './connectors.ts';
-import { addDocument, alreadySaid, documentBytes, DocumentRefused, problemSaid, type Problem, type Uploads } from './documents.ts';
+import { addDocument, alreadySaid, documentBytes, DocumentRefused, fileText, problemSaid, type Problem, type Uploads } from './documents.ts';
 import { quoted } from './framing.ts';
 import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
@@ -409,15 +409,14 @@ async function receiveDocument(app: App, req: IncomingMessage, res: ServerRespon
     res.setHeader('connection', 'close');
     return body === 'too large' ? say(413, tooLarge) : say(408, 'That file took too long to arrive. Try again on a steadier connection.');
   }
-  if (body.length === 0) return say(422, 'That file is empty. Nothing was kept.');
-  let text: string;
-  try {
-    // Kept exactly as it was sent, a byte order mark too.
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body);
-    if (text.includes('\0')) throw new Error('not text');
-  } catch {
-    return say(422, 'That isn’t plain text. Homing keeps text files in UTF-8 for now, not PDF, Word or other formats: save its text as .txt, as UTF-8, and ask for a new link. Nothing was kept.');
+  // Kept exactly as it was sent, a byte order mark too.
+  const content = fileText(body);
+  if ('refused' in content) {
+    return say(422, content.refused === 'empty'
+      ? 'That file is empty. Nothing was kept.'
+      : 'That isn’t plain text. Homing keeps text files in UTF-8 for now, not PDF, Word or other formats: save its text as .txt, as UTF-8, and ask for a new link. Nothing was kept.');
   }
+  const { text } = content;
   const principal: Principal = link.agent ? { person: link.person, agent: link.agent } : { person: link.person };
   const to = assistant ? 'assistant' : 'person';
   type Kept = { where: string } & ({ refused: Problem } | Awaited<ReturnType<typeof addDocument>>);

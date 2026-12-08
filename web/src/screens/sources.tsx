@@ -352,7 +352,8 @@ function DocumentView({ source, document, actions }: { source: SourceData; docum
   const [problem, setProblem] = useState<string>();
   const opener = useRef<HTMLButtonElement>(null);
   const where = source.space.personal ? 'your personal space' : source.space.name;
-  const added = source.agent ? `Added through ${source.agent}` : source.by?.you ? 'You added it' : 'Added';
+  // Who added it and how: one Homing fetched from an email's attachment says where it came from instead.
+  const added = document.keptFrom === 'mailbox' ? 'From an email in your mailbox, added' : source.agent ? `Added through ${source.agent}` : source.by?.you ? 'You added it' : 'Added';
   const newer = !document.current && !document.removedAt ? document.versions.find((version) => version.current) : undefined;
   const others = document.versions.filter((version) => !version.here);
   const { part } = document;

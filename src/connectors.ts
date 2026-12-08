@@ -302,11 +302,12 @@ export interface Item {
 
 /**
  * A file attached to an item, as `file` gives it: its bytes, once it's a file no larger than asked
- * for, or else why not: how large it is, by the system's own count, which Homing never fetches; that
- * it isn't a file but another item, or a link to a file kept elsewhere; how many attached things have
- * that name; or, when none has, the names of what is attached.
+ * for, or else why not: how large it is, by the system's own count when that's well over, before it's
+ * fetched, or else by its bytes; that it isn't a file but another item, or a link to a file kept
+ * elsewhere; how many attached things have that name; or, when none has, the names of what is
+ * attached, and, when Homing stopped before the end of the list, how many it looked at.
  */
-export type Attached = { bytes: Uint8Array } | { larger: number } | { notFile: true } | { several: number } | { none: string[] };
+export type Attached = { bytes: Uint8Array } | { larger: number } | { notFile: true } | { several: number } | { none: string[]; looked?: number };
 
 /** A field's value, by what it holds, so Homing frames each the right way. */
 export type Value = { text: string | null } | { texts: string[] } | { party: Party | null } | { parties: Party[] } | { at: Date | null };

@@ -40,6 +40,11 @@ export interface Document {
   agent: string | null;
   /** Where it came from, such as an email, if Homing fetched it. */
   reference: string | null;
+  /**
+   * The kind of the person's own place Homing fetched it from, such as their mailbox: the place its
+   * reference names, never what the reference starts with. Null for any other.
+   */
+  keptFrom: string | null;
   /** The earlier document it's a newer version of. */
   replaces: string | null;
   removedAt: Date | null;
@@ -131,6 +136,22 @@ export function alreadySaid(document: Document, where: string, to: 'assistant' |
     : `You already have this file in ${where}, as ${quoted(document.name)}.`;
 }
 
+/**
+ * A file's bytes as the text Homing keeps, exactly as they are, a byte order mark too, or why they
+ * aren't one: empty, or not plain text, that is, not UTF-8, or holding a NUL. Every way a file comes
+ * to Homing checks it here.
+ */
+export function fileText(bytes: Uint8Array): { text: string } | { refused: 'empty' | 'not text' } {
+  if (bytes.length === 0) return { refused: 'empty' };
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return { refused: 'not text' };
+  }
+  return text.includes('\0') ? { refused: 'not text' } : { text };
+}
+
 /** Whether a file's name is one Homing keeps: on one line, of a kind it keeps, at most 200 characters, hiding nothing. */
 export function nameProblem(name: string): Problem | undefined {
   if (!name || name.length > 200 || name !== name.trim() || /\p{Cc}/u.test(name) || hides(name)) return { kind: 'name' };
@@ -147,6 +168,7 @@ export function keptKind(name: string): boolean {
 const documentColumns = (s: Session, table = 'd') => {
   const t = s.tx(table);
   return s.tx`${t}.id, ${t}.space_id, ${t}.name, octet_length(${t}.excerpt) as bytes, ${t}.created_at, ${t}.written_by, ${t}.agent, ${t}.reference,
+              (select p.kind from places p where p.private_to = ${t}.private_to and p.id::text = lower(substring(${t}.reference from '^[a-z][a-z0-9]*:([0-9a-fA-F-]{36}):'))) as kept_from,
               ${t}.replaces, ${t}.removed_at, document_current(${t}.id) as current, ${t}.imported`;
 };
 

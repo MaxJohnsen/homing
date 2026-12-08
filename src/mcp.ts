@@ -98,6 +98,7 @@ import {
   alreadySaid,
   documentBytes,
   DocumentRefused,
+  fileText,
   keptKind,
   documentOf,
   documentsIn,
@@ -114,6 +115,7 @@ import {
   linkMinutes,
   type Document,
   type DocumentMatch,
+  type Problem as DocumentProblem,
   type Uploads,
 } from './documents.ts';
 
@@ -2688,7 +2690,7 @@ function describeItem(links: Links, place: Place, item: OutsideItem): string {
 function filesToKeep(links: Links, place: Place, item: OutsideItem): string[] {
   const texts = (item.files ?? []).filter(keptKind);
   if (texts.length === 0 || !kindOf(links.connectors.get(place.connector), place.kind)?.file) return [];
-  const which = texts.length === 1 ? `Its attachment ${quoted(texts[0])} is a text file` : `Its attachments ${listed(texts.map((one) => quoted(one)))} are text files`;
+  const which = texts.length === 1 ? `Its attachment ${namesSaid(texts, textsNamed)} is a text file` : `Its attachments ${namesSaid(texts, textsNamed)} are text files`;
   return [
     `${which} Homing can keep whole as the user's document, such as a meeting's transcript: \`act\` document.keep with this reference and the attachment's name, ` +
       'in the space it belongs in, named so it says what it is. Homing fetches it itself.',
@@ -2711,11 +2713,16 @@ async function connectedSources(broker: Broker, principal: AgentPrincipal, sourc
 /** A number as an assistant reads it in a sentence, such as 84,211. */
 const counting = (n: number) => n.toLocaleString('en-US');
 
-/** How a document came to Homing: through an assistant, or from the user themselves, and when. */
+/** How a document came to Homing: through an assistant, or from the user themselves, and when, and from which email Homing fetched it, if it did. */
 function addedSaid(document: Document): string {
+  const from = keptFromSaid(document);
+  if (from) return `kept on ${day(document.createdAt)}${document.agent ? ` through ${plainLine(document.agent)}` : ''}, from ${from}`;
   if (document.agent) return `added on ${day(document.createdAt)} through ${plainLine(document.agent)}`;
   return document.writtenBy ? `added by the user on ${day(document.createdAt)}` : `added on ${day(document.createdAt)}`;
 }
+
+/** What Homing fetched a document from, such as an attachment of the email microsoft:…, by the user's own place its reference names, or undefined for one it didn't fetch. */
+const keptFromSaid = (document: Document) => (document.keptFrom === 'mailbox' && document.reference ? `an attachment of the email ${plainLine(document.reference)}` : undefined);
 
 /**
  * A stretch of one of the user's documents, from the line holding the point given: at most 10,000
@@ -2793,7 +2800,7 @@ async function describeDocumentMatches(s: Session, { found, total }: { found: Do
       const space = spaces.get(match.document.spaceId);
       const elsewhere = match.others.length ? ` It also matches near ${listed(match.others.map((at) => `#${at}`))}.` : '';
       return `- ${quoted(match.document.name)}, at ${counting(match.at)} of ${counting(match.length)} characters: ${quoted(match.snippet)} ` +
-        `(source:${match.document.id}#${match.from}, in ${space ? spaceLabel(space) : 'a space above'}, private, added ${day(match.document.createdAt)}).${elsewhere}`;
+        `(source:${match.document.id}#${match.from}, in ${space ? spaceLabel(space) : 'a space above'}, private, added ${day(match.document.createdAt)}${keptFromSaid(match.document) ? ', from an email' : ''}).${elsewhere}`;
     }),
     ...(more > 0 ? [`${more === 1 ? '1 more document matches' : `${more} more documents match`}. Search within a space, or with more words.`] : []),
   ].join('\n');
@@ -3184,7 +3191,16 @@ async function keepAction(broker: Broker, principal: AgentPrincipal, links: Link
     // The attachment as `read` names it, and what it's kept as: its own name, unless the assistant gives one.
     const attachment = plainLine(asked.attachment).normalize('NFC');
     const name = asked.name ?? attachment;
-    if (!keptKind(attachment)) throw nothing(problemSaid({ kind: 'type' }, '', 'assistant'));
+    if (!keptKind(attachment)) throw nothing('Homing keeps only text attachments for now: .txt, .md, .vtt and .srt files.');
+    // Why it can't be kept as asked. A name of a kind Homing doesn't keep can only be the one given, so
+    // that's the name to fix; the attachment's own name taken, as a recorder's always is, wants one of its own.
+    const said = (problem: DocumentProblem, label: string) => {
+      if (problem.kind === 'named' && asked.name === undefined) {
+        return `${label} already has a document of the user’s called ${quoted(problem.name)} (source:${problem.id}, added ${day(problem.at)}). ` +
+          'Give this one a name of its own with name, one that says which meeting it is, such as "2026-12-08 Steering group.txt".';
+      }
+      return problemSaid(problem.kind === 'type' ? { kind: 'name' } : problem, label, 'assistant');
+    };
     const { spaceId, label, replaces } = await withPrincipal(broker.sql, principal, async (s) => {
       const spaceId = await spaceIdOf(s, asked.space, onTheSpace);
       const space = (await listSpaces(s)).find((candidate) => candidate.id === spaceId);
@@ -3192,7 +3208,7 @@ async function keepAction(broker: Broker, principal: AgentPrincipal, links: Link
       const replaces = asked.replaces === undefined ? null : parseSourceReference(asked.replaces);
       if (replaces === undefined || replaces?.at !== undefined) throw nothing(problemSaid({ kind: 'missing' }, label, 'assistant'));
       const problem = await newDocumentProblem(s, { spaceId, name, replaces: replaces?.id ?? null });
-      if (problem) throw nothing(problemSaid(problem, label, 'assistant'));
+      if (problem) throw nothing(said(problem, label));
       return { spaceId, label, replaces: replaces?.id ?? null };
     });
     const fetched = await fileFor(broker, principal, ref, attachment, documentBytes);
@@ -3201,25 +3217,26 @@ async function keepAction(broker: Broker, principal: AgentPrincipal, links: Link
     if ('problem' in fetched) throw nothing(capitalize(problemText(broker.connectors, place, fetched.problem, 'reading', links.connections(place.space))));
     const { file } = fetched;
     const it = quoted(attachment);
-    if ('none' in file) throw nothing(file.none.length ? `That email has no attachment called ${it}. It has ${listed(file.none.map((one) => quoted(one)))}.` : 'That email has no attachments.');
+    if ('none' in file) {
+      const names = file.none.length ? namesSaid(file.none, attachmentsNamed) : '';
+      if (file.looked !== undefined) throw nothing(`That email has no attachment called ${it} among the first ${file.looked} Homing looked at${names && `: ${names}`}.`);
+      throw nothing(names ? `That email has no attachment called ${it}. It has ${names}.` : 'That email has no attachments.');
+    }
     if ('several' in file) throw nothing(`That email has ${file.several} attachments called ${it}, so Homing can’t tell which. The user can add the right one in Homing.`);
     if ('notFile' in file) throw nothing(`${it} isn’t a file: it’s another email, or a link to a file kept elsewhere.`);
-    if ('larger' in file) throw nothing(`${it} is ${(Math.ceil(file.larger / 104_857.6) / 10).toFixed(1)} MB, more than Homing keeps as a document, 1 MB.`);
-    let text: string;
-    try {
-      // Kept exactly as it was, a byte order mark too, as a file sent to a link is.
-      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(file.bytes);
-    } catch {
-      text = '\0';
-    }
-    if (text.includes('\0')) throw nothing(`${it} isn’t plain text in UTF-8, which is all Homing keeps for now.`);
-    if (!text) throw nothing(`${it} is empty.`);
+    if ('larger' in file) throw nothing(`${it} is ${sizeSaid(file.larger)}, more than Homing keeps as a document, 1 MB.`);
+    // Kept exactly as it was, a byte order mark too, as a file sent to a link is.
+    const content = fileText(file.bytes);
+    if ('refused' in content) throw nothing(content.refused === 'empty' ? `${it} is empty.` : `${it} isn’t plain text in UTF-8, which is all Homing keeps for now.`);
+    const { text } = content;
     return await withPrincipal(broker.sql, principal, async (s): Promise<CallToolResult> => {
       let kept: Awaited<ReturnType<typeof addDocument>>;
       try {
         kept = await addDocument(s, { spaceId, name, text, replaces, reference: referenceTo(place, ref.id) });
       } catch (error) {
-        if (error instanceof DocumentRefused) throw nothing(problemSaid(error.problem, label, 'assistant'));
+        if (error instanceof DocumentRefused) throw nothing(said(error.problem, label));
+        // The user lost the space while Homing fetched the file.
+        if (error instanceof AccessDenied) throw nothing(problemSaid({ kind: 'space' }, label, 'assistant'));
         throw error;
       }
       const { document } = kept;
@@ -3238,6 +3255,18 @@ async function keepAction(broker: Broker, principal: AgentPrincipal, links: Link
     return refusedWith('Something went wrong in Homing. Tell the user, and try again later.');
   }
 }
+
+/** How many of an email's attachments Homing names when the one asked for isn't among them, and how many text ones `read` offers to keep. */
+const attachmentsNamed = 10;
+const textsNamed = 3;
+
+/** Names from outside Homing in its own sentence: at most so many, each quoted and cut to 80 characters, and how many more. */
+function namesSaid(names: string[], most: number): string {
+  return listed([...names.slice(0, most).map((one) => quoted(one, 80)), ...(names.length > most ? [`${names.length - most} more`] : [])]);
+}
+
+/** A file's size over 1 MB, as an assistant reads it: in MB to a tenth, or in bytes when it's so little over that a tenth would read as 1 MB. */
+const sizeSaid = (bytes: number) => (bytes < 1.05 * documentBytes ? `${counting(bytes)} bytes` : `${(Math.round(bytes / 104_857.6) / 10).toFixed(1)} MB`);
 
 /** "marked as read, and flagged". */
 function marksSaid(marks: Marks): string {
