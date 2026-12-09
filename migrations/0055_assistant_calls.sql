@@ -25,15 +25,18 @@ create table assistant_calls (
   space_id uuid,
   ms integer not null check (ms >= 0),
   bytes integer not null check (bytes >= 0),
-  outcome text not null check (outcome in ('answered', 'refused', 'failed')),
+  -- Unanswered when the assistant went away before the answer reached it.
+  outcome text not null check (outcome in ('answered', 'refused', 'failed', 'unanswered')),
   -- Which refusal, by its short fixed name, as Homing names them in calls.ts.
   refusal text check (refusal ~ '^[a-z]+( [a-z]+)*$' and length(refusal) <= 40),
   -- The shape of what was asked, and the counts of what the answer held.
   asked jsonb not null,
   held jsonb not null,
-  -- Only when ASSISTANT_CALLS is full: the inputs as given, and the answer's text.
+  -- Only when ASSISTANT_CALLS is full: the inputs as given, and the answer's text,
+  -- each cut to 200 KB, with the full size in bytes of each that was cut.
   request jsonb,
   answer text,
+  cut_from jsonb,
   constraint assistant_calls_refusal check ((refusal is null) = (outcome <> 'refused'))
 );
 
@@ -51,7 +54,7 @@ create policy record on assistant_calls for insert
 with check (private_to = current_person_id() and current_agent() is null);
 
 -- Kept as written: Homing's role can't change or delete one.
-grant select, insert (private_to, at, session, nth, client, client_version, tool, action, space_id, ms, bytes, outcome, refusal, asked, held, request, answer)
+grant select, insert (private_to, at, session, nth, client, client_version, tool, action, space_id, ms, bytes, outcome, refusal, asked, held, request, answer, cut_from)
   on assistant_calls to homing_app;
 
 -- Uses are kept for 90 days, a connection's and an assistant's calls alike.

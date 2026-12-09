@@ -3,13 +3,14 @@
 // asks for context, searches, reads, remembers and acts, and each call leaves a row of its own, in
 // order: which tool and action, the space, how it ended, the shape of what was asked and what the
 // answer held, never a word of either, unless whoever runs Homing asks for everything. The record
-// never holds a call up, even when the database can't take it, and is gone after 90 days.
+// never holds a call up or fails it, whatever the assistant sends and even when the database can't
+// take it, and is gone after 90 days.
 
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { after, before, mock, test } from 'node:test';
-import { callRecordsFromEnvironment, recorder, sessions, type CallRecord } from '../src/calls.ts';
+import { Client, StreamableHTTPClientTransport, type ClientOptions } from '@modelcontextprotocol/client';
+import { callRecordsFromEnvironment, keptAtMost, recorder, sessions, writeCalls, type CallRecord, type Shape } from '../src/calls.ts';
 import { addDocument } from '../src/documents.ts';
 import { authDatabaseUrl, connect } from '../src/db.ts';
 import { keepTidy } from '../src/import.ts';
@@ -46,12 +47,22 @@ const anyCanary = /quokka\d+fjord/;
 
 let n = 0;
 
+/** Everyone in these stories, whose records are looked over once they're all told. */
+const people: string[] = [];
+
+/** Someone new, at a Homing. */
+async function someone(at: Homing, name: string) {
+  const who = await member(at.url, name);
+  people.push(who.id);
+  return who;
+}
+
 /**
  * Ana in Acme, with a page of knowledge, a task and a document there, and her work mailbox
  * connected there with an email from Gunnar, every word of them a canary's.
  */
 async function world(at = homing) {
-  const ana = await member(at.url, 'Ana');
+  const ana = await someone(at, 'Ana');
   const words = { page: canary(), item: canary(), task: canary(), document: canary(), subject: canary(), body: canary() };
   const { acme, page } = await as({ ...ana, direct: true }, async (s) => {
     const acme = await createSpace(s, { name: 'Acme' });
@@ -89,6 +100,19 @@ async function callsOf(who: { id: string }, count: number) {
   await until(async () => (await admin<{ n: number }[]>`select count(*)::int as n from assistant_calls where private_to = ${who.id}`)[0].n >= count);
   return admin<(CallRecord & { privateTo: string })[]>`select * from assistant_calls where private_to = ${who.id} order by at, nth`;
 }
+
+/** What an assistant sends Homing as it is, such as a batch of calls, the way an older client does, with its own token. */
+function post(at: Homing, assistant: Assistant, body: unknown, signal?: AbortSignal) {
+  return fetch(new URL('/mcp', at.url), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${assistant.tokens!.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+/** A tool call, as JSON-RPC. */
+const callOf = (id: number, name: string, args: Record<string, unknown>) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
 
 test('a conversation leaves one record per call, in order, with its tool, action, space, how it ended, what was asked and what the answer held', async () => {
   const { ana, acme, page } = await world();
@@ -226,9 +250,37 @@ test('a call that fails in Homing is recorded as failed', async () => {
   assert.deepEqual([call.tool, call.outcome, call.refusal], ['remember', 'failed', null]);
 });
 
-test('with the shape alone, no record holds a word of what was asked or answered', async () => {
-  const { ana, acme, page, email, words } = await world();
+test('a space the user can’t open is never the space of a call’s record', async () => {
+  const { ana, acme } = await world();
+  const { acme: bens } = await world();
   const claude = await assistantOf(ana);
+  for (const space of [`space:${crypto.randomUUID()}`, `space:${bens}`]) {
+    assert.ok((await claude.call('context', { request: 'The launch', space })).failed);
+    assert.ok((await claude.call('remember', { space, text: 'The venue holds 200 people.' })).failed);
+  }
+  assert.ok(!(await claude.call('context', { request: 'The launch', space: `space:${acme}` })).failed);
+  await claude.close();
+  const calls = await callsOf(ana, 5);
+  assert.deepEqual(calls.map((call) => [call.tool, call.refusal, call.spaceId]), [
+    ['context', 'not found', null],
+    ['remember', 'not found', null],
+    ['context', 'not found', null],
+    ['remember', 'not found', null],
+    ['context', null, acme],
+  ]);
+});
+
+/** A conversation with an assistant that names itself with more than its name and version, every word of the rest a canary's. */
+async function talkative(assistant: Assistant, options?: ClientOptions) {
+  const client = new Client({ name: 'Claude', version: '1.0.0', title: canary(), description: canary(), websiteUrl: `https://${canary()}.test` }, options);
+  await client.connect(new StreamableHTTPClientTransport(assistant.mcpUrl, { authProvider: assistant.provider }));
+  return client;
+}
+
+test('with the shape alone, no record holds a word or a number of what was asked or answered', async () => {
+  const { ana, acme, page, email, words } = await world();
+  // A number nobody else gives, which a record keeps only where an input takes one.
+  const number = 47912345678;
   const action = canary();
   const asked = [
     ['context', { request: `What about the launch ${canary()}?` }],
@@ -236,27 +288,121 @@ test('with the shape alone, no record holds a word of what was asked or answered
     ['search', { query: 'launch' }],
     ['search', { query: `launch ${canary()}`, space: `space:${acme}` }],
     ['search', { query: 'launch', timeZone: canary() }],
+    ['search', { query: number }],
+    ['search', { query: { text: canary(), [canary()]: canary() } }],
     ['read', { ref: `page:${page}` }],
     ['read', { ref: email }],
     ['read', { ref: canary() }],
     ['remember', { space: `space:${acme}`, page: canary(), type: canary(), text: `It moves to ${canary()}`, sources: [{ reference: canary(), excerpt: `As ${canary()} says` }] }],
     ['remember', { space: `space:${acme}`, task: { title: `Call ${canary()}`, description: canary(), due: '2027-01-05' } }],
+    ['remember', { space: `space:${acme}`, task: `Call ${canary()}` }],
     ['act', { action: 'guidance.propose', input: { space: `space:${acme}`, change: 'add', kind: 'requirement', text: `Never tell ${canary()}`, why: canary() } }],
     ['act', { action: 'space.create', input: { name: canary(), who: 'just me' } }],
     ['act', { action: 'mailbox.list', input: { about: canary() } }],
     ['act', { action: 'mailbox.list', input: { begin: '2020-01-01' } }],
+    ['act', { action: 'mailbox.list', input: { begin: '2020-01-01', lines: 20 } }],
+    ['act', { action: 'mailbox.list', input: { begin: '2020-01-01', lines: number } }],
+    ['act', { action: 'mail.send', input: { to: [`${canary()}@northwind.test`], cc: [`${canary()}@beta.test`, number], subject: canary(), text: canary() } }],
+    ['act', { action: 'mail.send', input: { to: [number], subject: number, text: number } }],
+    ['act', { action: 'mail.send', input: { to: canary(), subject: [canary()], text: { [canary()]: canary() } } }],
+    ['decide', { proposal: crypto.randomUUID(), approve: true, shown: canary(), space: { name: canary(), who: 'just me', in: null, closed: false } }],
     ['act', { action, input: { [canary()]: canary() } }],
   ] as const;
-  for (const [tool, input] of asked) await claude.call(tool, input);
-  await claude.close();
-  const calls = await callsOf(ana, asked.length);
-  assert.equal(calls.length, asked.length);
+  // Through a client on each protocol, which names itself at initialize on the older and with every call on the newest.
+  const claude = new Assistant(homing.url);
+  await claude.connect(ana.browser);
+  const older = await talkative(claude);
+  for (const [tool, input] of asked) await older.callTool({ name: tool, arguments: input }).catch(() => {});
+  await older.close();
+  const newest = await talkative(claude, takesSkills);
+  for (const [tool, input] of asked.slice(0, 2)) await newest.callTool({ name: tool, arguments: input }).catch(() => {});
+  await newest.close();
+  const calls = await callsOf(ana, asked.length + 2);
+  assert.equal(calls.length, asked.length + 2);
   // Every answer here held some of the canaries: the knowledge, the task, the document and the email.
   assert.ok(Object.values(words).every((word) => anyCanary.test(word)));
-  for (const call of calls) assert.doesNotMatch(JSON.stringify(call), anyCanary, JSON.stringify(call));
+  for (const call of calls) assert.doesNotMatch(JSON.stringify(call), new RegExp(`${anyCanary.source}|${number}`), JSON.stringify(call));
+  // The assistant as it names itself, and nothing else it says of itself.
+  assert.ok(calls.every((call) => call.client === 'Claude' && call.clientVersion === '1.0.0'));
+  // A number stays where an input takes it and it fits; anywhere else it's only a number.
+  const inputs = calls.slice(asked.length - 7, asked.length - 2).map((call) => (call.asked as { input: Record<string, Shape> }).input);
+  assert.deepEqual([inputs[0].lines, inputs[1].lines], [20, 'number']);
+  assert.equal((inputs[2].cc as Shape[])[1], 'number');
+  assert.deepEqual([inputs[3].to, inputs[3].subject, inputs[3].text], [['number'], 'number', 'number']);
+  // A text where a list goes, a list where a text goes and an object where a text goes are each shaped as what they are.
+  assert.deepEqual([Object.keys(inputs[4].to as object), Array.isArray(inputs[4].subject), inputs[4].text], [['chars', 'words'], true, { other: 1 }]);
+  assert.deepEqual(calls[5].asked, { query: 'number' });
   // And the assistant's call to an action that isn't one is the unknown action.
-  assert.equal(calls.at(-1)!.action, 'unknown');
-  assert.deepEqual(calls.at(-1)!.asked, { action: { chars: action.length, words: 1 }, input: { other: 1 } });
+  assert.equal(calls[asked.length - 1].action, 'unknown');
+  assert.deepEqual(calls[asked.length - 1].asked, { action: { chars: action.length, words: 1 }, input: { other: 1 } });
+});
+
+test('nothing an assistant sends makes its record fail the call: inputs named like what every object has, or nested deep, are answered as with no record', async () => {
+  const off = await startServer(db, serverOptions({ assistantCalls: 'off' }));
+  const full = await startServer(db, serverOptions({ assistantCalls: 'full' }));
+  const errors = mock.method(console, 'error', () => {});
+  try {
+    const deep = (open: string, close: string) => JSON.parse(`${open.repeat(20_000)}1${close.repeat(20_000)}`);
+    const asked = [
+      JSON.parse('{"query":"launch","constructor":"x","toString":"x","valueOf":1,"__proto__":{"query":"x"}}'),
+      { query: 'launch', input: deep('{"input":', '}') },
+      { query: 'launch', space: deep('[', ']') },
+    ];
+    const answers = async (at: Homing) => {
+      const ana = await someone(at, 'Ana');
+      const claude = await assistantOf(ana, at);
+      const said: unknown[] = [];
+      for (const input of asked) said.push(await claude.call('search', input).catch((error: Error) => ({ error: error.message })));
+      await claude.close();
+      return { ana, said };
+    };
+    const quiet = await answers(off);
+    assert.doesNotMatch(JSON.stringify(quiet.said), /Internal server error/);
+    const [kept, all] = [await answers(homing), await answers(full)];
+    for (const { said } of [kept, all]) assert.deepEqual(said, quiet.said);
+    const calls = await callsOf(kept.ana, asked.length);
+    assert.deepEqual(calls[0].asked, { query: { chars: 6, words: 1 }, other: 4 });
+    const [nested, listed] = [calls[1].asked, calls[2].asked] as { query: Shape; input: Shape; space: Shape }[];
+    assert.deepEqual([nested.query, listed.query], [{ chars: 6, words: 1 }, { chars: 6, words: 1 }]);
+    assert.match(JSON.stringify(nested.input), /^(\{"input":){9}"too deep"\}{9}$/);
+    assert.match(JSON.stringify(listed.space), /^\[{9}"too deep"\]{9}$/);
+  } finally {
+    errors.mock.restore();
+    await off.close();
+    await full.close();
+  }
+});
+
+test('a call whose assistant goes away before its answer is unanswered, though the tool may go on', async () => {
+  const { ana, account, email } = await world();
+  const claude = new Assistant(homing.url);
+  await claude.connect(ana.browser);
+  // Ana's mailbox answers slowly, so her assistant gives up on reading the email first, on either protocol.
+  microsoft.slow(account, 1_000);
+  for (const options of [undefined, takesSkills]) {
+    const conversation = await claude.open(options);
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 300);
+    await assert.rejects(conversation.client.callTool({ name: 'read', arguments: { ref: email } }, { signal: stop.signal }), /aborted/);
+    await conversation.close();
+  }
+  const calls = await callsOf(ana, 2);
+  assert.deepEqual(calls.map((call) => [call.tool, call.outcome, call.refusal]), Array(2).fill(['read', 'unanswered', null]));
+});
+
+test('each call in a batch leaves a record of its own', async () => {
+  const { ana, page } = await world();
+  const claude = new Assistant(homing.url);
+  await claude.connect(ana.browser);
+  const response = await post(homing, claude, [callOf(1, 'search', { query: 'launch' }), callOf(2, 'read', { ref: `page:${page}` }), callOf(3, 'read', { ref: `page:${crypto.randomUUID()}` })]);
+  const answered = (await response.text()).split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+  assert.deepEqual(answered.map((one) => [one.id, Boolean(one.result?.isError)]).sort(), [[1, false], [2, false], [3, true]]);
+  const calls = await callsOf(ana, 3);
+  assert.deepEqual(calls.map((call) => [call.nth, call.tool, call.outcome, call.refusal, call.held]), [
+    [1, 'search', 'answered', null, { knowledge: 2, sources: 0, tasks: 1, proposals: 0, documents: 1, emails: 1 }],
+    [2, 'read', 'answered', null, { knowledge: 1 }],
+    [3, 'read', 'refused', 'not found', {}],
+  ]);
 });
 
 test('with everything kept, the record holds the inputs as given and the answer, and with nothing kept, there is no record', async () => {
@@ -284,6 +430,57 @@ test('with everything kept, the record holds the inputs as given and the answer,
   } finally {
     await full.close();
     await off.close();
+  }
+});
+
+test('with everything kept, a character PostgreSQL can’t keep, such as half of a pair, is kept as U+FFFD', async () => {
+  const full = await startServer(db, serverOptions({ assistantCalls: 'full' }));
+  try {
+    const { ana } = await world(full);
+    const claude = await assistantOf(ana, full);
+    await claude.call('search', { query: 'launch \ud800', '\udc00 at': 'Acme\u0000' });
+    await claude.close();
+    const [search] = await callsOf(ana, 1);
+    assert.deepEqual([search.outcome, search.request], ['answered', { query: 'launch \ufffd', '\ufffd at': 'Acme\ufffd' }]);
+  } finally {
+    await full.close();
+  }
+});
+
+test('a record keeps so much at most: of what was asked, how large it was, and of the request and the answer, their start and how large they were', async () => {
+  const full = await startServer(db, serverOptions({ assistantCalls: 'full' }));
+  try {
+    const { ana, acme } = await world(full);
+    // A page that reads as more than a record keeps of an answer.
+    const page = await as({ ...ana, direct: true }, async (s) => {
+      const page = await createPage(s, { spaceId: acme, title: 'Venues', shared: true });
+      for (let item = 0; item < 25; item++) await writeItem(s, { pageId: page, body: `Venue ${item} holds ${'æøå '.repeat(3_000)}`, shared: true });
+      return page;
+    });
+    const claude = await assistantOf(ana, full);
+    const asked = { query: Array(100).fill(Array(100).fill('x')) };
+    const long = { space: `space:${acme}`, text: 'The venue holds 200 people. '.repeat(8_000) };
+    await claude.call('search', asked).catch(() => {});
+    await claude.call('remember', long);
+    await claude.call('read', { ref: `page:${page}` });
+    await claude.close();
+    const [search, remember, read] = await callsOf(ana, 3);
+    const bytes = (value: unknown) => Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value));
+    const shaped = Array(100).fill(Array(100).fill({ chars: 1, words: 1 }));
+    assert.deepEqual([search.asked, search.cutFrom], [{ 'too large': bytes({ query: shaped }) }, null]);
+    assert.ok(bytes({ query: shaped }) > keptAtMost.asked);
+    // The request, cut, as the start of its JSON.
+    assert.equal(typeof remember.request, 'string');
+    assert.ok(JSON.stringify(long).startsWith(remember.request as string));
+    assert.ok(keptAtMost.request - 4 < bytes(remember.request) && bytes(remember.request) <= keptAtMost.request);
+    assert.deepEqual(remember.cutFrom, { request: bytes(long) });
+    // The answer, cut where a character begins.
+    assert.ok(keptAtMost.answer - 4 < bytes(read.answer) && bytes(read.answer) <= keptAtMost.answer);
+    assert.ok(!read.answer!.includes('\ufffd'));
+    assert.ok(read.cutFrom!.answer! > keptAtMost.answer);
+    assert.deepEqual(Object.keys(read.cutFrom!), ['answer']);
+  } finally {
+    await full.close();
   }
 });
 
@@ -329,6 +526,21 @@ test('the record never fails or holds up a call, when the database refuses it or
   }
 });
 
+test('a record the database refuses loses only itself, not the rest of its person’s or anyone else’s', async () => {
+  const [ana, cara, ben] = [await someone(homing, 'Ana'), await someone(homing, 'Cara'), await someone(homing, 'Ben')];
+  const record = (who: { id: string }, nth: number, tool = 'search'): CallRecord => ({
+    person: who.id, at: new Date(), session: crypto.randomUUID(), nth, client: 'Claude', clientVersion: '1.0.0', tool, action: null, spaceId: null,
+    ms: 10, bytes: 100, outcome: 'answered', refusal: null, asked: {}, held: {}, request: null, answer: null, cutFrom: null,
+  });
+  // A tool by a name the database doesn't take, among Ana's, and alone for Cara.
+  await assert.rejects(writeCalls(db, [record(ana, 1), record(ana, 2, 'Not a tool'), record(ana, 3), record(cara, 1, 'Not a tool'), record(ben, 1)]), (error: { code?: string; dropped?: number }) => {
+    assert.deepEqual([error.code, error.dropped], ['23514', 2]);
+    return true;
+  });
+  const kept = async (who: { id: string }) => (await admin<{ nth: number }[]>`select nth from assistant_calls where private_to = ${who.id} order by nth`).map((row) => row.nth);
+  assert.deepEqual([await kept(ana), await kept(cara), await kept(ben)], [[1, 3], [], [1]]);
+});
+
 test('while the database falls behind, so many records wait at most, and the oldest go, which the log says once', async () => {
   let release = () => {};
   const written: number[] = [];
@@ -354,39 +566,50 @@ test('while the database falls behind, so many records wait at most, and the old
   }
 });
 
-test('an assistant’s session begins when it begins again, or after half an hour without a call', () => {
+test('an assistant’s session begins when it begins again with initialize, or after 10 minutes without a call', () => {
   const known = sessions();
   const claude = 'ana https://claude.ai';
   const at = (minutes: number) => Date.UTC(2027, 0, 5, 9) + minutes * 60_000;
   known.began(claude, { name: 'claude-ai', version: '1.0' }, at(0));
   const first = known.next(claude, null, at(1));
-  assert.deepEqual([first.nth, known.next(claude, null, at(20)).nth, known.next(claude, null, at(49)).nth], [1, 2, 3]);
+  assert.deepEqual([first.nth, known.next(claude, null, at(10)).nth, known.next(claude, null, at(19)).nth], [1, 2, 3]);
   assert.deepEqual(first.client, { name: 'claude-ai', version: '1.0' });
-  // A pause of more than half an hour begins a new one, as does beginning again.
-  const later = known.next(claude, null, at(80));
+  // A pause of more than 10 minutes begins a new one, as does beginning again.
+  const later = known.next(claude, null, at(30));
   assert.notEqual(later.session, first.session);
   assert.equal(later.nth, 1);
-  known.began(claude, null, at(81));
-  const again = known.next(claude, null, at(82));
+  known.began(claude, null, at(31));
+  const again = known.next(claude, null, at(32));
   assert.notEqual(again.session, later.session);
   assert.deepEqual([again.nth, again.client], [1, { name: 'claude-ai', version: '1.0' }]);
   // Beginning again before any call keeps the session it began.
-  known.began(claude, null, at(90));
-  known.began(claude, null, at(91));
-  assert.equal(known.next(claude, null, at(92)).nth, 1);
+  known.began(claude, null, at(40));
+  known.began(claude, null, at(41));
+  assert.equal(known.next(claude, null, at(42)).nth, 1);
   // Another person's assistant, or another assistant, has sessions of its own.
-  assert.equal(known.next('ben https://claude.ai', null, at(92)).nth, 1);
+  assert.equal(known.next('ben https://claude.ai', null, at(42)).nth, 1);
 });
 
-test('a client on the newest protocol names itself on every call, and its session begins when it discovers Homing', async () => {
+test('an assistant on the newest protocol names itself on every call, and discovering Homing again doesn’t begin a session, as initialize does', async () => {
   const { ana } = await world();
-  const claude = await assistantOf(ana, homing, takesSkills);
-  await claude.call('search', { query: 'launch' });
-  await claude.call('search', { query: 'venue' });
-  await claude.close();
-  const calls = await callsOf(ana, 2);
-  assert.deepEqual(calls.map((call) => [call.nth, call.client, call.clientVersion]), [[1, 'Claude', '1.0.0'], [2, 'Claude', '1.0.0']]);
+  const claude = new Assistant(homing.url);
+  await claude.connect(ana.browser);
+  const first = await claude.open(takesSkills);
+  await first.call('search', { query: 'launch' });
+  await first.close();
+  // It discovers Homing again, as it does about once in two calls, which says nothing of where a conversation begins.
+  const second = await claude.open(takesSkills);
+  await second.call('search', { query: 'venue' });
+  await second.close();
+  // An assistant on an older protocol begins again with initialize.
+  const older = await claude.open();
+  await older.call('search', { query: 'budget' });
+  await older.close();
+  const calls = await callsOf(ana, 3);
+  assert.deepEqual(calls.map((call) => [call.nth, call.client, call.clientVersion, call.outcome]), [[1, 'Claude', '1.0.0', 'answered'], [2, 'Claude', '1.0.0', 'answered'], [1, 'Claude', '1.0.0', 'answered']]);
+  assert.deepEqual(calls[0].held, { knowledge: 2, sources: 0, tasks: 1, proposals: 0, documents: 1, emails: 1 });
   assert.equal(calls[0].session, calls[1].session);
+  assert.notEqual(calls[2].session, calls[1].session);
 });
 
 test('records older than 90 days go', async () => {
@@ -427,20 +650,10 @@ test('Homing won’t start with a setting for the record it doesn’t know', asy
   }
 });
 
-test('every refusal Homing makes has a name, so the record can count them by kind: those still called other are listed here', async () => {
-  const unnamed: string[] = [];
-  const folder = new URL('../src/', import.meta.url);
-  for (const file of (await readdir(folder)).filter((name) => name.endsWith('.ts'))) {
-    const lines = (await readFile(new URL(file, folder), 'utf8')).split('\n');
-    lines.forEach((line, index) => {
-      if (/,\s*'other'\s*\)|refusal: 'other'/.test(line)) unnamed.push(`${file}:${index + 1}`);
-    });
-  }
-  // Each place that names none yet, to name later.
-  assert.deepEqual(unnamed, []);
-  // And every refused answer is made the one way that names it.
-  const mcp = (await readFile(new URL('mcp.ts', folder), 'utf8')).split('\n');
-  const answers = mcp.flatMap((line, index) => (/isError: true/.test(line) ? [index] : []));
-  const makers = mcp.flatMap((line, index) => (/^function (refusedWith|wrong)\(/.test(line) ? [index] : []));
-  assert.deepEqual(answers, makers.map((index) => index + 2));
+// Last, once every story here is told, the canaries and the refusals among them.
+test('every call Homing refuses in these stories is refused by a name, so the record can count them by kind', async () => {
+  const unnamed = await admin`select tool, action, asked from assistant_calls where private_to = any(${people}::uuid[]) and refusal = 'other'`;
+  assert.deepEqual([...unnamed], []);
+  const [{ refused }] = await admin<{ refused: number }[]>`select count(*)::int as refused from assistant_calls where private_to = any(${people}::uuid[]) and outcome = 'refused'`;
+  assert.ok(refused > 20, `${refused} refused`);
 });

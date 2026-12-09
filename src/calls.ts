@@ -10,6 +10,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import postgres from 'postgres';
 import type { AgentPrincipal } from './assistants.ts';
 import { withPrincipal, type Sql } from './db.ts';
 
@@ -54,14 +55,14 @@ export const refusals = [
   'unreachable',
   // The system refused or failed what Homing asked of it.
   'refused there',
-  // Not named yet: each place that says so is listed in test/assistant-calls-app.test.ts, to name later.
+  // A refused answer made without a name, which a test checks no call Homing refuses ends in.
   'other',
 ] as const;
 
 export type Refusal = (typeof refusals)[number];
 
-/** How a call ended: answered, refused on purpose, or failed in Homing. */
-export type Outcome = 'answered' | 'refused' | 'failed';
+/** How a call ended: answered, refused on purpose, failed in Homing, or unanswered, when the assistant went away before its answer. */
+export type Outcome = 'answered' | 'refused' | 'failed' | 'unanswered';
 
 /** What an answer can hold, counted by kind. */
 export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'tasks' | 'proposals';
@@ -75,10 +76,16 @@ interface Note {
   held: Held;
   refusal?: Refusal;
   failed?: true;
-  outcome?: Outcome;
+  outcome?: Exclude<Outcome, 'unanswered'>;
   answer?: { type: string; text?: string }[];
 }
 
+/** A JSON-RPC request's id. */
+type Id = string | number;
+
+/** The notes of the tool calls one request holds, by their ids: one, or each of a batch's. */
+const requests = new AsyncLocalStorage<Map<Id, Note>>();
+/** The note of the call whose handler is running. */
 const notes = new AsyncLocalStorage<Note>();
 
 /** Counts what an answer holds of a kind, such as the emails a search found, 0 for none, adding to what's counted already. */
@@ -111,30 +118,38 @@ export function wentWrong(): void {
   if (note) note.failed = true;
 }
 
-/** How a tool's call ended, from its answer and what was noted on the way, which the record keeps. */
-export function ended<T extends { isError?: boolean; content: { type: string; text?: string }[] }>(answer: T): T {
-  const note = notes.getStore();
-  if (!note) return answer;
-  note.outcome = !answer.isError ? 'answered' : note.failed ? 'failed' : 'refused';
-  note.answer = answer.content;
-  return answer;
-}
-
-/** The tool's handler threw, so the call failed. */
-export function threw(): void {
-  const note = notes.getStore();
-  if (note) note.outcome = 'failed';
+/**
+ * Runs a tool's handler for the call with this id, so what it notes is that call's, even in a batch,
+ * and ends the call by its answer: answered, refused when it's an error, or failed when Homing didn't
+ * mean it or the handler threw.
+ */
+export async function answering<T extends { isError?: boolean; content: { type: string; text?: string }[] }>(id: Id, handler: () => T | Promise<T>): Promise<T> {
+  const note = requests.getStore()?.get(id);
+  if (!note) return handler();
+  return notes.run(note, async () => {
+    try {
+      const answer = await handler();
+      note.outcome = !answer.isError ? 'answered' : note.failed ? 'failed' : 'refused';
+      note.answer = answer.content;
+      return answer;
+    } catch (error) {
+      note.outcome = 'failed';
+      throw error;
+    }
+  });
 }
 
 /**
  * What was asked, by its shape, never its words: each input by its name, a text by how many
  * characters and words it has, a reference by its kind only, such as item or microsoft, and an id
- * as id. A boolean or a number stays as it is, and so does a value one of the input's choices
- * names, such as add. An input under a name Homing's inputs don't have is only counted, as other.
+ * as id. A boolean stays as it is, and so does a number where the input takes one and it fits,
+ * such as lines, and a value one of the input's choices names, such as add. Any other number is
+ * number. An input under a name Homing's inputs don't have is only counted, as other, and what's
+ * nested deeper than any of Homing's inputs is too deep.
  */
 export type Shape = null | boolean | number | string | { chars: number; words: number } | Shape[] | { [name: string]: Shape };
 
-/** What shaping needs to know of a schema: zod's own description of it. */
+/** What shaping needs to know of a schema: zod's own description of it, and whether a value fits it. */
 interface Described {
   def: {
     type: string;
@@ -146,7 +161,11 @@ interface Described {
     entries?: Record<string, string>;
     values?: unknown[];
   };
+  safeParse(value: unknown): { success: boolean };
 }
+
+/** How deep shaping goes into what was asked, deeper than any of Homing's inputs. */
+const deepest = 10;
 
 /** The kinds of reference Homing gives, which are all a record keeps of one. */
 const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'mail']);
@@ -155,14 +174,14 @@ const reference = new RegExp(`^\\s*([a-z]+):${uuid}(?:[:#]\\S*)?\\s*$`, 'i');
 const bareId = new RegExp(`^\\s*${uuid}\\s*$`, 'i');
 
 /** A value's shape, as its schema describes it, and with only the input names in fields kept by name. */
-export function shapeOf(value: unknown, schema: unknown, fields: ReadonlySet<string>): Shape {
+export function shapeOf(value: unknown, schema: unknown, fields: ReadonlySet<string>, depth = 0): Shape {
   let at = schema as Described | undefined;
   while (at && (at.def.type === 'optional' || at.def.type === 'nullable' || at.def.type === 'default') && at.def.innerType) at = at.def.innerType;
+  const options = at?.def.type === 'union' ? (at.def.options ?? []) : at ? [at] : [];
   if (value === null || value === undefined) return null;
   if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'number') return options.some((one) => one.def.type === 'number' && one.safeParse(value).success) ? value : 'number';
   if (typeof value === 'string') {
-    const options = at?.def.type === 'union' ? (at.def.options ?? []) : at ? [at] : [];
     if (options.some((one) => (one.def.type === 'enum' && Object.values(one.def.entries ?? {}).includes(value)) || (one.def.type === 'literal' && one.def.values?.includes(value)))) return value;
     const kind = reference.exec(value)?.[1]?.toLowerCase();
     if (kind && referenceKinds.has(kind)) return kind;
@@ -170,20 +189,21 @@ export function shapeOf(value: unknown, schema: unknown, fields: ReadonlySet<str
     const trimmed = value.trim();
     return { chars: value.length, words: trimmed ? trimmed.split(/\s+/).length : 0 };
   }
-  if (Array.isArray(value)) {
-    const element = at?.def.type === 'array' ? at.def.element : at?.def.options?.find((one) => one.def.type === 'array')?.def.element;
-    return value.slice(0, 100).map((one) => shapeOf(one, element, fields));
-  }
   if (typeof value !== 'object') return null;
+  if (depth >= deepest) return 'too deep';
+  if (Array.isArray(value)) {
+    const element = options.find((one) => one.def.type === 'array')?.def.element;
+    return value.slice(0, 100).map((one) => shapeOf(one, element, fields, depth + 1));
+  }
   // A union of objects, such as act's inputs, is shaped by the option that names the most of its inputs.
-  const objects = at?.def.type === 'union' ? (at.def.options ?? []).filter((one) => one.def.shape) : at?.def.shape ? [at] : [];
   const names = Object.keys(value);
-  const object = objects.toSorted((a, b) => names.filter((name) => b.def.shape![name]).length - names.filter((name) => a.def.shape![name]).length)[0];
+  const named = (option: Described) => names.filter((name) => Object.hasOwn(option.def.shape!, name)).length;
+  const object = options.filter((one) => one.def.shape).toSorted((a, b) => named(b) - named(a))[0];
   const shape: { [name: string]: Shape } = {};
   let other = 0;
   for (const [name, one] of Object.entries(value)) {
-    const inner = object?.def.shape?.[name] ?? (at?.def.type === 'record' ? at.def.valueType : undefined);
-    if (object?.def.shape?.[name] || fields.has(name)) shape[name] = shapeOf(one, inner, fields);
+    const own = object && Object.hasOwn(object.def.shape!, name) ? object.def.shape![name] : undefined;
+    if (own || fields.has(name)) shape[name] = shapeOf(one, own ?? (at?.def.type === 'record' ? at.def.valueType : undefined), fields, depth + 1);
     else other++;
   }
   if (other) shape.other = other;
@@ -208,6 +228,9 @@ export function fieldsOf(schemas: unknown[]): Set<string> {
   return fields;
 }
 
+/** The most a record keeps, in bytes: of what was asked, by its shape, and, with everything kept, of the request and of the answer. */
+export const keptAtMost = { asked: 16 * 1024, request: 200 * 1024, answer: 200 * 1024 };
+
 /** A record of one call, as it's kept. */
 export interface CallRecord {
   person: string;
@@ -225,8 +248,11 @@ export interface CallRecord {
   refusal: Refusal | null;
   asked: Shape;
   held: Held;
+  /** The request's arguments, with everything kept. */
   request: unknown;
   answer: string | null;
+  /** The full size in bytes of the request and of the answer, of each that was cut to fit. */
+  cutFrom: { request?: number; answer?: number } | null;
 }
 
 /** An assistant's name and version, as its client says them in MCP. */
@@ -236,14 +262,14 @@ interface ClientInfo {
 }
 
 /** How long an assistant goes without a call before its next one begins a new session. */
-const pause = 30 * 60_000;
+const pause = 10 * 60_000;
 
 /**
  * Tells an assistant's sessions apart, as far as Homing can. Homing serves each request on its own,
  * so MCP gives no session: a person's assistant, by its client id, begins a new one when it begins
- * again, with initialize or server/discover, or after half an hour without a call. Each session gets
- * a random id, which holds nothing of the token or anyone, and its calls are numbered in order.
- * Kept in memory only, for so many at most, so a restart begins new ones.
+ * again with initialize, or after 10 minutes without a call. Each session gets a random id, which
+ * holds nothing of the token or anyone, and its calls are numbered in order. Kept in memory only,
+ * for so many at most, so a restart begins new ones.
  */
 export function sessions(most = 10_000) {
   const open = new Map<string, { id: string; nth: number; last: number; client: ClientInfo | null }>();
@@ -276,7 +302,7 @@ export function sessions(most = 10_000) {
  * Keeps records as they come, writing them in turn, never in a call's way. When the database falls
  * behind, so many wait at most, and the oldest goes to make room, which the log says once until it
  * catches up. A write that fails is dropped, which the log says once, without anything it held,
- * until one works again.
+ * until one works again. A write that drops only some, as dropped says, is always said.
  */
 export function recorder(write: (records: CallRecord[]) => Promise<void>, { most = 1_000, batch = 100 } = {}) {
   const waiting: CallRecord[] = [];
@@ -290,11 +316,11 @@ export function recorder(write: (records: CallRecord[]) => Promise<void>, { most
         await write(records);
         failing = false;
       } catch (error) {
-        if (!failing) {
-          const { code, message } = error as { code?: string; message?: string };
-          console.error(`Keeping the record of ${records.length === 1 ? 'an assistant’s call' : `${records.length} assistants’ calls`} failed, so it was dropped: ${[code, message].filter(Boolean).join(' ')}`);
+        const { code, message, dropped = records.length } = error as { code?: string; message?: string; dropped?: number };
+        if (!failing || dropped < records.length) {
+          console.error(`Keeping the record of ${dropped === 1 ? 'an assistant’s call' : `${dropped} assistants’ calls`} failed, so it was dropped: ${[code, message].filter(Boolean).join(' ')}`);
         }
-        failing = true;
+        failing = dropped === records.length;
       }
     }
     dropping = false;
@@ -320,25 +346,45 @@ export function recorder(write: (records: CallRecord[]) => Promise<void>, { most
   };
 }
 
-/** Writes records as their people, each person's in one transaction, as Homing's role inserts them. */
+/**
+ * Writes records as their people, each person's in one transaction, as Homing's role inserts them.
+ * When the database refuses one, the rest of that person's are written each on its own, so it loses
+ * only itself. Once all are tried, it throws if any was dropped, saying how many.
+ */
 export async function writeCalls(sql: Sql, records: CallRecord[]): Promise<void> {
-  for (const [person, theirs] of Map.groupBy(records, (record) => record.person)) {
-    await withPrincipal(sql, { person }, (s) => s.tx`
-      insert into assistant_calls ${s.tx(
-        theirs.map(({ person: privateTo, held, asked, request, ...record }) => ({
-          ...record,
-          privateTo,
-          asked: s.tx.json(asked as never),
-          held: s.tx.json(held as never),
-          request: request === null ? null : s.tx.json(request as never),
-        })),
-      )}
-    `);
-  }
+  let dropped = 0;
+  let first: unknown;
+  const insert = async (person: string, rows: CallRecord[]): Promise<void> => {
+    try {
+      await withPrincipal(sql, { person }, (s) => s.tx`
+        insert into assistant_calls ${s.tx(
+          rows.map(({ person: privateTo, held, asked, request, cutFrom, ...record }) => ({
+            ...record,
+            privateTo,
+            asked: s.tx.json(asked as never),
+            held: s.tx.json(held as never),
+            request: request === null ? null : s.tx.json(request as never),
+            cutFrom: cutFrom && s.tx.json(cutFrom),
+          })),
+        )}
+      `);
+    } catch (error) {
+      // Refused by the database, rather than not reached, which would fail each of them the same.
+      if (error instanceof postgres.PostgresError && rows.length > 1) {
+        for (const one of rows) await insert(person, [one]);
+        return;
+      }
+      first ??= error;
+      dropped += rows.length;
+    }
+  };
+  for (const [person, theirs] of Map.groupBy(records, (record) => record.person)) await insert(person, theirs);
+  if (dropped) throw Object.assign(first as Error, { dropped });
 }
 
 /** What an assistant sent, as JSON-RPC, as far as the record reads it. */
 interface Message {
+  id?: unknown;
   method?: unknown;
   params?: { name?: unknown; arguments?: unknown; clientInfo?: unknown; _meta?: Record<string, unknown> };
 }
@@ -352,22 +398,41 @@ function clientOf(value: unknown): ClientInfo | null {
   return client.name || client.version ? client : null;
 }
 
-/** A value as PostgreSQL keeps it, which takes no NUL character in text or JSON: each becomes U+FFFD. */
-function keepable<T>(value: T): T {
-  if (typeof value === 'string') return value.replaceAll('\0', '\uFFFD') as T;
-  if (Array.isArray(value)) return value.map(keepable) as T;
-  if (typeof value === 'object' && value !== null) return Object.fromEntries(Object.entries(value).map(([name, one]) => [keepable(name), keepable(one)])) as T;
-  return value;
+/** A text as PostgreSQL keeps it, which takes no NUL character and no lone surrogate: each becomes U+FFFD. */
+function keepable(text: string): string {
+  return text.toWellFormed().replaceAll('\0', '\uFFFD');
+}
+
+/** A value's JSON as PostgreSQL keeps it, each NUL character and lone surrogate as U+FFFD. */
+function keepableJson(value: unknown): string {
+  // JSON.stringify writes those as escapes, \u0000 and \ud800 to \udfff, in lowercase, and no other character so.
+  return JSON.stringify(value).replace(/\\\\|\\u(?:0000|d[89a-f][0-9a-f]{2})/g, (escape) => (escape === '\\\\' ? escape : '\\ufffd'));
+}
+
+/** A text, or, when it's larger than so many bytes, its start, cut where a character begins, and its full size. */
+function cut(text: string, most: number): { text: string; size?: number } {
+  const size = Buffer.byteLength(text);
+  if (size <= most) return { text };
+  const encoded = Buffer.from(text);
+  let end = most;
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) end--;
+  return { text: encoded.subarray(0, end).toString(), size };
+}
+
+/** What was asked, or, when its shape is larger than a record keeps, how large it was. */
+function fitted(asked: Shape): Shape {
+  const bytes = Buffer.byteLength(JSON.stringify(asked) ?? '');
+  return bytes > keptAtMost.asked ? { 'too large': bytes } : asked;
 }
 
 /** Homing's tools, which a call names. The card's own are among them, though only some assistants have them. */
 const tools = ['context', 'search', 'read', 'remember', 'act', 'approval', 'decide'];
 const cardTools = ['approval', 'decide'];
 
-/** A tool call being answered: run its handler within it, so what it notes is the call's, then end it once its answer is sent. */
+/** A request's tool calls being answered: run the request within them, so what each notes is its own, then end them once its answer is sent, or the assistant went away. */
 export interface Call {
   run<T>(answer: () => Promise<T>): Promise<T>;
-  end(ms: number, bytes: number): void;
+  end(ms: number, bytes: number, cancelled: boolean): void;
 }
 
 /**
@@ -385,44 +450,64 @@ export function callRecorder(options: {
   const records = recorder(options.write ?? ((rows) => writeCalls(sql, rows)));
   return {
     settle: records.settle,
-    /** What an assistant sent: a tool call to record, as a call, while anything else only says whether it began again. */
+    /**
+     * What an assistant sent, alone or in a batch: its tool calls to record, as a call, while
+     * initialize only says it began again. A batch of more than 100 is refused whole, unread.
+     */
     begin(principal: AgentPrincipal, sent: unknown, card: boolean): Call | undefined {
-      if (typeof sent !== 'object' || sent === null || Array.isArray(sent)) return undefined;
-      const { method, params } = sent as Message;
+      const messages = Array.isArray(sent) ? sent : [sent];
+      if (messages.length > 100) return undefined;
       const key = `${principal.person} ${principal.clientId}`;
-      const client = clientOf(params?._meta?.['io.modelcontextprotocol/clientInfo']) ?? (method === 'initialize' ? clientOf(params?.clientInfo) : null);
-      if (method === 'initialize' || method === 'server/discover') known.began(key, client);
-      if (method !== 'tools/call' || typeof params?.name !== 'string') return undefined;
       const at = new Date();
-      const { session, nth, client: said } = known.next(key, client);
-      const { tool, action, asked } = shape(params.name, params.arguments);
-      const note: Note = { held: {} };
+      const byId = new Map<Id, Note>();
+      const calls: { session: string; nth: number; client: ClientInfo | null; tool: string; action: string | null; asked: Shape; has: boolean; arguments: unknown; note: Note }[] = [];
+      for (const message of messages) {
+        if (typeof message !== 'object' || message === null) continue;
+        const { id, method, params } = message as Message;
+        const client = clientOf(params?._meta?.['io.modelcontextprotocol/clientInfo']) ?? (method === 'initialize' ? clientOf(params?.clientInfo) : null);
+        if (method === 'initialize') known.began(key, client);
+        if (method !== 'tools/call' || typeof params?.name !== 'string' || (typeof id !== 'string' && typeof id !== 'number')) continue;
+        const { session, nth, client: said } = known.next(key, client);
+        const { tool, action, asked } = shape(params.name, params.arguments);
+        // Calls that share an id, which JSON-RPC doesn't allow, share a note too.
+        const note = byId.get(id) ?? { held: {} };
+        byId.set(id, note);
+        const has = tools.includes(params.name) && (card || !cardTools.includes(params.name));
+        calls.push({ session, nth, client: said, tool, action, asked: fitted(asked), has, arguments: params.arguments, note });
+      }
+      if (!calls.length) return undefined;
       return {
-        run: (answer) => notes.run(note, answer),
-        end(ms, bytes) {
-          // A call the MCP server refused before Homing's tool saw it, such as one whose input doesn't fit the tool's.
-          const outcome = note.outcome ?? 'refused';
-          const has = tools.includes(params.name as string) && (card || !cardTools.includes(params.name as string));
-          const refusal = outcome !== 'refused' ? null : note.outcome ? (note.refusal ?? 'other') : has ? 'bad input' : 'not found';
-          records.keep({
-            person: principal.person,
-            at,
-            session,
-            nth,
-            client: said?.name ?? Array.from(principal.agent).slice(0, 100).join(''),
-            clientVersion: said?.version ?? null,
-            tool,
-            action,
-            spaceId: note.spaceId ?? null,
-            ms,
-            bytes,
-            outcome,
-            refusal,
-            asked,
-            held: note.held,
-            request: mode === 'full' ? keepable(params.arguments ?? null) : null,
-            answer: mode === 'full' && note.answer ? keepable(note.answer.map((part) => (part.type === 'text' ? (part.text ?? '') : '')).join('\n')) : null,
-          });
+        run: (answer) => requests.run(byId, answer),
+        end(ms, bytes, cancelled) {
+          for (const { session, nth, client, tool, action, asked, has, arguments: given, note } of calls) {
+            // The assistant went away before its answer, whatever the tool did; or the answer went out in
+            // full without the tool's, as when the MCP server refused an input that doesn't fit the tool.
+            const outcome = cancelled ? 'unanswered' : (note.outcome ?? 'refused');
+            const refusal = outcome !== 'refused' ? null : note.outcome ? (note.refusal ?? 'other') : has ? 'bad input' : 'not found';
+            const request = mode === 'full' && given !== undefined && given !== null ? cut(keepableJson(given), keptAtMost.request) : undefined;
+            const answer = mode === 'full' && note.answer ? cut(keepable(note.answer.map((one) => (one.type === 'text' ? (one.text ?? '') : '')).join('\n')), keptAtMost.answer) : undefined;
+            records.keep({
+              person: principal.person,
+              at,
+              session,
+              nth,
+              client: client?.name ?? Array.from(principal.agent).slice(0, 100).join(''),
+              clientVersion: client?.version ?? null,
+              tool,
+              action,
+              spaceId: note.spaceId ?? null,
+              ms,
+              bytes,
+              outcome,
+              refusal,
+              asked,
+              held: { ...note.held },
+              // A request cut to fit is kept as the start of its JSON, as text.
+              request: !request ? null : request.size ? request.text : JSON.parse(request.text),
+              answer: answer?.text ?? null,
+              cutFrom: request?.size || answer?.size ? { request: request?.size, answer: answer?.size } : null,
+            });
+          }
         },
       };
     },

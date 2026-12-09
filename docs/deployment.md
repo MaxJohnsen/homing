@@ -56,6 +56,14 @@ Homing keeps a record of each call an assistant makes, so you can see how assist
 
 `ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
 
+Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 90 days old. To clear them now:
+
+```sh
+docker compose exec db psql -U homing -c "update assistant_calls set request = null, answer = null, cut_from = null where request is not null or answer is not null"
+```
+
+A record keeps at most 16 KB of the shape of what was asked; a larger one is kept as how large it was. With `full`, the request and the answer are each cut at 200 KB, and `cut_from` says the full size of each one that was cut. Records not yet written when Homing stops, as in a restart or an update, are lost.
+
 ## Microsoft 365
 
 People connect their mailbox from a space's Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.

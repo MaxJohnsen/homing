@@ -161,14 +161,14 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
       const sent = parsed(await request.clone().text());
       const asked = logging ? askedFor(sent, principal.agent) : undefined;
       // A tool call is answered within its record, which is kept once the answer is sent, never in its way.
-      const call = calls?.begin(principal, sent, cards.has(principal.clientId));
+      const call = calls && recording(() => calls.begin(principal, sent, cards.has(principal.clientId)));
       if (!asked && !call) return handler.fetch(request, context);
       const began = performance.now();
       const response = call ? await call.run(() => handler.fetch(request, context)) : await handler.fetch(request, context);
-      return measured(response, (bytes) => {
+      return measured(response, request.signal, (bytes, cancelled) => {
         const ms = Math.round(performance.now() - began);
         if (asked) console.log(`${asked}, ${ms} ms, ${bytes} bytes`);
-        call?.end(ms, bytes);
+        if (call) recording(() => call.end(ms, bytes, cancelled));
       });
     },
   });
@@ -242,17 +242,18 @@ function askedFor(sent: unknown, assistant: string): string | undefined {
  * A response as it was, which tells, once, how many bytes its answer held when
  * Homing has handed all of it over, or its reader stopped: how long Homing
  * took over a request and how large its answer was, without looking at any of
- * it.
+ * it. Cancelled says the answer never reached the client: its reader stopped,
+ * or the request's signal says the client went away.
  */
-function measured(response: Response, tell: (bytes: number) => void): Response {
+function measured(response: Response, signal: AbortSignal, tell: (bytes: number, cancelled: boolean) => void): Response {
   if (!response.body) {
-    tell(0);
+    tell(0, signal.aborted);
     return response;
   }
   let bytes = 0;
   let told = false;
-  const done = () => {
-    if (!told) tell(bytes);
+  const done = (stopped: boolean) => {
+    if (!told) tell(bytes, stopped || signal.aborted);
     told = true;
   };
   const reader = response.body.getReader();
@@ -260,18 +261,32 @@ function measured(response: Response, tell: (bytes: number) => void): Response {
     async pull(controller) {
       const { done: ended, value } = await reader.read();
       if (ended) {
-        done();
+        done(false);
         return controller.close();
       }
       bytes += value.byteLength;
       controller.enqueue(value);
     },
     cancel(reason) {
-      done();
+      done(true);
       return reader.cancel(reason);
     },
   });
   return new Response(counted, response);
+}
+
+/**
+ * Runs a step in keeping a call's record, so that nothing going wrong there
+ * ever fails or changes the call: it says so in one line, by the error's kind
+ * alone, and the record is dropped.
+ */
+function recording<T>(step: () => T): T | undefined {
+  try {
+    return step();
+  } catch (error) {
+    console.error(`Keeping the record of an assistant’s call went wrong, so it was dropped: ${error instanceof Error ? error.name : typeof error}`);
+    return undefined;
+  }
 }
 
 /** Where Homing is reached, which decides the host names it answers to. */
