@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
-import { choosePlace, placesToChoose, readFor } from '../src/places.ts';
+import { choosePlace, placesToChoose, readFor, referenceTo } from '../src/places.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
@@ -167,6 +167,22 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
 
   // No token in anything the assistant got.
   for (const token of ledger.issued) for (const text of [context, read.text, saved.text]) assert.ok(!text.includes(token));
+  await claude.close();
+});
+
+test('an invoice of fields reads the same from its start, and has no text to read from a later place', async () => {
+  const { acme, place, invoice, claude, carasClaude } = await world();
+  const reference = `ledger:${place}:${invoice}`;
+  const read = await claude.call('read', { ref: reference });
+  assert.ok(!read.failed, read.text);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#0` }), read);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#5` }), { failed: true, text: `That invoice has no text. Read it with ${reference}.` });
+  // No id holds #, so what follows one is always a place in the text, never part of another invoice's id.
+  assert.throws(() => referenceTo({ connector: 'ledger', place }, `${invoice}#5`), /holds #/);
+  // Cited from its start, the source is the invoice itself.
+  assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 240 000.', sources: [{ reference: `${reference}#0` }] })).failed);
+  assert.deepEqual((await admin`select reference from sources where reference like ${`ledger:${place}:%`}`).map((source) => source.reference), [reference]);
+  await carasClaude.close();
   await claude.close();
 });
 

@@ -27,7 +27,10 @@ export interface Connector {
   ready: boolean;
   /** What whoever runs Homing checks when the system refuses Homing itself. */
   settings: string;
-  /** What the ids of its items are made of, so a reference is told apart before anything is asked. */
+  /**
+   * What the ids of its items are made of, so a reference is told apart before anything is asked.
+   * Never #, which starts a place in an item's text after its id.
+   */
   ids: RegExp;
   /** What Homing may do through an account, by the permission the system granted, such as Mail.Read: "read mail". */
   abilities: Record<string, string>;

@@ -148,8 +148,14 @@ export async function choosePlace(broker: Broker, principal: Principal, spaceId:
   });
 }
 
-/** An item's reference: its connector, the place it's in, and its id there, such as microsoft:…:…. */
-export const referenceTo = (place: Pick<Place, 'connector' | 'place'>, id: string) => `${place.connector}:${place.place}:${id}`;
+/**
+ * An item's reference: its connector, the place it's in, and its id there, such as microsoft:…:….
+ * A place in its text follows as # and a number, so an id with # in it would name another item.
+ */
+export function referenceTo(place: Pick<Place, 'connector' | 'place'>, id: string): string {
+  if (id.includes('#')) throw new Error(`An id of ${place.connector}'s holds #, which starts a place in an item's text.`);
+  return `${place.connector}:${place.place}:${id}`;
+}
 
 /**
  * What a reference to an item in a place looks like: its connector's id, in lower case, the place,
@@ -168,19 +174,25 @@ export function connectorOf(connectors: Connectors, value: string | undefined): 
   return start ? connectors.get(start === 'mail' ? 'microsoft' : start) : undefined;
 }
 
-/** What a reference names: the connector, the place, and the item's id there. */
+/** What a reference names: the connector, the place, and the item's id there, and where in its text, when it names a place in it. */
 export interface Reference {
   connector: string;
   place: string;
   id: string;
+  at?: number;
 }
 
-/** The connector, place and item a reference names, or undefined when it isn't one. */
+/**
+ * The connector, place and item a reference names, and the place in its text after # and a number,
+ * or undefined when it isn't one. No id holds #, so anything else with # in it is no reference.
+ */
 export function parseReference(connectors: Connectors, value: string): Reference | undefined {
   const connector = connectorOf(connectors, value);
-  const [, , place, id] = referenceShape.exec(value.trim()) ?? [];
+  const [, , place, named] = referenceShape.exec(value.trim()) ?? [];
+  const [, id, at] = /^([^#]+)(?:#(\d{1,9}))?$/.exec(named ?? '') ?? [];
   // Only an id made of nothing but what the system's ids are made of.
-  return connector && id && connector.ids.exec(id)?.[0] === id ? { connector: connector.id, place: place.toLowerCase(), id } : undefined;
+  if (!connector || !id || connector.ids.exec(id)?.[0] !== id) return undefined;
+  return { connector: connector.id, place: place.toLowerCase(), id, ...(at !== undefined && { at: Number(at) }) };
 }
 
 /**
