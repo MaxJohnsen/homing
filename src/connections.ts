@@ -38,6 +38,9 @@ export interface PlaceInSpace {
   id: string;
   /** What kind of place it is, such as a mailbox. */
   kind: string;
+  /** What it is there, such as a repository's id, and its name there, for one the person chose, as the system named it then, or null for the account's own. */
+  resource: string;
+  name: string | null;
   addedAt: Date;
   connection: Connection;
   /** The other spaces the person uses the same connection in, of those they can open. */
@@ -104,8 +107,8 @@ export function kindOf(connector: Connector | undefined, kind: string): PlaceKin
 export async function placesIn(s: Session, spaceId: string): Promise<PlaceInSpace[]> {
   const person = personOf(s.principal);
   if (!person) return [];
-  const rows = await s.tx<(ConnectionRow & Pick<PlaceInSpace, 'id' | 'kind' | 'addedAt' | 'began' | 'reached' | 'neverRead'>)[]>`
-    select p.id, p.kind, p.added_at, c.id as connection_id, c.provider, c.address, c.name, c.scopes, c.status, c.connected_at, c.refreshed_at,
+  const rows = await s.tx<(ConnectionRow & Pick<PlaceInSpace, 'id' | 'kind' | 'resource' | 'addedAt' | 'began' | 'reached' | 'neverRead'> & { placeName: string | null })[]>`
+    select p.id, p.kind, p.resource, p.name as place_name, p.added_at, c.id as connection_id, c.provider, c.address, c.name, c.scopes, c.status, c.connected_at, c.refreshed_at,
            r.began, r.reached, r.never_read
     from ${placesWithReadings(s)}
     where p.space_id = ${spaceId}::uuid and p.private_to = ${person}::uuid and p.removed_at is null and c.revoked_at is null
@@ -133,6 +136,8 @@ export async function placesIn(s: Session, spaceId: string): Promise<PlaceInSpac
   return rows.map((row) => ({
     id: row.id,
     kind: row.kind,
+    resource: row.resource,
+    name: row.placeName,
     addedAt: row.addedAt,
     connection: connectionOf(row),
     elsewhere: others.filter((other) => other.connectionId === row.connectionId).map(({ id, name, personal }) => ({ id, name, personal })),

@@ -118,7 +118,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   const claude = await assistantOf(ana);
   // Context says what Homing reaches, and that it reads it by reference, since Ledger isn't searched live.
   const context = (await claude.call('context', { request: 'What does Northwind owe?', space: `space:${acme}` })).text;
-  assert.ok(context.includes('The user\'s company "Acme AS" is connected to Homing: `read` opens an invoice by its ledger:… reference.'), context);
+  assert.ok(context.includes(`The user's company "Acme AS" in Acme (space:${acme}) is connected to Homing: \`read\` opens an invoice by its ledger:… reference.`), context);
   assert.doesNotMatch(context, /searches it live/);
   const reads = ledger.asked.reads;
   assert.equal((await claude.call('search', { query: 'Northwind' })).text, 'No matches.');

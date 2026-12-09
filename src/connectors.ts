@@ -13,6 +13,7 @@
 // calendar's invitations, says how to send what its owner approved.
 
 import type { Agenda } from './calendar.ts';
+import { githubConnector, type GitHubSettings } from './github.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
@@ -106,6 +107,8 @@ export interface PlaceKind {
   needs?: string[];
   /** The places of this kind the account reaches, for the person to choose from. A kind without it is the account's own, which connecting adds. */
   discover?(access: Access): Promise<{ resource: string; name: string }[]>;
+  /** For a kind whose places are chosen: where on the system's own page the person lets Homing reach more of them, such as installing its app on another repository. */
+  more?: string;
   /** Live search, newest first, where it makes sense. A kind without it is still read by reference. */
   search?(access: Access, words: string, limit: number): Promise<Found[]>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
@@ -291,6 +294,8 @@ export interface Envelope {
   audience: Audience;
   /** What it belongs with there, such as an email's conversation, by the system's id, where the kind has that. */
   conversation?: string | null;
+  /** How Homing words it, for a kind with more than one sort of item, such as a folder beside files. */
+  words?: Pick<Words, 'item' | 'items' | 'anItem' | 'title' | 'author' | 'by' | 'keeps'>;
 }
 
 /** An item a search found, with its first words, as the system gives them. */
@@ -339,10 +344,11 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID, or there but not ready without them. Tests add stand-ins of their own.
+ * MICROSOFT_CLIENT_ID, or there but not ready without them. GitHub is there only once it's set up,
+ * so nothing about it shows on a Homing that isn't. Tests add stand-ins of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings }, more: Connector[] = []): Connectors {
-  const all = [microsoftConnector(settings.microsoft), ...more];
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; github?: GitHubSettings }, more: Connector[] = []): Connectors {
+  const all = [microsoftConnector(settings.microsoft), ...(settings.github ? [githubConnector(settings.github)] : []), ...more];
   for (const connector of all) {
     if (reserved.has(connector.id) || !/^[a-z][a-z0-9]{1,30}$/.test(connector.id) || all.filter((other) => other.id === connector.id).length > 1) {
       throw new Error(`A connector can't be called ${connector.id}.`);

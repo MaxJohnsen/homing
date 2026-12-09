@@ -1,0 +1,127 @@
+// Repositories in general, for any connector to a code host (spec §3, §7): how Homing words a
+// repository and what's in it, how a reference writes a path, a file and a folder as items, and
+// what Homing never reads there, for anyone. What's GitHub's own, such as its API, stays in
+// github.ts, and what's the same for every system, such as finding places and framing, is in
+// places.ts and mcp.ts.
+
+import type { Envelope, Item, Words } from './connectors.ts';
+import { documentBytes, fileText } from './documents.ts';
+
+/** How Homing words a repository and the files in it. */
+export const repository: Words = {
+  place: 'repository',
+  places: 'repositories',
+  item: 'file',
+  items: 'files',
+  anItem: 'a file',
+  title: 'path',
+  lost: 'or it was renamed, moved or deleted',
+  keeps: 'its path and the commit it was read at',
+};
+
+/** How Homing words a folder in a repository, beside its files. */
+const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path', keeps: 'its path and the commit it was read at' };
+
+/**
+ * A part of a path as a reference writes it: what survives being repeated as it is, and every other
+ * byte percent-encoded, never . or .. on its own.
+ */
+const part = String.raw`(?!\.\.?(?:[/@]|$))(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`;
+
+/**
+ * What the id of a file or folder in a repository is made of: its path, or / for the root, and @
+ * and the whole id of the commit it's pinned to, if it is. Never #, which percent-encoding writes
+ * as %23, so a place in a file's text can follow it.
+ */
+export const ids = new RegExp(String.raw`^(?:/|${part}(?:/${part})*)(?:@[0-9a-f]{40})?$`);
+
+/** A path as a reference writes it: A to Z, a to z, 0 to 9, ., _, ~, - and / as they are, and every other byte of its UTF-8 as % and two hex digits. The root is /. */
+export function pathId(path: string): string {
+  if (path === '') return '/';
+  let id = '';
+  for (const byte of new TextEncoder().encode(path)) {
+    const character = String.fromCharCode(byte);
+    id += /[A-Za-z0-9._~/-]/.test(character) ? character : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return id;
+}
+
+/**
+ * The path an id names, '' for the root, and the commit it's pinned to, if it is, or undefined when
+ * it isn't written as pathId writes it, such as a / percent-encoded, whatever case its hex digits are.
+ */
+export function pathOf(id: string): { path: string; commit?: string } | undefined {
+  const [, written, commit] = /^([^@]+)(?:@([0-9a-f]{40}))?$/.exec(id) ?? [];
+  if (!written || !ids.test(id)) return undefined;
+  if (written === '/') return { path: '', ...(commit && { commit }) };
+  let path: string;
+  try {
+    const bytes = Uint8Array.from(written.match(/%[0-9A-Fa-f]{2}|[^%]/g) ?? [], (piece) => (piece.length === 3 ? parseInt(piece.slice(1), 16) : piece.charCodeAt(0)));
+    path = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+  if (pathId(path) !== written.replace(/%[0-9a-f]{2}/gi, (byte) => byte.toUpperCase())) return undefined;
+  return { path, ...(commit && { commit }) };
+}
+
+/** A private key block, as PEM, OpenSSH and PGP write one. */
+const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+
+/**
+ * Whether Homing never reads a file, for anyone: one whose name is .env or starts with .env., in any
+ * case, or, once its text is known, one holding a private key. A floor, not a scan for secrets.
+ */
+export function neverRead(name: string, text?: string): boolean {
+  const named = name.toLowerCase();
+  return named === '.env' || named.startsWith('.env.') || (text !== undefined && privateKey.test(text));
+}
+
+/** Where a file or folder was read: its path, '' for the root, the commit, and, for one read as it is now, when that commit, the newest on the default branch, was made. */
+export interface At {
+  path: string;
+  commit: string;
+  newest?: { at: Date };
+}
+
+/**
+ * What a code host gives for a path at a commit: a file with its bytes, or without them when it's
+ * larger than the host gives; a folder with the paths in it, saying which are folders; or a link or
+ * another repository inside this one, which Homing doesn't follow.
+ */
+export type Contents =
+  | { type: 'file'; name: string; size: number; bytes: Uint8Array | null }
+  | { type: 'folder'; entries: { path: string; folder: boolean }[] }
+  | { type: 'link' | 'submodule' };
+
+/**
+ * A file or folder as Homing reads it, by its path pinned to the commit it was read at, so reading on
+ * never mixes two versions: a file's text, or why Homing doesn't read it, such as its size, and a
+ * folder as the list of what's in it, each by its path as a reference writes it, a folder's ending
+ * in /. Withheld when Homing never reads the file, by its name or its text, which goes no further.
+ */
+export function itemOf(at: At, contents: Contents): Item | 'withheld' {
+  const envelope: Envelope = { id: `${pathId(at.path)}@${at.commit}`, title: at.path || '/', at: at.newest?.at ?? null, author: null, audience: 'unknown' };
+  const fields: Item['fields'] = [
+    ['Path', { text: at.path || '/' }],
+    [at.newest ? 'Commit, the newest on the default branch' : 'Commit', { text: at.commit.slice(0, 10) }],
+    ...(at.newest ? [['Committed', { at: at.newest.at }] as Item['fields'][number]] : []),
+  ];
+  const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
+  switch (contents.type) {
+    case 'folder':
+      return { ...item(contents.entries.map((entry) => `${pathId(entry.path)}${entry.folder ? '/' : ''}\n`).join('')), envelope: { ...envelope, words: folder } };
+    case 'link':
+      return item(null, 'It’s a symbolic link, which Homing doesn’t follow.');
+    case 'submodule':
+      return item(null, 'It’s another repository inside this one, a submodule, which Homing doesn’t follow.');
+    case 'file': {
+      if (neverRead(contents.name)) return 'withheld';
+      if (contents.bytes === null || contents.size > documentBytes) return item(null, `It’s ${(contents.size / 1_048_576).toFixed(1)} MB, and Homing reads text files up to 1 MB.`);
+      const read = fileText(contents.bytes);
+      if ('refused' in read && read.refused === 'not text') return item(null, 'It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.');
+      const text = 'text' in read ? read.text : '';
+      return neverRead(contents.name, text) ? 'withheld' : item(text);
+    }
+  }
+}

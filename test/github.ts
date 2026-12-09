@@ -1,0 +1,370 @@
+// A stand-in for GitHub, which is outside Homing: the sign-in of a GitHub App and the part of its
+// REST API Homing reads with. It keeps GitHub's side of the rules Homing relies on. A code works
+// once, for ten minutes, only with the app's client secret, the PKCE verifier its challenge came
+// from and the address it was issued for. A token lasts eight hours, and a refresh token works once:
+// using it ends the token it came with, and GitHub refuses it after, as bad_refresh_token, in an
+// answer that's a 200 all the same. A person who withdraws the app's authorization loses every token.
+//
+// Its people have accounts, its organizations repositories, which some people can read, and the app
+// is installed on some organizations, each installation with the repositories it was given. A
+// person's token sees only the installations, and in them the repositories, the app was installed
+// on that the person can read; anything else answers 404, as a private repository does. A
+// repository is reached by its numeric id, whatever it's called now. It's built from commits, each a
+// whole snapshot of its files, newest first, and read at any commit by path with the object media
+// type, as GitHub documents it: a file with its content in base64 up to 1 MB and without it above, a
+// folder with its entries, a symbolic link to a file in the repository followed to that file, and a
+// submodule. A repository without commits answers 409.
+//
+// It counts what it's asked, and can limit how often it's asked, saying until when, go down, answer
+// slowly or badly: cut short, not JSON, or not what GitHub documents. Commits between two days, the
+// archive of a commit and conditional requests come with what reads them.
+
+import { createHash, randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { GitHubSettings } from '../src/github.ts';
+
+/** Someone's GitHub account. */
+export interface GitHubAccount {
+  id: number;
+  login: string;
+  name: string;
+}
+
+/** A file as a commit holds it: text, bytes, a symbolic link to another path, or another repository, a submodule. */
+export type GitFile = string | Uint8Array | { link: string } | { submodule: string };
+
+/** A commit: who made it, when, its message, and every file in the repository then. */
+interface Commit {
+  sha: string;
+  message: string;
+  author: { name: string; email: string };
+  at: Date;
+  files: Map<string, GitFile>;
+}
+
+/** A repository, by its numeric id, with who can read it and its commits, newest first. */
+export interface Repository {
+  id: number;
+  owner: string;
+  name: string;
+  readers: Set<number>;
+  commits: Commit[];
+}
+
+/** The app installed on an organization, with the repositories it was given. */
+interface Installation {
+  id: number;
+  owner: string;
+  repositories: Set<number>;
+}
+
+/** How GitHub answers a request badly, with a 200 all the same. */
+export type Badly = 'cut short' | 'not JSON' | 'not what GitHub documents';
+
+/** The most bytes of a file GitHub gives with it. */
+const contentMost = 1_048_576;
+
+let next = 1000;
+const nextId = () => ++next;
+
+export class GitHubStandIn {
+  readonly clientId = `Iv23${randomBytes(8).toString('hex')}`;
+  readonly secret = randomBytes(20).toString('hex');
+  readonly app = 'homing-test';
+  /** What it was asked: codes redeemed, refreshes, calls to the API, and of those, lists of installations and of their repositories, repositories, commits and contents. */
+  readonly asked = { codes: 0, refreshes: 0, api: 0, installations: 0, repositories: 0, repository: 0, commits: 0, contents: 0 };
+  /** Every token it handed out, so tests can look for them where they mustn't be. */
+  readonly issued: string[] = [];
+  /** The last sign-in page Homing sent someone to, as GitHub got its parameters. */
+  lastSignIn?: URLSearchParams;
+  /** The media types Homing asked for contents with. */
+  readonly accepted: string[] = [];
+  private readonly accounts = new Map<number, GitHubAccount>();
+  private readonly repositories = new Map<number, Repository>();
+  private readonly installations: Installation[] = [];
+  private readonly codes = new Map<string, { account: GitHubAccount; redirectUri: string; challenge: string; expiresAt: number; used: boolean }>();
+  private readonly refreshTokens = new Map<string, { account: GitHubAccount; access: string; used: boolean }>();
+  private readonly accessTokens = new Map<string, { account: GitHubAccount; expiresAt: number }>();
+  private limit?: { status: 403 | 429; retryAfter?: number; reset?: number };
+  private down?: number;
+  private delay = 0;
+  private badly?: { how: Badly; only: RegExp };
+  private onRefresh?: () => Promise<void>;
+  private server?: Server;
+  url!: string;
+
+  async start(): Promise<this> {
+    this.server = createServer((req, res) => {
+      void this.handle(req).then(
+        ({ status, body, headers = {}, badly }) => {
+          const text = JSON.stringify(badly === 'not what GitHub documents' ? {} : body);
+          if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
+          if (badly !== 'cut short') return res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(text);
+          // The whole length promised, half of it sent, and the connection dropped.
+          res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) });
+          res.write(text.slice(0, Math.floor(text.length / 2)));
+          setTimeout(() => res.destroy(), 20);
+        },
+        () => res.writeHead(500).end(),
+      );
+    });
+    await new Promise<void>((resolve) => this.server!.listen(0, '127.0.0.1', resolve));
+    this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+    return this;
+  }
+
+  close() {
+    this.server?.closeAllConnections();
+    return new Promise((resolve) => this.server?.close(resolve));
+  }
+
+  /** Homing's settings for this stand-in. */
+  settings(): GitHubSettings {
+    return { clientId: this.clientId, secret: this.secret, app: this.app, login: this.url, api: this.url };
+  }
+
+  /** A new GitHub account. */
+  account(name: string): GitHubAccount {
+    const account = { id: nextId(), login: `${name.toLowerCase()}-${randomBytes(3).toString('hex')}`, name };
+    this.accounts.set(account.id, account);
+    return account;
+  }
+
+  /** A new repository of an organization, without commits, that these people can read. */
+  repository(owner: string, name: string, readers: GitHubAccount[]): Repository {
+    const repository = { id: nextId(), owner, name, readers: new Set(readers.map((reader) => reader.id)), commits: [] };
+    this.repositories.set(repository.id, repository);
+    return repository;
+  }
+
+  /**
+   * Someone commits to a repository's default branch: these files, added or changed, and those given
+   * as null deleted, everything else as it was. Returns the commit's id.
+   */
+  commit(repository: Repository, files: Record<string, GitFile | null>, { message = 'Update', by = { name: 'Ana Berg', email: 'ana@acme.test' }, at = new Date() } = {}): string {
+    const snapshot = new Map(repository.commits[0]?.files ?? []);
+    for (const [path, file] of Object.entries(files)) {
+      if (file === null) snapshot.delete(path);
+      else snapshot.set(path, file);
+    }
+    const sha = createHash('sha1').update(`${repository.id} ${repository.commits.length} ${randomBytes(8).toString('hex')}`).digest('hex');
+    repository.commits.unshift({ sha, message, author: by, at: new Date(Math.floor(at.getTime() / 1000) * 1000), files: snapshot });
+    return sha;
+  }
+
+  /** An organization's owner installs the app, for these repositories of the organization. */
+  install(owner: string, repositories: Repository[]): Installation {
+    const installation = { id: nextId(), owner, repositories: new Set(repositories.map((repository) => repository.id)) };
+    this.installations.push(installation);
+    return installation;
+  }
+
+  /** The organization's owner takes a repository out of the app's installation. */
+  takeOut(installation: Installation, repository: Repository) {
+    installation.repositories.delete(repository.id);
+  }
+
+  /** The repository is renamed, or moved to another organization, keeping its id. */
+  rename(repository: Repository, name: string, owner = repository.owner) {
+    Object.assign(repository, { name, owner });
+  }
+
+  /** Someone can't read the repository any more, as when they leave the team that could. */
+  removeAccess(repository: Repository, account: GitHubAccount) {
+    repository.readers.delete(account.id);
+  }
+
+  /** Someone withdraws the app's authorization, under Settings, Applications: every token they had stops working. */
+  withdraw(account: GitHubAccount) {
+    for (const [token, held] of this.accessTokens) if (held.account.id === account.id) this.accessTokens.delete(token);
+    for (const [token, held] of this.refreshTokens) if (held.account.id === account.id) this.refreshTokens.delete(token);
+  }
+
+  /** The person signs in on GitHub's page at this address with an account and authorizes the app: where GitHub sends their browser back to. */
+  signIn(address: string, account: GitHubAccount): string {
+    const asked = new URL(address).searchParams;
+    if (asked.get('client_id') !== this.clientId || asked.get('code_challenge_method') !== 'S256' || !asked.get('code_challenge')) throw new Error(`GitHub wouldn't sign in for ${address}`);
+    this.lastSignIn = asked;
+    const code = randomBytes(10).toString('hex');
+    this.codes.set(code, { account, redirectUri: asked.get('redirect_uri')!, challenge: asked.get('code_challenge')!, expiresAt: Date.now() + 10 * 60_000, used: false });
+    const back = new URL(asked.get('redirect_uri')!);
+    back.search = new URLSearchParams({ code, state: asked.get('state')! }).toString();
+    return back.toString();
+  }
+
+  /** GitHub limits how often it's asked from now on: a 403 with no requests left until a moment this many seconds away, or a 429 that says to retry after so many; or not at all again. */
+  throttle(how?: { status: 403; reset: number } | { status: 429; retryAfter?: number }) {
+    this.limit = how && { ...how, ...('reset' in how && { reset: Math.floor(Date.now() / 1000) + how.reset }) };
+  }
+
+  /** GitHub's API is down from now on, with this status, or answers again with 0. */
+  outage(status = 503) {
+    this.down = status || undefined;
+  }
+
+  /** GitHub's API answers after this many milliseconds, or at once again with 0. */
+  slow(milliseconds: number) {
+    this.delay = milliseconds;
+  }
+
+  /** GitHub's API answers the requests that match with a 200 that's no answer, or as it should again without how. */
+  answerBadly(how?: Badly, only = /./) {
+    this.badly = how && { how, only };
+  }
+
+  /** Runs this once, the next time Homing refreshes a sign-in, before GitHub looks at the refresh token, as when another Homing process refreshes meanwhile. */
+  whenRefreshing(what: () => Promise<void>) {
+    this.onRefresh = what;
+  }
+
+  /** Expires every access token, so the next use needs a refresh. */
+  expireAccess() {
+    for (const token of this.accessTokens.values()) token.expiresAt = Date.now() - 1000;
+  }
+
+  private async handle(req: IncomingMessage): Promise<{ status: number; body: unknown; headers?: Record<string, string>; badly?: Badly }> {
+    const url = new URL(req.url ?? '/', this.url);
+    if (req.method === 'POST' && url.pathname === '/login/oauth/access_token') {
+      let text = '';
+      for await (const chunk of req) text += chunk;
+      return { status: 200, body: await this.token(new URLSearchParams(text)) };
+    }
+    if (req.method !== 'GET') return { status: 404, body: { message: 'Not Found' } };
+    this.asked.api++;
+    const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
+    const held = bearer ? this.accessTokens.get(bearer) : undefined;
+    if (!held || held.expiresAt < Date.now()) return { status: 401, body: { message: 'Bad credentials' } };
+    if (this.delay) await new Promise((resolve) => setTimeout(resolve, this.delay));
+    if (this.limit?.status === 429) return { status: 429, body: { message: 'You have exceeded a secondary rate limit.' }, ...(this.limit.retryAfter !== undefined && { headers: { 'retry-after': String(this.limit.retryAfter) } }) };
+    if (this.limit) return { status: 403, body: { message: `API rate limit exceeded for user ID ${held.account.id}.` }, headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(this.limit.reset) } };
+    if (this.down) return { status: this.down, body: { message: 'Service unavailable' } };
+    const answer = this.api(held.account, url, String(req.headers.accept ?? ''));
+    return answer.status === 200 && this.badly?.only.test(url.pathname + url.search) ? { ...answer, badly: this.badly.how } : answer;
+  }
+
+  /** GitHub's token endpoint: a code, with the app's secret and the PKCE verifier, or a refresh token, once each. */
+  private async token(form: URLSearchParams): Promise<Record<string, unknown>> {
+    if (form.get('client_id') !== this.clientId || form.get('client_secret') !== this.secret) return { error: 'incorrect_client_credentials' };
+    if (form.get('grant_type') === 'refresh_token') {
+      this.asked.refreshes++;
+      const what = this.onRefresh;
+      this.onRefresh = undefined;
+      await what?.();
+      const kept = this.refreshTokens.get(form.get('refresh_token') ?? '');
+      if (!kept || kept.used) return { error: 'bad_refresh_token', error_description: 'The refresh token passed is incorrect or expired.' };
+      kept.used = true;
+      this.accessTokens.delete(kept.access);
+      return this.tokensFor(kept.account);
+    }
+    this.asked.codes++;
+    const issued = this.codes.get(form.get('code') ?? '');
+    const verifier = form.get('code_verifier') ?? '';
+    if (!issued || issued.used || issued.expiresAt < Date.now() || issued.redirectUri !== form.get('redirect_uri') || createHash('sha256').update(verifier).digest('base64url') !== issued.challenge) {
+      return { error: 'bad_verification_code', error_description: 'The code passed is incorrect or expired.' };
+    }
+    issued.used = true;
+    return this.tokensFor(issued.account);
+  }
+
+  private tokensFor(account: GitHubAccount): Record<string, unknown> {
+    const access = `ghu_${randomBytes(18).toString('base64url')}`;
+    const refresh = `ghr_${randomBytes(36).toString('base64url')}`;
+    this.accessTokens.set(access, { account, expiresAt: Date.now() + 8 * 3600_000 });
+    this.refreshTokens.set(refresh, { account, access, used: false });
+    this.issued.push(access, refresh);
+    return { access_token: access, expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600, scope: '', token_type: 'bearer' };
+  }
+
+  /** Whether the app was installed on a repository the person can read, which is all their token reaches. */
+  private reaches(account: GitHubAccount, repository: Repository | undefined): repository is Repository {
+    return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => installation.repositories.has(repository.id)));
+  }
+
+  private api(account: GitHubAccount, url: URL, accept: string): { status: number; body: unknown } {
+    const notFound = { status: 404, body: { message: 'Not Found', documentation_url: 'https://docs.github.com/rest' } };
+    const page = <T>(all: T[]) => {
+      const size = Math.min(Number(url.searchParams.get('per_page') ?? 30), 100);
+      const at = Math.max(Number(url.searchParams.get('page') ?? 1), 1);
+      return all.slice((at - 1) * size, at * size);
+    };
+    const path = url.pathname;
+    if (path === '/user') return { status: 200, body: { id: account.id, login: account.login, name: account.name, type: 'User' } };
+    // The installations with a repository the person can read.
+    const visible = this.installations.filter((installation) => [...installation.repositories].some((id) => this.reaches(account, this.repositories.get(id))));
+    if (path === '/user/installations') {
+      this.asked.installations++;
+      return { status: 200, body: { total_count: visible.length, installations: page(visible).map((installation) => ({ id: installation.id, account: { login: installation.owner, type: 'Organization' }, repository_selection: 'selected' })) } };
+    }
+    const listing = /^\/user\/installations\/(\d+)\/repositories$/.exec(path);
+    if (listing) {
+      this.asked.repositories++;
+      const installation = visible.find((one) => one.id === Number(listing[1]));
+      if (!installation) return notFound;
+      const repositories = [...installation.repositories].map((id) => this.repositories.get(id)!).filter((repository) => this.reaches(account, repository));
+      return { status: 200, body: { total_count: repositories.length, repositories: page(repositories).map((repository) => this.repositoryOf(repository)) } };
+    }
+    const [, id, rest = ''] = /^\/repositories\/(\d+)(\/.*)?$/.exec(path) ?? [];
+    const repository = id ? this.repositories.get(Number(id)) : undefined;
+    const contents = /^\/contents(?:\/(.*))?$/.exec(rest);
+    // Counted whether or not the person reaches it, which they learn nothing of.
+    if (id && rest === '') this.asked.repository++;
+    if (id && rest === '/commits') this.asked.commits++;
+    if (id && contents) {
+      this.asked.contents++;
+      this.accepted.push(accept);
+    }
+    if (!this.reaches(account, repository)) return notFound;
+    if (rest === '') return { status: 200, body: this.repositoryOf(repository) };
+    if (rest === '/commits') {
+      if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.' } };
+      return { status: 200, body: page(repository.commits).map((commit, index) => this.commitOf(repository, commit, index)) };
+    }
+    if (!contents || repository.commits.length === 0) return notFound;
+    const ref = url.searchParams.get('ref');
+    const commit = ref ? repository.commits.find((one) => one.sha === ref) : repository.commits[0];
+    if (!commit) return { status: 404, body: { message: `No commit found for the ref ${ref}` } };
+    const wanted = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/').replace(/\/$/, '');
+    return this.contentsAt(repository, commit, wanted, accept.includes('application/vnd.github.object')) ?? notFound;
+  }
+
+  private repositoryOf(repository: Repository) {
+    return { id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: true, owner: { login: repository.owner }, default_branch: 'main' };
+  }
+
+  private commitOf(repository: Repository, commit: Commit, index: number) {
+    const signature = { name: commit.author.name, email: commit.author.email, date: commit.at.toISOString().replace(/\.\d+Z$/, 'Z') };
+    return { sha: commit.sha, commit: { author: signature, committer: signature, message: commit.message }, author: null, committer: null, parents: repository.commits[index + 1] ? [{ sha: repository.commits[index + 1].sha }] : [] };
+  }
+
+  /** What's at a path in a commit, as the contents endpoint gives it, or undefined when nothing is there. */
+  private contentsAt(repository: Repository, commit: Commit, path: string, object: boolean, followed = false): { status: number; body: unknown } | undefined {
+    const at = (entry: string) => `https://api.github.com/repos/${repository.owner}/${repository.name}/contents/${entry}?ref=${commit.sha}`;
+    const file = commit.files.get(path);
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const sha = (value: unknown) => createHash('sha1').update(JSON.stringify(value ?? path)).digest('hex');
+    if (file !== undefined) {
+      if (typeof file === 'object' && 'link' in file) {
+        // A link to a file in the repository is followed to it; one to anything else is shown as a link.
+        const target = commit.files.get(file.link);
+        if (!followed && target !== undefined && (typeof target === 'string' || target instanceof Uint8Array)) return this.contentsAt(repository, commit, file.link, object, true);
+        return { status: 200, body: { type: 'symlink', name, path, sha: sha(file), size: file.link.length, target: file.link, url: at(path) } };
+      }
+      if (typeof file === 'object' && 'submodule' in file) return { status: 200, body: { type: 'submodule', name, path, sha: sha(file), size: 0, submodule_git_url: file.submodule, url: at(path) } };
+      const bytes = typeof file === 'string' ? Buffer.from(file) : Buffer.from(file);
+      const content = bytes.length > contentMost ? '' : (bytes.toString('base64').match(/.{1,60}/g) ?? []).join('\n') + '\n';
+      return { status: 200, body: { type: 'file', name, path, sha: sha(bytes.toString('hex')), size: bytes.length, encoding: bytes.length > contentMost ? 'none' : 'base64', content, url: at(path) } };
+    }
+    // A folder: what's directly in it, files and folders, by name, as GitHub orders them.
+    const within = path ? `${path}/` : '';
+    const names = new Map<string, 'file' | 'dir' | 'symlink' | 'submodule'>();
+    for (const [one, held] of commit.files) {
+      if (!one.startsWith(within)) continue;
+      const [first, ...more] = one.slice(within.length).split('/');
+      names.set(first, more.length ? 'dir' : typeof held === 'object' && 'link' in held ? 'symlink' : typeof held === 'object' && 'submodule' in held ? 'submodule' : 'file');
+    }
+    if (names.size === 0) return undefined;
+    const entries = [...names].sort(([a], [b]) => (a < b ? -1 : 1)).map(([entry, type]) => ({ type, name: entry, path: `${within}${entry}`, sha: sha(entry), size: 0, url: at(`${within}${entry}`) }));
+    return { status: 200, body: object ? { type: 'dir', name: name || '', path, sha: sha(path), size: 0, url: at(path), entries } : entries };
+  }
+}

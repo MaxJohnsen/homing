@@ -312,8 +312,8 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
   }
 }
 
-/** What reading an item by its reference gives the person: the item, or why it can't be read. */
-export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'never read' };
+/** What reading an item by its reference gives the person: the item, or why it can't be read, with how long the system asked Homing to wait. */
+export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'never read'; retryAfter?: number };
 
 /**
  * Reads an item by its reference, for the person whose place it's in. Undefined when the reference
@@ -336,7 +336,7 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
     return item ? { place, item } : { place, problem: 'not there' };
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    return { place, problem: problem === 'gone' ? 'removed' : problem };
+    return { place, problem: problem === 'gone' ? 'removed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
   }
 }
 
@@ -579,7 +579,8 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'withdrawn':
       return `${vendor} didn't let Homing ${verb} ${box}${outcome}: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
     case 'never read':
-      return `that ${words.item} is on the never-read list of ${box}.`;
+      // A kind without a never-read list withholds by a fixed rule, such as a repository's files that may hold a secret.
+      return kind?.inOrder || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':

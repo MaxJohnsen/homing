@@ -1,0 +1,383 @@
+// GitHub, as a connector (connectors.ts). A person connects their GitHub account through this
+// Homing's own GitHub App and adds repositories to a space, among those the app was installed on
+// that they can read (spec §7). Homing then reads them live, as the person, with the user access
+// token GitHub gives the app for them, which can do only what both the app and the person may. This
+// is the sign-in, OAuth 2.0's authorization code flow with PKCE and the app's client secret, and the
+// calls to GitHub's REST API, which all read. A repository is reached by its numeric id, so renaming
+// or moving it changes nothing, and its default branch is GitHub's to say each time. What's about
+// repositories in general is in repository.ts.
+
+import type { Access, Connector, Grant, Tokens } from './connectors.ts';
+import { ids, itemOf, neverRead, pathOf, repository, type Contents } from './repository.ts';
+
+/** How this Homing reaches GitHub: its GitHub App. */
+export interface GitHubSettings {
+  /** The app's client id and a client secret it generated. */
+  clientId: string;
+  secret: string;
+  /** The app's name, as in github.com/apps/<name>, for where people install it. */
+  app: string;
+  /** Where GitHub signs people in, and its REST API. Tests point them at a stand-in. */
+  login: string;
+  api: string;
+}
+
+/**
+ * This Homing's GitHub settings, from GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_APP, or
+ * undefined when none is set. Some without the others, or an app's name GitHub wouldn't give,
+ * stops Homing from starting, saying which.
+ */
+export function githubFromEnvironment(env: Record<string, string | undefined> = process.env): GitHubSettings | undefined {
+  const clientId = env.GITHUB_CLIENT_ID?.trim();
+  const secret = env.GITHUB_CLIENT_SECRET?.trim();
+  const app = env.GITHUB_APP?.trim();
+  if (!clientId && !secret && !app) return undefined;
+  if (!clientId || !secret || !app) throw new Error('GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_APP go together: set all three, or none. See docs/deployment.md.');
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(app)) throw new Error('GITHUB_APP is the app’s name as in github.com/apps/<name>. See docs/deployment.md.');
+  return { clientId, secret, app, login: 'https://github.com', api: 'https://api.github.com' };
+}
+
+/** Where GitHub sends the person back to, the same on every Homing. */
+export const callbackPath = '/connections/github/callback';
+
+/** What the app may do for the person, as Homing names it: read the contents of repositories it was installed on. */
+const reading = ['contents:read'];
+
+/** GitHub refused, with its error or what Homing made of the answer, such as bad_refresh_token. Never with a token in it. */
+export class GitHubRefused extends Error {
+  override name = 'GitHubRefused';
+  readonly code: string;
+  constructor(code: string) {
+    // Only what GitHub's codes are made of, so nothing it sent can shape a log line.
+    const plain = code.replace(/[^\w.-]/g, '').slice(0, 60);
+    super(`GitHub refused: ${plain}`);
+    this.code = plain;
+  }
+}
+
+/** GitHub didn't answer, not in time, not as it documents, or asked Homing to wait. Trying again later may work. */
+export class GitHubUnreachable extends Error {
+  override name = 'GitHubUnreachable';
+  /** How many seconds GitHub asked Homing to wait, when it limited how often Homing may ask and said until when. */
+  readonly retryAfter?: number;
+  constructor(what: string, retryAfter?: number) {
+    super(`GitHub didn’t answer ${what}.`);
+    this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * GitHub as a connector: the person's account, connected with no place of its own, and the
+ * repositories they choose for a space. Its account is GitHub's numeric id for the person, in the
+ * directory of GitHub's own host, and its address is their login.
+ */
+export function githubConnector(settings: GitHubSettings): Connector {
+  return {
+    id: 'github',
+    name: 'GitHub',
+    vendor: 'GitHub',
+    ready: true,
+    settings: 'Check GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_APP, and the GitHub App. See docs/deployment.md.',
+    ids,
+    abilities: { 'contents:read': 'read the repositories you add' },
+    auth: {
+      callback: callbackPath,
+      scopes: reading,
+      // GitHub has no scopes for an app: what it may do is the app's permissions, which its owner set.
+      signIn: ({ redirectUri, state, challenge, loginHint }) => {
+        const url = new URL('/login/oauth/authorize', settings.login);
+        url.search = new URLSearchParams({
+          client_id: settings.clientId,
+          redirect_uri: redirectUri,
+          state,
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          allow_signup: 'false',
+          // Someone with two accounts picks which one to connect.
+          prompt: 'select_account',
+          ...(loginHint && { login: loginHint }),
+        }).toString();
+        return url;
+      },
+      redeem: async ({ code, verifier, redirectUri }): Promise<Grant> => {
+        const tokens = await token(settings, { code, redirect_uri: redirectUri, code_verifier: verifier });
+        const user = await whoIs(settings, tokens.access);
+        return { tenant: new URL(settings.login).host, account: String(user.id), username: user.login, scopes: reading, tokens };
+      },
+      account: async (grant) => {
+        const user = await whoIs(settings, grant.tokens.access);
+        if (String(user.id) !== grant.account) throw new GitHubRefused('another_account');
+        return { address: user.login, name: user.name, places: [] };
+      },
+      // GitHub gives a new refresh token each time, and the one used works no more.
+      refresh: (kept) => token(settings, { grant_type: 'refresh_token', refresh_token: kept }),
+      // A code used before, or one that expired, as when the page is opened again.
+      notice: (error) => (error instanceof GitHubRefused && error.code === 'bad_verification_code' ? 'expired' : undefined),
+    },
+    kinds: {
+      repository: {
+        words: repository,
+        discover: async (access) => repositoriesOf(asking(settings, await access.token(), access.signal)),
+        read: async (access, id) => readAt(asking(settings, await access.token(), access.signal), repositoryOf(access), id),
+        more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
+      },
+    },
+    refused: (error) => {
+      if (error instanceof GitHubUnreachable) return 'try later';
+      if (!(error instanceof GitHubRefused)) return undefined;
+      // The person withdrew Homing's authorization, or six months went by.
+      if (error.code === 'bad_refresh_token') return 'sign in again';
+      if (['incorrect_client_credentials', 'redirect_uri_mismatch', 'expiring_tokens_off', 'foreign_redirect'].includes(error.code)) return 'homing settings';
+      // A token refused before it expired, such as after another refresh.
+      if (error.code === 'http_401') return 'renew';
+      // A repository GitHub no longer shows the person, or one their organization keeps from Homing for now.
+      if (error.code === 'not_shown' || error.code === 'forbidden') return 'not allowed';
+      return 'refused';
+    },
+  };
+}
+
+/** The repository a place is, by GitHub's numeric id for it. */
+function repositoryOf(access: Access): string {
+  if (!/^\d{1,20}$/.test(access.resource)) throw new GitHubRefused('not_a_repository');
+  return access.resource;
+}
+
+/** How many requests one use makes to GitHub at most, such as listing the repositories to choose from, and how long each may take. */
+const mostRequests = 40;
+const requestTime = 10_000;
+/** How many repositories, or installations, GitHub gives on one page at most. */
+const pageSize = 100;
+
+/** GitHub's REST API as the person, for one use, which asks at most so many times. */
+type Asking = (path: string, accept?: string) => Promise<unknown>;
+
+function asking(settings: GitHubSettings, token: string, signal: AbortSignal): Asking {
+  let asked = 0;
+  return (path, accept) => {
+    if (++asked > mostRequests) throw new GitHubUnreachable('within the requests one use makes');
+    return api(settings, token, path, { accept, signal });
+  };
+}
+
+/**
+ * The repositories the person can choose: those of every installation of the app they can see, as
+ * GitHub lists them, which are the ones the app was installed on that they can read, by name.
+ */
+async function repositoriesOf(get: Asking): Promise<{ resource: string; name: string }[]> {
+  const found = new Map<string, string>();
+  for (const installation of await pages(get, '/user/installations', 'installations')) {
+    if (typeof installation.id !== 'number') throw new GitHubUnreachable('as it documents');
+    for (const one of await pages(get, `/user/installations/${installation.id}/repositories`, 'repositories')) {
+      if (typeof one.id !== 'number' || typeof one.full_name !== 'string') throw new GitHubUnreachable('as it documents');
+      found.set(String(one.id), one.full_name);
+    }
+  }
+  return [...found].map(([resource, name]) => ({ resource, name })).sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+}
+
+/** Every page of one of GitHub's lists, until it has as many as GitHub says there are, or a page with fewer than asked for. */
+async function pages(get: Asking, path: string, field: string): Promise<Record<string, unknown>[]> {
+  const all: Record<string, unknown>[] = [];
+  for (let page = 1; ; page++) {
+    const body = (await get(`${path}?per_page=${pageSize}&page=${page}`)) as Record<string, unknown> | undefined;
+    const listed = body?.[field];
+    if (!Array.isArray(listed) || typeof body?.total_count !== 'number' || listed.some((one) => typeof one !== 'object' || one === null)) {
+      throw new GitHubUnreachable('as it documents');
+    }
+    all.push(...listed);
+    if (listed.length < pageSize || all.length >= body.total_count) return all;
+  }
+}
+
+/** The media type that gives a file's contents as an object, and a folder as one with its entries. */
+const objectType = 'application/vnd.github.object+json';
+
+/**
+ * A file or folder in a repository by its id: as it is now, on the default branch, read at its
+ * newest commit, or pinned to a commit. A name Homing never reads is never asked for. A path that
+ * isn't there gives undefined, as does a repository without commits; a repository GitHub no longer
+ * shows the person is refused as not allowed, told apart by GitHub's answer to the newest commit, or,
+ * at a commit, by one more request.
+ */
+async function readAt(get: Asking, repo: string, id: string): Promise<ReturnType<typeof itemOf> | undefined> {
+  const named = pathOf(id);
+  if (!named) return undefined;
+  if (neverRead(named.path.slice(named.path.lastIndexOf('/') + 1))) return 'withheld';
+  const newest = named.commit ? undefined : await newestOf(get, repo);
+  const commit = named.commit ?? newest?.sha;
+  if (!commit) return undefined;
+  let body: unknown;
+  try {
+    body = await get(`/repositories/${repo}/contents${named.path ? `/${id.replace(/@.*$/, '')}` : ''}?ref=${commit}`, objectType);
+  } catch (error) {
+    if (!(error instanceof GitHubRefused && error.code === 'not_found')) throw error;
+    if (named.commit) await shown(get, repo);
+    return undefined;
+  }
+  return itemOf({ path: named.path, commit, ...(newest && { newest: { at: newest.at } }) }, contentsOf(body, named.path));
+}
+
+/** The newest commit on the repository's default branch, or undefined for a repository without any. */
+async function newestOf(get: Asking, repo: string): Promise<{ sha: string; at: Date } | undefined> {
+  let body: unknown;
+  try {
+    body = await get(`/repositories/${repo}/commits?per_page=1`);
+  } catch (error) {
+    if (error instanceof GitHubRefused && error.code === 'empty') return undefined;
+    if (error instanceof GitHubRefused && error.code === 'not_found') throw new GitHubRefused('not_shown');
+    throw error;
+  }
+  const [commit] = Array.isArray(body) ? (body as Record<string, unknown>[]) : [];
+  const sha = commit?.sha;
+  const at = new Date(String(((commit?.commit as Record<string, unknown> | undefined)?.committer as Record<string, unknown> | undefined)?.date));
+  // An empty list is no answer: GitHub answers a repository without commits otherwise.
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha) || Number.isNaN(at.getTime())) throw new GitHubUnreachable('as it documents');
+  return { sha, at };
+}
+
+/** Whether GitHub still shows the person the repository, which it refuses as not allowed when it doesn't. */
+async function shown(get: Asking, repo: string): Promise<void> {
+  let body: unknown;
+  try {
+    body = await get(`/repositories/${repo}`);
+  } catch (error) {
+    throw error instanceof GitHubRefused && error.code === 'not_found' ? new GitHubRefused('not_shown') : error;
+  }
+  if ((body as Record<string, unknown> | undefined)?.id !== Number(repo)) throw new GitHubUnreachable('as it documents');
+}
+
+/**
+ * What GitHub gave for a path, as repository.ts takes it. A file another path than asked for is a
+ * symbolic link GitHub followed, which Homing doesn't. Anything cut short, such as a file's content
+ * shorter than its size, or not as GitHub documents it, is no answer.
+ */
+function contentsOf(body: unknown, path: string): Contents {
+  const contents = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+  const bad = () => new GitHubUnreachable('as it documents');
+  switch (contents.type) {
+    case 'file': {
+      const { name, size, encoding, content } = contents;
+      if (typeof name !== 'string' || typeof contents.path !== 'string' || typeof size !== 'number' || typeof content !== 'string') throw bad();
+      if (contents.path !== path) return { type: 'link' };
+      // Larger than GitHub gives, it gives the file without its content.
+      if (encoding === 'none') return { type: 'file', name, size, bytes: null };
+      if (encoding !== 'base64') throw bad();
+      const bytes = Buffer.from(content, 'base64');
+      if (bytes.length !== size) throw bad();
+      return { type: 'file', name, size, bytes };
+    }
+    case 'dir': {
+      const within = path ? `${path}/` : '';
+      const entries = Array.isArray(contents.entries) ? (contents.entries as Record<string, unknown>[]) : undefined;
+      if (!entries || entries.some((entry) => typeof entry?.path !== 'string' || typeof entry.type !== 'string' || !entry.path.startsWith(within) || entry.path.slice(within.length).includes('/'))) throw bad();
+      return { type: 'folder', entries: entries.map((entry) => ({ path: entry.path as string, folder: entry.type === 'dir' })) };
+    }
+    case 'symlink':
+      return { type: 'link' };
+    case 'submodule':
+      return { type: 'submodule' };
+    default:
+      throw bad();
+  }
+}
+
+/** How Homing names itself to GitHub, which asks every client to. */
+const userAgent = 'Homing';
+
+/**
+ * Calls GitHub's REST API with the person's token, at a path, following a redirect only within the
+ * API, as when a repository moved, so the token never goes anywhere else. An answer that isn't JSON
+ * is no answer. When GitHub limits how often Homing may ask, it says until when, which Homing passes
+ * on; a 403 that isn't that is GitHub keeping something from the person.
+ */
+async function api(settings: GitHubSettings, token: string, path: string, { accept = 'application/vnd.github+json', signal }: { accept?: string; signal: AbortSignal }): Promise<unknown> {
+  let url = new URL(path, settings.api);
+  for (let hops = 0; ; hops++) {
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(url, {
+        headers: { authorization: `Bearer ${token}`, accept, 'x-github-api-version': '2022-11-28', 'user-agent': userAgent },
+        redirect: 'manual',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(requestTime)]),
+      });
+      text = await response.text();
+    } catch {
+      throw new GitHubUnreachable('in time');
+    }
+    if ([301, 302, 307, 308].includes(response.status)) {
+      const to = new URL(response.headers.get('location') ?? '', url);
+      if (to.origin !== new URL(settings.api).origin || hops >= 2) throw new GitHubRefused('foreign_redirect');
+      url = to;
+      continue;
+    }
+    const body = jsonIn(text);
+    if (response.ok) {
+      if (body === undefined) throw new GitHubUnreachable('as it documents');
+      return body;
+    }
+    const wait = waitOf(response.headers);
+    const limited = /rate limit/i.test(String((body as { message?: unknown } | undefined)?.message ?? ''));
+    if (response.status === 429 || response.status >= 500 || (response.status === 403 && (wait !== undefined || limited))) throw new GitHubUnreachable('for now', wait);
+    if (response.status === 401) throw new GitHubRefused('http_401');
+    if (response.status === 404) throw new GitHubRefused('not_found');
+    // A repository without commits.
+    if (response.status === 409) throw new GitHubRefused('empty');
+    if (response.status === 403) throw new GitHubRefused('forbidden');
+    throw new GitHubRefused(`http_${response.status}`);
+  }
+}
+
+/** How many seconds GitHub asked Homing to wait, by retry-after, or until its limit resets once no requests are left, at most an hour. */
+function waitOf(headers: Headers): number | undefined {
+  const retry = Number(headers.get('retry-after'));
+  const reset = headers.get('x-ratelimit-remaining') === '0' ? Number(headers.get('x-ratelimit-reset')) - Math.floor(Date.now() / 1000) : NaN;
+  const wait = retry > 0 ? retry : reset;
+  return Number.isFinite(wait) ? Math.min(Math.max(1, Math.ceil(wait)), 3600) : undefined;
+}
+
+/** JSON, or undefined for anything else, such as an answer cut short. */
+function jsonIn(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Who the account is, as GitHub says: its numeric id, its login and its name. */
+async function whoIs(settings: GitHubSettings, access: string): Promise<{ id: number; login: string; name: string | null }> {
+  const user = (await api(settings, access, '/user', { signal: AbortSignal.timeout(requestTime) })) as Record<string, unknown> | undefined;
+  if (typeof user?.id !== 'number' || typeof user.login !== 'string' || !user.login) throw new GitHubUnreachable('as it documents');
+  return { id: user.id, login: user.login, name: typeof user.name === 'string' && user.name.trim() ? user.name.trim() : null };
+}
+
+/**
+ * Calls GitHub's token endpoint as the app, with its client secret. GitHub says why it refused in its
+ * answer, even with a 200. Its answer is never logged, and nor is the request.
+ */
+async function token(settings: GitHubSettings, body: Record<string, string>): Promise<Tokens> {
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(new URL('/login/oauth/access_token', settings.login), {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'user-agent': userAgent },
+      body: new URLSearchParams({ client_id: settings.clientId, client_secret: settings.secret, ...body }),
+      signal: AbortSignal.timeout(requestTime),
+    });
+    text = await response.text();
+  } catch {
+    throw new GitHubUnreachable('signing in');
+  }
+  if (response.status >= 500 || response.status === 429) throw new GitHubUnreachable('signing in');
+  const answer = jsonIn(text) as Record<string, unknown> | undefined;
+  if (typeof answer?.error === 'string') throw new GitHubRefused(answer.error);
+  if (!response.ok) throw new GitHubRefused(`http_${response.status}`);
+  const { access_token: access, refresh_token: refresh, expires_in: seconds } = answer ?? {};
+  if (typeof access !== 'string' || !access) throw new GitHubUnreachable('signing in');
+  // A token that never expires comes without a refresh token, from an app whose owner turned that off.
+  if (typeof refresh !== 'string' || !refresh || typeof seconds !== 'number' || seconds <= 0) throw new GitHubRefused('expiring_tokens_off');
+  return { access, refresh, expiresAt: new Date(Date.now() + seconds * 1000) };
+}
