@@ -713,26 +713,74 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     await close(w);
   });
 
-  test('declining, withdrawing or expiry sends nothing and leaves the draft', async () => {
+  test('a send that won’t go leaves no draft behind: declined, withdrawn or expired, its draft goes to Deleted Items, once', async () => {
     const w = await world();
-    const { account, claude, ana } = w;
+    const { account, claude, ana, place } = w;
+    // A draft left for Ana to finish has no proposal, and nothing here touches it.
+    assert.ok(!(await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'For Ana to finish', text: 'Dear Ben', draft: true })).failed);
+    const [{ item: hers }] = await admin<{ item: string }[]>`select item from connection_uses where place_id = ${place} and operation = 'mail.send'`;
     const ids = [];
-    for (const subject of ['Declined', 'Withdrawn', 'Expired']) ids.push(proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject, text: subject })).text)!);
-    const [declined, withdrawn, expired] = ids;
+    for (const subject of ['Declined', 'Declined on the card', 'Withdrawn', 'Expired']) ids.push(proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject, text: subject })).text)!);
+    const [declined, onCard, withdrawn, expired] = ids;
     const sends = microsoft.asked.sends;
-    assert.equal((await ana.browser.json(`/api/proposals/${declined}/decide`, { approve: false })).body.proposal.state, 'rejected');
-    assert.ok(!(await claude.act('proposal.withdraw', { proposal: `proposal:${withdrawn}` })).failed);
+
+    assert.equal((await ana.browser.json(`/api/proposals/${declined}/decide`, { approve: false })).body.proposal.send.draft, 'discarded');
+    const card = await claude.card('decide', { proposal: onCard, approve: false });
+    assert.deepEqual([card.proposal?.state, card.proposal?.send.draft], ['rejected', 'discarded']);
+    const withdrawal = await claude.act('proposal.withdraw', { proposal: `proposal:${withdrawn}` });
+    assert.match(withdrawal.text, /Withdrawn by Claude on .*, so it ended and nothing changed\. Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\.$/);
+    // Nothing goes over expiry on its own: the draft goes when the send is next looked at, as here, when Ana opens it to send it.
     await admin`update proposals set expires_at = now() - interval '1 minute' where id = ${expired}`;
     assert.equal((await sendOnPage(ana, expired)).status, 410);
     assert.equal(microsoft.asked.sends, sends);
+
     for (const [id, said] of [
-      [declined, /The user decided not to send it, on .*\. Nothing was sent, and the draft is still in their Drafts\./],
-      [withdrawn, /Withdrawn by Claude on .*, so it ended and nothing changed\. Nothing was sent, and the draft is still in their Drafts\./],
-      [expired, /so it expired and nothing changed\. Nothing was sent, and the draft is still in their Drafts\./],
+      [declined, /The user decided not to send it, on .*\. Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\./],
+      [onCard, /The user decided not to send it, on .*\. Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\./],
+      [withdrawn, /Withdrawn by Claude on .*, so it ended and nothing changed\. Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\./],
+      [expired, /so it expired and nothing changed\. Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\./],
     ] as const) {
       assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, said);
-      assert.equal(microsoft.email(account, await draftOf(id))?.draft, true);
+      assert.deepEqual([microsoft.email(account, await draftOf(id))?.wellKnown, microsoft.email(account, await draftOf(id))?.draft], ['deleteditems', true]);
     }
+    // Once: looking at them again moves nothing.
+    const changes = microsoft.asked.changes;
+    for (const id of ids) await page(ana, id);
+    assert.equal(microsoft.asked.changes, changes);
+    // Each is a use of the mailbox, for Claude, which wrote the draft, and Ana sees it under her mailbox.
+    const uses = await admin<{ agent: string; item: string }[]>`select agent, item from connection_uses where place_id = ${place} and operation = 'discard' order by used_at`;
+    assert.deepEqual(uses.map((use) => [use.agent, use.item]), await Promise.all(ids.map(async (id) => ['Claude', await draftOf(id)])));
+    assert.deepEqual([microsoft.email(account, hers)?.wellKnown, microsoft.email(account, hers)?.draft], ['drafts', true]);
+    await close(w);
+  });
+
+  test('a draft Ana changed in Outlook stays as it is, and her assistant is told so', async () => {
+    const w = await world();
+    const { account, claude } = w;
+    const id = proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'Lunch', text: 'Lunch on Friday?' })).text)!;
+    microsoft.editInOutlook(account, await draftOf(id), { html: '<p>Lunch on Thursday instead?</p>' });
+    const changes = microsoft.asked.changes;
+    const withdrawal = await claude.act('proposal.withdraw', { proposal: `proposal:${id}` });
+    assert.match(withdrawal.text, /Nothing was sent\. Homing left its draft as it is, since it isn't as Homing wrote it any more\.$/);
+    assert.equal(microsoft.asked.changes, changes, 'nothing was changed in the mailbox');
+    assert.deepEqual([microsoft.email(account, await draftOf(id))?.wellKnown, microsoft.email(account, await draftOf(id))?.draft], ['drafts', true]);
+    const [{ draft }] = await admin<{ draft: string }[]>`select draft from proposals where id = ${id}`;
+    assert.equal(draft, 'kept');
+    await close(w);
+  });
+
+  test('a draft Homing can’t move now never holds up the withdrawal, which says so in one line, and goes when the send is next read', async () => {
+    const w = await world();
+    const { account, claude } = w;
+    const id = proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'Lunch', text: 'Lunch on Friday?' })).text)!;
+    microsoft.outage(account);
+    const withdrawal = await claude.act('proposal.withdraw', { proposal: `proposal:${id}` });
+    microsoft.outage(account, 0);
+    assert.ok(!withdrawal.failed, withdrawal.text);
+    assert.match(withdrawal.text, new RegExp(`Nothing was sent, and the draft is still in their Drafts\\. Homing couldn't move its draft to Deleted Items now: Microsoft didn't answer for the user's mailbox ${account.address.replace(/\./g, '\\.')}\\. Try again later\\.$`));
+    assert.equal(microsoft.email(account, await draftOf(id))?.wellKnown, 'drafts');
+    assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back\./);
+    assert.equal(microsoft.email(account, await draftOf(id))?.wellKnown, 'deleteditems');
     await close(w);
   });
 });

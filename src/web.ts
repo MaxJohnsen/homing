@@ -194,9 +194,13 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const person = session.user.id;
     try {
       // The person themselves, directly: withdrawing ends it and never decides it.
-      const withdrawn = await withPrincipal(app.sql, { person, direct: true }, (s) => withdraw(s, withdrawing[1].toLowerCase()));
+      const id = withdrawing[1].toLowerCase();
+      const withdrawn = await withPrincipal(app.sql, { person, direct: true }, (s) => withdraw(s, id));
       if (!withdrawn) return json(res, 404, { message: 'There’s nothing of yours to withdraw here.' });
-      return json(res, 200, { person: session.user.name, proposal: proposalData(withdrawn) });
+      // An email that waited leaves no draft behind, settled once the withdrawal holds.
+      await settleSend(app, person, id).catch((error: unknown) => console.error(error));
+      const now = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id));
+      return json(res, 200, { person: session.user.name, proposal: proposalData(now ?? withdrawn) });
     } catch (error) {
       if (error instanceof Undecidable) return json(res, error.reason === 'expired' ? 410 : 409, { code: error.reason.toUpperCase(), message: error.message });
       throw error;
@@ -212,7 +216,7 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const missing = { message: 'There’s nothing for you to decide here.' };
 
     if (req.method === 'GET') {
-      // An email they approved sending, left unsettled, is settled first by checking, never by sending.
+      // A send is settled first, as it ended: one left unsettled by checking, never by sending, and one that won't go leaves no draft.
       await settleSend(app, person, id).catch((error: unknown) => console.error(error));
       // Signed in, the person deciding sees whether an email has an account (spec §1, #31).
       const found = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
@@ -235,8 +239,10 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
         }),
       );
       if (!decided) return json(res, 404, missing);
-      // Emailing the admins about a sent request, or the member about the outcome, comes after the decision holds.
+      // Emailing the admins about a sent request, or the member about the outcome, comes after the decision holds,
+      // and so does an email declined leaving no draft behind.
       await afterDecision(app, person, decided);
+      await settleSend(app, person, id).catch((error: unknown) => console.error(error));
       const now = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
       return json(res, 200, { person: session.user.name, proposal: proposalData(now ?? decided) });
     } catch (error) {

@@ -6,14 +6,15 @@
 // proposal approved and sending, sends it once, outside any transaction, and
 // records how that ended. Nothing is ever sent twice: when Homing can't tell
 // whether it went, it looks once, and a send left unsettled is settled later
-// the same way, never by sending.
+// the same way, never by sending. A send that ends without going leaves no
+// draft of Homing's behind.
 
 import type { OutgoingEvent } from './calendar.ts';
 import { ConnectionUnusable, kindOf, Unanswered, type Broker } from './connections.ts';
 import type { Access, Sends, Sent } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import type { OutgoingMail } from './mail.ts';
-import { asOwner, grants, placeById, problemOf, referenceTo, type Place } from './places.ts';
+import { asOwner, grants, placeById, problemOf, referenceTo, type Place, type Problem } from './places.ts';
 import { cantSend, readProposal, Undecidable, type Proposal, type ProposalView } from './proposals.ts';
 import { accessibleSpaces } from './spaces.ts';
 
@@ -33,8 +34,8 @@ type Ended = { outcome: 'sent'; result: string } | { outcome: 'refused'; result:
 /** The person's own send proposal, as it stands, with what it holds and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
   return withPrincipal(broker.sql, { person }, async (s) => {
-    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result'> & { placeId: string; state: Proposal['state']; change: { mail?: OutgoingMail; event?: OutgoingEvent } })[]>`
-      select id, place_id, agent, outcome, outcome_at, result, change,
+    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result' | 'draft'> & { placeId: string; state: Proposal['state']; change: { mail?: OutgoingMail; event?: OutgoingEvent } })[]>`
+      select id, place_id, agent, outcome, outcome_at, result, draft, change,
              case when state = 'open' and expires_at <= now() then 'expired' else state end as state
       from proposals
       where id = ${proposalId}::uuid and action = 'send' and private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)})
@@ -48,16 +49,31 @@ async function sendOf(broker: Broker, person: string, proposalId: string) {
 
 type Found = NonNullable<Awaited<ReturnType<typeof sendOf>>>;
 
-/** Sending from a place, as its connector does it, or why Homing can't now, in words for the person. */
-function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sends: Sends<Held> } | { problem: string } {
+/** What a place does for what waits there, as its connector does it, or why Homing can't use it now. */
+function sendsIn(broker: Broker, place: Place & { removed: boolean }): { sends: Sends<Held> } | { unusable: 'removed' | 'not set up' | 'needs attention' | 'not allowed' } {
   const connector = broker.connectors.get(place.connector);
   const sends = kindOf(connector, place.kind)?.sends as Sends<Held> | undefined;
-  const vendor = connector?.vendor ?? place.connector;
-  if (place.removed) return { problem: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or do it yourself.` };
-  if (!connector?.ready || !sends) return { problem: `This Homing isn’t set up to reach ${connector?.name ?? place.connector} any more, so nothing was sent.` };
-  if (place.status === 'needs attention') return { problem: `Sign in to ${vendor} again in the space’s Connections first. Nothing was sent.` };
-  if (!grants(place, sends.needs)) return { problem: `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in the space’s Connections, then send it. Nothing was sent.` };
+  if (place.removed) return { unusable: 'removed' };
+  if (!connector?.ready || !sends) return { unusable: 'not set up' };
+  if (place.status === 'needs attention') return { unusable: 'needs attention' };
+  if (!grants(place, sends.needs)) return { unusable: 'not allowed' };
   return { sends };
+}
+
+/** Sending from a place, as its connector does it, or why Homing can't now, in words for the person. */
+function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sends: Sends<Held> } | { problem: string } {
+  const from = sendsIn(broker, place);
+  if ('sends' in from) return from;
+  const connector = broker.connectors.get(place.connector);
+  const vendor = connector?.vendor ?? place.connector;
+  return {
+    problem: {
+      removed: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or do it yourself.`,
+      'not set up': `This Homing isn’t set up to reach ${connector?.name ?? place.connector} any more, so nothing was sent.`,
+      'needs attention': `Sign in to ${vendor} again in the space’s Connections first. Nothing was sent.`,
+      'not allowed': `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in the space’s Connections, then send it. Nothing was sent.`,
+    }[from.unusable],
+  };
 }
 
 /** Looks in the place as the person, within the time checking has, never changing anything, or says why Homing can't. */
@@ -162,15 +178,29 @@ async function record(broker: Broker, person: string, proposalId: string, ended:
   `);
 }
 
+/** Why Homing couldn't move a draft whose send won't go, in the place it's in. */
+export interface Undiscarded {
+  place: Place;
+  problem: Problem | 'removed';
+}
+
 /**
- * Settles a send left sending, such as when Homing stopped between approving and sending, once it's
+ * Settles a send as it ended (spec §6), called wherever that's shown or decided: its card, its page,
+ * and `read`, and right after it's declined or withdrawn, outside the transaction that ends it.
+ *
+ * One that ended without going, withdrawn, declined or expired, leaves no draft of Homing's: its
+ * draft goes to Deleted Items, where the person can get it back, while it's still a draft as Homing
+ * wrote it, never one they changed, and once, recorded as a use of its place for the assistant that
+ * wrote it. When Homing can't do that now, it says why, and tries again the next time.
+ *
+ * One left sending, such as when Homing stopped between approving and sending, is settled once it's
  * been so for a while, by looking, never by sending: shown there means it went, and gone means Homing
  * can't tell. Not there an hour after it was approved means it wasn't sent, such as a draft still in
  * the Drafts folder, unless it may still go, such as a draft in the Outbox, so Homing can't tell.
- * Called wherever its outcome is shown: its card, its page, and `read`.
  */
-export async function settleSend(broker: Broker, person: string, proposalId: string): Promise<void> {
+export async function settleSend(broker: Broker, person: string, proposalId: string): Promise<Undiscarded | undefined> {
   const found = await sendOf(broker, person, proposalId);
+  if (found?.draft === null && (found.state === 'rejected' || found.state === 'withdrawn' || found.state === 'expired')) return discard(broker, person, found);
   if (!found || found.outcome !== 'sending' || !found.outcomeAt || Date.now() - found.outcomeAt.getTime() < settleAfter) return;
   const went = await wentNow(broker, person, found);
   if (went && 'problem' in went) return;
@@ -184,4 +214,25 @@ export async function settleSend(broker: Broker, person: string, proposalId: str
           ? { outcome: 'refused', result: went.waiting }
           : { outcome: 'unknown', result: null };
   if (ended) await record(broker, person, proposalId, ended);
+}
+
+/**
+ * Moves the draft of a send that won't go to where its owner can get it back, as its place's
+ * connector does it, as the person, and records what became of it, once. Nothing for what waits
+ * without a draft, such as an invitation.
+ */
+async function discard(broker: Broker, person: string, found: Found): Promise<Undiscarded | undefined> {
+  const { place } = found;
+  const connector = broker.connectors.get(place.connector);
+  if (!connector || !kindOf(connector, place.kind)?.sends?.discard) return undefined;
+  const from = sendsIn(broker, place);
+  if ('unusable' in from) return { place, problem: from.unusable };
+  try {
+    const left = await asOwner(broker, connector, { person }, place, 'discard', AbortSignal.timeout(checkTimeLimit), (access) => from.sends.discard!(access, found.held), found.agent ?? undefined);
+    await withPrincipal(broker.sql, { person }, (s) => s.tx`update proposals set draft = ${left} where id = ${found.id}::uuid and draft is null`);
+    return undefined;
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'failed' : problem };
+  }
 }

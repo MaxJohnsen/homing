@@ -6,7 +6,8 @@
 
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
-import { oneLine, SourceRefused, when } from './places.ts';
+import { oneLine, SourceRefused } from './places.ts';
+import { stamped } from './times.ts';
 
 /** How Homing words a mailbox and the emails in it. */
 export const mailbox: Words = {
@@ -152,7 +153,7 @@ export function emailExcerpt(email: Email, words?: string): string {
   }
   return [
     `From: ${addressLine(email.from)}`,
-    `Date: ${email.at ? when(email.at) : 'unknown'}`,
+    `Date: ${email.at ? stamped(email.at) : 'unknown'}`,
     `Subject: ${oneLine(email.subject ?? '')}`,
     ...(quoted ? [quotedLine] : []),
     '',

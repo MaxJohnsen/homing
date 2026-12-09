@@ -288,6 +288,9 @@ test('in Claude, the person approves on the card in the conversation', async () 
   const { contents } = await claude.ana.client.readResource({ uri: 'ui://homing/approval.html' });
   assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.match(String((contents[0] as { text?: string }).text), /^<!doctype html>/i);
+  // The card is what it shows and nothing more, since the assistant fetches it each time it draws one: no samples, schemas or the app's styles.
+  const size = Buffer.byteLength(String((contents[0] as { text?: string }).text));
+  assert.ok(size < 200_000, `the card is ${size} bytes`);
 
   // The card shows the change as it is now, and Ana approves it there.
   const shown = await throughTheCard(claude.ana, 'approval', { proposal: id });

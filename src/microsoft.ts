@@ -15,12 +15,13 @@ import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObje
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import {
-  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
+  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
 import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
+import { isZone, offsetIn, wallTime } from './times.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
 export interface MicrosoftSettings {
@@ -271,6 +272,15 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
             return { waiting: now.inDrafts ? 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' : null };
           },
           refusal: sendRefusal,
+          // Once it won't be sent: to Deleted Items, while it's a draft in Drafts as Homing wrote it, never one its owner changed, sent or is sending.
+          discard: async (access, mail) => {
+            const use = await asking(set(), access);
+            const now = await checkDraft(use, mail.draft, mail.from);
+            if (!now?.draft || !now.inDrafts || now.shown !== mail.shown) return 'kept';
+            const moved = await use.change('POST', `/v1.0/me/messages/${encodeURIComponent(mail.draft)}/move`, { destinationId: 'deleteditems' });
+            await access.acted(typeof moved.id === 'string' && graphIds.test(moved.id) ? moved.id : mail.draft, outlookLink(moved.webLink));
+            return 'discarded';
+          },
         } satisfies Sends<OutgoingMail>,
       },
       calendar: {

@@ -325,8 +325,8 @@ test('Ana’s assistant finds an event in her work calendar and reads it, with w
   for (const line of [
     `# Event in the user's calendar ${account.address}`,
     'Subject: "Northwind budget review"',
-    'Starts: 2027-01-05 10:00 UTC',
-    'Ends: 2027-01-05 11:00 UTC',
+    'Starts: 2027-01-05 10:00',
+    'Ends: 2027-01-05 11:00',
     'Its own time zone: "W. Europe Standard Time"',
     'Where: "Northwind, floor 3"',
     'Organizer: "Gunnar Lie" <gunnar@northwind.test>',
@@ -448,7 +448,7 @@ test('a private event shows only that it is, and when; one with someone never re
   // Read by reference, each shows only when it is, and why.
   const dentist = (await claude.call('read', { ref: `microsoft:${calendar}:${events.dentist}` })).text;
   assert.match(dentist, /The event is private, so Homing shows only that it is, and when\./);
-  assert.match(dentist, /^Starts: 2027-01-06 14:00 UTC$/m);
+  assert.match(dentist, /^Starts: 2027-01-06 14:00$/m);
   const webinar = (await claude.call('read', { ref: `microsoft:${calendar}:${events.webinar}` })).text;
   assert.match(webinar, /never-read list of the user's mailbox, so Homing shows only that the user is busy then/);
   for (const text of [dentist, webinar]) for (const withheld of ['Dentist', 'Hansen', 'Growth', 'Spammy', 'Subject:', 'Organizer:']) assert.ok(!text.includes(withheld), `${withheld}\n${text}`);

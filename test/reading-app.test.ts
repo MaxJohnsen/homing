@@ -79,8 +79,10 @@ const day = 24 * hour;
 const dayOf = (at: Date) => at.toISOString().slice(0, 10);
 const owner = (account: Account) => ({ name: account.name, address: account.address });
 
-/** A time as a stretch shows when an email arrived, in UTC to the minute. */
+/** A time as a stretch shows when an email arrived, in UTC to the minute, since Ana's time zone isn't known. */
 const minute = (at: Date) => at.toISOString().slice(0, 16).replace('T', ' ');
+/** A moment to go on from as Homing says it, to the second where it isn't on a minute. */
+const secondOf = (at: Date) => at.toISOString().slice(0, 19).replace('T', ' ').replace(/:00$/, '');
 
 /**
  * One stretch as the assistant reads it: its token, the moments it's from and to, and its
@@ -89,7 +91,7 @@ const minute = (at: Date) => at.toISOString().slice(0, 16).replace('T', ' ');
  */
 function stretchOf(text: string) {
   const token = /^Token: ([0-9a-f-]{36})\./m.exec(text)?.[1];
-  const moments = /has reached (\S+ \S+) UTC\. This stretch is from then to (\S+ \S+) UTC/.exec(text);
+  const moments = /has reached (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\. This stretch is from then to (\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?):/.exec(text);
   const [from, until] = (moments?.slice(1) ?? []).map((said) => new Date(`${said.replace(' ', 'T')}Z`));
   const conversations = text.split('\n## Conversation ').slice(1).map((block) => {
     const lines = block.split('\n').filter((one) => one.startsWith('- '));
@@ -216,7 +218,7 @@ describe('reading a year of the mailbox to its end, in several sessions', () => 
     // Context and the app say how far reading has come, and which skill says how to carry on, by its reference, as the list does.
     const { reached } = await readingOf(place);
     const said = (await session.call('context', { request: 'Northwind budget' })).text;
-    const skill = new RegExp(`\\. Reading it in order began from ${dayOf(emails[0].at)} and has reached ${reached.toISOString().slice(0, 16).replace('T', ' ')} UTC\\. To learn from it, follow the skill learn-from-a-mailbox \\((page:[0-9a-f-]{36})\\)\\.`).exec(said)?.[1];
+    const skill = new RegExp(`\\. Reading it in order began from ${dayOf(emails[0].at)} and has reached ${reached.toISOString().slice(0, 16).replace('T', ' ')}\\. To learn from it, follow the skill learn-from-a-mailbox \\((page:[0-9a-f-]{36})\\)\\.`).exec(said)?.[1];
     assert.ok(skill, said);
     assert.ok(handedOut.includes(`The skill learn-from-a-mailbox (${skill}) says how to do the work.`), handedOut.slice(0, 2000));
     const uses = await admin`select operation, agent from connection_uses where place_id = ${place} and operation = 'list'`;
@@ -290,7 +292,7 @@ describe('one token is the whole of confirming a stretch', () => {
     const handed = stretchOf(first.text);
     assert.equal(handed.ids.length, 2);
     assert.ok(first.text.startsWith(`# The user's mailbox ${account.address} in Acme (space:${acme}), in order\nReading began from `), first.text.slice(0, 300));
-    assert.match(first.text, /\nReading began from \d{4}-\d{2}-\d{2} and has reached \d{4}-\d{2}-\d{2} 00:00:00 UTC\. This stretch is from then to /);
+    assert.match(first.text, /\nReading began from \d{4}-\d{2}-\d{2} and has reached \d{4}-\d{2}-\d{2} 00:00\. This stretch is from then to /);
     // Another conversation, or another assistant, gets the same stretch, and the same token.
     const other = await (await assistantOf(ana, assistants.chatgpt)).open();
     const again = await list(other);
@@ -772,7 +774,7 @@ describe('a fault at Microsoft says so plainly and loses no place', () => {
     microsoft.outage(world.account, 429, 30);
     const answer = await list(world.session, { token: world.first.token });
     assert.ok(answer.failed);
-    assert.equal(answer.text, `Microsoft didn't answer for the user's mailbox ${world.account.address}. Try again later. Microsoft asked Homing to wait 30 seconds, so ask again after that. Nothing moved: reading the user's mailbox ${world.account.address} has reached ${world.reached.toISOString().slice(0, 19).replace('T', ' ')} UTC.`);
+    assert.equal(answer.text, `Microsoft didn't answer for the user's mailbox ${world.account.address}. Try again later. Microsoft asked Homing to wait 30 seconds, so ask again after that. Nothing moved: reading the user's mailbox ${world.account.address} has reached ${secondOf(world.reached)}.`);
     microsoft.outage(world.account, 0);
     await lostNothing(world);
   });
@@ -1081,7 +1083,7 @@ test('a second that holds more than a stretch may: its first, as many as fit, ho
   assert.ok(first.text.length <= 40_000, `${first.text.length} characters`);
   const got = stretchOf(first.text);
   assert.ok(got.ids.length > 50 && got.ids.length < linesAtMost && got.ids.every((id) => burst.has(id)), `${got.ids.length} lines`);
-  const second = `${base.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+  const second = secondOf(base);
   assert.ok(
     first.text.includes(
       `: ${got.ids.length} emails in ${got.ids.length} conversations, oldest first. ${600 - got.ids.length} more emails arrived in the same second as these, ${second}, and can't be listed, ` +
@@ -1104,7 +1106,7 @@ test('a second that holds more than a stretch may: its first, as many as fit, ho
   assert.equal(stretchOf(crowded.text).ids.length, linesAtMost);
   assert.ok(
     crowded.text.includes(
-      `: ${linesAtMost} emails in ${linesAtMost} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00:00 UTC, than Homing gets through at once, ` +
+      `: ${linesAtMost} emails in ${linesAtMost} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00, than Homing gets through at once, ` +
         "and the rest of them can't be listed: tell the user. Confirming this stretch moves past them.",
     ),
     crowded.text.slice(0, 1500),
@@ -1171,7 +1173,7 @@ test('a long run of mail that’s never read is passed a few pages at a time, ea
     // Each use says how far it got, and the place reached moves there.
     const { reached } = await readingOf(place);
     assert.ok(reached > before, `${reached.toISOString()} after ${before.toISOString()}`);
-    assert.match(answer.text, new RegExp(`There's nothing to read in the user's mailbox ${account.address} up to ${reached.toISOString().slice(0, 19).replace('T', ' ')} UTC, leaving out what's on its never-read list, so reading has reached there\\. Ask again for the next stretch\\.$`));
+    assert.match(answer.text, new RegExp(`There's nothing to read in the user's mailbox ${account.address} up to ${secondOf(reached)}, leaving out what's on its never-read list, so reading has reached there\\. Ask again for the next stretch\\.$`));
     before = reached;
   }
   assert.equal(uses, 5);
@@ -1523,11 +1525,11 @@ describe('following one subject forward: mailbox.list with about is a look that 
     const { account, place, session, at } = await loan();
     stretchOf((await list(session, { begin: dayOf(at(800)), lines: 1 })).text);
     const before = await readingOf(place);
-    const reached = before.reached.toISOString().slice(0, 19).replace('T', ' ');
+    const reached = secondOf(before.reached);
     microsoft.outage(account, 429, 30);
     assert.equal(
       (await look(session, 'Fjordline')).text,
-      `Microsoft didn't answer for the user's mailbox ${account.address}. Try again later. Microsoft asked Homing to wait 30 seconds, so ask again after that. Nothing moved: reading the user's mailbox ${account.address} has reached ${reached} UTC.`,
+      `Microsoft didn't answer for the user's mailbox ${account.address}. Try again later. Microsoft asked Homing to wait 30 seconds, so ask again after that. Nothing moved: reading the user's mailbox ${account.address} has reached ${reached}.`,
     );
     microsoft.outage(account, 0);
     microsoft.refuse(account);

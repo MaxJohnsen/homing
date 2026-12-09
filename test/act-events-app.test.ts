@@ -120,7 +120,7 @@ describe('what only Ana gets happens at once', () => {
     assert.ok(!made.failed, made.text);
     const [event] = microsoft.events(account);
     assert.deepEqual([event.subject, event.start.toISOString(), event.end.toISOString(), event.attendees ?? []], ['Focus: budget', '2027-01-11T08:00:00.000Z', '2027-01-11T10:00:00.000Z', []]);
-    assert.ok(made.text.startsWith(`Made "Focus: budget", 2027-01-11 08:00 to 10:00 UTC at once in the user's calendar ${account.address}. Nobody's invited, so it went to nobody. It's ${w.ref(event.id)}.`), made.text);
+    assert.ok(made.text.startsWith(`Made "Focus: budget", 2027-01-11 08:00 to 10:00 at once in the user's calendar ${account.address}. Nobody's invited, so it went to nobody. It's ${w.ref(event.id)}.`), made.text);
     assert.equal(microsoft.asked.eventChanges, changes + 1);
     assert.equal(proposalIn(made.text), undefined);
     assert.deepEqual((await ana.browser.json('/api/waiting')).body.waiting ?? [], []);
@@ -156,7 +156,7 @@ describe('what only Ana gets happens at once', () => {
     const meeting = microsoft.schedule(account, { subject: 'Workshop planning', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), organizer: me, attendees: [{ name: 'Ben Ek', address: someone }] });
 
     const moved = await claude.act('calendar.update', { event: ref(block), start: '2027-01-11T13:00:00Z', end: '2027-01-11T15:00:00Z' });
-    assert.ok(moved.text.startsWith('Changed "Focus", 2027-01-11 13:00 to 15:00 UTC (its own time zone: "W. Europe Standard Time") at once'), moved.text);
+    assert.ok(moved.text.startsWith('Changed "Focus", 2027-01-11 13:00 to 15:00 (its own time zone: "W. Europe Standard Time") at once'), moved.text);
     // Moved without a time zone, it keeps its own.
     assert.deepEqual([microsoft.event(account, block)!.start.toISOString(), microsoft.event(account, block)!.zone], ['2027-01-11T13:00:00.000Z', 'W. Europe Standard Time']);
 
@@ -206,7 +206,7 @@ describe('what others get waits for Ana', () => {
       text: 'Hi Ben,\n\nLet’s plan the workshop.\n\nAna',
     });
     assert.ok(!proposed.failed, proposed.text);
-    assert.ok(proposed.text.includes(`: Send an invitation from ${account.address} to <${someone}>, <cara@acme.test>, for "Workshop planning", 2027-01-12 09:00 to 10:00 UTC (its own time zone: "Europe/Oslo"). Nothing has been sent, and nothing in the calendar changed.`), proposed.text);
+    assert.ok(proposed.text.includes(`: Send an invitation from ${account.address} to <${someone}>, <cara@acme.test>, for "Workshop planning", 2027-01-12 09:00 to 10:00 (its own time zone: "Europe/Oslo"). Nothing has been sent, and nothing in the calendar changed.`), proposed.text);
     const id = proposalIn(proposed.text)!;
     assert.equal(microsoft.asked.eventChanges, changes, 'nothing was asked of Microsoft');
     assert.deepEqual(microsoft.events(account), []);
@@ -267,7 +267,7 @@ describe('what others get waits for Ana', () => {
 
     // Her own block is deleted at once, into Deleted Items.
     const deleted = await claude.act('calendar.cancel', { event: ref(block) });
-    assert.ok(deleted.text.startsWith('Deleted "Focus", 2027-01-11 08:00 to 10:00 UTC (its own time zone: "W. Europe Standard Time") at once from the user\'s calendar'), deleted.text);
+    assert.ok(deleted.text.startsWith('Deleted "Focus", 2027-01-11 08:00 to 10:00 (its own time zone: "W. Europe Standard Time") at once from the user\'s calendar'), deleted.text);
     assert.equal(microsoft.event(account, block), undefined);
     assert.ok(microsoft.deletedEvents.some((one) => one.subject === 'Focus'));
 
@@ -298,7 +298,7 @@ describe('what others get waits for Ana', () => {
     const changes = microsoft.asked.eventChanges;
 
     const accepted = await claude.act('calendar.respond', { event: ref(lunch), answer: 'accept' });
-    assert.ok(accepted.text.startsWith(`Answered at once, accepting "Team lunch", 2027-01-14 11:00 to 12:00 UTC (its own time zone: "W. Europe Standard Time"): its organizer, "${cara.name}" <${cara.address}>, was told.`), accepted.text);
+    assert.ok(accepted.text.startsWith(`Answered at once, accepting "Team lunch", 2027-01-14 11:00 to 12:00 (its own time zone: "W. Europe Standard Time"): its organizer, "${cara.name}" <${cara.address}>, was told.`), accepted.text);
     assert.equal(microsoft.event(account, lunch)!.answer, 'accepted');
     assert.deepEqual(microsoft.deliveredTo(cara.address).map((one) => one.meeting), ['accepted']);
     assert.equal(microsoft.event(cara, caras)!.attendees![0].answer, 'accepted');

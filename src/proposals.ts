@@ -10,6 +10,7 @@ import type { FindAccount } from './people.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
+import { when } from './times.ts';
 
 export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send';
 
@@ -72,6 +73,12 @@ export interface Proposal {
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
   outcomeAt: Date | null;
   result: string | null;
+  /**
+   * For an email whose send ended without going, what became of its draft: discarded to Deleted
+   * Items, kept, since it isn't as Homing wrote it any more, or null while it's still in Drafts as far
+   * as Homing knows.
+   */
+  draft: 'discarded' | 'kept' | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -460,7 +467,7 @@ async function rare(s: Session, name: string) {
       and (state in ('rejected', 'withdrawn') or (state = 'open' and expires_at <= now()))
     limit 1
   `;
-  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${declined.at.toISOString().slice(0, 10)}. Don't suggest it again.`, declined.id);
+  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${when(declined.at, 'day')}. Don't suggest it again.`, declined.id);
 }
 
 /**
@@ -568,7 +575,7 @@ export async function suggestArchive(s: Session, input: { spaceId: string; why?:
         and (state in ('approved', 'rejected') or (state = 'withdrawn' and not coalesce((change->>'asked')::boolean, false)))
       order by decided_at desc limit 1
     `;
-    const on = kept?.at.toISOString().slice(0, 10);
+    const on = kept && when(kept.at, 'day');
     if (kept?.approved) throw new NotSuggested(`${space.name} was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
     if (kept) throw new NotSuggested(`The user kept ${space.name} open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
   }
@@ -616,7 +623,7 @@ export async function proposePageArchive(s: Session, input: { pageId: string; re
         and (state in ('approved', 'rejected') or (state = 'withdrawn' and not coalesce((change->>'asked')::boolean, false)))
       order by decided_at desc limit 1
     `;
-    const on = kept?.at.toISOString().slice(0, 10);
+    const on = kept && when(kept.at, 'day');
     if (kept?.approved) throw new NotSuggested(`“${page.title}” was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
     if (kept) throw new NotSuggested(`The user kept “${page.title}” open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
   }
@@ -1976,6 +1983,7 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
     // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
     shown: mail.shown,
+    draft: proposal.draft,
   };
 }
 
@@ -2077,7 +2085,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.
     (
       select jsonb_strip_nulls(jsonb_build_object('space', x.space_included, 'skill', x.skill_included)) from (

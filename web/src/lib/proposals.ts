@@ -136,6 +136,8 @@ export interface EmailSendData extends Sending {
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
+  /** Once it won't be sent: its draft discarded to Deleted Items, kept, since it isn't as Homing wrote it any more, or null while it's still in Drafts. */
+  draft: 'discarded' | 'kept' | null;
 }
 
 /**
@@ -486,8 +488,11 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const yours = Boolean(request?.yours);
   // Withdrawn by you or your assistant: it ended without being decided. Sharing ends when the page moves.
   if (state === 'withdrawn' && proposal.movedTo) return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy} moved its page to ${proposal.movedTo} before you decided it, so nothing was shared.` };
-  // What's left once nothing was sent: an email's draft; nothing in the calendar changed.
-  const left = proposal.send?.what === 'email' ? ' It’s still in your Drafts.' : proposal.send ? ' Nothing in your calendar changed.' : '';
+  // What's left once nothing was sent: an email's draft, in Deleted Items, as it was left, or still in Drafts; nothing in the calendar changed.
+  const draft = proposal.send?.what === 'email' ? proposal.send.draft : undefined;
+  const left = proposal.send?.what === 'email'
+    ? draft === 'discarded' ? ' Its draft is in your Deleted Items, where you can get it back.' : draft === 'kept' ? ' Homing left its draft as it is, since it isn’t as Homing wrote it any more.' : ' It’s still in your Drafts.'
+    : proposal.send ? ' Nothing in your calendar changed.' : '';
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'}, so nothing was sent.${left}` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
   if (action === 'send' && proposal.send) {
