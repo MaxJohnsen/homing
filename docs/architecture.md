@@ -88,7 +88,7 @@ Each routine run is a job, recording who it acted for, which connection it used,
 - In Claude.ai the person can also decide on a card in the conversation, an MCP App. The card's buttons reach Homing over the assistant's own connection, through tools the assistant keeps from the model. So Homing relies on the assistant for that, offers the card only to assistants checked to do it, and records which assistant's card a decision came through. Every other assistant gives the person the link.
 - One restricted database role handles normal operations. Each request or routine sets its person or space for the transaction, and background workers get no elevated access.
 - A separate admin role is used only for migrations and narrowly defined housekeeping, such as deletion cascades and access-table updates. The normal role can't write the access table, and changes spaces and memberships only through database functions that check the caller's rights.
-- It covers sensitive data: content, sources, connections with their places, credentials and uses, model calls, and search data. Purely technical tables don't need the same policies.
+- It covers sensitive data: content, sources, connections with their places, credentials and uses, model calls, the records of assistants' calls, and search data. Purely technical tables don't need the same policies.
 - Sign-in has its own database role and schema. It can't read space data, and Homing's role can't read passwords, passkeys or sessions. An account has the same id as its person, and only accepting an invite creates both.
 - The application still filters explicitly. Row-level security catches missing filters. It is not protection against a fully compromised application.
 
@@ -235,6 +235,21 @@ Homing's own model is optional and comes from the server's settings: an API's ad
 - **Logs.** A failed call logs its model, its purpose and the provider's status, with a code only when it's lowercase letters and underscores, such as `invalid_api_key`, since providers repeat prompts and keys in their errors. A pause logs the limit. Nothing a provider sends goes into an error or a log, and the key goes only in the Authorization header, with redirects refused.
 
 The tests stand in for the provider with a small server that answers as OpenRouter does, refuses a key it doesn't know the way OpenAI does, repeating the key, and can hold, delay or fail a call.
+
+## The record of assistants' calls
+
+Each tool call an assistant makes leaves a row in `assistant_calls` (spec §10). Row-level security shows it only to its person; Homing's role inserts it as them, never while an assistant acts, and can't change or delete it. `forget_old_uses` removes rows older than 90 days in the same sweep as connection uses, by the index on `at`; another, on `(private_to, at)`, reads a person's in order. `ASSISTANT_CALLS` says what a row keeps: `shape`, `full` or `off`, which writes none.
+
+- **Where it's written.** The fetch wrapper in `server.ts` that writes the log line sees every MCP request and parses it once. For `tools/call` it begins a call in `calls.ts` and runs the request inside it, with an `AsyncLocalStorage` note that the tool's handlers write to. Once the answer's last byte is handed over, when the log line's time and size are known too, it queues the row. Nothing waits for it, and it's written outside the call's transaction.
+- **The queue.** Rows are written in turn, up to 100 at once, each person's in one transaction as that person. At most 1,000 wait: when the database falls behind, the oldest goes, which the log says once until the queue empties. A write that fails is dropped, and the log says so once, by the error's code and message alone, until a write works again. Stopping Homing waits up to two seconds for the write under way.
+- **Sessions.** Homing serves each MCP request on its own, so the transport has no session. A person's assistant, by its OAuth client id, begins a new one at `initialize` or `server/discover`, or after 30 minutes without a call. Its id is random and kept in memory, for the 10,000 most recent, so it holds nothing of the token, and a restart begins new ones. The client's name and version are its `clientInfo`, in each request's `_meta` on the 2026 protocol and at `initialize` before it, or else the name it connected with.
+- **What was asked.** `askedOf` in `mcp.ts` shapes the arguments by the tool's schema, and for `act` by the action's: each input under its name, a text as `{ chars, words }`, a reference by its kind, such as `item` or `microsoft`, a bare id as `id`, and booleans, numbers and the values a schema's choices name as they are. An input under a name no tool has is only counted, as `other`. A tool or action that isn't Homing's is `unknown`.
+- **What the answer held.** Handlers count as they answer, with `holds`, by section: `knowledge` (items and pages), `sources`, `documents`, `emails`, `events`, `tasks` and `proposals`, with 0 where they looked and found nothing, and `cut` when the answer says how to go on, as a search by days, a document's stretch or a mailbox's does.
+- **How it ended.** The tool's answer ends the call: `answered`, `refused` when it's an error, or `failed` when Homing didn't mean it or the handler threw. A call the SDK refuses before Homing's tool sees it, such as one whose input doesn't fit, is refused as `bad input`, or `not found` for a tool the assistant doesn't have.
+- **Refusals' names.** One list, in `calls.ts`. Each refusal is named where its sentence is made: `Refused` and `refusedWith` in `mcp.ts` take a name, and so do `AccessDenied` and `SourceRefused`. Other errors carry a reason that maps to one, such as `SpaceRefused`'s, and so does a place's problem, such as `needs attention`. `other` is for one not named yet, and a test lists where.
+- **Full.** A row also keeps the arguments as given, as JSON, and the answer's text, each NUL character as U+FFFD, since PostgreSQL takes none.
+
+On the test database, the median of 200 `search` calls took the same with the record kept as without, about 20 milliseconds, within 0.3 of each other.
 
 ## Export and import
 

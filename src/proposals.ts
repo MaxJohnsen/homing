@@ -309,7 +309,7 @@ async function ruleChange(
   const person = personOf(s.principal);
   if (!person) throw new AccessDenied('Only a person can approve changes to rules.');
   const space = (await listSpaces(s)).find((candidate) => candidate.id === input.spaceId);
-  if (!space) throw new AccessDenied('There is no space with that reference that you can see.');
+  if (!space) throw new AccessDenied('There is no space with that reference that you can see.', 'not found');
 
   if (input.action === 'add rule') {
     const shared = input.shared ?? false;
@@ -327,7 +327,7 @@ async function ruleChange(
   // Only rules in the space itself, not ones reaching it from above, which are changed where they are.
   const rule = await ruleFor(s, input.ruleId);
   if (!rule?.current || rule.spaceId !== space.id) {
-    throw new AccessDenied('There is no rule with that reference in this space that you can see.');
+    throw new AccessDenied('There is no rule with that reference in this space that you can see.', 'not found');
   }
   return {
     spaceId: space.id,
@@ -353,7 +353,7 @@ async function notTwice(s: Session, space: Space, text: string, shared: boolean)
   await s.tx`select pg_advisory_xact_lock(hashtext('homing.suggest:' || ${personOf(s.principal)!}))`;
   const same = (other: string | undefined) => other !== undefined && ruleText(other) === ruleText(text);
   const rule = (await rulesFor(s, space.id)).find((candidate) => candidate.spaceId === space.id && !candidate.includedIn && same(candidate.body) && (candidate.privateTo === null || !shared));
-  if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`);
+  if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`, 'already');
   // A plan that creates a space adds its rules there, not here.
   const waiting = await s.tx<(Pick<Proposal, 'id' | 'change'> & { state: string })[]>`
     select id, change, state from proposals
@@ -364,7 +364,7 @@ async function notTwice(s: Session, space: Space, text: string, shared: boolean)
   const proposal = waiting.find(({ change }) => same(change.text) || (change.steps ?? []).some((step) => step.action === 'add rule' && same(step.text)));
   if (proposal) {
     const who = proposal.state === 'requested' ? "the space's admins" : "the user's approval";
-    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`);
+    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`, 'waiting for the user');
   }
 }
 
@@ -402,10 +402,13 @@ export async function proposeInclude(
 /** Why Homing won't make a suggestion: one is already waiting, or the person declined this one. */
 export class NotSuggested extends Error {
   readonly proposalId: string;
+  /** Whether the user said no to it before, rather than one waiting for them. */
+  readonly declined: boolean;
 
-  constructor(message: string, proposalId: string) {
+  constructor(message: string, proposalId: string, { declined = false } = {}) {
     super(message);
     this.proposalId = proposalId;
+    this.declined = declined;
   }
 }
 
@@ -460,7 +463,7 @@ async function rare(s: Session, name: string) {
       and (state in ('rejected', 'withdrawn') or (state = 'open' and expires_at <= now()))
     limit 1
   `;
-  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${declined.at.toISOString().slice(0, 10)}. Don't suggest it again.`, declined.id);
+  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${declined.at.toISOString().slice(0, 10)}. Don't suggest it again.`, declined.id, { declined: true });
 }
 
 /**
@@ -569,8 +572,8 @@ export async function suggestArchive(s: Session, input: { spaceId: string; why?:
       order by decided_at desc limit 1
     `;
     const on = kept?.at.toISOString().slice(0, 10);
-    if (kept?.approved) throw new NotSuggested(`${space.name} was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
-    if (kept) throw new NotSuggested(`The user kept ${space.name} open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
+    if (kept?.approved) throw new NotSuggested(`${space.name} was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id, { declined: true });
+    if (kept) throw new NotSuggested(`The user kept ${space.name} open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id, { declined: true });
   }
   return insertProposal(s, { spaceId: space.id, action: 'archive space', itemId: null, change: asked ? { asked } : {}, request: false, reason: input.why?.trim() || null });
 }
@@ -617,8 +620,8 @@ export async function proposePageArchive(s: Session, input: { pageId: string; re
       order by decided_at desc limit 1
     `;
     const on = kept?.at.toISOString().slice(0, 10);
-    if (kept?.approved) throw new NotSuggested(`“${page.title}” was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
-    if (kept) throw new NotSuggested(`The user kept “${page.title}” open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
+    if (kept?.approved) throw new NotSuggested(`“${page.title}” was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id, { declined: true });
+    if (kept) throw new NotSuggested(`The user kept “${page.title}” open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id, { declined: true });
   }
   return insertProposal(s, {
     spaceId: page.spaceId,
@@ -765,7 +768,7 @@ export async function proposePlan(
       await stepFits(s, destination, step);
     } catch (error) {
       if (error instanceof SpaceRefused) throw new SpaceRefused(error.reason, `Change ${index + 1}: ${error.message}`);
-      if (error instanceof AccessDenied) throw new AccessDenied(`Change ${index + 1}: ${error.message}`);
+      if (error instanceof AccessDenied) throw new AccessDenied(`Change ${index + 1}: ${error.message}`, error.refusal);
       throw error;
     }
   }
