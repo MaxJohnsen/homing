@@ -69,7 +69,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
           </ul>
         )}
       </Section>
-      {data.microsoft && <Connect space={space} first={data.places.length === 0} connect={actions?.connect} />}
+      {data.microsoft && <Connect space={space} first={!data.places.some((place) => place.kind === 'mailbox')} connect={actions?.connect} />}
       {data.slack && <ConnectSlack space={space} connect={actions?.connect} />}
       {!data.microsoft && !data.slack && <NotSetUp looksAfter={data.looksAfter} />}
     </div>

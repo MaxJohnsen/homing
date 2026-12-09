@@ -25,16 +25,19 @@
 // sent to the channel, and ends without response_metadata; its cursor names
 // where it goes on, a garbled one is refused, and one cut short answers an empty
 // success. Asked for the newest message up to a ts that isn't there, it gives
-// the nearest older one. A thread is the message that began it, then its
-// replies, oldest first. Lists end with an empty cursor, and a page may be
-// empty with a cursor still set. Two messages can share a second. An edit keeps
+// the nearest older one, and a bound with more than six digits after the second
+// is refused. A thread is the message that began it, then its replies, oldest
+// first, whichever of its messages it's asked by; a page after the first starts
+// with a reply, which Slack doesn't document either way. Lists end with an
+// empty cursor, and a page may be empty with a cursor still set, which history
+// and a thread can be made to give too. Two messages can share a second. An edit keeps
 // the ts and no old text; a deleted message with replies leaves a placeholder
 // until its last reply goes; a link preview arrives later without an edit. Text
 // is kept as Slack keeps it, escaped, with mentions, conversations, links and
 // dates in angle brackets. Some messages have no text, no user, or a subtype
 // nobody knows. Names can be empty, hold characters that hide or turn text
 // around, belong to someone in another organization, or be someone Slack won't
-// show. It counts what it's asked, by method.
+// show. It counts what it's asked, by method, and the most it answered at once.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -92,8 +95,11 @@ export interface Post {
   more?: Record<string, unknown>;
 }
 
-/** How Slack answers a request badly, with a 200 all the same. */
-export type Badly = 'not JSON' | 'not what Slack documents';
+/**
+ * How Slack answers a request badly, with a 200 all the same: not as JSON, without what the method
+ * documents, or, for history and a thread, with no message on a page that goes on.
+ */
+export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a cursor';
 
 /** Each method's scopes, and whether it takes JSON as well as a form. */
 const methods: Record<string, { json?: boolean }> = {
@@ -164,6 +170,11 @@ export class SlackStandIn {
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
   /** Whether a GET with a body is refused, as it is from 17 February 2027. */
   refusesGetBodies = true;
+  /** How long each answer takes, in milliseconds, so requests at the same time overlap. */
+  delay = 0;
+  /** The most requests it was answering at once, since a test last set it to 0. */
+  mostAtOnce = 0;
+  private answering = 0;
   private second = Math.floor(Date.UTC(2026, 11, 1, 9) / 1000);
   private sequence = 100;
   private server?: Server;
@@ -231,6 +242,11 @@ export class SlackStandIn {
   /** A channel is archived, which a list leaves out when asked to, after it pages. */
   archive(conversation: string) {
     this.conversations.get(conversation)!.archived = true;
+  }
+
+  /** Someone is added to a conversation. */
+  join(conversation: string, person: Person) {
+    this.conversations.get(conversation)!.members.add(person.id);
   }
 
   private keep(conversation: Kept): string {
@@ -307,15 +323,16 @@ export class SlackStandIn {
   /**
    * The person signs in on Slack's page at this address and allows the app what it asks for, adding to
    * what they allowed it before, or, with enterprise, installs it for their whole Enterprise
-   * organization: where Slack sends their browser back to, with a code and the state.
+   * organization: where Slack sends their browser back to, with a code and the state. With without,
+   * Slack grants less than was asked for.
    */
-  signIn(address: string, person: Person, { enterprise = false, expired = false }: { enterprise?: boolean; expired?: boolean } = {}): string {
+  signIn(address: string, person: Person, { enterprise = false, expired = false, without = [] }: { enterprise?: boolean; expired?: boolean; without?: string[] } = {}): string {
     const asked = new URL(address).searchParams;
     const scopes = (asked.get('user_scope') ?? '').split(',').filter(Boolean);
     if (new URL(address).pathname !== '/oauth/v2/authorize' || asked.get('client_id') !== this.clientId || asked.has('scope') || scopes.some((scope) => !this.manifest.includes(scope))) {
       throw new Error(`Slack wouldn't sign in for ${address}`);
     }
-    const allowed = [...new Set([...(this.consent.get(person.id) ?? []), ...scopes])];
+    const allowed = [...new Set([...(this.consent.get(person.id) ?? []), ...scopes])].filter((scope) => !without.includes(scope));
     this.consent.set(person.id, allowed);
     const code = `${randomDigits(10)}.${randomDigits(12)}.${randomBytes(16).toString('hex')}`;
     this.issued.push(code);
@@ -333,11 +350,11 @@ export class SlackStandIn {
     return back.toString();
   }
 
-  /** A token for the person, as the app's Install App page gives its creator one, with every scope of the manifest. */
-  tokenFor(person: Person): string {
+  /** A token for the person, as the app's Install App page gives its creator one, by default with every scope of the manifest. */
+  tokenFor(person: Person, scopes = this.manifest): string {
     const token = `xoxp-${randomDigits(12)}-${randomDigits(12)}-${randomBytes(16).toString('hex')}`;
     this.issued.push(token);
-    this.tokens.set(token, { person, scopes: [...this.manifest], revoked: false });
+    this.tokens.set(token, { person, scopes: [...scopes], revoked: false });
     return token;
   }
 
@@ -345,7 +362,18 @@ export class SlackStandIn {
     return kept.messages.find((message) => message.ts === ts);
   }
 
+  /** A request, answered after the delay, counting how many it answers at once. */
   private async handle(req: IncomingMessage): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
+    this.mostAtOnce = Math.max(this.mostAtOnce, ++this.answering);
+    try {
+      if (this.delay) await new Promise((resolve) => setTimeout(resolve, this.delay));
+      return await this.request(req);
+    } finally {
+      this.answering--;
+    }
+  }
+
+  private async request(req: IncomingMessage): Promise<{ status: number; body: unknown; headers?: Record<string, string> }> {
     const url = new URL(req.url ?? '/', this.url);
     let text = '';
     for await (const chunk of req) text += chunk;
@@ -387,6 +415,7 @@ export class SlackStandIn {
     const bad = this.badly.get(workspace.id);
     if (answer.ok === true && bad?.only.test(method)) {
       if (bad.how === 'not JSON') return { status: 200, body: '<html><body>Something went wrong</body></html>', headers };
+      if (bad.how === 'empty with a cursor') return { status: 200, body: { ...answer, messages: [], has_more: true, response_metadata: { next_cursor: cursorTo(`${this.second}.000000`) } }, headers };
       const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels' }[method];
       if (documented) delete answer[documented];
     }
@@ -457,6 +486,8 @@ export class SlackStandIn {
         if (!has(needed)) return missing(needed);
         if (method === 'conversations.info') return { ok: true, channel: { ...conversationOf(kept), ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }) } };
         if (method === 'conversations.members') return this.page('members', [...kept.members], args, (id) => id);
+        // A bound that isn't a time as Slack keeps one, to the millionth of a second at most.
+        for (const bound of ['latest', 'oldest'] as const) if (args[bound] !== undefined && !/^\d+(\.\d{1,6})?$/.test(args[bound])) return { ok: false, error: `invalid_ts_${bound}` };
         return method === 'conversations.history' ? this.history(kept, args) : this.replies(kept, args);
       }
     }

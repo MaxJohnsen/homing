@@ -136,13 +136,15 @@ People connect their Slack account from a space's Connections. For that, your Ho
      token_rotation_enabled: false
    ```
 
+   The manifest holds every permission Homing's Slack support will use. Homing asks each person only for what it uses so far: reading messages, and people's names.
+
 2. Leave token rotation and PKCE off: neither can be turned off again, and Homing refuses a rotating token. Leave Manage Distribution as it is. An app installed outside the workspace it was created in is limited by Slack to one request a minute.
 3. Under Basic Information, App Credentials, copy the Client ID and the Client Secret into `.env` as `SLACK_CLIENT_ID` and `SLACK_CLIENT_SECRET`. Then `docker compose up -d`.
 
 ### For a workspace
 
 - **Who can connect.** Full members of the workspace the app was created in. A guest can't: Slack lets guests authorize no app. Another workspace needs its own app and its own Homing setting, which Homing doesn't take yet. Neither does it take an install for a whole Enterprise organization.
-- **Approval.** Where the workspace approves apps first, a member's first sign-in becomes a request to its owners, listing the permissions above. Slack shows a banner that the app isn't reviewed by Slack.
+- **Approval.** Where the workspace approves apps first, a member's first sign-in becomes a request to its owners, listing the permissions Homing asks for. Slack shows a banner that the app isn't reviewed by Slack.
 - **Stopping.** An owner removes the app, or a person removes it under their own apps in Slack, and each connection needs attention the next time Homing uses it. Homing also asks Slack once a day whether each sign-in still works. Revoking an account in Homing deletes Homing's sign-in. It doesn't remove the app in Slack.
 - **What Homing keeps.** Each person's sign-in, sealed, and no message. It remembers the names of people and conversations it read, in memory, for ten minutes.
 - **Limits.** Slack allows about 50 requests a minute for reading. Homing asks at most 40 times for one message and its thread, and says when Slack asks it to wait.

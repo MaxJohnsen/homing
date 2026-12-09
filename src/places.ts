@@ -615,8 +615,11 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   if (!connector) throw new SourceRefused(noItem(named));
   const ref = parseReference(broker.connectors, reference);
   if (!ref) throw new SourceRefused(`"${reference.trim()}" isn't ${named.anItem}'s reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
-  // Nothing is kept of a kind whose items aren't sources, such as a message, and the system isn't asked.
-  if (!named.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${named.anItem} as a source. Save what the user wants kept without it.`);
+  // Nothing is kept of a kind whose items aren't sources, such as a message, by the place's own kind, and the system isn't asked.
+  const cited = await placeNamed(broker, principal, ref);
+  if (!cited) throw new SourceRefused(noItem(named));
+  const its = wordsOf(connector, cited.kind);
+  if (!its.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${its.anItem} as a source. Save what the user wants kept without it.`);
   const read = await readFor(broker, principal, ref, { related: false });
   if (!read) throw new SourceRefused(noItem(named));
   if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`);

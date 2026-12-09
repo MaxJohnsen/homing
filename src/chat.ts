@@ -27,8 +27,9 @@ export type Conversation =
   | { sort: 'direct message' | 'group conversation'; people: Party[] };
 
 /**
- * Who wrote a message: a person; an app, by the name it chose, which says nothing of who wrote it;
- * the system itself, as for a line saying who joined; or someone Homing can't name.
+ * Who wrote a message: a person, perhaps one whose name Homing didn't look up this time; an app, by
+ * the name it chose, which says nothing of who wrote it; the system itself, as for a line saying who
+ * joined; or someone Homing can't name.
  */
 export type Writer = { person: Party } | { app: string | null } | 'system' | null;
 
@@ -51,17 +52,29 @@ export interface Message {
 }
 
 /**
- * A message as a list of them gives it, such as its thread: who wrote it, when, and its words. An
- * app, the system, a placeholder and someone Homing can't name are no one it names there: reading
- * the message says which.
+ * A message as a list of them gives it, such as its thread: who wrote it, when, and its words. A
+ * placeholder says it was deleted. The system and someone Homing can't name are no one it names
+ * there: reading the message says which.
  */
 export function messageFound(message: Message): Found {
   const words = message.deleted || message.by === 'system' ? undefined : message.text;
-  return { id: message.id, title: null, at: message.at, author: writerOf(message.by), audience: 'unknown', conversation: message.thread, ...(words !== undefined && { preview: words }) };
+  return {
+    id: message.id,
+    title: null,
+    at: message.at,
+    author: writerOf(message.by),
+    audience: 'unknown',
+    conversation: message.thread,
+    ...(words !== undefined && { preview: words }),
+    ...(message.deleted && { deleted: true }),
+  };
 }
 
-/** The person who wrote a message, or null for anyone else. */
-const writerOf = (by: Writer) => (by && by !== 'system' && 'person' in by ? by.person : null);
+/** Who wrote a message, a person or an app, or null for anyone else. */
+function writerOf(by: Writer): Party | null {
+  if (!by || by === 'system') return null;
+  return 'person' in by ? by.person : { name: by.app, address: null, app: true };
+}
 
 /**
  * A message as Homing reads it: who wrote it, when, where, when it was edited, its files by name, its
@@ -72,8 +85,7 @@ const writerOf = (by: Writer) => (by && by !== 'system' && 'person' in by ? by.p
 export function messageItem(message: Message, where: Conversation, related: Message[], more: Item['moreRelated']): Item {
   const fields: Item['fields'] = [];
   const by = message.by;
-  if (by && by !== 'system') fields.push('person' in by ? ['From', { party: by.person }] : ['From an app', { party: { name: by.app, address: null } }]);
-  else if (by === null && !message.deleted) fields.push(['From', { party: null }]);
+  if (by !== 'system' && !(by === null && message.deleted)) fields.push(['From', { party: writerOf(by) }]);
   fields.push(['Date', { at: message.at }], whereField(where));
   if (message.edited) fields.push(['Edited', { at: message.edited }]);
   if (message.files.length) fields.push(['Files, by name only', { texts: message.files }]);

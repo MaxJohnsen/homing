@@ -273,6 +273,10 @@ export interface Words {
 export interface Party {
   name: string | null;
   address: string | null;
+  /** An app, such as one posting in a chat, whose name says nothing of who wrote what it posted. */
+  app?: boolean;
+  /** Someone whose name Homing didn't look up this time, as when one use had asked the system as much as it may. */
+  notLookedUp?: boolean;
 }
 
 /** Who could see an item where it lives, as Homing read it: people, such as an email's To and Cc, or unknown. */
@@ -291,8 +295,11 @@ export interface Envelope {
   conversation?: string | null;
 }
 
-/** An item a search found, with its first words, as the system gives them. */
-export type Found = Envelope & { preview?: string };
+/**
+ * An item a search found, with its first words, as the system gives them, or a placeholder the
+ * system left where one was deleted, such as a message a thread began with.
+ */
+export type Found = Envelope & { preview?: string; deleted?: boolean };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {
@@ -317,6 +324,8 @@ export interface Item {
   moreRelated: { earlier: boolean; later: boolean };
   /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
   withheld?: string;
+  /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
+  namesNotLookedUp?: number;
   /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
   excerpt?(words?: string): string;
 }

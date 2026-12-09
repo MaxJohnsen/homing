@@ -1,6 +1,7 @@
 // Asks real Slack, read-only, what Homing's Slack connector and its stand-in rely on, the questions
 // of issue #192's "To confirm against Slack before merging". Its maintainer runs it once, with a
-// user token from the Slack app's Install App page, made from the manifest in docs/deployment.md:
+// user token from the Slack app's Install App page, made from the manifest in docs/deployment.md,
+// which holds every scope of the manifest, so it also asks what later pull requests need:
 //
 //   SLACK_LIVE_TOKEN=xoxp-… node test/slack-live.ts
 //
@@ -17,6 +18,10 @@ import { join } from 'node:path';
 
 /** A message as Slack gives it. */
 type Raw = Record<string, unknown> & { ts: string };
+
+/** The user scopes connecting asks for, as src/slack.ts has them, and those the manifest holds for later pull requests. */
+export const reading = ['channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read'];
+const searching = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
 
 /** Which of two ts comes first. */
 const order = (a: string, b: string) => {
@@ -68,10 +73,11 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     return;
   }
   say(`a user token, not a rotating one: ${yes(token.startsWith('xoxp-'))}`);
-  const manifest = ['channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read', 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'];
-  const missing = manifest.filter((scope) => !who.scopes.includes(scope));
-  say(`the token holds every scope of the manifest: ${yes(missing.length === 0)}${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
-  say(`the token holds more than the manifest: ${yes(who.scopes.some((scope) => !manifest.includes(scope)))}`);
+  const missing = reading.filter((scope) => !who.scopes.includes(scope));
+  say(`the token holds every scope connecting asks for: ${yes(missing.length === 0)}${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
+  const searches = searching.every((scope) => who.scopes.includes(scope));
+  const todos = who.scopes.includes('todos:read');
+  say(`the token holds the search scopes: ${yes(searches)}; todos:read: ${yes(todos)}; anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, 'todos:read'].includes(scope)))}`);
 
   // The conversations the person is in, a page of 200 at a time, following the cursor, ten pages at most.
   const conversations: Record<string, unknown>[] = [];
@@ -141,6 +147,8 @@ export async function askSlack(site: string, token: string, say: (line: string) 
       say(`a ts that isn't there, as both bounds: ${bounded.body.ok === true ? `${messagesOf(bounded.body).length} messages` : failed(bounded)}`);
       const one = await ask('conversations.history', { channel: busiest.id, latest: older.ts, inclusive: 'true', limit: '1' });
       say(`a ts that's there, asked as latest: gives that message: ${yes(messagesOf(one.body)[0]?.ts === older.ts)}`);
+      const longer = await ask('conversations.history', { channel: busiest.id, latest: `${older.ts.split('.')[0]}.12345678`, inclusive: 'true', limit: '1' });
+      say(`a latest with eight digits after the second: ${longer.body.ok === true ? `ok, ${messagesOf(longer.body).length} messages` : failed(longer)}`);
     } else say('a ts that isn’t there: no gap between two messages to ask about');
   } else say('a ts that isn’t there: no two messages in different seconds to ask about');
 
@@ -152,6 +160,41 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   say(`messages without text: ${all.filter((one) => typeof one.text !== 'string' || !one.text).length}; without user: ${all.filter((one) => typeof one.user !== 'string').length}; with bot_id and a user: ${all.filter((one) => typeof one.bot_id === 'string' && typeof one.user === 'string').length}; edited: ${all.filter((one) => one.edited).length}`);
   const placeholder = all.find((one) => one.subtype === 'tombstone');
   say(`a placeholder of a deleted message with replies: ${placeholder ? `found, with fields ${keysOf(placeholder)}; user is USLACKBOT: ${yes(placeholder.user === 'USLACKBOT')}` : 'none found; delete a message with replies in a test channel and run again'}`);
+  if (placeholder) {
+    const where = histories.find((history) => history.messages.includes(placeholder))!;
+    const thread = await ask('conversations.replies', { channel: where.id, ts: placeholder.ts, limit: '100' });
+    const [first] = messagesOf(thread.body);
+    say(`conversations.replies by the placeholder: ${thread.body.ok === true ? `the placeholder first: ${yes(first?.ts === placeholder.ts)}; its subtype tombstone there: ${yes(first?.subtype === 'tombstone')}; replies after it: ${messagesOf(thread.body).length - 1}` : failed(thread)}`);
+  }
+
+  // People as users.info gives them: the token's own, and those who wrote the first messages.
+  const authors = [...new Set([String(who.body.user_id), ...all.map((one) => one.user).filter((user): user is string => typeof user === 'string' && user !== 'USLACKBOT')])].slice(0, 6);
+  const fields = { answered: 0, display: 0, emptyDisplay: 0, real: 0, profileReal: 0, bot: 0 };
+  const refusedPeople = new Map<string, number>();
+  for (const author of authors) {
+    const answer = await ask('users.info', { user: author });
+    const user = answer.body.user as Record<string, unknown> | undefined;
+    if (answer.body.ok !== true || typeof user !== 'object' || user === null) {
+      refusedPeople.set(failed(answer), (refusedPeople.get(failed(answer)) ?? 0) + 1);
+      continue;
+    }
+    const profile = (typeof user.profile === 'object' && user.profile !== null ? user.profile : {}) as Record<string, unknown>;
+    fields.answered++;
+    if ('display_name' in profile) fields.display++;
+    if (profile.display_name === '') fields.emptyDisplay++;
+    if ('real_name' in user) fields.real++;
+    if ('real_name' in profile) fields.profileReal++;
+    if ('is_bot' in user) fields.bot++;
+  }
+  say(
+    `users.info for ${authors.length} people: ${fields.answered} answered${[...refusedPeople].map(([error, count]) => `, ${count} ${error}`).join('')}; ` +
+      `profile.display_name there: ${fields.display}, empty: ${fields.emptyDisplay}; real_name there: ${fields.real}; profile.real_name there: ${fields.profileReal}; is_bot there: ${fields.bot}`,
+  );
+  const group = conversations.find((one) => one.is_mpim === true);
+  if (group) {
+    const members = await ask('conversations.members', { channel: String(group.id), limit: '20' });
+    say(`conversations.members for a group conversation: ${members.body.ok === true ? `ok, ${Array.isArray(members.body.members) ? members.body.members.length : 'no'} members; next_cursor set: ${yes(cursorOf(members.body) !== undefined)}` : failed(members)}`);
+  } else say('conversations.members for a group conversation: no group conversation to ask about');
 
   // A thread with three replies or more.
   const threadIn = histories.find((history) => history.messages.some((one) => Number(one.reply_count) >= 3));
@@ -169,7 +212,24 @@ export async function askSlack(site: string, token: string, say: (line: string) 
       const from = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, inclusive: 'true', limit: '100' })).body);
       say(`conversations.replies from one reply on: the one that began it first: ${yes(from[0]?.ts === parent.ts)}; that reply first after it: ${yes(from.find((one) => one.ts !== parent.ts)?.ts === second.ts)}`);
       const byReply = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: second.ts, limit: '1000' })).body);
-      say(`conversations.replies asked by a reply's ts: the whole thread: ${yes(byReply.length === thread.length)}`);
+      say(`conversations.replies asked by a reply's ts: the whole thread: ${yes(byReply.length === thread.length)}; the one that began it first: ${yes(byReply[0]?.ts === parent.ts)}`);
+      const known = new Set([...thread, ...threadIn.messages].map((one) => one.ts));
+      const absent = `${parent.ts.split('.')[0]}.999999`;
+      if (!known.has(absent)) {
+        const nothing = await ask('conversations.replies', { channel: threadIn.id, ts: absent, limit: '100' });
+        say(`conversations.replies asked by a ts that isn't there: ${nothing.body.ok === true ? `ok, ${messagesOf(nothing.body).length} messages` : failed(nothing)}`);
+      }
+      // A short page of the thread, and the one after it.
+      const short = await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, limit: '2' });
+      const page = messagesOf(short.body);
+      const after = cursorOf(short.body);
+      const shortReplies = page.filter((one) => one.ts !== parent.ts);
+      say(`conversations.replies with limit 2: ${page.length} messages; the one that began it among them: ${yes(page.some((one) => one.ts === parent.ts))}; it counts toward the limit: ${yes(shortReplies.length < 2)}; next_cursor set: ${yes(after !== undefined)}`);
+      if (after) {
+        const nextPage = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, limit: '2', cursor: after })).body);
+        const following = replies[replies.findIndex((one) => one.ts === shortReplies.at(-1)?.ts) + 1];
+        say(`its next page: ${nextPage.length} messages; repeats the one that began it: ${yes(nextPage.some((one) => one.ts === parent.ts))}; its first reply is the one after the first page's: ${yes(nextPage.find((one) => one.ts !== parent.ts)?.ts === following?.ts)}`);
+      }
       const missingReply = `${second.ts.split('.')[0]}.999999`;
       if (order(missingReply, second.ts) > 0 && (!replies[2] || order(missingReply, replies[2].ts) < 0)) {
         const nearest = await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: missingReply, inclusive: 'true', limit: '100' });
@@ -194,11 +254,12 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   }
 
   say('# PR 2: finding by words');
-  say(`the token holds the search scopes: ${yes(['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'].every((scope) => who.scopes.includes(scope)))}`);
-  const search = await ask('assistant.search.context', { query: 'the', limit: '20' });
-  const results = (search.body.results as { messages?: unknown } | undefined)?.messages;
-  say(`assistant.search.context: ${search.body.ok === true ? `ok, ${Array.isArray(results) ? results.length : 'no'} messages; fields of the answer ${keysOf(search.body)}; of a message ${keysOf(Array.isArray(results) ? results[0] : undefined)}` : failed(search)}`);
-  say(`history kept its pace while holding the search scopes: ${passed < 10 || (most <= 100 && busiest.next) ? 'no' : most > 100 ? 'yes' : 'not checkable, as no channel asked about has more than 100 messages'}`);
+  if (searches) {
+    const search = await ask('assistant.search.context', { query: 'the', limit: '20' });
+    const results = (search.body.results as { messages?: unknown } | undefined)?.messages;
+    say(`assistant.search.context: ${search.body.ok === true ? `ok, ${Array.isArray(results) ? results.length : 'no'} messages; fields of the answer ${keysOf(search.body)}; of a message ${keysOf(Array.isArray(results) ? results[0] : undefined)}` : failed(search)}`);
+    say(`history kept its pace while holding the search scopes: ${passed < 10 || (most <= 100 && busiest.next) ? 'no' : most > 100 ? 'yes' : 'not checkable, as no channel asked about has more than 100 messages'}`);
+  } else say('assistant.search.context: not granted');
 
   say('# PR 7: what waits');
   const directs = conversations.filter((one) => one.is_im === true);
@@ -219,8 +280,10 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     const after = ((await ask('conversations.info', { channel: String(directs[0].id) })).body.channel as Record<string, unknown> | undefined)?.last_read;
     say(`reading a direct message leaves its read mark where it was: ${yes(before === after)}`);
   }
-  const todos = await ask('todos.list', { limit: '3' });
-  say(`todos.list: ${todos.body.ok === true ? `ok, fields of the answer ${keysOf(todos.body)}` : failed(todos)}`);
+  if (todos) {
+    const saved = await ask('todos.list', { limit: '3' });
+    say(`todos.list: ${saved.body.ok === true ? `ok, fields of the answer ${keysOf(saved.body)}` : failed(saved)}`);
+  } else say('todos.list: not granted');
 
   say(`# Asked: ${Object.entries(asked).map(([method, count]) => `${method} ${count}`).join(', ')}`);
 }

@@ -203,11 +203,10 @@ test('Slack’s markup reads as plain text, people and channels by name, and an 
   // An app says it's one, by the name it chose, and a person's user that's an app's is an app too.
   const deploys = slack.post(channel, { text: 'Build 902 is live', more: { subtype: 'bot_message', bot_id: 'B0DEPLOYS1', username: 'Cara\u202e Lund' } });
   const opened = (await claude.call('read', { ref: `slack:${place}:${channel}/${deploys}` })).text;
-  assert.ok(opened.includes('\nFrom an app: "Cara Lund"\n'), opened);
-  assert.doesNotMatch(opened, /\nFrom: /);
+  assert.ok(opened.includes('\nFrom: "Cara Lund", an app\n'), opened);
   const robot = slack.person(w.workspace, 'Release bot', { bot: true });
   const release = slack.post(channel, { user: robot, text: 'Released.', more: { bot_id: 'B0RELEASE1', bot_profile: { name: 'Release bot', user_id: robot.id } } });
-  assert.ok((await claude.call('read', { ref: `slack:${place}:${channel}/${release}` })).text.includes('\nFrom an app: "Release bot"\n'));
+  assert.ok((await claude.call('read', { ref: `slack:${place}:${channel}/${release}` })).text.includes('\nFrom: "Release bot", an app\n'));
 
   // A line the system wrote, or one of a subtype Homing doesn't know, is nobody's message, and the ten before a message leave it out.
   const joined = slack.post(channel, { user: people.ben, text: `<@${people.ben.id}> has joined the channel`, more: { subtype: 'channel_join' } });
@@ -222,11 +221,14 @@ test('Slack’s markup reads as plain text, people and channels by name, and an 
   assert.ok(latest.includes('The message has no text.'), latest);
   // A message outside a thread reads with the ten before it, oldest first, without what the system wrote.
   assert.ok(latest.includes('\n## Messages before it, oldest first\n'), latest);
-  // An app's message is from no one the list names: reading it says it's an app.
-  assert.ok(latest.includes(`- ${at(release)}, from someone unknown: "Released." (slack:${place}:${channel}/${release})\n`), latest);
+  // An app's message says it's an app in a list too.
+  assert.ok(latest.includes(`- ${at(release)}, from "Release bot", an app: "Released." (slack:${place}:${channel}/${release})\n`), latest);
   assert.ok(latest.includes(`- ${at(ts)}, from "Ana Berg": "Q&A on the <draft> with @Cara Lund`), latest);
-  assert.ok(latest.endsWith(`(slack:${place}:${channel}/${nothing}), this message`), latest);
+  assert.ok(latest.includes(`(slack:${place}:${channel}/${nothing}), this message\n`), latest);
   for (const left of [joined, odd]) assert.ok(!latest.includes(left), latest);
+  // The oldest before it began a thread, which reads with its thread, so it's left off, to be reached by reading the oldest listed.
+  assert.ok(!latest.includes(`${channel}/${w.review})`), latest);
+  assert.ok(latest.endsWith('There are earlier messages, which this leaves out: read the oldest one listed here to see them.'), latest);
   await closeAll(w);
 });
 
@@ -273,11 +275,11 @@ test('a deleted message with replies shows only its replies, and once they go, i
   assert.ok(!read.failed, read.text);
   assert.ok(read.text.includes('The message was deleted, so only its thread is left.\n'), read.text);
   assert.doesNotMatch(read.text, /This message was deleted|Review moved|```|\nFrom/);
-  assert.ok(read.text.includes(`- ${at(review)}, from someone unknown (slack:${place}:${channel}/${review}), this message\n`), read.text);
+  assert.ok(read.text.includes(`- ${at(review)}, deleted (slack:${place}:${channel}/${review}), this message\n`), read.text);
   assert.ok(read.text.includes(`from "Ben Moe": "19th works."`), read.text);
-  // A reply reads with it too, and shows nobody as its author.
+  // A reply reads with it too, listed as deleted.
   const reply = (await claude.call('read', { ref: `slack:${place}:${channel}/${review}/${replies[1]}` })).text;
-  assert.ok(reply.includes(`- ${at(review)}, from someone unknown (slack:${place}:${channel}/${review})\n`), reply);
+  assert.ok(reply.includes(`- ${at(review)}, deleted (slack:${place}:${channel}/${review})\n`), reply);
   for (const ts of replies) slack.remove(channel, `${ts}`);
   assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` }), { failed: true, text: `That message isn't in the user's chat ${address} any more.` });
   await closeAll(w);
@@ -333,6 +335,148 @@ test('a thread of 250 replies goes on, a hundred at a time, with none skipped or
   await closeAll(w);
 });
 
+test('a thread of a hundred long replies goes on over several answers of about 20,000 characters, with none skipped or twice', async () => {
+  const w = await world();
+  const { place, channel, people, claude } = w;
+  const thread = slack.post(channel, { user: people.cara, text: 'Long replies, please.' });
+  // Each a thousand characters, and the fifth half as long again.
+  const replies = Array.from({ length: 100 }, (_, n) => slack.post(channel, { user: n % 2 ? people.ana : people.ben, text: `Reply ${n + 1}. `.padEnd(n === 4 ? 1_500 : 1_000, 'x'), thread }));
+  const seen: string[] = [];
+  let cut = false;
+  let next = `${thread}`;
+  for (let answers = 0; ; answers++) {
+    assert.ok(answers < 20, 'it ends');
+    const read = (await claude.call('read', { ref: `slack:${place}:${channel}/${next}` })).text;
+    const list = read.slice(read.indexOf('## Its thread'));
+    assert.ok(list.length < 22_000, `${list.length} characters`);
+    cut ||= list.includes(`: "Reply 5. ${'x'.repeat(991)}…", its first 1,000 characters (slack:${place}:${channel}/${thread}/${replies[4]})`);
+    const listed = [...read.matchAll(new RegExp(`\\(slack:${place}:${channel}/${thread}/(\\d+\\.\\d+)\\)`, 'g'))].map((match) => match[1]);
+    // Read to go on, the newest listed shows again as this message, and nothing else does.
+    seen.push(...(listed[0] === seen.at(-1) ? listed.slice(1) : listed));
+    const goOn = new RegExp(`The thread has later messages, which this leaves out: read slack:${place}:${channel}/${thread}/(\\d+\\.\\d+) to go on from there\\.`).exec(read)?.[1];
+    if (goOn) next = `${thread}/${goOn}`;
+    else if (read.includes('The thread has later messages, which this leaves out: read the newest one listed here to see them.')) next = `${thread}/${listed.at(-1)}`;
+    else break;
+  }
+  assert.deepEqual(seen, replies);
+  assert.ok(cut, 'a reply cut short says so');
+  await closeAll(w);
+});
+
+test('reading the oldest message listed before one goes on to those before it, never into a thread', async () => {
+  const w = await world();
+  const { place, people, claude } = w;
+  const notes = slack.channel(w.workspace, 'acme-notes', [people.ana, people.cara]);
+  const older = Array.from({ length: 5 }, (_, n) => slack.post(notes, { user: people.cara, text: `Older note ${n + 1}.` }));
+  const question = slack.post(notes, { user: people.ana, text: 'A question.' });
+  slack.post(notes, { user: people.cara, text: 'An answer.', thread: question });
+  const newer = Array.from({ length: 10 }, (_, n) => slack.post(notes, { user: people.ana, text: `Note ${n + 1}.` }));
+  // Eleven to read, the newest and the ten before it, the oldest of them the question, which began a thread.
+  const seen = new Set<string>();
+  let next = newer[9];
+  for (let answers = 0; ; answers++) {
+    assert.ok(answers < 5, 'it ends');
+    const read = (await claude.call('read', { ref: `slack:${place}:${notes}/${next}` })).text;
+    const listed = [...read.matchAll(new RegExp(`\\(slack:${place}:${notes}/(\\d+\\.\\d+)\\)`, 'g'))].map((match) => match[1]);
+    if (answers === 0) assert.deepEqual(listed, newer, read);
+    for (const ts of listed) seen.add(ts);
+    if (!read.includes('There are earlier messages, which this leaves out: read the oldest one listed here to see them.')) break;
+    next = listed[0];
+  }
+  assert.deepEqual([...older, question].filter((ts) => !seen.has(ts)), []);
+
+  // With only threads before it, nothing goes on from a message.
+  const busy = slack.channel(w.workspace, 'acme-busy', [people.ana]);
+  for (let n = 0; n < 11; n++) slack.post(busy, { user: people.ana, text: 'More.', thread: slack.post(busy, { user: people.cara, text: `Topic ${n + 1}.` }) });
+  const alone = (await claude.call('read', { ref: `slack:${place}:${busy}/${slack.post(busy, { user: people.ana, text: 'Last.' })}` })).text;
+  assert.doesNotMatch(alone, /earlier messages|before it/, alone);
+  await closeAll(w);
+});
+
+test('a message in a private channel Ana is added to reads at once, though it wasn’t there for her a moment before', async () => {
+  const w = await world();
+  const { place, people, claude, address } = w;
+  const board = slack.channel(w.workspace, 'acme-board', [people.cara], { private: true });
+  const ts = slack.post(board, { user: people.cara, text: 'The board meets on Friday.' });
+  const reference = `slack:${place}:${board}/${ts}`;
+  assert.deepEqual(await claude.call('read', { ref: reference }), { failed: true, text: `That message isn't in the user's chat ${address} any more.` });
+  slack.join(board, people.ana);
+  const read = await claude.call('read', { ref: reference });
+  assert.ok(!read.failed && read.text.includes('In the private channel: "acme-board"\n') && read.text.includes('The board meets on Friday.'), read.text);
+  await closeAll(w);
+});
+
+test('the names Homing remembers are each connection’s own: Cara doesn’t learn the name of a channel only Ana is in', async () => {
+  const w = await world();
+  const { acme, cara, place, channel, people, claude, carasClaude } = w;
+  const caras = await connect(cara, acme, people.cara);
+  const [{ place: hers }] = await admin<{ place: string }[]>`select id as place from places where connection_id = ${caras}`;
+  const secret = slack.channel(w.workspace, 'acme-secret', [people.ana], { private: true });
+  const ts = slack.post(channel, { user: people.ana, text: `The notes are in <#${secret}>.` });
+  const anas = (await claude.call('read', { ref: `slack:${place}:${channel}/${ts}` })).text;
+  assert.ok(anas.includes('The notes are in #acme-secret.\n'), anas);
+  const carasRead = (await carasClaude.call('read', { ref: `slack:${hers}:${channel}/${ts}` })).text;
+  assert.ok(carasRead.includes('The notes are in #a private channel.\n'), carasRead);
+  assert.doesNotMatch(carasRead, /acme-secret/);
+  await closeAll(w);
+});
+
+test('a thread by 60 people asks Slack at most 40 times, 4 at once, and says how many names Homing didn’t look up, apart from who Slack won’t show', async () => {
+  const w = await world();
+  const { place, channel, people, claude } = w;
+  const hidden = slack.person(w.workspace, 'Gunnar Lie', { hidden: true });
+  const [general, random] = [slack.channel(w.workspace, 'general', [people.ana]), slack.channel(w.workspace, 'random', [people.ana])];
+  const thread = slack.post(channel, { user: people.cara, text: `Who's coming? Not <@${hidden.id}>. See <#${general}> and <#${random}>.` });
+  const crowd = Array.from({ length: 60 }, (_, n) => slack.person(w.workspace, `Person ${n + 1}`));
+  for (const someone of crowd) slack.post(channel, { user: someone, text: 'Me.', thread });
+  const reference = `slack:${place}:${channel}/${thread}`;
+  const asked = () => Object.values(slack.asked).reduce((sum, count) => sum + count, 0);
+  const reading = async () => {
+    const before = asked();
+    slack.mostAtOnce = 0;
+    const read = (await claude.call('read', { ref: reference })).text;
+    assert.ok(asked() - before <= 40, `${asked() - before} requests`);
+    assert.ok(slack.mostAtOnce <= 4, `${slack.mostAtOnce} at once`);
+    return read;
+  };
+  slack.delay = 20;
+  try {
+    // The message, its thread and where it is, then 37 names: Cara's, the one Slack won't show, and 35 of the crowd.
+    const first = await reading();
+    assert.ok(first.endsWith("\n\nHoming didn't look up 27 names this time: `read` this again to see them."), first);
+    assert.ok(first.includes("Who's coming? Not @someone. See #a channel Homing didn't look up and #a channel Homing didn't look up.\n"), first);
+    assert.equal(first.split(`from someone Homing didn't look up: "Me."`).length - 1, 25, first);
+    assert.ok(first.includes(`from "Person 35": "Me."`) && !first.includes('someone unknown'), first);
+    // Read again, Homing asks only for what it didn't find, and names everyone it can.
+    const again = await reading();
+    assert.doesNotMatch(again, /look up/);
+    assert.ok(again.includes('See #general and #random.\n') && crowd.every((_, n) => again.includes(`from "Person ${n + 1}": "Me."`)), again);
+  } finally {
+    slack.delay = 0;
+  }
+  // Slack asking Homing to wait before it gives a name is the same: not looked up, never someone Slack won't show.
+  const late = slack.person(w.workspace, 'Ida Holt');
+  const ts = slack.post(channel, { user: late, text: `Ask <@${hidden.id}>.` });
+  slack.limits['users.info'] = 0;
+  const waited = (await claude.call('read', { ref: `slack:${place}:${channel}/${ts}` })).text;
+  delete slack.limits['users.info'];
+  assert.ok(waited.includes("From: someone Homing didn't look up\n") && waited.includes("Ask @someone Homing didn't look up.\n"), waited);
+  assert.ok(waited.endsWith("Homing didn't look up 2 names this time: `read` this again to see them."), waited);
+  await closeAll(w);
+});
+
+test('a reference Slack can’t have reads as not there, never as Slack not answering', async () => {
+  const w = await world();
+  const { place, channel, review, replies, people, claude, address } = w;
+  const long = slack.post(channel, { user: people.cara, text: 'A long thread.' });
+  for (let n = 0; n < 120; n++) slack.post(channel, { user: people.ben, text: `Reply ${n + 1}.`, thread: long, sameSecond: n % 2 === 1 });
+  // A reply's ts where its thread's should be, and ts Slack refuses as latest, and as oldest deep in a thread.
+  for (const id of [`${replies[0]}/${replies[1]}`, `${review.split('.')[0]}.12345678`, `${long}/${long.split('.')[0]}.12345678`]) {
+    assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${id}` }), { failed: true, text: `That message isn't in the user's chat ${address} any more.` }, id);
+  }
+  await closeAll(w);
+});
+
 describe('each way Slack refuses or answers badly gives Ana one sentence, and needs her only when it’s hers to fix', () => {
   test('a token Slack revokes marks the connection once, and no token is in any answer or log', async () => {
     const w = await world();
@@ -355,7 +499,7 @@ describe('each way Slack refuses or answers badly gives Ana one sentence, and ne
     await closeAll(w);
   });
 
-  test('a 429, an HTML 503 and ok true without messages each say so, and none blames her connection', async () => {
+  test('a 429, an HTML 503, ok true without messages and a page with none that goes on each say so, and none blames her connection', async () => {
     const w = await world();
     const { place, channel, review, connection, claude, address } = w;
     const reading = () => claude.call('read', { ref: `slack:${place}:${channel}/${review}` });
@@ -369,6 +513,11 @@ describe('each way Slack refuses or answers badly gives Ana one sentence, and ne
     assert.deepEqual(await reading(), { failed: true, text: `Slack didn't answer for the user's chat ${address}. Try again later.` });
     slack.answerBadly(w.workspace, 'not JSON', /^conversations\.replies$/);
     assert.deepEqual(await reading(), { failed: true, text: `Slack didn't answer for the user's chat ${address}. Try again later.` });
+    // No message on a page that goes on is no answer either, never not there, in history and in a thread.
+    for (const method of [/^conversations\.history$/, /^conversations\.replies$/]) {
+      slack.answerBadly(w.workspace, 'empty with a cursor', method);
+      assert.deepEqual(await reading(), { failed: true, text: `Slack didn't answer for the user's chat ${address}. Try again later.` }, String(method));
+    }
     slack.answerBadly(w.workspace);
     assert.ok(!(await reading()).failed);
     assert.equal((await admin`select status from connections where id = ${connection}`)[0].status, 'connected');
@@ -377,7 +526,7 @@ describe('each way Slack refuses or answers badly gives Ana one sentence, and ne
 });
 
 describe('connecting Slack connects nothing when it doesn’t finish as Homing takes it', () => {
-  test('a declined sign-in, a code used twice, a rotating token and a whole Enterprise organization each connect nothing', async () => {
+  test('a declined sign-in, a code used twice, a rotating token, fewer permissions than asked and a whole Enterprise organization each connect nothing', async () => {
     const ana = await member(homing.url, 'Ana');
     const space = ana.personalSpaceId;
     const workspace = slack.workspace('nordic');
@@ -393,9 +542,10 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     };
     const count = async () => (await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count;
 
-    // Slack's page asks for user scopes only, no bot, and takes no PKCE.
+    // Slack's page asks for user scopes only, those reading a message needs, no bot, and takes no PKCE.
     const address = new URL(await start());
     assert.deepEqual([...address.searchParams.keys()].sort(), ['client_id', 'redirect_uri', 'state', 'user_scope']);
+    assert.equal(address.searchParams.get('user_scope'), 'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read');
     assert.equal(address.searchParams.get('redirect_uri'), new URL('/connections/slack/callback', homing.url).toString());
 
     assert.equal(await back(slack.decline(await start())), `/spaces/${space}/connections?connection=declined`);
@@ -412,6 +562,11 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     const elsewhere = rotating.workspace('rotating');
     assert.equal(await back(rotating.signIn(await start('rotating'), rotating.person(elsewhere, 'Ana Berg'))), `/spaces/${space}/connections?connection=failed`);
     assert.match(logged.join('\n'), /connections: Slack refused this Homing itself \(Slack refused oauth\.v2\.access: token_rotation\)\. Check SLACK_CLIENT_ID and SLACK_CLIENT_SECRET, and that the Slack app has token rotation off/);
+    assert.equal(await count(), 1);
+
+    // Slack granting less than Homing asked for connects nothing it couldn't use.
+    assert.equal(await back(slack.signIn(await start(), person, { without: ['users:read'] })), `/spaces/${space}/connections?connection=failed`);
+    assert.match(logged.join('\n'), /connections: connecting a Slack account failed \(Slack refused oauth\.v2\.access: scopes_not_granted\)/);
     assert.equal(await count(), 1);
 
     const enterprise = slack.person(slack.workspace('grid'), 'Ana Berg');

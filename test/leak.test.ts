@@ -1883,8 +1883,10 @@ describe('through a chat', () => {
     assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
     assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
     assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
+    // Signing in again for her connection is a sign-in of his own: it isn't tied to hers, so his account comes back connected.
     const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: anas.connection });
-    assert.ok(!new URL(again.body.url as string).searchParams.has('login_hint'));
+    const back = new URL(slack.signIn(again.body.url as string, bens.person));
+    assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${bens.space}/connections?connection=connected`);
     assert.deepEqual((await ben.browser.json('/api/connections')).body.connections.map((connection: { id: string }) => connection.id), [bens.connection]);
     const [stored] = await admin`select c.status, c.revoked_at, p.removed_at from connections c join places p on p.connection_id = c.id where c.id = ${anas.connection}`;
     assert.deepEqual(stored, { status: 'connected', revokedAt: null, removedAt: null });
