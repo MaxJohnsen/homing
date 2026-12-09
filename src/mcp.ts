@@ -557,7 +557,7 @@ export function mcpServer(
       description:
         'Reads a space, a page, an item with its history, a source, or a proposal and whether it was approved, by its reference. ' +
         'A document opens a stretch at a time, and its answer says how to go on. ' +
-        "A microsoft:… reference opens an email live in the user's mailbox, with its thread, or an event in their calendar.",
+        "A microsoft:… reference opens an email live in the user's mailbox, with its thread, or an event in their calendar, and a slack:… reference a message in their chat, with its thread.",
       inputSchema: z.object({ ref: text().describe('A reference, such as page:…') }),
       annotations: { readOnlyHint: true },
     },
@@ -2825,11 +2825,18 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
     return refused('Something went wrong in Homing. Tell the user, and try again later.');
   }
   if (!read) return refused(noItem(words));
-  if ('problem' in read) return refused(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connections(read.place.space))));
+  if ('problem' in read) return refused(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connections(read.place.space))) + waitSaid(links, read.place, read.retryAfter));
   return { content: [{ type: 'text', text: describeItem(links, read.place, read.item) }] };
 }
 
-/** An item as an assistant reads it: Homing's words around it, and everything from it quoted or fenced off. */
+/** How many characters of the words of each item an item is read with `read` shows, such as each reply in a thread. */
+const relatedWordsShown = 1_000;
+
+/**
+ * An item as an assistant reads it: Homing's words around it, and everything from it quoted or fenced
+ * off. What it's read with is what it belongs with, its thread, or, for an item that belongs with
+ * nothing, those just before it, each with its words where the kind gives them.
+ */
 function describeItem(links: Links, place: Place, item: OutsideItem): string {
   const words = wordsOf(links.connectors.get(place.connector), place.kind);
   const { envelope, fields, related, moreRelated } = item;
@@ -2837,6 +2844,9 @@ function describeItem(links: Links, place: Place, item: OutsideItem): string {
   // that turn text around or hide it, keeping the joiners some scripts and emoji need.
   const text = item.text === null ? null : withoutHidden(item.text.replace(/\r\n?/g, '\n'));
   const shown = text !== null && text.length > textShown ? text.slice(0, textShown) : text;
+  // What it belongs with, such as its thread, or else the items just before it.
+  const together = envelope.conversation != null && related.every((other) => other.conversation === envelope.conversation);
+  const list = together ? (words.related ?? 'related items') : `${words.items} before it`;
   return [
     `# ${capitalize(words.item)} in the user's ${words.place} ${placeName(place)}`,
     `${referenceTo(place, envelope.id)}, read live through Homing. Everything below that comes from the ${words.item} is quoted or fenced: ` +
@@ -2851,20 +2861,20 @@ function describeItem(links: Links, place: Place, item: OutsideItem): string {
           ...(shown.trim() ? fenced(shown, words.item) : [`The ${words.item} has no text.`]),
           ...(text.length > shown.length ? [`The ${words.item} goes on for ${(text.length - shown.length).toLocaleString('en-US')} more characters, which this leaves out.`] : []),
         ]),
-    ...(related.length > 1
+    ...(related.some((other) => other.id !== envelope.id)
       ? [
           '',
-          `## Its ${words.related ?? 'related items'}, oldest first`,
-          ...related.map(
-            (other) =>
-              `- ${other.at ? when(other.at) : 'Undated'}, from ${party(other.author)}, ${words.title} ${quoted(other.title ?? '')} (${referenceTo(place, other.id)})${other.id === envelope.id ? `, this ${words.item}` : ''}`,
-          ),
-          ...(moreRelated.earlier ? [`The ${words.related ?? 'list'} has earlier ${words.items}, which this leaves out: read the oldest one listed here to see them.`] : []),
-          ...(moreRelated.later ? [`The ${words.related ?? 'list'} has later ${words.items}, which this leaves out: read the newest one listed here to see them.`] : []),
+          `## ${together ? `Its ${list}` : capitalize(list)}, oldest first`,
+          ...related.map((other) => {
+            const self = other.id === envelope.id;
+            const said = !self && other.preview && plainLine(other.preview) ? `: ${quoted(other.preview, relatedWordsShown)}` : '';
+            return `- ${other.at ? when(other.at) : 'Undated'}, from ${party(other.author)}${words.title ? `, ${words.title} ${quoted(other.title ?? '')}` : ''}${said} (${referenceTo(place, other.id)})${self ? `, this ${words.item}` : ''}`;
+          }),
+          ...(moreRelated.earlier ? [`${together ? `The ${list} has` : 'There are'} earlier ${words.items}, which this leaves out: read the oldest one listed here to see them.`] : []),
+          ...(moreRelated.later ? [`${together ? `The ${list} has` : 'There are'} later ${words.items}, which this leaves out: read the newest one listed here to see them.`] : []),
         ]
       : []),
-    '',
-    `To keep something it says, \`remember\` it with this ${words.item}'s reference as a source: Homing keeps ${words.keeps}.`,
+    ...(words.keeps ? ['', `To keep something it says, \`remember\` it with this ${words.item}'s reference as a source: Homing keeps ${words.keeps}.`] : []),
     ...filesToKeep(links, place, item),
   ].join('\n');
 }
@@ -3038,7 +3048,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
         ...(searched.length
           ? [`\`search\` ${where} also searches ${searched.length === working.length ? (one ? 'it' : 'them') : searched.map(placeName).join(' and ')} live${byDays && `, and ${byDays}`}`]
           : byDays ? [`\`search\` ${byDays}`] : []),
-        `\`read\` opens ${words.anItem} by its ${connector.id}:… reference`,
+        `\`read\` opens ${words.anItem}${words.related ? ` with its ${words.related}` : ''} by its ${connector.id}:… reference`,
         ...actions,
       ];
       said.push(
@@ -3150,10 +3160,14 @@ const mailboxOfEmail = (broker: Broker, principal: AgentPrincipal, value: string
 
 /** Why acting in a place didn't happen, in a sentence for the assistant, with how long to wait when the system said. */
 function actingProblem(links: Links, place: Place, problem: Problem | 'never read' | 'not there', retryAfter?: number): string {
-  const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
-  const wait = retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
   const never = problem === 'never read' ? ' Homing doesn’t reply to, forward, move or mark it. Nothing changed.' : '';
-  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connections(place.space)))}${never}${wait}`;
+  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connections(place.space)))}${never}${waitSaid(links, place, retryAfter)}`;
+}
+
+/** How long the system asked Homing to wait before asking a place again, after a sentence of its own, when it said. */
+function waitSaid(links: Links, place: Place, retryAfter?: number): string {
+  const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
+  return retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
 }
 
 /** People as a list of recipients says them, the first so many and how many more. */

@@ -53,12 +53,13 @@ import {
 import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, type PlanStep, type Proposal } from '../src/proposals.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks } from '../src/tasks.ts';
-import { startServer, type Homing } from '../src/server.ts';
+import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { makeCollaborative } from '../src/share-space.ts';
 import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.ts';
 import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
+import { SlackStandIn, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
 import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
 
@@ -1805,5 +1806,103 @@ describe('through a document', () => {
     for (const who of [ana, ben]) await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`update sources set passage_of = ${document} where id = ${mine}`), refused);
     assert.equal((await admin`select passage_of from sources where id = ${mine}`)[0].passageOf, hers);
     assert.equal((await admin`select count(*)::int as n from sources where passage_of = ${hers}`)[0].n, 1);
+  });
+});
+
+describe('through a chat', () => {
+  // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own.
+  // Each tries to find, read, use and remove the other's chat, through Homing, with row-level
+  // security off too, through his assistant and the app, and straight against the database.
+  let slack: SlackStandIn;
+  let homing: Homing;
+  let ana: Member, ben: Member;
+  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson };
+  let bens: typeof anas;
+
+  const connectSlack = async (who: Member, name: string) => {
+    const space = await as({ ...who, direct: true }, (s) => createSpace(s, { name }));
+    const workspace = slack.workspace(name.toLowerCase());
+    const person = slack.person(workspace, `${who.name} at ${name}`);
+    const channel = slack.channel(workspace, `${name.toLowerCase()}-launch`, [person], { private: true });
+    const ts = slack.post(channel, { user: person, text: `${name} launches on 1 March.` });
+    const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
+    const callback = new URL(slack.signIn(started.body.url as string, person));
+    assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
+      select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack'
+    `;
+    return { space, connection, place, message: `${channel}/${ts}`, person };
+  };
+
+  before(async () => {
+    slack = await new SlackStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slack: slack.settings(), ...testAssistants });
+    [ana, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben')];
+    anas = await connectSlack(ana, 'Acme');
+    bens = await connectSlack(ben, 'Beta');
+  });
+
+  after(async () => {
+    await homing.close();
+    await slack.close();
+  });
+
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ slack: slack.settings() }) });
+
+  test('nobody finds, reads or uses someone else’s, through Homing, with or without row-level security', async () => {
+    for (const [intruder, target, own] of [[ben, anas, bens], [ana, bens, anas]] as const) {
+      for (const sql of [db, admin]) {
+        await as(intruder, async (s) => {
+          assert.deepEqual(await placesIn(s, target.space), []);
+          assert.deepEqual((await connectionsOf(s)).map((connection) => connection.id), [own.connection]);
+        }, sql);
+        await as({ person: intruder.id, agent: 'Claude' }, async (s) => {
+          assert.deepEqual((await placesFor(s)).map((place) => place.place), [own.place]);
+          assert.deepEqual(await placesFor(s, target.space), []);
+        }, sql);
+        const asked = { ...slack.asked };
+        assert.equal(await readFor(broker(sql), { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'slack', place: target.place, id: target.message }), undefined);
+        assert.deepEqual(slack.asked, asked);
+        await assert.rejects(accessToken(broker(sql), intruder.id, target.connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
+      }
+    }
+  });
+
+  test('nor through his assistant or the app', async () => {
+    const claude = new Assistant(homing.url);
+    await claude.connect(ben.browser);
+    const his = await claude.open();
+    const asked = { ...slack.asked };
+    const theirs = await his.call('read', { ref: `slack:${anas.place}:${anas.message}` });
+    assert.deepEqual(theirs, { failed: true, text: 'There is no message with that reference that you can see.' });
+    assert.deepEqual(await his.call('read', { ref: `slack:${crypto.randomUUID()}:${anas.message}` }), theirs);
+    assert.doesNotMatch((await his.call('context', { request: 'When does Acme launch?' })).text, /acme\.slack\.com|Acme launches/);
+    assert.equal((await his.call('search', { query: 'launches' })).text, 'No matches.');
+    assert.deepEqual(slack.asked, asked);
+    await his.close();
+    assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
+    assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
+    assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
+    const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: anas.connection });
+    assert.ok(!new URL(again.body.url as string).searchParams.has('login_hint'));
+    assert.deepEqual((await ben.browser.json('/api/connections')).body.connections.map((connection: { id: string }) => connection.id), [bens.connection]);
+    const [stored] = await admin`select c.status, c.revoked_at, p.removed_at from connections c join places p on p.connection_id = c.id where c.id = ${anas.connection}`;
+    assert.deepEqual(stored, { status: 'connected', revokedAt: null, removedAt: null });
+  });
+
+  test('straight against the database: nobody reads, adds to, uses or takes someone else’s', async () => {
+    assert.equal((await as(ben, (s) => s.tx`select id from connections where id = ${anas.connection}`)).length, 0);
+    assert.equal((await as(ben, (s) => s.tx`select id from places where id = ${anas.place}`)).length, 0);
+    await assert.rejects(as(ben, (s) => s.tx`select * from credentials where connection_id = ${anas.connection}`), refused);
+    assert.equal((await as({ ...ben, direct: true }, (s) => s.tx`select * from credentials_of(${anas.connection}::uuid)`)).length, 0);
+    // Nor adds a place of her account to his space, or his to hers, nor records a use of hers.
+    await assert.rejects(as({ ...ben, direct: true }, (s) => s.tx`select add_place(${bens.space}::uuid, ${anas.connection}::uuid, 'chat', ${anas.person.id})`), refused);
+    await assert.rejects(as({ ...ben, direct: true }, (s) => s.tx`select add_place(${anas.space}::uuid, ${bens.connection}::uuid, 'chat', ${bens.person.id})`), refused);
+    await assert.rejects(
+      as(ben, (s) => s.tx`insert into connection_uses (connection_id, place_id, space_id, private_to, operation) values (${anas.connection}, ${anas.place}, ${anas.space}, ${ben.id}, 'read')`),
+      refused,
+    );
+    await assert.rejects(as(ben, (s) => s.tx`update places set private_to = ${ben.id} where id = ${anas.place}`), refused);
+    assert.equal((await admin`select private_to from places where id = ${anas.place}`)[0].privateTo, ana.id);
   });
 });
