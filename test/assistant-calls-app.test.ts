@@ -464,10 +464,10 @@ test('a record keeps so much at most: of what was asked, how large it was, and o
   const full = await startServer(db, serverOptions({ assistantCalls: 'full' }));
   try {
     const { ana, acme } = await world(full);
-    // A page that reads as more than a record keeps of an answer.
+    // A page whose one item reads as more than a record keeps of an answer: a page shows at least one item whole.
     const page = await as({ ...ana, direct: true }, async (s) => {
       const page = await createPage(s, { spaceId: acme, title: 'Venues', shared: true });
-      for (let item = 0; item < 25; item++) await writeItem(s, { pageId: page, body: `Venue ${item} holds ${'æøå '.repeat(3_000)}`, shared: true });
+      await writeItem(s, { pageId: page, body: `The venue holds ${'æøå '.repeat(40_000)}`, shared: true });
       return page;
     });
     const claude = await assistantOf(ana, full);

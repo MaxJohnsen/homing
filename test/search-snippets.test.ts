@@ -215,9 +215,10 @@ test('a search over long items answers in a fraction of the characters', async (
   const claude = await assistantOf(ana);
   const { text } = await claude.call('search', { query: 'vendor contract' });
   const total = bodies.reduce((sum, body) => sum + body.length, 0);
-  assert.equal(text.split('\n').filter((one) => one.startsWith('- Project ')).length, 20);
-  // Each whole item is about 1,500 characters; the answer holds 20 of them in under 10,000.
+  // A search shows 12 of what's known at most.
+  assert.equal(text.split('\n').filter((one) => one.startsWith('- Project ')).length, 12);
+  // Each whole item is about 1,500 characters; the answer holds 12 of them in under 6,000.
   assert.ok(total > 30_000, `${total}`);
-  assert.ok(text.length < 10_000, `${text.length} characters`);
+  assert.ok(text.length < 6_000, `${text.length} characters`);
   await claude.close();
 });
