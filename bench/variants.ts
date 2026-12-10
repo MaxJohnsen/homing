@@ -66,55 +66,71 @@ export function beside(stubs: Stub[], variant: 'mcp-only' | 'old-instruction' | 
 }
 
 /**
- * Benchmark 2's dedicated tools: each of act's actions is a function of its own, with act's
- * description of it and that action's own input, and the harness turns a call back into act.
- * Homing's words that point to `act` point to the matching function instead.
+ * Benchmark 2's dedicated tools: each of act's actions is a function of its own, with that
+ * action's own input, described by its input's description and by what act's description says of
+ * it, and the harness turns a call back into act. What act's description says of every action
+ * goes in the system prompt. Homing's words that point to `act` point to the matching function
+ * instead.
  */
 export function dedicated(tools: Tool[], instructions: string): Setup {
   const act = tools.find((tool) => tool.name === 'act')!;
   const schema = act.inputSchema as unknown as { properties: { action: { enum: string[] }; input: { anyOf: Record<string, unknown>[] } } };
   const actions = schema.properties.action.enum;
-  const description = act.description ?? '';
   const underscored = (action: string) => action.replace('.', '_');
+  const naming = (action: string, flags?: string) => new RegExp(`\\b${action.replace('.', '\\.')}\\b`, flags);
 
-  // act describes its actions one after another, each starting a sentence with its name.
-  const starts = actions
-    .map((action) => {
-      const found = new RegExp(`(^|\\. )${action.replace('.', '\\.')}\\b`).exec(description);
-      if (!found) throw new Error(`act's description doesn't describe ${action}`);
-      return { action, at: found.index + found[1].length };
-    })
-    .sort((a, b) => a.at - b.at);
+  // act's description says first what holds for every action, then has a line for each family of
+  // actions: its name, then clauses parted by semicolons, each naming the actions it's about.
+  const [opening, ...families] = (act.description ?? '').split('\n- ');
+  const clauses = families.flatMap((family) => family.slice(family.indexOf(': ') + 2).split('; '));
+  const ended = (text: string) => text.replace(/\.?$/, '.');
   const rewrite = (text: string) => {
     let result = text;
     for (const [from, to] of [
-      ['Reopen it with `act` and space.archive', 'Reopen it with `space_archive`'],
+      [
+        "Homing has five tools: `context`, `search`, `read`, `remember` and `act`. If your client loads tools when they're needed and `act` isn't loaded yet,",
+        `Homing has ${tools.length - 1 + actions.length} tools: \`context\`, \`search\`, \`read\`, \`remember\` and one for each action, such as \`space_create\`. If your client loads tools when they're needed and the one you need isn't loaded yet,`,
+      ],
+      [
+        "Does for the user what `remember` can't: acts in the places they connected to Homing, and proposes",
+        "The action tools do for the user what `remember` can't: they act in the places they connected to Homing, and propose",
+      ],
+      ["Give `action` and its `input`; each input's description says when and how to use it.", "Each one's description says when and how to use it."],
+      // In Homing's answers.
+      ['remove a rule, propose it with `act`', 'remove a rule, propose it with `guidance_propose`'],
+      ['propose a change with `act`', 'propose a change with `guidance_propose`'],
+      // In its instructions.
       ['Then create it with `act`', 'Then create it with `space_create`'],
       ['make them an admin or remove them, propose it with `act`', 'make them an admin or remove them, propose it with `members_change`'],
       ['shared with everyone in its space, propose it with `act`', 'shared with everyone in its space, propose it with `knowledge_publish`'],
+      ['as one plan with `act`', 'as one plan with `plan_propose`'],
       ['suggest a space with `act`', 'suggest a space with `space_suggest`'],
-      ['remove a rule, propose it with `act`', 'remove a rule, propose it with `guidance_propose`'],
-      ['propose a change with `act`', 'propose a change with `guidance_propose`'],
     ]) {
       result = result.split(from).join(to);
     }
+    // `act` before an action is that action's function, as in "propose it with `act` and guidance.propose" or "ask `act` document.add".
+    for (const action of actions) result = result.replace(new RegExp(`\`act\`(?: and)? ${naming(action).source}`, 'g'), `\`${underscored(action)}\``);
     result = result.replaceAll('`act`', 'the action tools');
-    for (const action of actions) result = result.replace(new RegExp(`\\b${action.replace('.', '\\.')}\\b`, 'g'), underscored(action));
+    for (const action of actions) result = result.replace(naming(action, 'g'), underscored(action));
     return result;
   };
 
-  const actionTools: FunctionTool[] = starts.map(({ action, at }, index) => {
-    const input = schema.properties.input.anyOf.find((option) => option.description === `For ${action}`);
+  const actionTools: FunctionTool[] = actions.map((action) => {
+    const own = `For ${action}: `;
+    const input = schema.properties.input.anyOf.find((option) => String(option.description).startsWith(own));
     if (!input) throw new Error(`act has no input for ${action}`);
-    const { description: _, ...parameters } = input;
-    const words = description.slice(at, starts[index + 1]?.at ?? description.length).trim();
+    const said = clauses.filter((clause) => naming(action).test(clause));
+    if (said.length === 0) throw new Error(`act's description doesn't name ${action}`);
+    const { description, ...parameters } = input;
+    const when = String(description).slice(own.length);
+    const words = [`${when.charAt(0).toUpperCase()}${when.slice(1)}`, ...said].map(ended).join(' ');
     return { type: 'function', function: { name: underscored(action), description: rewrite(words), parameters, strict: false } };
   });
   const others = tools.filter((tool) => tool.name !== 'act').map(functionTool);
   for (const tool of others) tool.function.description = rewrite(tool.function.description);
   const names = named(tools);
   return {
-    system: rewrite(instructed(instructions)),
+    system: `${rewrite(instructed(instructions))}\n\n# The action tools\n\n${rewrite(opening)}`,
     tools: [...others, ...actionTools],
     route(name, args) {
       const action = actions.find((candidate) => underscored(candidate) === name);
