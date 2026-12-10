@@ -720,7 +720,8 @@ async function searchMessages(settings: SlackSettings, access: Access, words: st
   const results = body.results as { messages?: unknown } | null | undefined;
   const messages = typeof results === 'object' && results !== null ? results.messages : undefined;
   if (!Array.isArray(messages) || failedFor(body)) throw new SlackUnreachable(method);
-  // What Homing remembers from reading, as it is, neither kept longer nor added to.
+  // What Homing remembers from reading, as it is, neither kept longer nor added to. Nobody a hit mentions is looked up, so
+  // one it doesn't remember reads @someone or #a channel, which claims nothing of them.
   const kept = memory.get(access.connection);
   const known = kept && kept.until >= Date.now() ? kept : undefined;
   const names: Names = {
@@ -728,7 +729,7 @@ async function searchMessages(settings: SlackSettings, access: Access, words: st
     channel: (id) => {
       const where = known?.conversations.get(id);
       if (where) return where.sort === 'channel' ? where.name : null;
-      return known?.absent.has(id) ? null : undefined;
+      return known?.absent.has(id) ? null : 'a channel';
     },
   };
   const hits = messages.slice(0, limit).map((raw) => hitIn(raw, access.resource, names));

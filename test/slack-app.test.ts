@@ -416,6 +416,11 @@ test('the names Homing remembers are each connection’s own: Cara doesn’t lea
   const ts = slack.post(channel, { user: people.ana, text: `The notes are in <#${secret}>.` });
   const anas = (await claude.call('read', { ref: `slack:${place}:${channel}/${ts}` })).text;
   assert.ok(anas.includes('The notes are in #acme-secret.\n'), anas);
+  // A hit names who's mentioned from what the connection remembers, and Cara's remembers nothing of Ana's reading.
+  const carasFound = (await carasClaude.call('search', { query: 'notes' })).text;
+  assert.ok(carasFound.includes('"Ana Berg" in "acme-launch": "The notes are in #a channel."'), carasFound);
+  assert.doesNotMatch(carasFound, /acme-secret/);
+  assert.ok((await claude.call('search', { query: 'notes' })).text.includes('in "acme-launch": "The notes are in #acme-secret."'));
   const carasRead = (await carasClaude.call('read', { ref: `slack:${hers}:${channel}/${ts}` })).text;
   assert.ok(carasRead.includes('The notes are in #a private channel.\n'), carasRead);
   assert.doesNotMatch(carasRead, /acme-secret/);
