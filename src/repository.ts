@@ -96,7 +96,8 @@ export type Contents =
 
 /**
  * A file or folder as Homing reads it, by its path pinned to the commit it was read at, so reading on
- * never mixes two versions: a file's text, or why Homing doesn't read it, such as its size, and a
+ * never mixes two versions, an id the connector's rule takes, since the path is one a reference named
+ * and the commit one checked where the host's answer came in: a file's text, or why Homing doesn't read it, such as its size, and a
  * folder as the list of what's in it, each by its path as a reference writes it, a folder's ending
  * in /. Withheld when Homing never reads the file, by its name or its text, which goes no further.
  */
@@ -110,7 +111,11 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
   const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
   switch (contents.type) {
     case 'folder':
-      return { ...item(contents.entries.map((entry) => `${pathId(entry.path)}${entry.folder ? '/' : ''}\n`).join('')), envelope: { ...envelope, words: folder } };
+      // Only a path a reference can name, so every line opens what it lists.
+      return {
+        ...item(contents.entries.filter((entry) => ids.test(pathId(entry.path))).map((entry) => `${pathId(entry.path)}${entry.folder ? '/' : ''}\n`).join('')),
+        envelope: { ...envelope, words: folder },
+      };
     case 'link':
       return item(null, 'It’s a symbolic link, which Homing doesn’t follow.');
     case 'submodule':
