@@ -65,7 +65,7 @@ export type Refusal = (typeof refusals)[number];
 export type Outcome = 'answered' | 'refused' | 'failed' | 'unanswered';
 
 /** What an answer can hold, counted by kind. */
-export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'tasks' | 'proposals';
+export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'files' | 'tasks' | 'proposals';
 
 /** How much an answer held of each kind it looked in, and whether it was cut short, saying how to go on. */
 export type Held = Partial<Record<Section, number>> & { cut?: true };

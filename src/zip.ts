@@ -200,13 +200,14 @@ interface Bytes {
   close(): void;
 }
 
-/** A file in a zip, as its entry in the list says. */
+/** A file in a zip, as its entry in the list says, with its Unix file type and permissions when it was made on Unix, or else 0. */
 export interface ZipEntry {
   method: number;
   crc: number;
   packed: number;
   size: number;
   local: number;
+  mode: number;
 }
 
 /**
@@ -354,7 +355,15 @@ function listOf(bytes: Bytes, want: (name: string) => boolean, limits: { files: 
       const name = carry.subarray(46, 46 + nameLength).toString();
       if (want(name)) {
         if (entries.has(name)) throw new ZipRefused('damaged');
-        const entry = { method: carry.readUInt16LE(10), crc: carry.readUInt32LE(16), packed: carry.readUInt32LE(20), size: carry.readUInt32LE(24), local: carry.readUInt32LE(42) };
+        const entry = {
+          method: carry.readUInt16LE(10),
+          crc: carry.readUInt32LE(16),
+          packed: carry.readUInt32LE(20),
+          size: carry.readUInt32LE(24),
+          local: carry.readUInt32LE(42),
+          // Made on Unix, its external attributes hold the file's mode, such as a symbolic link's, in their upper half.
+          mode: carry.readUInt8(5) === 3 ? carry.readUInt32LE(38) >>> 16 : 0,
+        };
         // Past 4 GB, the sizes and where it starts are in ZIP64's extra field, in that order.
         if (entry.size === 0xffffffff || entry.packed === 0xffffffff || entry.local === 0xffffffff) {
           const extra = carry.subarray(46 + nameLength, 46 + nameLength + extraLength);

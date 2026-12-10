@@ -215,9 +215,9 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
- * when its owner withdrew a permission.
+ * when its owner withdrew a permission, or that the place holds more than Homing searches by words.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
 export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
@@ -228,6 +228,7 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'nev
     withdrawn: 'needs permission',
     slow: 'unreachable',
     unreachable: 'unreachable',
+    'too large': 'too much',
     refused: 'refused there',
     failed: 'refused there',
     removed: 'not found',
@@ -558,6 +559,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
   if (meaning === 'not allowed') return 'withdrawn';
+  if (meaning === 'too large') return 'too large';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
     return 'refused';
@@ -625,6 +627,8 @@ export function problemText(
       return `${box} didn't answer within ${searchTimeLimit / 1000} seconds${left}. Try again in a moment.`;
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
+    case 'too large':
+      return `Homing doesn't ${verb} ${box} by words: ${words.tooMuch ?? 'it holds more than Homing searches'}. \`read\` still opens ${words.anItem} by its ${words.title ?? 'reference'}.`;
     case 'refused':
       return `${vendor} refused ${doing === 'acting' ? 'what Homing asked of' : doing} ${box}${left}. Tell the user if it keeps happening.`;
     case 'failed':

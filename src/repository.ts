@@ -1,12 +1,19 @@
 // Repositories in general, for any connector to a code host (spec §3, §7): how Homing words a
-// repository and what's in it, how a reference writes a path, a file and a folder as items, and
-// what Homing never reads there, for anyone. What's GitHub's own, such as its API, stays in
-// github.ts, and what's the same for every system, such as finding places and framing, is in
-// places.ts and mcp.ts.
+// repository and what's in it, how a reference writes a path, a file and a folder as items, what
+// Homing never reads there, for anyone, and how it searches a repository's files by words: from the
+// archive of one commit, read in memory and held there for a while, for each connection on its own.
+// What's GitHub's own, such as its API, stays in github.ts, and what's the same for every system,
+// such as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Envelope, Item, Words } from './connectors.ts';
+import type { Envelope, Found, Item, Words } from './connectors.ts';
 import { documentBytes, fileText } from './documents.ts';
 import { withoutHidden } from './framing.ts';
+import { bestMatches, type Named } from './matches.ts';
+import { ZipReader, ZipRefused } from './zip.ts';
+
+/** How much text Homing searches in one repository at most, in bytes of its files, and how large an archive of one it reads. */
+export const textMost = 8 * 1_048_576;
+export const archiveMost = 32 * 1_048_576;
 
 /** How Homing words a repository and the files in it. A source keeps a passage of a file, never one without words. */
 export const repository: Words = {
@@ -17,6 +24,7 @@ export const repository: Words = {
   anItem: 'a file',
   title: 'path',
   lost: 'or it was renamed, moved or deleted',
+  tooMuch: `it holds more text than Homing searches, ${textMost / 1_048_576} MB`,
   keeps: 'its path, the commit it was read at and the sentences with the words you quote, which it needs as the excerpt',
 };
 
@@ -146,5 +154,150 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
       const text = 'text' in read ? read.text : '';
       return neverRead(contents.name, text) ? 'withheld' : item(text);
     }
+  }
+}
+
+/**
+ * A repository's text files at a commit, as Homing holds them to search them by words: each by its
+ * path, with its text exactly as `read` gives it at that commit, so a place in one is a place `read`
+ * opens, and how many bytes they come to; or that they come to more than Homing searches.
+ */
+export type Texts = { files: Named[]; bytes: number } | 'too large';
+
+/** How many files Homing reads an archive with at most, which its 32 MB keeps fewer anyway. */
+const filesMost = 200_000;
+
+/**
+ * A repository's text files, from an archive of one commit as a zip, as a code host makes one: every
+ * file in one folder named for the commit, a symbolic link with its mode, and another repository inside
+ * it, a submodule, as an empty folder. It's read in memory, never on disk, by what `read` takes of a
+ * file: the same never-read rule, by name and by text, up to 1 MB, as `fileText` takes it, and only a
+ * path a reference can name; never a link or a submodule. More than 8 MB of text all told is too large.
+ * An archive that isn't one is refused as damaged (`ZipRefused`).
+ */
+export function textsIn(zip: Buffer): Texts {
+  const reader = ZipReader.memory(zip, (name) => !name.endsWith('/'), { files: filesMost });
+  const files: Named[] = [];
+  let bytes = 0;
+  let top: string | undefined;
+  for (const [name, entry] of reader.entries) {
+    top ??= name.slice(0, name.indexOf('/') + 1);
+    if (!top || !name.startsWith(top)) throw new ZipRefused('damaged');
+    const path = name.slice(top.length);
+    const file = path.slice(path.lastIndexOf('/') + 1);
+    // A symbolic link, which Homing doesn't follow, holds where it points, which isn't the file's text.
+    if ((entry.mode & 0o170000) === 0o120000) continue;
+    if (neverRead(file) || entry.size > documentBytes || !ids.test(pathId(path))) continue;
+    const read = fileText(reader.read(name, documentBytes));
+    if (!('text' in read) || neverRead(file, read.text)) continue;
+    bytes += entry.size;
+    if (bytes > textMost) return 'too large';
+    files.push({ name: path, text: read.text });
+  }
+  return { files, bytes };
+}
+
+/**
+ * The files that match words best, at most so many, as a search finds them: each by its path pinned to
+ * the commit, so `read` opens what was searched, with the words around the match and where to read
+ * from to see it.
+ */
+export function filesMatching(texts: Exclude<Texts, 'too large'>, commit: string, words: string, most: number): Found[] {
+  return bestMatches(texts.files, words, most).map(({ index, snippet, from }) => {
+    const path = texts.files[index].name;
+    return { id: `${pathId(path)}@${commit}`, title: path, at: null, author: null, audience: 'unknown', snippet, from };
+  });
+}
+
+/** How much of all repositories' text Homing holds at most, how long after its last use, and how long loading one may take. */
+const heldMost = 48 * 1_048_576;
+const heldFor = 10 * 60_000;
+export const loadTime = 30_000;
+
+/** What Homing holds of a repository for one connection: the newest commit it loaded, the code host's ETag for it, its text, and when it was last used. */
+export interface Held {
+  commit: string;
+  etag: string | null;
+  texts: Texts;
+  used: number;
+}
+
+const sizeOf = (held: Held) => (held.texts === 'too large' ? 0 : held.texts.bytes);
+
+/**
+ * The repositories Homing holds in memory to search, never anywhere else, each by a key a connector
+ * makes from the connection and the repository, so nobody reads from another's: the newest commit
+ * only, for ten minutes after its last use, at most 48 MB in all, the least recently used going first.
+ * One load runs for a key and commit at a time, shared by whoever asks meanwhile, and finishes within
+ * 30 seconds however long they wait, so the next search finds it.
+ */
+export class Memory {
+  private readonly held = new Map<string, Held>();
+  private readonly loads = new Map<string, Promise<Held>>();
+  private bytes = 0;
+  private sweeping?: ReturnType<typeof setTimeout>;
+
+  /** What's held for a key, as its last use, unless ten minutes went by since the one before. */
+  get(key: string): Held | undefined {
+    const held = this.held.get(key);
+    if (!held) return undefined;
+    if (held.used + heldFor <= Date.now()) {
+      this.forget(key);
+      return undefined;
+    }
+    // Used last, so it goes last.
+    this.held.delete(key);
+    this.held.set(key, held);
+    held.used = Date.now();
+    return held;
+  }
+
+  forget(key: string): void {
+    const held = this.held.get(key);
+    if (!held) return;
+    this.bytes -= sizeOf(held);
+    this.held.delete(key);
+  }
+
+  /** How much text is held in all, in bytes, and of how many repositories. */
+  get size(): { bytes: number; repositories: number } {
+    return { bytes: this.bytes, repositories: this.held.size };
+  }
+
+  /** Loads a key's repository at a commit, with its ETag, or joins the load under way, which reads it within 30 seconds and holds it in place of what was held. */
+  load(key: string, commit: string, etag: string | null, read: (signal: AbortSignal) => Promise<Texts>): Promise<Held> {
+    const id = `${key} ${commit}`;
+    const under = this.loads.get(id);
+    if (under) return under;
+    const started = read(AbortSignal.timeout(loadTime))
+      .then((texts) => this.keep(key, { commit, etag, texts, used: Date.now() }))
+      .finally(() => this.loads.delete(id));
+    // However it ends, even after everyone stopped waiting.
+    started.catch(() => {});
+    this.loads.set(id, started);
+    return started;
+  }
+
+  private keep(key: string, held: Held): Held {
+    this.forget(key);
+    this.held.set(key, held);
+    this.bytes += sizeOf(held);
+    // Those past ten minutes go, and then the least recently used, until everything fits.
+    for (const [other, one] of this.held) {
+      if (other !== key && (one.used + heldFor <= Date.now() || this.bytes > heldMost)) this.forget(other);
+    }
+    this.sweep();
+    return held;
+  }
+
+  /** Forgets what's past ten minutes, a minute at a time while anything is held, without keeping Homing running. */
+  private sweep(): void {
+    if (this.sweeping || !this.held.size) return;
+    this.sweeping = setTimeout(() => {
+      this.sweeping = undefined;
+      for (const [key, held] of this.held) if (held.used + heldFor <= Date.now()) this.forget(key);
+      this.sweep();
+    }, 60_000);
+    this.sweeping.unref();
   }
 }
