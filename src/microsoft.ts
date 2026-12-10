@@ -616,7 +616,7 @@ function whereIn(get: Mailbox['get'], known: Known, up: boolean, unplaced: () =>
  * where it is and who it's from and to. Where each is, Homing finds out in their order, as many at
  * once as Graph takes, and with its folder's name, whether it's in the folder of what its owner
  * sent. Emails it has no requests left to place, a list in order stops before; anything else leaves
- * them out.
+ * them out. One whose id isn't one of Graph's is no answer, and left out too.
  */
 async function keptOf(box: Mailbox, messages: Record<string, unknown>[], { names = false, stop = false } = {}) {
   const asked = (error: unknown) => (error instanceof AskedEnough ? 'asked enough' as const : Promise.reject(error));
@@ -627,7 +627,7 @@ async function keptOf(box: Mailbox, messages: Record<string, unknown>[], { names
     const where = placed[index] ?? null;
     if (where === 'asked enough' && stop) return { kept, stoppedAt: message as Record<string, unknown> | undefined };
     const parties = [...addressesOf([message.from]), ...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients), ...addressesOf(message.bccRecipients)];
-    if (withheld({ parties, where: where === 'asked enough' ? null : where }, box.never)) continue;
+    if (typeof message.id !== 'string' || !graphIds.test(message.id) || withheld({ parties, where: where === 'asked enough' ? null : where }, box.never)) continue;
     kept.push({ message, folder: (where !== 'asked enough' && where?.names[0]) || null, sent: typeof sent === 'string' && message.parentFolderId === sent });
   }
   return { kept };
@@ -1237,9 +1237,9 @@ function pageOf(body: Record<string, unknown>): { value: Record<string, unknown>
   return { value, next };
 }
 
-/** One email as Graph gives it, with its id, or it's no answer. */
+/** One email as Graph gives it, with its id, one of Graph's, or it's no answer. */
 function emailIn(body: Record<string, unknown>): Record<string, unknown> {
-  if (typeof body.id !== 'string' || !body.id) throw new MicrosoftUnreachable('Graph');
+  if (typeof body.id !== 'string' || !graphIds.test(body.id)) throw new MicrosoftUnreachable('Graph');
   return body;
 }
 
@@ -1353,6 +1353,8 @@ export async function listEvents(use: Calendar, { from, until }: Window): Promis
     }
     for (const entry of page.value) {
       // Every one an event, or it's no answer. One whose time Homing can't read is still one, shown last.
+      // One whose id isn't one of Graph's is no answer, and left out, as a mailbox leaves out such an email.
+      if (typeof entry.id === 'string' && !graphIds.test(entry.id)) continue;
       const event = eventOf(eventIn(entry));
       if (!events.has(event.id)) events.set(event.id, shownOf(event, use.never));
     }
@@ -1499,8 +1501,9 @@ async function eventToActOn(use: Calendar, id: string): Promise<{ event: ShownEv
 async function sendEvent(use: Calendar, held: OutgoingEvent): Promise<Sent> {
   if (held.what === 'invitation') {
     const made = await use.change('POST', '/v1.0/me/events', { ...eventBody(held.change ?? {}), transactionId: held.shown });
-    if (typeof made.id !== 'string' || !graphIds.test(made.id)) throw new MicrosoftUnreachable('Graph');
-    return { id: made.id, link: outlookLink(made.webLink) };
+    if (typeof made.id !== 'string' || !made.id) throw new MicrosoftUnreachable('Graph');
+    // Made all the same with an id that isn't one of Graph's, which names nothing.
+    return { id: graphIds.test(made.id) ? made.id : null, link: outlookLink(made.webLink) };
   }
   const id = held.event ?? '';
   if (!graphIds.test(id)) throw new MicrosoftRefused('graph_refused', 'ErrorInvalidIdMalformed');
@@ -1541,8 +1544,8 @@ async function wentEvent(use: Calendar, held: OutgoingEvent): Promise<Sent | { w
         if (error instanceof AskedEnough) return undefined;
         throw error;
       }
-      const made = page.value.find((event) => event.transactionId === held.shown && typeof event.id === 'string' && graphIds.test(event.id));
-      if (made) return { id: made.id as string, link: outlookLink(made.webLink) };
+      const made = page.value.find((event) => event.transactionId === held.shown && typeof event.id === 'string' && event.id);
+      if (made) return { id: graphIds.test(made.id as string) ? (made.id as string) : null, link: outlookLink(made.webLink) };
       link = page.next;
     }
     return notYet;
@@ -1604,7 +1607,7 @@ async function actAtOnce(use: Calendar, held: OutgoingEvent): Promise<Sent> {
     if (!went || 'waiting' in went) throw error;
     done = went;
   }
-  await use.acted(done.id, done.link);
+  if (done.id !== null) await use.acted(done.id, done.link);
   return done;
 }
 
