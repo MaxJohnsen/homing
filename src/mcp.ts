@@ -532,11 +532,41 @@ const searchInput = z.object({
   until: z.string().max(40).optional().describe(`The last day, or a moment to end before; ${daysAtMost} days at most`),
   timeZone: z.string().max(64).optional().describe("IANA name, such as Europe/Oslo; the user's own if left out"),
   place: z.string().max(60).optional().describe('Only this place, place:…, as an answer says to go on'),
-  in: text()
-    .max(500)
-    .optional()
-    .describe("Where in a place: a mailbox's inbox, archive or sent, or a folder by its path, such as Clients/Acme. Lists what's there, newest first; with from, then; with query, what its own search finds there"),
+  // Which parts it names, and how it's described, come from the connectors (searchInputOf).
+  in: text().max(500).optional(),
 });
+
+/** search's input on each Homing, by its connectors, made once. */
+const searchInputs = new WeakMap<Connectors, ReturnType<typeof searchInputOf>>();
+function searchInputFor(connectors: Connectors) {
+  let input = searchInputs.get(connectors);
+  if (!input) searchInputs.set(connectors, (input = searchInputOf(connectors)));
+  return input;
+}
+
+/**
+ * search's input on a Homing with these connectors: in takes the name of a part every place of a
+ * kind has, as its connector names it, such as a mailbox's inbox, which a record of the call keeps as
+ * a word, or else a path, which it only counts.
+ */
+function searchInputOf(connectors: Connectors) {
+  const kinds = [...connectors.values()].flatMap((connector) =>
+    Object.entries(connector.kinds).flatMap(([kind, { inOrder }]) => {
+      const parts = Object.keys(inOrder?.parts ?? {});
+      return parts.length ? [{ place: wordsOf(connector, kind).place, parts, said: inOrder!.parts! }] : [];
+    }),
+  );
+  const names = [...new Set(kinds.flatMap((kind) => kind.parts))];
+  const path = text().max(500);
+  const where = (names.length ? z.union([z.enum(names as [string, ...string[]]), path]) : path) as z.ZodType<string>;
+  const parts = kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `).join('');
+  const within = kinds[0] ? `, or ${kinds[0].parts[0]}/Offers for one in ${kinds[0].said[kinds[0].parts[0]]}` : '';
+  return searchInput.extend({
+    in: where
+      .optional()
+      .describe(`Where in a place: ${parts}or a folder by its path, such as Clients/Acme${within}. Lists what's there, newest first; with from, then; with query, what its own search finds there`),
+  });
+}
 
 const readInput = z.object({ ref: text().describe('A reference, such as page:…') });
 
@@ -630,11 +660,12 @@ const inputNames = fieldsOf([...Object.values(toolInputs), ...Object.values(acti
 
 /**
  * What an assistant asked of a tool, for the record of its call: the tool, one of Homing's or
- * unknown, for `act` its action, and what was asked, by its shape, never its words (calls.ts).
+ * unknown, for `act` its action, and what was asked, by its shape, never its words (calls.ts), as
+ * the inputs are on a Homing with these connectors, such as the parts `in` names.
  */
-export function askedOf(name: string, input: unknown): { tool: string; action: string | null; asked: Shape } {
+export function askedOf(name: string, input: unknown, connectors?: Connectors): { tool: string; action: string | null; asked: Shape } {
   const tool = Object.hasOwn(toolInputs, name) ? name : 'unknown';
-  const asked = shapeOf(input, toolInputs[tool], inputNames);
+  const asked = shapeOf(input, tool === 'search' && connectors ? searchInputFor(connectors) : toolInputs[tool], inputNames);
   if (tool !== 'act') return { tool, action: null, asked };
   const { action, input: given } = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
   const known = typeof action === 'string' && (Object.hasOwn(actionInputs, action) || action === 'calendar.list') ? action : action === undefined ? null : 'unknown';
@@ -710,7 +741,7 @@ export function mcpServer(
         'With from, everything between two days or moments: mail, events and tasks due, a part at a time. ' +
         "With in, what's in one part of a place, such as a mailbox's inbox, newest first, and nothing else. " +
         'With known, only what Homing knows: to find where something belongs.',
-      inputSchema: searchInput,
+      inputSchema: searchInputFor(broker.connectors),
       annotations: { readOnlyHint: true },
     },
     recorded(inZone(async ({ query, space, known, from, until, timeZone, place, in: where }) => {
@@ -3577,6 +3608,8 @@ function wrong() {
 
 /** "a, b and c". */
 const listed = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ');
+/** Some words in a list as one of them: inbox, archive or sent. */
+const either = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' or ');
 
 /**
  * The user's own place of a kind an item's reference is in, such as the mailbox an email is in, for
@@ -4532,6 +4565,8 @@ async function listWhere(
   asked: { where: string; query?: string; space?: string; known?: boolean; from?: string; until?: string; place?: string },
 ): Promise<CallToolResult> {
   const { where, query } = asked;
+  // A hidden character would make a folder that's there seem not to be, as a never-read folder's name refuses it.
+  if (/[\p{Cc}\p{Cf}]/u.test(where)) return refusedWith('A folder is its path as the user sees it in their mailbox, such as Clients/Acme, on one line.', 'bad input');
   if (asked.known) return refusedWith("known is for what Homing knows, and in for one part of the user's places: give one or the other.", 'bad input');
   if (asked.place !== undefined && asked.space !== undefined) return refusedWith('place names where to go on by itself, so it goes without space: give place alone.', 'bad input');
   const zone = answerZone();
@@ -4605,8 +4640,7 @@ function nowhereSaid(links: Links, place: Place, where: string, nowhere: Nowhere
   const part = partNamed(links.connectors, place, where);
   const box = `the user's ${wordsOf(links.connectors.get(place.connector), place.kind).place} ${placeName(place)}`;
   if (nowhere === 'never read') return `${capitalize(part?.said ?? quoted(where))} is on the never-read list of ${box}, so Homing lists nothing there.`;
-  const parts = Object.keys(kindOf(links.connectors.get(place.connector), place.kind)?.inOrder?.parts ?? {});
-  const takes = [parts.slice(0, -1).join(', '), parts.at(-1)].filter(Boolean).join(' or ');
+  const takes = either(Object.keys(kindOf(links.connectors.get(place.connector), place.kind)?.inOrder?.parts ?? {}));
   return `${part ? `${capitalize(part.said)} of ${box} isn't there.` : `${quoted(where)} isn't in ${box}.`} \`in\` takes ${takes ? `${takes}, or ` : ''}a folder by its path, such as Clients/Acme.`;
 }
 

@@ -234,8 +234,8 @@ export interface InOrder {
   standard: Record<string, string>;
   /**
    * For a kind listed by where: the parts every place of the kind has, by the name where takes and how
-   * Homing says it, such as a mailbox's inbox, the inbox. A kind whose places have only parts of their
-   * own, by a path, such as a chat's channels, has it with none.
+   * Homing says it, such as a mailbox's inbox, the inbox, which a path may also start with. A kind
+   * whose places have only parts of their own, by a path, such as a chat's channels, has it with none.
    */
   parts?: Record<string, string>;
   /**
@@ -249,7 +249,8 @@ export interface InOrder {
    * it got back to, which is from when nothing more came after it, until until. With where, a name
    * from parts or a path, only what's in that part itself, not in the parts within it, each with its
    * marks, and the part's own name in the system, such as a mailbox's word for its inbox; or, listing
-   * nothing, that the part is missing or on the never-read list.
+   * nothing, that the part is missing, or that it's on the never-read list or inside a part that is,
+   * whether or not it's there.
    */
   list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string }): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere>;
   /**
@@ -270,8 +271,9 @@ export type Nowhere = { nowhere: 'missing' | 'never read' };
  * An item as a list in order gives it: its envelope, its first words, and where it is there, such
  * as an email's folder by name, and whether its owner sent it, as the system keeps what they sent,
  * never by who it says it's from, which anyone can write. Listed by where, how the system itself
- * marks it for its owner, in the connector's own words, such as unread, flagged or replied to, which
- * Homing shows as given and never reads anything into.
+ * marks it for its owner, such as unread, flagged or replied to, which Homing shows as given and
+ * never reads anything into. A mark is one of the connector's own fixed words, never text from the
+ * system.
  */
 export type Listed = Found & { where: string | null; sent?: boolean; marks?: string[] };
 

@@ -2115,6 +2115,9 @@ describe('through a list by where', () => {
   const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ microsoft: microsoft.settings() }) });
 
   test('nobody lists someone else’s inbox by where, through Homing, with or without row-level security', async () => {
+    // Ana's mailbox as she has it, which only she may list.
+    const [hers] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, undefined, anas.mailbox));
+    assert.equal(hers?.place, anas.mailbox);
     for (const intruder of [cara, ben]) {
       for (const sql of [db, admin]) {
         const principal = { person: intruder.id, agent: 'Claude', clientId: 'claude' };
@@ -2123,6 +2126,10 @@ describe('through a list by where', () => {
         const places = await as(principal, async (s) => [...(await placesFor(s)), ...(await placesFor(s, acmeSpace)), ...(await placesFor(s, undefined, anas.mailbox))], sql);
         assert.deepEqual(places, []);
         assert.deepEqual(await searchWhere(broker(sql), principal, places, 'inbox', { until: new Date() }, { most: 100 }), []);
+        // Even handed Ana's own place, Homing lists nothing of it for them, by a part, a folder, words or days.
+        for (const [where, window, words] of [['inbox', { until: new Date() }], ['Clients/Acme', { until: new Date() }, 'kickoff'], ['inbox', { from: new Date(Date.now() - 86_400_000), until: new Date() }]] as const) {
+          assert.deepEqual(await searchWhere(broker(sql), principal, [hers], where, window, { words, most: 100 }), [], where);
+        }
         assert.equal(microsoft.asked.graph, asked);
         assert.equal((await admin`select from connection_uses where place_id = ${anas.mailbox} and private_to = ${intruder.id}`).length, 0);
       }
