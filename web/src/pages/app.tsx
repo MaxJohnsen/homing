@@ -28,7 +28,7 @@ import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
-import { connectionNotices, type SpaceConnectionsData } from '@/lib/connections';
+import { connectionNotices, type PlaceToChooseData, type SpaceConnectionsData } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
 
@@ -331,6 +331,24 @@ function connectionActions(spaceId: string): ConnectionActions {
         await reload(`/api/spaces/${spaceId}/connections`);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) await reload(`/api/spaces/${spaceId}/connections`);
+        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+      }
+    },
+    // An account that needs its owner, or is gone, shows as it is now.
+    toChoose: async (connectionId, kind) => {
+      try {
+        return await api<{ places: PlaceToChooseData[]; cut: boolean }>(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 409)) await reload(`/api/spaces/${spaceId}/connections`);
+        return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+      }
+    },
+    choose: async (connectionId, kind, resource) => {
+      try {
+        await api(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`, { resource });
+        await reload(`/api/spaces/${spaceId}/connections`);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 409)) await reload(`/api/spaces/${spaceId}/connections`);
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },

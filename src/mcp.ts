@@ -3026,7 +3026,7 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
   const { place, item } = read;
   const stretch = stretchOf(item.text ?? '', ref.at ?? 0);
   if (!stretch) {
-    const what = wordsOf(connector, place.kind).item;
+    const what = { ...wordsOf(connector, place.kind), ...item.envelope.words }.item;
     const reference = referenceTo(place, item.envelope.id);
     return refusedWith(item.text === null ? `That ${what} has no text. Read it with ${reference}.` : pastEnd(what, item.text.length, reference), 'bad input');
   }
@@ -3050,7 +3050,7 @@ const relatedShown = 20_000;
  * stretch, or read from a place in it, says where the stretch is and where it goes on.
  */
 function describeItem(links: Links, place: Place, item: OutsideItem, stretch: Stretch): string {
-  const words = wordsOf(links.connectors.get(place.connector), place.kind);
+  const words = { ...wordsOf(links.connectors.get(place.connector), place.kind), ...item.envelope.words };
   const { envelope, fields } = item;
   const reference = referenceTo(place, envelope.id);
   const length = item.text?.length ?? 0;
@@ -3297,6 +3297,11 @@ const actionsSaid: Record<string, string> = {
     'which the user sends only by approving it on a card, or leave it in their Drafts',
 };
 
+/** How context says `read` opens a kind of place whose items are found by going through it from its root, such as a repository's folders, and the root's id. */
+const readingSaid: Record<string, { what: string; root: string }> = {
+  repository: { what: 'a file or a folder', root: '/' },
+};
+
 /**
  * What context says about the user's places, kind by kind: what Homing can do there, such as
  * search them, by words or days, read by reference what's in them or act in them, or what they need first.
@@ -3316,8 +3321,8 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const actions = Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : [];
     const one = working.length === 1;
     if (working.length) {
-      // Where each is connected, for a kind read in order or acted in; how far reading in order has come; and how to learn from it, as it applies where it's connected.
-      const spaces = inOrder || actions.length || placeKind?.agenda ? await listSpaces(s) : [];
+      // Where each is connected, for a kind read in order, acted in or chosen; how far reading in order has come; and how to learn from it, as it applies where it's connected.
+      const spaces = inOrder || actions.length || placeKind?.agenda || placeKind?.discover ? await listSpaces(s) : [];
       const reading = working
         .filter((place) => place.began && place.reached)
         .map((place) => ` Reading ${one ? 'it' : placeName(place)} in order began from ${when(place.began!, 'day')} and has reached ${when(place.reached!)}.`);
@@ -3332,7 +3337,10 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
         ...(searched.length
           ? [`\`search\` ${where} also searches ${searched.length === working.length ? (one ? 'it' : 'them') : searched.map(placeName).join(' and ')} live${byDays && `, and ${byDays}`}`]
           : byDays ? [`\`search\` ${byDays}`] : []),
-        `\`read\` opens ${words.anItem}${words.related ? ` with its ${words.related}` : ''} by its ${connector.id}:… reference`,
+        Object.hasOwn(readingSaid, these[0].kind)
+          ? `\`read\` opens ${readingSaid[these[0].kind].what} by its ${connector.id}:… reference, starting from ${one ? 'its' : 'each one’s'} root, ` +
+            listed(working.map((place) => `${referenceTo(place, readingSaid[these[0].kind].root)}${one ? '' : ` for ${placeName(place)}`}`))
+          : `\`read\` opens ${words.anItem}${words.related ? ` with its ${words.related}` : ''} by its ${connector.id}:… reference`,
         // How to keep what one says, for a kind whose items Homing keeps as sources.
         ...(words.keeps ? [`\`remember\` keeps what one says, cited by that reference`] : []),
         ...actions,

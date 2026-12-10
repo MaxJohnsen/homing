@@ -1,4 +1,4 @@
-import type { ConnectedAccountsData, ConnectionData, SpaceConnectionsData } from '@/lib/connections';
+import type { ConnectedAccountsData, ConnectionData, ConnectorData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
@@ -91,10 +91,19 @@ export const sampleAccount: AccountData = {
   mcpUrl: 'https://homing.acme.no/mcp',
 };
 
+// What a Homing can be set up to reach, as the app lists it: Microsoft 365, Slack, and GitHub, whose repositories you choose.
+const microsoftSetUp: ConnectorData = { id: 'microsoft', name: 'Microsoft 365', vendor: 'Microsoft', chosen: [] };
+const slackSetUp: ConnectorData = { id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [] };
+const githubSetUp: ConnectorData = {
+  id: 'github', name: 'GitHub', vendor: 'GitHub',
+  chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: 'https://github.com/apps/homing-sample/installations/new' }],
+};
+
 // Ana's work mailbox, connected in Acme only for her, and in her personal space too.
 export const sampleConnection: ConnectionData = {
   id: 'microsoft-ana',
   service: 'Microsoft 365',
+  vendor: 'Microsoft',
   address: 'ana.berg@acme.no',
   name: 'Ana Berg',
   can: ['read mail'],
@@ -106,7 +115,9 @@ export const sampleConnection: ConnectionData = {
 
 export const sampleConnections: SpaceConnectionsData = {
   microsoft: true,
+  connectors: [microsoftSetUp],
   looksAfter: false,
+  choosing: [],
   places: [{
     id: 'mailbox-acme', kind: 'mailbox', addedAt: '2026-10-24T09:30:00+02:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }], connection: sampleConnection, allowed: true,
     reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }],
@@ -117,11 +128,12 @@ export const sampleConnections: SpaceConnectionsData = {
 export const sampleSlack: SpaceConnectionsData = {
   ...sampleConnections,
   slack: true,
+  connectors: [microsoftSetUp, slackSetUp],
   places: [
     sampleConnections.places[0],
     {
       id: 'chat-acme', kind: 'chat', addedAt: '2026-12-04T10:15:00+01:00', elsewhere: [], allowed: true, reading: null, neverRead: null,
-      connection: { ...sampleConnection, id: 'slack-ana', provider: 'slack', service: 'Slack', address: 'acme.slack.com', can: ['read messages'], acting: null, connectedAt: '2026-12-04T10:15:00+01:00' },
+      connection: { ...sampleConnection, id: 'slack-ana', provider: 'slack', service: 'Slack', vendor: 'Slack', address: 'acme.slack.com', can: ['read messages'], acting: null, connectedAt: '2026-12-04T10:15:00+01:00' },
     },
   ],
 };
@@ -147,11 +159,46 @@ export const sampleActingLost: SpaceConnectionsData = {
 
 export const sampleConnectedAccounts: ConnectedAccountsData = {
   microsoft: true,
+  connectors: [microsoftSetUp],
   connections: [
     { ...sampleConnection, places: [{ id: 'mailbox-acme', space: { id: 'acme', name: 'Acme', personal: false } }, { id: 'mailbox-personal', space: { id: 'personal', name: 'Personal', personal: true } }] },
     { ...sampleConnection, id: 'microsoft-home', address: 'ana.berg@outlook.com', status: 'needs attention', connectedAt: '2026-09-02T20:10:00+02:00', places: [{ id: 'mailbox-kitchen', space: { id: 'kitchen', name: 'Kitchen renovation', personal: false } }] },
   ],
 };
+
+// Ana's GitHub account, which reaches the repositories of Acme and its client Northwind that Homing was let into.
+const sampleGitHubAccount: ConnectionData = {
+  id: 'github-ana', provider: 'github', service: 'GitHub', vendor: 'GitHub', address: 'ana-berg', name: 'Ana Berg', can: ['read the repositories you add'], acting: null,
+  status: 'connected', connectedAt: '2026-12-09T14:20:00+01:00', refreshedAt: '2026-12-09T14:20:00+01:00',
+};
+
+// On a Homing with GitHub set up, before Ana connects it in Acme.
+export const sampleGitHub: SpaceConnectionsData = { ...sampleConnections, connectors: [microsoftSetUp, githubSetUp] };
+
+// Once she connected it, before she added a repository: connecting adds none.
+export const sampleGitHubConnected: SpaceConnectionsData = { ...sampleGitHub, choosing: [{ connection: sampleGitHubAccount, kinds: ['repository'] }] };
+
+// With acme/handbook added to Acme.
+const handbook: SpaceConnectionsData['places'][number] = {
+  id: 'repository-acme', kind: 'repository', name: 'acme/handbook', addedAt: '2026-12-09T14:22:00+01:00', elsewhere: [], connection: sampleGitHubAccount, allowed: true, reading: null, neverRead: null,
+};
+export const sampleGitHubAdded: SpaceConnectionsData = { ...sampleGitHubConnected, places: [...sampleConnections.places, handbook] };
+
+// After GitHub stopped letting Homing in, as when Ana withdrew its authorization there.
+const githubNeedsYou: ConnectionData = { ...sampleGitHubAccount, status: 'needs attention' };
+export const sampleGitHubNeedsYou: SpaceConnectionsData = {
+  ...sampleGitHubConnected,
+  places: [...sampleConnections.places, { ...handbook, connection: githubNeedsYou }],
+  choosing: [{ connection: githubNeedsYou, kinds: ['repository'] }],
+};
+
+// The repositories her account reaches, by name: a few, with the handbook once it's added, and many.
+export const sampleRepositories: PlaceToChooseData[] = ['acme/handbook', 'acme/infrastructure', 'acme/website', 'northwind/b2-integration'].map((name, index) => ({ resource: String(4100 + index), name, added: false }));
+export const sampleRepositoriesAdded: PlaceToChooseData[] = sampleRepositories.map((place) => ({ ...place, added: place.name === 'acme/handbook' }));
+export const manyRepositories: PlaceToChooseData[] = [
+  'analytics', 'android', 'api', 'billing', 'brand', 'careers', 'checkout', 'cli', 'cms', 'data-pipeline', 'design-system', 'docs', 'email-templates', 'forms', 'handbook', 'helm-charts', 'infrastructure', 'intranet', 'ios',
+  'landing', 'legal', 'monitoring', 'notifications', 'onboarding', 'payments', 'platform', 'pricing', 'reports', 'search', 'security', 'status', 'terraform', 'website',
+].flatMap((name) => [`acme/${name}`, `northwind/${name}`]).sort().map((name, index) => ({ resource: String(5000 + index), name, added: name === 'acme/handbook' }));
 
 // Ana's spaces: her personal one with a kitchen renovation, Acme where she works, with a closed
 // client space and an open website project, and her family.

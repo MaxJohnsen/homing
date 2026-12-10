@@ -50,6 +50,10 @@ services:
       MICROSOFT_TENANT: ${MICROSOFT_TENANT:-}
       MICROSOFT_CERTIFICATE: ${MICROSOFT_CERTIFICATE:-}
       MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      # Optional: lets people add GitHub repositories to a space. See docs/deployment.md.
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP: ${GITHUB_APP:-}
       # Optional: gives Homing a model of its own, for learning. See docs/deployment.md.
       MODEL_API_KEY: ${MODEL_API_KEY:-}
       MODEL_API_URL: ${MODEL_API_URL:-}
