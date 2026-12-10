@@ -359,10 +359,9 @@ export interface DocumentMatch {
 export async function searchDocuments(s: Session, query: string, options: { spaceId?: string; limit?: number } = {}): Promise<{ found: DocumentMatch[]; total: number }> {
   const terms = await termsOf(s, query);
   if (!terms) return { found: [], total: 0 };
-  const within = options.spaceId ? s.tx`and d.space_id in (select space_subtree(${options.spaceId}::uuid))` : s.tx``;
   const rows = await s.tx<(Document & { total: number })[]>`
     select ${documentColumns(s)}, count(*) over ()::int as total from sources d
-    where d.name is not null and d.search @@ to_tsquery('simple', ${terms}) and ${visible(s, 'd')} ${within} and document_current(d.id)
+    where ${documentMatches(s, terms, options.spaceId)}
     order by ts_rank(d.search, to_tsquery('simple', ${terms}), 1) desc, d.created_at desc, d.id
     limit ${options.limit ?? 5}
   `;
@@ -388,6 +387,20 @@ export async function searchDocuments(s: Session, query: string, options: { spac
     return { document: { ...row, bytes: Number(row.bytes) }, length: text.length, at, from, snippet: withoutHidden(cut.text), others: others.sort((a, b) => a - b) };
   });
   return { found, total: rows[0].total };
+}
+
+/** How many of the person's current documents searchDocuments finds, for a search that only counts them. */
+export async function countDocuments(s: Session, query: string, options: { spaceId?: string } = {}): Promise<number> {
+  const terms = await termsOf(s, query);
+  if (!terms) return 0;
+  const [{ count }] = await s.tx<{ count: number }[]>`select count(*)::int as count from sources d where ${documentMatches(s, terms, options.spaceId)}`;
+  return count;
+}
+
+/** The person's current documents, optionally within a space and the spaces below it, that match the terms. */
+function documentMatches(s: Session, terms: string, spaceId?: string) {
+  const within = spaceId ? s.tx`and d.space_id in (select space_subtree(${spaceId}::uuid))` : s.tx``;
+  return s.tx`d.name is not null and d.search @@ to_tsquery('simple', ${terms}) and ${visible(s, 'd')} ${within} and document_current(d.id)`;
 }
 
 /** Where to read a match from: the first line that starts in the 1,000 characters before it, or else where reading 1,000 characters before it starts. */

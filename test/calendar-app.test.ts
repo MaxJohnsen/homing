@@ -385,7 +385,7 @@ test('a search with days gives the agenda between them, each occurrence of a ser
     `- all day from 2027-01-08 to 2027-01-09: "Team offsite", organized by "Ana Berg" <${account.address}>, nobody invited, the user organizes it, id ${events.offsite}`,
   ]);
   assert.ok(agendaIn(agenda.text).startsWith(`# The user's calendar ${account.address} in Acme (space:${acme}), from 2027-01-04 to 2027-01-10\nIt lists 5 events from 2027-01-04 to 2027-01-10, by when each starts`), agenda.text);
-  assert.ok(agenda.text.includes(`\`read\` opens one by its reference, microsoft:${calendar}: and the id`));
+  assert.ok(agenda.text.includes(`\`read\` opens an event by microsoft:${calendar}: and its id.`));
 
   // The week after: the weekly meeting's next occurrence, alone.
   const next = await claude.call('search', { from: '2027-01-11', until: '2027-01-17' });

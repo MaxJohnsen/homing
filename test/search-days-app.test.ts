@@ -158,7 +158,7 @@ test('“what’s on today?” is one search with the day: the agenda, the mail 
   ]);
   const box = section(today.text, 'Mail sent or received');
   assert.ok(box.startsWith(`# Mail sent or received in the user's mailbox ${account.address} in Acme (space:${acme}), on 2027-01-05\nIt lists 3 emails in 3 conversations, newest first, sent or received on 2027-01-05, leaving out what's on its never-read list.\n`), box);
-  assert.ok(box.includes(`\`read\` opens an email by its reference, microsoft:${places.mailbox}: and the id`));
+  assert.ok(box.includes(`\`read\` opens an email, with its thread, by microsoft:${places.mailbox}: and its id.`));
   assert.doesNotMatch(box, /It goes on/);
   // And what's due.
   assert.match(today.text, /\n\n## Tasks due on 2027-01-05\nOpen, soonest due first\. .*\n- Send Gunnar the signed budget \(task:[0-9a-f-]{36}, due 2027-01-05, in Acme, private\)$/m);
@@ -448,19 +448,19 @@ test('a second whose mail takes more than a mailbox’s part of an answer of sev
   await connect(ana, acme, other);
   await connect(ana, acme, third);
   for (const one of [account, other]) keepBusy(one);
-  // The third mailbox's newest mail is 25 alerts in one second, and there's one older email.
+  // The third mailbox's newest mail is 35 alerts in one second, and there's one older email.
   const owner = { name: third.name, address: third.address };
-  const alerts = Array.from({ length: 25 }, (_, index) =>
+  const alerts = Array.from({ length: 35 }, (_, index) =>
     microsoft.deliver(third, { from: { name: 'Build server', address: 'alerts@builds.test' }, to: [owner], subject: `Disk ${index} on the build server is nearly full`, html: '<p>Clean it up.</p>', at: at('2027-03-10T09:00:00') }),
   );
   const older = microsoft.deliver(third, { from: gunnar, to: [owner], subject: 'Budget', html: '<p>Budget.</p>', at: at('2027-03-09T08:00:00') });
 
   const fortnight = await claude.call('search', { from: '2027-03-01', until: '2027-03-15' });
   assert.ok(!fortnight.failed, fortnight.text);
-  // Its part of this answer holds fewer than the 25, so it lists none of them, and goes on from just after their second.
+  // Its part of this answer holds fewer than the 35, so it lists none of them, and goes on from just after their second.
   assert.deepEqual(mailOf(fortnight.text, third.address), []);
   const box = section(fortnight.text, `Mail sent or received in the user's mailbox ${third.address}`);
-  assert.match(box, /\nIts newest 25 emails came in one second, 2027-03-10 09:00, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone\. It goes on before 2027-03-10T09:00:01Z: /);
+  assert.match(box, /\nIts newest 35 emails came in one second, 2027-03-10 09:00, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone\. It goes on before 2027-03-10T09:00:01Z: /);
   assert.doesNotMatch(box, /can't be listed/);
   // Going on, in that mailbox alone, with the whole answer to itself: every email once.
   const seen: string[] = [];
@@ -747,7 +747,7 @@ test('Cara’s assistant learns nothing of Ana’s calendar or mailbox by days, 
   for (const input of [{ from: '2027-01-05' }, { from: '2027-01-04', until: '2027-01-10', space: `space:${acme}` }, { query: 'Gunnar budget', from: '2027-01-04', until: '2027-01-10' }]) {
     const found = await carasClaude.answer('search', input);
     assert.ok(!found.failed, found.text);
-    assert.equal(found.text.split('\n\n').at(-1), 'The user has no mailbox or calendar connected to Homing that this search reaches.');
+    assert.ok(found.text.split('\n\n').includes('The user has no mailbox or calendar connected to Homing that this search reaches.'), found.text);
     assert.match(found.text, /^Days and times here are in UTC: Homing doesn't know the user's time zone/);
     for (const hers of [account.address, places.mailbox, places.calendar, events.review, mail.late, 'Northwind budget', 'Lunch', 'Auckland']) assert.ok(!found.text.includes(hers), `${hers}\n${found.text}`);
   }

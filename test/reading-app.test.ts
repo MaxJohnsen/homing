@@ -422,7 +422,7 @@ describe('one line for each conversation, with the first words of its newest ema
       `- arrived ${minute(at(9.5))} from "Ingrid Moe" <ingrid@northwind.test> to the user: "Lunch", in "Inbox", id ${lunch}. It begins: "Lunch on Friday?"`,
     ]);
     // Opening the newest gives the conversation's emails up to it by reference, so the earlier ones can be opened and cited.
-    assert.match(answer.text, /`read` opens an email by its reference, microsoft:[0-9a-f-]{36}: and the id, with its thread around it, each email by reference/);
+    assert.match(answer.text, /`read` opens an email, with its thread, by microsoft:[0-9a-f-]{36}: and its id\./);
     const read = await session.call('read', { ref: `microsoft:${place}:${thread[2]}` });
     for (const id of thread) assert.ok(read.text.includes(`(microsoft:${place}:${id})`), read.text);
     await session.close();
