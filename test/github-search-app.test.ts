@@ -40,6 +40,7 @@ beforeEach(() => {
   github.slowArchives(0);
   github.archivesAt();
   github.answerBadly();
+  github.forbid();
 });
 
 /** The B2 status card. */
@@ -190,6 +191,7 @@ test('a load that outlives the time limit serves the next search, and searches m
   const { ana, acme, org } = await world();
   const claude = await assistantOf(ana);
   github.slowArchives(3_500);
+  const before = { archives: github.asked.archives, downloads: github.asked.downloads };
   const started = Date.now();
   const [one, two] = await Promise.all([
     claude.call('search', { query: 'B2 status', space: `space:${acme}` }),
@@ -201,11 +203,11 @@ test('a load that outlives the time limit serves the next search, and searches m
     assert.ok(answer.text.includes(`The user's repository "${org}/handbook" didn't answer within 2.5 seconds, so this leaves it out. Try again in a moment.`), answer.text);
     assert.ok(!answer.text.includes('## Files'), answer.text);
   }
-  // One load for both, which goes on and finishes.
-  assert.equal(github.asked.archives - github.asked.downloads, 0);
-  await until(async () => github.asked.downloads >= 1, 200);
+  // One load for both, which goes on and finishes: one archive asked for, and one download.
+  await until(async () => github.asked.downloads > before.downloads, 200);
   github.slowArchives(0);
   await new Promise((resolve) => setTimeout(resolve, 3_700 - (Date.now() - started)));
+  assert.deepEqual([github.asked.archives - before.archives, github.asked.downloads - before.downloads], [1, 1]);
 
   // The next search finds what it loaded, asking GitHub once.
   const archives = github.asked.archives;
@@ -276,7 +278,7 @@ test('Cara and Ben find nothing of Ana’s repository through search, even given
   await claudeOfAna.close();
 });
 
-test('a repository past 8 MB of text, or with an archive past 32 MB, says so, and read still opens its files', async () => {
+test('a repository with more text than Homing searches, too large as a whole, or with too many files says which, and read still opens its files', async () => {
   const { ana, acme, org, installation, accounts, connection } = await world();
   const monorepo = github.repository(org, 'monorepo', [accounts.ana]);
   // Nine files of a little under 1 MB of text each: each one Homing reads, and more than 8 MB together.
@@ -285,15 +287,16 @@ test('a repository past 8 MB of text, or with an archive past 32 MB, says so, an
   installation.repositories.add(monorepo.id);
   const place = await add(ana, acme, connection, monorepo);
   const claude = await assistantOf(ana);
-  const tooMuch = `Homing doesn't search the user's repository "${org}/monorepo" by words: it holds more text than Homing searches, 8 MB. \`read\` still opens a file by its path.`;
+  const searching = async () => (await claude.call('search', { query: 'B2 integration', space: `space:${acme}` })).text;
+  const notSearched = (why: string) => `Homing doesn't search the user's repository "${org}/monorepo" by words: ${why}. \`read\` still opens a file by its path.`;
 
-  const found = (await claude.call('search', { query: 'B2 integration', space: `space:${acme}` })).text;
-  assert.ok(found.includes(tooMuch), found);
+  const found = await searching();
+  assert.ok(found.includes(notSearched('it holds more text than Homing searches, 8 MB')), found);
   // The handbook beside it is searched as ever.
   assert.ok(filesIn(found, `${org}/handbook`).length > 2, found);
   // Unchanged, it says so again without downloading it again.
   const downloads = github.asked.downloads;
-  assert.ok((await claude.call('search', { query: 'B2 integration', space: `space:${acme}` })).text.includes(tooMuch));
+  assert.ok((await searching()).includes(notSearched('it holds more text than Homing searches, 8 MB')));
   assert.equal(github.asked.downloads, downloads);
   // `read` still opens a file by its path.
   const part = await claude.call('read', { ref: ref(place, 'logs/part-1.md') });
@@ -301,8 +304,31 @@ test('a repository past 8 MB of text, or with an archive past 32 MB, says so, an
 
   // An archive past 32 MB, such as of large files Homing doesn't read, isn't read past that either.
   github.commit(monorepo, { ...Object.fromEntries(Array.from({ length: 8 }, (_, n) => [`logs/part-${n + 2}.md`, null])), 'video.mp4': randomBytesOf(33 * 1_048_576) });
-  assert.ok((await claude.call('search', { query: 'B2 integration', space: `space:${acme}` })).text.includes(tooMuch));
+  const whole = await searching();
+  assert.ok(whole.includes(notSearched("it's too large as a whole, with an archive over 32 MB, counting files Homing never reads, such as images")), whole);
   assert.equal(github.asked.downloads, downloads + 1);
+
+  // More files than Homing reads an archive with, in an archive under 32 MB.
+  const many = github.commit(monorepo, { 'video.mp4': null });
+  github.craft(monorepo, many, 200_001, new Uint8Array(0));
+  assert.ok((await searching()).includes(notSearched('it holds more files than Homing searches, 200,000')));
+  await claude.close();
+});
+
+test('an archive made to unpack to far more than it is says the repository is too large, at once', async () => {
+  const { ana, acme, org, handbook } = await world();
+  // 25,000 files of 1 MB of zero bytes each: 29 MB as an archive, and 25 GB unpacked.
+  const crafted = github.commit(handbook, { 'README.md': '# Handbook\n' });
+  github.craft(handbook, crafted, 25_000, new Uint8Array(1_048_576));
+  const claude = await assistantOf(ana);
+  const started = performance.now();
+  const found = (await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text;
+  const took = performance.now() - started;
+  assert.ok(
+    found.includes(`Homing doesn't search the user's repository "${org}/handbook" by words: it's too large as a whole, with more than 64 MB of files to unpack, counting files that aren't text, such as images. \`read\` still opens a file by its path.`),
+    found,
+  );
+  assert.ok(took < 1_000, `${Math.round(took)} ms`);
   await claude.close();
 });
 
@@ -373,5 +399,86 @@ test('a never-read file is not found by words that are in it, nor a link, a subm
   }
   // What's beside them is found as ever.
   assert.ok(filesIn((await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text, `${org}/handbook`).length > 2);
+  await claude.close();
+});
+
+test('a question finds the file it is about first among notes full of its common words, and says how many more files match', async () => {
+  const { ana, acme, org, handbook } = await world();
+  // Eight meeting notes ask "what is … of …", and two of them ask about another status.
+  const notes = Array.from({ length: 8 }, (_, n) => [
+    `notes/meeting-${n + 1}.md`,
+    `# Meeting ${n + 1}\n\nWhat is the plan for the rest of the quarter? Most of it is agreed.${n < 2 ? ' What is the status of the budget? It is on hold.' : ''}\n`,
+  ]);
+  github.commit(handbook, Object.fromEntries(notes));
+  const claude = await assistantOf(ana);
+  const found = (await claude.call('search', { query: 'what is the status of B2', space: `space:${acme}` })).text;
+  const lines = filesIn(found, `${org}/handbook`);
+  assert.ok(lines[2]?.startsWith('- "status/B2.md": "# B2 Integration Status: on track.'), found);
+  // Five show, and all eleven files hold "the".
+  assert.equal(lines.length, 8, found);
+  assert.equal(lines[7], '6 more files match.');
+  await until(async () => (await admin`select from assistant_calls where private_to = ${ana.id} and tool = 'search'`).length >= 1);
+  const [{ held }] = await admin<{ held: Record<string, unknown> }[]>`select held from assistant_calls where private_to = ${ana.id} and tool = 'search'`;
+  assert.deepEqual([held.files, held.cut], [5, true]);
+  await claude.close();
+});
+
+test('a repository GitHub keeps from Homing with a 403 is forgotten, so letting Homing in again loads it anew', async () => {
+  const { ana, acme, org, handbook } = await world();
+  const claude = await assistantOf(ana);
+  const searching = async () => (await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text;
+  assert.ok(filesIn(await searching(), `${org}/handbook`).length > 2);
+  github.forbid(handbook);
+  const kept = await searching();
+  assert.ok(kept.includes(`GitHub didn't let Homing search the user's repository "${org}/handbook", so this leaves it out: the permission it needs may have been withdrawn.`), kept);
+  assert.ok(!kept.includes('status/B2.md'), kept);
+  github.forbid();
+  const archives = github.asked.archives;
+  assert.ok(filesIn(await searching(), `${org}/handbook`).length > 2);
+  assert.equal(github.asked.archives, archives + 1, 'what was held went with the 403');
+  await claude.close();
+});
+
+test('at most four repositories load at once, and one past that is found by the next search', async () => {
+  const { ana, acme, org, installation, accounts, connection } = await world();
+  // Four projects beside the handbook, five repositories in all.
+  for (let n = 1; n <= 4; n++) {
+    const project = github.repository(org, `project-${n}`, [accounts.ana]);
+    github.commit(project, { 'README.md': `# Project ${n}\n\nThe B2 status is on track.\n` });
+    installation.repositories.add(project.id);
+    await add(ana, acme, connection, project);
+  }
+  const claude = await assistantOf(ana);
+  const searching = async () => (await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text;
+  github.slowArchives(1_800);
+  github.mostDownloadsAtOnce = 0;
+  const downloads = github.asked.downloads;
+  const started = Date.now();
+  // Four load at once, and are found; the fifth waits its turn, which comes too late for this search.
+  const first = await searching();
+  assert.equal(first.match(/^## Files in the user's repository/gm)?.length, 4, first);
+  assert.equal(first.match(/^The user's repository "[^"]+" didn't answer within 2\.5 seconds, so this leaves it out\. Try again in a moment\.$/gm)?.length, 1, first);
+  assert.equal(github.mostDownloadsAtOnce, 4);
+  // Its load goes on, and the next search finds it, without loading anything again.
+  await until(async () => github.asked.downloads === downloads + 5, 200);
+  github.slowArchives(0);
+  await new Promise((resolve) => setTimeout(resolve, 4_000 - (Date.now() - started)));
+  const archives = github.asked.archives;
+  const next = await searching();
+  assert.equal(next.match(/^## Files in the user's repository/gm)?.length, 5, next);
+  assert.equal(github.asked.archives, archives);
+  await claude.close();
+});
+
+test('where the repository’s export settings change a file’s text in its archive, a match opens the file from its start', async () => {
+  const { ana, acme, org, handbook, place } = await world();
+  // Under eol=crlf, the archive gives every line two characters to end it, and `read` one.
+  const pushed = github.commit(handbook, { '.gitattributes': '* text eol=crlf\n' });
+  const claude = await assistantOf(ana);
+  const found = (await claude.call('search', { query: 'book the review', space: `space:${acme}` })).text;
+  const line = filesIn(found, `${org}/handbook`).find((one) => one.startsWith('- "tasks.md"'));
+  assert.ok(line?.endsWith(`(${ref(place, `tasks.md@${pushed}`)})`) && line.includes('B2: book the review with Cara'), found);
+  const opened = await claude.call('read', { ref: ref(place, `tasks.md@${pushed}`) });
+  assert.ok(!opened.failed && opened.text.includes('- B2: book the review with Cara'), opened.text);
   await claude.close();
 });

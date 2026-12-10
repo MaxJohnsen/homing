@@ -24,16 +24,20 @@
 // while nothing changed. A commit's archive, its zipball, is a redirect to a link on an archive host
 // of its own, which works for five minutes and refuses a request that carries a token, with a zip
 // as git archive makes one: every file in one folder named for the commit, a symbolic link with its
-// mode, and a submodule as an empty folder.
+// mode, a submodule as an empty folder, and every text file with CRLF line endings when the
+// repository's .gitattributes says eol=crlf, as for `* text eol=crlf`. A commit can be given a zip
+// no git archive makes, crafted to unpack to far more than it is.
 //
 // It counts what it's asked, and can limit how often it's asked, saying until when, go down, answer
 // slowly or badly: cut short, not JSON, not what GitHub documents, or a 404 that isn't GitHub's own.
-// Its archive host can answer slowly, and its zipball can lead somewhere else. Commits between two
-// days come with what reads them.
+// It can keep a repository from the app with a 403, as an organization can. Its archive host can
+// answer slowly, and counts the most downloads it answered at once, and its zipball can lead
+// somewhere else. Commits between two days come with what reads them.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { zipSync, type Zippable } from 'fflate';
 import type { GitHubSettings } from '../src/github.ts';
 
@@ -108,9 +112,12 @@ export class GitHubStandIn {
   lastSignIn?: URLSearchParams;
   /** The media types Homing asked for contents with. */
   readonly accepted: string[] = [];
-  /** The most requests it was answering at once since this was last set to 0. */
+  /** The most requests it was answering at once since this was last set to 0, and the most downloads its archive host was. */
   mostAtOnce = 0;
+  mostDownloadsAtOnce = 0;
   private atOnce = 0;
+  private downloadsAtOnce = 0;
+  private forbidden?: number;
   private readonly accounts = new Map<number, GitHubAccount>();
   private readonly repositories = new Map<number, Repository>();
   private readonly installations: Installation[] = [];
@@ -277,6 +284,71 @@ export class GitHubStandIn {
     this.archiveDelay = milliseconds;
   }
 
+  /** GitHub answers a 403 for this repository from now on, not a limit, as when its organization keeps it from apps for now; or for none again without one. */
+  forbid(repository?: Repository) {
+    this.forbidden = repository?.id;
+  }
+
+  /**
+   * Its archive host gives a zip no git archive makes for this commit: so many files, each holding the
+   * same bytes, compressed once and repeated, so a few megabytes of it unpack to far more.
+   */
+  craft(repository: Repository, sha: string, count: number, bytes: Uint8Array) {
+    const top = `${repository.owner}-${repository.name}-${sha.slice(0, 7)}/`;
+    const packed = deflateRawSync(bytes);
+    const crc = crc32(bytes);
+    const parts: Buffer[] = [];
+    const list: Buffer[] = [];
+    let offset = 0;
+    for (let n = 0; n < count; n++) {
+      const name = Buffer.from(`${top}${n}`);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(8, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(packed.length, 18);
+      local.writeUInt32LE(bytes.length, 22);
+      local.writeUInt16LE(name.length, 26);
+      parts.push(local, name, packed);
+      const entry = Buffer.alloc(46);
+      entry.writeUInt32LE(0x02014b50, 0);
+      entry.writeUInt16LE((3 << 8) | 20, 4);
+      entry.writeUInt16LE(20, 6);
+      entry.writeUInt16LE(8, 10);
+      entry.writeUInt32LE(crc, 16);
+      entry.writeUInt32LE(packed.length, 20);
+      entry.writeUInt32LE(bytes.length, 24);
+      entry.writeUInt16LE(name.length, 28);
+      entry.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+      entry.writeUInt32LE(offset, 42);
+      list.push(entry, name);
+      offset += 30 + name.length + packed.length;
+    }
+    const size = list.reduce((sum, part) => sum + part.length, 0);
+    // Past 65,535 files, the count is in ZIP64's end record, which its locator points to.
+    const end64 = Buffer.alloc(56);
+    end64.writeUInt32LE(0x06064b50, 0);
+    end64.writeBigUInt64LE(44n, 4);
+    end64.writeUInt16LE(45, 12);
+    end64.writeUInt16LE(45, 14);
+    end64.writeBigUInt64LE(BigInt(count), 24);
+    end64.writeBigUInt64LE(BigInt(count), 32);
+    end64.writeBigUInt64LE(BigInt(size), 40);
+    end64.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0);
+    locator.writeBigUInt64LE(BigInt(offset + size), 8);
+    locator.writeUInt32LE(1, 16);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(Math.min(count, 0xffff), 8);
+    end.writeUInt16LE(Math.min(count, 0xffff), 10);
+    end.writeUInt32LE(size, 12);
+    end.writeUInt32LE(offset, 16);
+    this.zips.set(sha, Buffer.concat([...parts, ...list, ...(count > 0xffff ? [end64, locator] : []), end]));
+  }
+
   /** A zipball leads to a link at another address from now on, such as the API's own, or to its archive host again without one. */
   archivesAt(address?: string) {
     this.archivesElsewhere = address;
@@ -391,6 +463,7 @@ export class GitHubStandIn {
       this.accepted.push(accept);
     }
     if (!this.reads(account, repository)) return notFound;
+    if (repository.id === this.forbidden) return { status: 403, body: { message: 'Resource not accessible by integration', documentation_url: documented } };
     if (rest === '') return { status: 200, body: this.repositoryOf(repository) };
     if (rest === '/commits') {
       if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.', documentation_url: documented } };
@@ -423,6 +496,8 @@ export class GitHubStandIn {
   /** Its archive host: a link it gave, for five minutes, to anyone without a token, which it refuses. */
   private async download(req: IncomingMessage, res: ServerResponse) {
     this.asked.downloads++;
+    this.mostDownloadsAtOnce = Math.max(this.mostDownloadsAtOnce, ++this.downloadsAtOnce);
+    res.on('close', () => this.downloadsAtOnce--);
     if (req.headers.authorization) {
       this.asked.tokened++;
       return res.writeHead(400).end('Requests with a token are not accepted here.');
@@ -436,18 +511,20 @@ export class GitHubStandIn {
   /**
    * A commit as git archive makes it a zip: a folder named for the repository and the commit, every
    * folder in it as an entry of its own, text deflated, bytes stored, a symbolic link with its mode,
-   * holding where it points, and a submodule as an empty folder.
+   * holding where it points, and a submodule as an empty folder. Text has CRLF line endings when the
+   * repository's .gitattributes says eol=crlf.
    */
   private zipOf(repository: Repository, commit: Commit): Buffer {
     const made = this.zips.get(commit.sha);
     if (made) return made;
     const top = `${repository.owner}-${repository.name}-${commit.sha.slice(0, 7)}/`;
+    const crlf = /\beol=crlf\b/.test(String(commit.files.get('.gitattributes') ?? ''));
     const folder = [new Uint8Array(0), { os: 3, attrs: 16 }] as const;
     const entries: Zippable = { [top]: [...folder] };
     for (const [path, file] of [...commit.files].sort(([a], [b]) => (a < b ? -1 : 1))) {
       const parts = path.split('/');
       for (let n = 1; n < parts.length; n++) entries[`${top}${parts.slice(0, n).join('/')}/`] ??= [...folder];
-      if (typeof file === 'string') entries[`${top}${path}`] = [Buffer.from(file), { level: 6 }];
+      if (typeof file === 'string') entries[`${top}${path}`] = [Buffer.from(crlf ? file.replace(/\r?\n/g, '\r\n') : file), { level: 6 }];
       else if (file instanceof Uint8Array) entries[`${top}${path}`] = [file, { level: 0 }];
       else if ('link' in file) entries[`${top}${path}`] = [Buffer.from(file.link), { level: 0, os: 3, attrs: (0o120777 << 16) >>> 0 }];
       else entries[`${top}${path}/`] = [...folder];

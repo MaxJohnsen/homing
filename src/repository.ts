@@ -5,15 +5,23 @@
 // What's GitHub's own, such as its API, stays in github.ts, and what's the same for every system,
 // such as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Envelope, Found, Item, Words } from './connectors.ts';
+import { Unanswered } from './connections.ts';
+import type { Envelope, Found, Item, TooMuch, Words } from './connectors.ts';
 import { documentBytes, fileText } from './documents.ts';
 import { withoutHidden } from './framing.ts';
 import { bestMatches, type Named } from './matches.ts';
 import { ZipReader, ZipRefused } from './zip.ts';
 
-/** How much text Homing searches in one repository at most, in bytes of its files, and how large an archive of one it reads. */
+/**
+ * How much text Homing searches in one repository at most, in bytes of its files; how large an
+ * archive of one it reads; how much of that archive it unpacks to find the text, counting files that
+ * turn out not to be text, since unpacking takes time whatever they are; and how many files it reads
+ * an archive with.
+ */
 export const textMost = 8 * 1_048_576;
 export const archiveMost = 32 * 1_048_576;
+const unpackedMost = 64 * 1_048_576;
+const filesMost = 200_000;
 
 /** How Homing words a repository and the files in it. A source keeps a passage of a file, never one without words. */
 export const repository: Words = {
@@ -24,7 +32,12 @@ export const repository: Words = {
   anItem: 'a file',
   title: 'path',
   lost: 'or it was renamed, moved or deleted',
-  tooMuch: `it holds more text than Homing searches, ${textMost / 1_048_576} MB`,
+  tooMuch: {
+    text: `it holds more text than Homing searches, ${textMost / 1_048_576} MB`,
+    archive: `it's too large as a whole, with an archive over ${archiveMost / 1_048_576} MB, counting files Homing never reads, such as images`,
+    unpacked: `it's too large as a whole, with more than ${unpackedMost / 1_048_576} MB of files to unpack, counting files that aren't text, such as images`,
+    files: `it holds more files than Homing searches, ${filesMost.toLocaleString('en-US')}`,
+  },
   keeps: 'its path, the commit it was read at and the sentences with the words you quote, which it needs as the excerpt',
 };
 
@@ -159,90 +172,155 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
 
 /**
  * A repository's text files at a commit, as Homing holds them to search them by words: each by its
- * path, with its text exactly as `read` gives it at that commit, so a place in one is a place `read`
- * opens, and how many bytes they come to; or that they come to more than Homing searches.
+ * path, with its text exactly as `read` gives it at that commit; how many bytes they come to, and what
+ * they cost in memory as JavaScript holds them, a byte a character, or two in a text with one outside
+ * Latin-1; and whether a place in one is a place `read` opens, which it isn't where the repository's
+ * export settings change a file's text in its archive. Or what it holds too much of to search.
  */
-export type Texts = { files: Named[]; bytes: number } | 'too large';
+export type Texts = { files: Named[]; bytes: number; memory: number; offsets: boolean } | { tooMuch: TooMuch };
 
-/** How many files Homing reads an archive with at most, which its 32 MB keeps fewer anyway. */
-const filesMost = 200_000;
+/** What in a .gitattributes makes an archive give a file other text than `read` does: other line endings, another encoding, or words filled in. */
+const changesText = /\b(?:eol=|working-tree-encoding|export-subst|ident\b)/;
+
+/** How long reading an archive holds up other requests at most before they get a turn, in milliseconds. */
+const turnTime = 10;
+
+/** What a text costs in memory as JavaScript holds it: a byte a character, or two in one with a character outside Latin-1. */
+const costOf = (text: string) => (/[^\0-\xff]/.test(text) ? 2 : 1) * text.length;
 
 /**
  * A repository's text files, from an archive of one commit as a zip, as a code host makes one: every
  * file in one folder named for the commit, a symbolic link with its mode, and another repository inside
  * it, a submodule, as an empty folder. It's read in memory, never on disk, by what `read` takes of a
  * file: the same never-read rule, by name and by text, up to 1 MB, as `fileText` takes it, and only a
- * path a reference can name; never a link or a submodule. More than 8 MB of text all told is too large.
+ * path a reference can name; never a link or a submodule. Unpacking takes time whatever a file turns
+ * out to be, so what that leaves is added up from the archive's list first, and more than 64 MB of it
+ * is too large before anything is unpacked; so are more than 8 MB of text and more than 200,000 files.
  * An archive that isn't one is refused as damaged (`ZipRefused`).
  */
-export function textsIn(zip: Buffer): Texts {
-  const reader = ZipReader.memory(zip, (name) => !name.endsWith('/'), { files: filesMost });
-  const files: Named[] = [];
-  let bytes = 0;
+export async function textsIn(zip: Uint8Array | Uint8Array[], signal?: AbortSignal): Promise<Texts> {
+  let reader: ZipReader;
+  try {
+    reader = ZipReader.memory(zip, (name) => !name.endsWith('/'), { files: filesMost });
+  } catch (error) {
+    if (error instanceof ZipRefused && error.reason === 'too many files') return { tooMuch: 'files' };
+    throw error;
+  }
+  // Other requests get a turn every few milliseconds, and reading stops once the signal does.
+  let turned = performance.now();
+  const turn = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (signal?.aborted) throw new Unanswered();
+    turned = performance.now();
+  };
+  const wanted: { name: string; path: string; file: string; size: number }[] = [];
+  let unpacking = 0;
   let top: string | undefined;
   for (const [name, entry] of reader.entries) {
+    if (performance.now() - turned > turnTime) await turn();
     top ??= name.slice(0, name.indexOf('/') + 1);
     if (!top || !name.startsWith(top)) throw new ZipRefused('damaged');
     const path = name.slice(top.length);
     const file = path.slice(path.lastIndexOf('/') + 1);
     // A symbolic link, which Homing doesn't follow, holds where it points, which isn't the file's text.
-    if ((entry.mode & 0o170000) === 0o120000) continue;
-    if (neverRead(file) || entry.size > documentBytes || !ids.test(pathId(path))) continue;
-    const read = fileText(reader.read(name, documentBytes));
+    if ((entry.mode & 0o170000) === 0o120000 || neverRead(file) || entry.size > documentBytes || !ids.test(pathId(path))) continue;
+    unpacking += entry.size;
+    wanted.push({ name, path, file, size: entry.size });
+  }
+  if (unpacking > unpackedMost) return { tooMuch: 'unpacked' };
+  const files: Named[] = [];
+  let bytes = 0;
+  let memory = 0;
+  let offsets = true;
+  for (const { name, path, file, size } of wanted) {
+    if (performance.now() - turned > turnTime) await turn();
+    // Never unpacked past what its entry says, so a list that lies can't make it more than was added up.
+    const read = fileText(reader.read(name, size));
     if (!('text' in read) || neverRead(file, read.text)) continue;
-    bytes += entry.size;
-    if (bytes > textMost) return 'too large';
+    bytes += size;
+    if (bytes > textMost) return { tooMuch: 'text' };
+    if (file === '.gitattributes' && changesText.test(read.text)) offsets = false;
+    memory += costOf(read.text);
     files.push({ name: path, text: read.text });
   }
-  return { files, bytes };
+  return { files, bytes, memory, offsets };
 }
 
 /**
- * The files that match words best, at most so many, as a search finds them: each by its path pinned to
- * the commit, so `read` opens what was searched, with the words around the match and where to read
- * from to see it.
+ * The files that match words best, at most so many, as a search finds them, and how many more match:
+ * each by its path pinned to the commit, so `read` opens what was searched, with the words around the
+ * match and where to read from to see it, unless the archive's text isn't the file's, when it opens
+ * from its start.
  */
-export function filesMatching(texts: Exclude<Texts, 'too large'>, commit: string, words: string, most: number): Found[] {
-  return bestMatches(texts.files, words, most).map(({ index, snippet, from }) => {
+export function filesMatching(texts: Extract<Texts, { files: Named[] }>, commit: string, words: string, most: number): { found: Found[]; more: number } {
+  const { matches, total } = bestMatches(texts.files, words, most);
+  const found = matches.map(({ index, snippet, from }): Found => {
     const path = texts.files[index].name;
-    return { id: `${pathId(path)}@${commit}`, title: path, at: null, author: null, audience: 'unknown', snippet, from };
+    return { id: `${pathId(path)}@${commit}`, title: path, at: null, author: null, audience: 'unknown', snippet, ...(texts.offsets && { from }) };
   });
+  return { found, more: total - found.length };
 }
 
-/** How much of all repositories' text Homing holds at most, how long after its last use, and how long loading one may take. */
+/**
+ * How much of all repositories' text Homing holds at most, as it costs in memory; how long after its
+ * last use; how long loading one may take; and how many loads run at once in all.
+ */
 const heldMost = 48 * 1_048_576;
 const heldFor = 10 * 60_000;
 export const loadTime = 30_000;
+const loadsAtOnce = 4;
 
-/** What Homing holds of a repository for one connection: the newest commit it loaded, the code host's ETag for it, its text, and when it was last used. */
+/**
+ * What Homing holds of a repository for one connection: the newest commit it loaded, the code host's
+ * ETag for it, its text or what it holds too much of, when it was last used, and in what order its
+ * load began.
+ */
 export interface Held {
   commit: string;
   etag: string | null;
   texts: Texts;
   used: number;
+  order: number;
 }
 
-const sizeOf = (held: Held) => (held.texts === 'too large' ? 0 : held.texts.bytes);
+/** What a held repository costs in memory: its text, or nothing for one too large, which holds none. */
+const costOfHeld = (held: Held) => ('tooMuch' in held.texts ? 0 : held.texts.memory);
+
+/** Whether what's held went unused for ten minutes. One too large holds no text, so it stays until the repository changes. */
+const expired = (held: Held) => !('tooMuch' in held.texts) && held.used + heldFor <= Date.now();
+
+/** A load under way: for which key, in what order it began, what it gives, and whether that's no longer to be kept. */
+interface Load {
+  key: string;
+  order: number;
+  held: Promise<Held>;
+  stale: boolean;
+}
 
 /**
  * The repositories Homing holds in memory to search, never anywhere else, each by a key a connector
  * makes from the connection and the repository, so nobody reads from another's: the newest commit
- * only, for ten minutes after its last use, at most 48 MB in all, the least recently used going first.
- * One load runs for a key and commit at a time, shared by whoever asks meanwhile, and finishes within
- * 30 seconds however long they wait, so the next search finds it.
+ * only, for ten minutes after its last use, at most 48 MB in all as their text costs in memory, the
+ * least recently used going first. That one is too large is kept until it changes, since it holds
+ * no text. One load runs for a key and commit at a time, shared by whoever asks meanwhile, and four
+ * at most in all, each within 30 seconds however long they wait, so the next search finds it. What a
+ * load gives is kept only if nothing begun after it was kept first, and the key wasn't forgotten.
  */
 export class Memory {
   private readonly held = new Map<string, Held>();
-  private readonly loads = new Map<string, Promise<Held>>();
-  private bytes = 0;
+  private readonly loads = new Map<string, Load>();
+  private readonly waiting: (() => void)[] = [];
+  private memory = 0;
+  private begun = 0;
+  private running = 0;
   private sweeping?: ReturnType<typeof setTimeout>;
 
-  /** What's held for a key, as its last use, unless ten minutes went by since the one before. */
+  /** What's held for a key, as its last use, unless it went unused for ten minutes. */
   get(key: string): Held | undefined {
     const held = this.held.get(key);
     if (!held) return undefined;
-    if (held.used + heldFor <= Date.now()) {
-      this.forget(key);
+    if (expired(held)) {
+      this.drop(key);
       return undefined;
     }
     // Used last, so it goes last.
@@ -252,50 +330,102 @@ export class Memory {
     return held;
   }
 
+  /** Forgets what's held for a key, and what a load under way for it gives, such as once the code host no longer lets the person read the repository. */
   forget(key: string): void {
-    const held = this.held.get(key);
-    if (!held) return;
-    this.bytes -= sizeOf(held);
-    this.held.delete(key);
+    this.drop(key);
+    for (const load of this.loads.values()) if (load.key === key) load.stale = true;
   }
 
-  /** How much text is held in all, in bytes, and of how many repositories. */
-  get size(): { bytes: number; repositories: number } {
-    return { bytes: this.bytes, repositories: this.held.size };
+  /** What's held in all, as it costs in memory, and of how many repositories. */
+  get size(): { memory: number; repositories: number } {
+    return { memory: this.memory, repositories: this.held.size };
   }
 
-  /** Loads a key's repository at a commit, with its ETag, or joins the load under way, which reads it within 30 seconds and holds it in place of what was held. */
+  /**
+   * A key's repository at a commit: what's held, when it's that commit, or else a load, with the
+   * commit's ETag, joining the one under way, which reads it and holds it in place of what was held.
+   */
   load(key: string, commit: string, etag: string | null, read: (signal: AbortSignal) => Promise<Texts>): Promise<Held> {
+    // Such as one a load kept while this search asked for the newest commit.
+    const held = this.get(key);
+    if (held?.commit === commit) {
+      held.etag = etag ?? held.etag;
+      return Promise.resolve(held);
+    }
     const id = `${key} ${commit}`;
     const under = this.loads.get(id);
-    if (under) return under;
-    const started = read(AbortSignal.timeout(loadTime))
-      .then((texts) => this.keep(key, { commit, etag, texts, used: Date.now() }))
+    if (under) return under.held;
+    const signal = AbortSignal.timeout(loadTime);
+    const load = { key, order: ++this.begun, stale: false } as Load;
+    load.held = this.turn(signal)
+      .then(async (free) => {
+        try {
+          return await read(signal);
+        } finally {
+          free();
+        }
+      })
+      .then((texts) => this.keep(key, { commit, etag, texts, used: Date.now(), order: load.order }, load.stale))
       .finally(() => this.loads.delete(id));
     // However it ends, even after everyone stopped waiting.
-    started.catch(() => {});
-    this.loads.set(id, started);
-    return started;
+    load.held.catch(() => {});
+    this.loads.set(id, load);
+    return load.held;
   }
 
-  private keep(key: string, held: Held): Held {
-    this.forget(key);
+  /** Waits, within a load's time, for one of the four loads that run at once, and gives what frees it for the next. */
+  private turn(signal: AbortSignal): Promise<() => void> {
+    const free = () => {
+      this.running--;
+      this.waiting.shift()?.();
+    };
+    if (this.running < loadsAtOnce) {
+      this.running++;
+      return Promise.resolve(free);
+    }
+    return new Promise((resolve, reject) => {
+      const go = () => {
+        signal.removeEventListener('abort', stop);
+        this.running++;
+        resolve(free);
+      };
+      const stop = () => {
+        this.waiting.splice(this.waiting.indexOf(go), 1);
+        reject(new Unanswered());
+      };
+      this.waiting.push(go);
+      signal.addEventListener('abort', stop, { once: true });
+    });
+  }
+
+  /** Holds what a load gave in place of what was held, unless it's stale or a load begun after it was kept first; gives it either way. */
+  private keep(key: string, held: Held, stale: boolean): Held {
+    const now = this.held.get(key);
+    if (stale || (now && now.order > held.order)) return held;
+    this.drop(key);
     this.held.set(key, held);
-    this.bytes += sizeOf(held);
-    // Those past ten minutes go, and then the least recently used, until everything fits.
+    this.memory += costOfHeld(held);
+    // Those unused for ten minutes go, and then the least recently used, until everything fits.
     for (const [other, one] of this.held) {
-      if (other !== key && (one.used + heldFor <= Date.now() || this.bytes > heldMost)) this.forget(other);
+      if (other !== key && (expired(one) || (this.memory > heldMost && costOfHeld(one) > 0))) this.drop(other);
     }
     this.sweep();
     return held;
   }
 
-  /** Forgets what's past ten minutes, a minute at a time while anything is held, without keeping Homing running. */
+  private drop(key: string): void {
+    const held = this.held.get(key);
+    if (!held) return;
+    this.memory -= costOfHeld(held);
+    this.held.delete(key);
+  }
+
+  /** Forgets what went unused for ten minutes, a minute at a time while anything is held, without keeping Homing running. */
   private sweep(): void {
     if (this.sweeping || !this.held.size) return;
     this.sweeping = setTimeout(() => {
       this.sweeping = undefined;
-      for (const [key, held] of this.held) if (held.used + heldFor <= Date.now()) this.forget(key);
+      for (const [key, held] of this.held) if (expired(held)) this.drop(key);
       this.sweep();
     }, 60_000);
     this.sweeping.unref();

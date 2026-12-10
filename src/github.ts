@@ -10,7 +10,7 @@
 // repository.ts.
 
 import { createHash } from 'node:crypto';
-import type { Access, Connector, Found, Grant, Tokens } from './connectors.ts';
+import type { Access, Connector, Found, Grant, Tokens, TooMuch } from './connectors.ts';
 import { archiveMost, filesMatching, ids, itemOf, Memory, neverRead, pathId, pathOf, pinned, repository, textsIn, type Contents, type Texts } from './repository.ts';
 import { ZipRefused } from './zip.ts';
 
@@ -136,6 +136,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
     },
     refused: (error) => {
       if (error instanceof GitHubUnreachable) return 'try later';
+      if (error instanceof TooLarge) return 'too large';
       if (!(error instanceof GitHubRefused)) return undefined;
       // The person withdrew Homing's authorization, or six months went by.
       if (error.code === 'bad_refresh_token') return 'sign in again';
@@ -144,7 +145,6 @@ export function githubConnector(settings: GitHubSettings): Connector {
       if (error.code === 'http_401') return 'renew';
       // A repository GitHub no longer shows the person, or one their organization keeps from Homing for now.
       if (error.code === 'not_shown' || error.code === 'forbidden') return 'not allowed';
-      if (error.code === 'too_large') return 'too large';
       return 'refused';
     },
   };
@@ -256,40 +256,50 @@ async function atOnce<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
 }
 
 /**
- * The files of a repository that match words, best first, at most so many, as the person reads it
- * now: GitHub is asked for the newest commit every time, with the person's own token, and Homing
- * searches the text it holds of the repository for this connection at that commit, or loads it first,
- * once, from that commit's archive. A load the search stops waiting for goes on, so the next search
- * finds it. Nothing is answered from memory when GitHub can't be asked, and once GitHub no longer
- * shows the person the repository, what's held of it goes.
+ * The files of a repository that match words, best first, at most so many, and how many more match,
+ * as the person reads it now: GitHub is asked for the newest commit every time, with the person's own
+ * token, and Homing searches the text it holds of the repository for this connection at that commit,
+ * or loads it first, once, from that commit's archive. A load the search stops waiting for goes on,
+ * so the next search finds it. Nothing is answered from memory when GitHub can't be asked, and once
+ * GitHub no longer lets the person read the repository, what's held of it goes.
  */
-async function searchFiles(settings: GitHubSettings, memory: Memory, access: Access, words: string, most: number): Promise<Found[]> {
+async function searchFiles(settings: GitHubSettings, memory: Memory, access: Access, words: string, most: number): Promise<{ found: Found[]; more?: number }> {
   const repo = repositoryOf(access);
   // The connection's own: two people who connect the same repository each load it.
   const key = `${access.connection} ${repo}`;
   const token = await access.token();
   const held = memory.get(key);
-  let head: Awaited<ReturnType<typeof headOf>>;
+  let loaded: { texts: Texts; commit: string };
   try {
-    head = await headOf(settings, token, repo, access.signal, held?.etag ?? undefined);
+    const head = await headOf(settings, token, repo, access.signal, held?.etag ?? undefined);
+    if (head === 'empty') return { found: [] };
+    if (held && (head === 'unchanged' || head.sha === held.commit)) {
+      if (head !== 'unchanged') held.etag = head.etag;
+      loaded = held;
+    } else if (head !== 'unchanged') {
+      const { sha, etag } = head;
+      loaded = await waited(memory.load(key, sha, etag, (signal) => archiveTexts(settings, token, repo, sha, signal)), access.signal);
+    } else {
+      // Unchanged is only ever the answer to what Homing held.
+      throw new GitHubUnreachable('as it documents');
+    }
   } catch (error) {
-    if (error instanceof GitHubRefused && error.code === 'not_shown') memory.forget(key);
+    if (error instanceof GitHubRefused && (error.code === 'not_shown' || error.code === 'forbidden')) memory.forget(key);
     throw error;
   }
-  if (head === 'empty') return [];
-  let loaded: { texts: Texts; commit: string };
-  if (held && (head === 'unchanged' || head.sha === held.commit)) {
-    if (head !== 'unchanged') held.etag = head.etag;
-    loaded = held;
-  } else if (head !== 'unchanged') {
-    const { sha, etag } = head;
-    loaded = await waited(memory.load(key, sha, etag, (signal) => archiveTexts(settings, token, repo, sha, signal)), access.signal);
-  } else {
-    // Unchanged is only ever the answer to what Homing held.
-    throw new GitHubUnreachable('as it documents');
+  if ('tooMuch' in loaded.texts) throw new TooLarge(loaded.texts.tooMuch);
+  const { found, more } = filesMatching(loaded.texts, loaded.commit, words, most);
+  return more ? { found, more } : { found };
+}
+
+/** A repository Homing doesn't search by words, and what it holds too much of. */
+class TooLarge extends Error {
+  override name = 'TooLarge';
+  readonly tooMuch: TooMuch;
+  constructor(tooMuch: TooMuch) {
+    super(`GitHub: too much ${tooMuch} to search`);
+    this.tooMuch = tooMuch;
   }
-  if (loaded.texts === 'too large') throw new GitHubRefused('too_large');
-  return filesMatching(loaded.texts, loaded.commit, words, most);
 }
 
 /**
@@ -309,26 +319,25 @@ async function headOf(settings: GitHubSettings, token: string, repo: string, sig
   return answer === 'unchanged' ? answer : { sha: newestIn(answer.body).sha, etag: answer.etag };
 }
 
-/** A repository's text files at a commit, from its archive, or too large when the archive, or the text in it, is more than Homing searches. A damaged archive is no answer. */
+/** A repository's text files at a commit, from its archive, or what it holds too much of when that's more than Homing searches. A damaged archive is no answer. */
 async function archiveTexts(settings: GitHubSettings, token: string, repo: string, commit: string, signal: AbortSignal): Promise<Texts> {
   const zip = await archiveOf(settings, token, repo, commit, signal);
-  if (zip === 'too large') return zip;
+  if (zip === 'too large') return { tooMuch: 'archive' };
   try {
-    return textsIn(zip);
+    return await textsIn(zip, signal);
   } catch (error) {
     if (!(error instanceof ZipRefused)) throw error;
-    if (error.reason === 'too many files') return 'too large';
     throw new GitHubUnreachable('as it documents');
   }
 }
 
 /**
- * A repository's archive at a commit, as a zip, at most 32 MB, or too large: GitHub's zipball, a
- * redirect to a link that works for five minutes, followed only to the archive host from settings,
- * and without the person's token, since the link carries one of its own. Nor is the link logged, or
- * anything it's in.
+ * A repository's archive at a commit, as a zip in the parts it arrived in, at most 32 MB, or too
+ * large: GitHub's zipball, a redirect to a link that works for five minutes, followed only to the
+ * archive host from settings, and without the person's token, since the link carries one of its own.
+ * Nor is the link logged, or anything it's in.
  */
-async function archiveOf(settings: GitHubSettings, token: string, repo: string, commit: string, signal: AbortSignal): Promise<Buffer | 'too large'> {
+async function archiveOf(settings: GitHubSettings, token: string, repo: string, commit: string, signal: AbortSignal): Promise<Uint8Array[] | 'too large'> {
   let response: Response;
   let text: string;
   try {
@@ -363,6 +372,7 @@ async function archiveOf(settings: GitHubSettings, token: string, repo: string, 
     await archive.body.cancel().catch(() => {});
     return 'too large';
   }
+  // Kept as they came, never copied into one, so the archive is in memory once.
   const parts: Uint8Array[] = [];
   let size = 0;
   try {
@@ -375,7 +385,7 @@ async function archiveOf(settings: GitHubSettings, token: string, repo: string, 
   } catch {
     throw new GitHubUnreachable('in time');
   }
-  return Buffer.concat(parts, size);
+  return parts;
 }
 
 /** What a load gives, for as long as a use waits for it: one that stops waiting leaves it under way, and is told GitHub didn't answer in time. */

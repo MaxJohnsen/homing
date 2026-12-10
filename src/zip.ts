@@ -255,13 +255,31 @@ export class ZipReader {
     }
   }
 
-  /** A zip in memory. */
-  static memory(zip: Buffer, want: (name: string) => boolean, limits: { files: number }): ZipReader {
+  /**
+   * A zip in memory, whole or in the parts it arrived in, which are never copied into one: only what
+   * runs from one part into the next is, when it's read.
+   */
+  static memory(zip: Uint8Array | Uint8Array[], want: (name: string) => boolean, limits: { files: number }): ZipReader {
+    const parts = (Array.isArray(zip) ? zip : [zip]).filter((part) => part.length).map((part) => Buffer.from(part.buffer, part.byteOffset, part.byteLength));
+    // Where each part starts in the zip, and where the last one ends.
+    const starts = [0];
+    for (const part of parts) starts.push(starts.at(-1)! + part.length);
     const bytes: Bytes = {
-      size: zip.length,
+      size: starts.at(-1)!,
       read(at, length) {
-        if (at < 0 || length < 0 || at + length > zip.length) throw new ZipRefused('damaged');
-        return zip.subarray(at, at + length);
+        if (at < 0 || length < 0 || at + length > this.size) throw new ZipRefused('damaged');
+        // The part it starts in.
+        let n = 0;
+        for (let last = parts.length - 1; n < last; ) {
+          const middle = (n + last + 1) >> 1;
+          if (starts[middle] <= at) n = middle;
+          else last = middle - 1;
+        }
+        const within = at - starts[n];
+        if (within + length <= (parts[n]?.length ?? 0)) return parts[n].subarray(within, within + length);
+        const copy = Buffer.alloc(length);
+        for (let done = 0; done < length; n++) done += parts[n].copy(copy, done, done === 0 ? within : 0);
+        return copy;
       },
       close() {},
     };
