@@ -162,7 +162,7 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   const added = await ana.browser.json(`/api/spaces/${acme}/connections/${viaGitHub}/repository`, { resource: String(notes.id) });
   assert.equal(added.status, 200, JSON.stringify(added.body));
   const file = await ask('read', { ref: `github:${added.body.id}:budget.md` });
-  assert.ok(file.includes('\nCommitted: 2026-12-04 14:02\n'), file);
+  assert.ok(file.includes('\nCommitted, the newest on the default branch: 2026-12-04 14:02\n'), file);
 
   // Her mail: a reply that waits, withdrawn; marking; reading in order from a Monday, as her day has it; a look at one subject; a transcript kept.
   const reply = idIn(await act('mail.reply', { email: ref('mailbox', late), text: 'Thanks, see you at eleven.' }), 'proposal');

@@ -111,13 +111,14 @@ export interface Source {
 export type Citation = Pick<Source, 'id' | 'reference' | 'excerpt' | 'readThrough' | 'passageOf'> & { readFrom: string | null };
 
 /**
- * The kind of place Homing read a source in, such as a mailbox: the place its reference names,
- * through the connection it read it through. Null for one Homing didn't read itself.
+ * The kind of place Homing read a source in, such as a mailbox, or with name, the name of one the
+ * person chose, such as a repository: the place its reference names, through the connection it read
+ * it through. Null for one Homing didn't read itself.
  */
-function readFrom(s: Session, table: string) {
+function readFrom(s: Session, table: string, what: 'kind' | 'name' = 'kind') {
   const t = s.tx(table);
   return s.tx`(
-    select p.kind from places p
+    select ${what === 'name' ? s.tx`p.name` : s.tx`p.kind`} from places p
     where p.connection_id = ${t}.read_through and p.id::text = lower(substring(${t}.reference from '^[a-z][a-z0-9]*:([0-9a-fA-F-]{36}):'))
   )`;
 }
@@ -1198,9 +1199,11 @@ export async function sourcesIn(
  * it, by page, only those the viewer can see and that are still current.
  */
 export async function sourceView(s: Session, sourceId: string) {
-  // Which mailbox Homing read it in, for whoever's connection that is: only its owner.
+  // Where Homing read it, for whoever's connection that is, only its owner: a place they chose by its
+  // name, such as a repository, or else the account by its address, such as a mailbox's.
   const [source] = await s.tx<(Source & { writtenBy: string | null; agent: string | null; createdAt: Date; imported: Imported | null; readIn: string | null; readFrom: string | null })[]>`
-    select ${sourceColumns(s)}, written_by, agent, created_at, imported, (select c.address from connections c where c.id = sources.read_through) as read_in,
+    select ${sourceColumns(s)}, written_by, agent, created_at, imported,
+           coalesce(${readFrom(s, 'sources', 'name')}, (select c.address from connections c where c.id = sources.read_through)) as read_in,
            ${readFrom(s, 'sources')} as read_from
     from sources where id = ${sourceId}::uuid and ${visible(s, 'sources')}
   `;

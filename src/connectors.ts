@@ -341,6 +341,12 @@ export interface Item {
    */
   fields: [label: string, value: Value][];
   /**
+   * What's so of it only as Homing read it this time, in fields as above, such as that its commit is
+   * the newest on the default branch. Shown after its fields, and never kept by a source, where it
+   * would go stale.
+   */
+  now?: [label: string, value: Value][];
+  /**
    * Its text, for a kind with prose, such as an email's; null for one of fields only. A place in it
    * counts characters of this text as the connector gives it, in UTF-16 units, before line endings and
    * hidden characters are cleaned for showing, so a connector gives the same text on every read of the
@@ -364,7 +370,10 @@ export interface Item {
   withheld?: string;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
-  /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
+  /**
+   * What a source keeps of it, with the words given, the kind's own way. By default, its fields, and
+   * for an item with text, then the words given, found in it, with what's around them.
+   */
   excerpt?(words?: string): string;
 }
 

@@ -8,10 +8,7 @@ import type { Envelope, Item, Words } from './connectors.ts';
 import { documentBytes, fileText } from './documents.ts';
 import { withoutHidden } from './framing.ts';
 
-/**
- * How Homing words a repository and the files in it. Nothing of a file is kept as a source yet, so
- * `remember` refuses one, and neither context nor `read` offers it.
- */
+/** How Homing words a repository and the files in it. A source keeps a passage of a file, never one without words. */
 export const repository: Words = {
   place: 'repository',
   places: 'repositories',
@@ -20,10 +17,11 @@ export const repository: Words = {
   anItem: 'a file',
   title: 'path',
   lost: 'or it was renamed, moved or deleted',
+  keeps: 'its path, the commit it was read at and the sentences with the words you quote, which it needs as the excerpt',
 };
 
-/** How Homing words a folder in a repository, beside its files. */
-const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path' };
+/** How Homing words a folder in a repository, beside its files. A folder isn't kept as a source. */
+const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path', keeps: undefined };
 
 /**
  * A part of a path as a reference writes it: what survives being repeated as it is, and every other
@@ -109,16 +107,15 @@ export type Contents =
  * never mixes two versions, an id the connector's rule takes, since the path is one a reference named
  * and the commit one checked where the host's answer came in: a file's text, or why Homing doesn't read it, such as its size, and a
  * folder as the list of what's in it, each by its path as a reference writes it, a folder's ending
- * in /. Withheld when Homing never reads the file, by its name or its text, which goes no further.
+ * in /. Its fields are its path and the commit, all a source keeps beside the words, and read as it
+ * is now, when that commit was made and that it's the newest, which a source never keeps. Withheld
+ * when Homing never reads the file, by its name or its text, which goes no further.
  */
 export function itemOf(at: At, contents: Contents): Item | 'withheld' {
   const envelope: Envelope = { id: `${pathId(at.path)}@${at.commit}`, title: at.path || '/', at: at.newest?.at ?? null, author: null, audience: 'unknown' };
-  const fields: Item['fields'] = [
-    ['Path', { text: at.path || '/' }],
-    [at.newest ? 'Commit, the newest on the default branch' : 'Commit', { text: at.commit.slice(0, 10) }],
-    ...(at.newest ? [['Committed', { at: at.newest.at }] as Item['fields'][number]] : []),
-  ];
-  const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
+  const fields: Item['fields'] = [['Path', { text: at.path || '/' }], ['Commit', { text: at.commit.slice(0, 10) }]];
+  const now: Item['now'] = at.newest && [['Committed, the newest on the default branch', { at: at.newest.at }]];
+  const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, ...(now && { now }), text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
   switch (contents.type) {
     case 'folder':
       // Only a path a reference can name, so every line opens what it lists.
