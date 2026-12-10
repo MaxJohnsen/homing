@@ -273,20 +273,31 @@ test('act’s description names every action it has, and each action’s input s
   const own = setup.tools.filter((tool) => !['context', 'search', 'read', 'remember'].includes(tool.function.name));
   assert.deepEqual(own.map((tool) => tool.function.name), actions.map((action) => action.replace('.', '_')));
   const described = Object.fromEntries(own.map((tool) => [tool.function.name, tool.function.description]));
+  assert.match(described.guidance_propose, /^Proposes adding, changing or removing a rule.+nobody can approve it for them/);
   assert.match(described.knowledge_publish, /^Proposes sharing one of the user's private items .+ so share an item where it is\.$/);
+  assert.match(described.space_model_off, /^Turns model processing off .+ space_model_off keeps one from Homing's own model\.$/);
   assert.match(described.space_archive, /^Takes a space whose work is done/);
   // What holds for every action is in its system prompt, in the action tools' own words.
   assert.match(setup.system, /# The action tools\n\nThe action tools do for the user what `remember` can't: they act .+ so give them the link\./);
   assert.doesNotMatch(setup.system, /`action`|`act`/);
+  // Its instructions point to the function for each action, and say how many tools there are.
+  assert.ok(setup.system.includes(`Homing has ${4 + actions.length} tools: \`context\`, \`search\`, \`read\`, \`remember\` and one for each action`));
+  assert.match(setup.system, /propose it with `guidance_propose`, and they approve the exact text/);
+  assert.match(setup.system, /ask `document_add` for a link/);
+  // "The action tools" are named only all together: in the heading, and in what holds for every one, which ends the prompt.
+  assert.deepEqual(setup.system.match(/.*the action tools.*/gi), ['# The action tools', setup.system.split('\n').at(-1)]);
   await claude.close();
 });
 
-test('the instructions say to list where the user says something is, and not to copy into Homing what has a home of its own', async () => {
+test('the instructions say to list the days the user says something is found, and not to copy into Homing what has a home of its own', async () => {
   const ana = await member(homing.url, 'Ana');
   const claude = await session(await connected(ana));
   const instructions = claude.client.getInstructions() ?? '';
-  assert.match(instructions, /When the user says where or when something is found, such as in yesterday's mail, list that with `search` and `from` instead of guessing words\./);
+  assert.match(instructions, /When the user says when something is found, such as in yesterday's mail, list that with `search` and `from` instead of guessing words\./);
   assert.match(instructions, /When it holds from now on, such as that meeting minutes come by email, propose it as a rule with `act` and guidance\.propose/);
-  assert.match(instructions, /Don't save into Homing a copy of what has a home of its own, such as a file in a repository or a shared drive\. Save what isn't there, and say where it is\./);
+  assert.match(
+    instructions,
+    /Don't save into Homing a copy of what has a home of its own, such as a file in a repository or a shared drive, unless the user asks to keep it as a document\. Save what isn't there, and say where it is\./,
+  );
   await claude.close();
 });

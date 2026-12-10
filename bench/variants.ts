@@ -88,20 +88,28 @@ export function dedicated(tools: Tool[], instructions: string): Setup {
     let result = text;
     for (const [from, to] of [
       [
+        "Homing has five tools: `context`, `search`, `read`, `remember` and `act`. If your client loads tools when they're needed and `act` isn't loaded yet,",
+        `Homing has ${tools.length - 1 + actions.length} tools: \`context\`, \`search\`, \`read\`, \`remember\` and one for each action, such as \`space_create\`. If your client loads tools when they're needed and the one you need isn't loaded yet,`,
+      ],
+      [
         "Does for the user what `remember` can't: acts in the places they connected to Homing, and proposes",
         "The action tools do for the user what `remember` can't: they act in the places they connected to Homing, and propose",
       ],
       ["Give `action` and its `input`; each input's description says when and how to use it.", "Each one's description says when and how to use it."],
-      ['Reopen it with `act` and space.archive', 'Reopen it with `space_archive`'],
+      // In Homing's answers.
+      ['remove a rule, propose it with `act`', 'remove a rule, propose it with `guidance_propose`'],
+      ['propose a change with `act`', 'propose a change with `guidance_propose`'],
+      // In its instructions.
       ['Then create it with `act`', 'Then create it with `space_create`'],
       ['make them an admin or remove them, propose it with `act`', 'make them an admin or remove them, propose it with `members_change`'],
       ['shared with everyone in its space, propose it with `act`', 'shared with everyone in its space, propose it with `knowledge_publish`'],
+      ['as one plan with `act`', 'as one plan with `plan_propose`'],
       ['suggest a space with `act`', 'suggest a space with `space_suggest`'],
-      ['remove a rule, propose it with `act`', 'remove a rule, propose it with `guidance_propose`'],
-      ['propose a change with `act`', 'propose a change with `guidance_propose`'],
     ]) {
       result = result.split(from).join(to);
     }
+    // `act` before an action is that action's function, as in "propose it with `act` and guidance.propose" or "ask `act` document.add".
+    for (const action of actions) result = result.replace(new RegExp(`\`act\`(?: and)? ${naming(action).source}`, 'g'), `\`${underscored(action)}\``);
     result = result.replaceAll('`act`', 'the action tools');
     for (const action of actions) result = result.replace(naming(action, 'g'), underscored(action));
     return result;
