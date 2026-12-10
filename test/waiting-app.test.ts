@@ -234,6 +234,28 @@ test('a slow mailbox never holds context: one line for it, and the rest whole', 
   await claude.close();
 });
 
+test('an inbox of more than one page says only how many and how the newest are marked, never which', async () => {
+  // Ana keeps everything in her inbox: thirty emails, every third unread, too many to be what waits for her.
+  const ana = await member(homing.url, 'Ana');
+  const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
+  const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${++n}@acme.test`, name: 'Ana Berg' };
+  const places = await connect(ana, acme, account);
+  const subjects = Array.from({ length: 30 }, (_, at) => `Newsletter ${at + 1}`);
+  subjects.forEach((subject, at) => microsoft.deliver(account, { from: ben, subject, html: '<p>News.</p>', at: new Date(Date.now() - (at + 1) * minutes(60)), read: at % 3 !== 0 }));
+  const claude = await assistantOf(ana);
+  const section = waitingIn((await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` })).text);
+  assert.ok(
+    section.includes(
+      `\n- Mailbox ${account.address}: 25 or more emails in its inbox; the newest 25 have 9 unread. \`search\` with \`in\` set to inbox and \`place\` set to place:${places.mailbox} lists them all, with first words and ids.`,
+    ),
+    section,
+  );
+  assert.ok(!subjects.some((subject) => section.includes(subject)), section);
+  const [record] = (await recordsOf(ana, 1)).filter((one) => one.tool === 'context');
+  assert.equal(record.held.emails, 0);
+  await claude.close();
+});
+
 test('a kind without what waits or parts says nothing: Ledger adds no line to the section and no answer to in', async () => {
   const ana = await member(homing.url, 'Ana');
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
