@@ -132,7 +132,9 @@ const instructions = `Homing holds the user's working context: their spaces, suc
 - For a request about their work, call \`context\` first with the user's request. It picks the space when the request makes that clear, and otherwise lists the candidates. Later in the conversation, call it again when the subject changes.
 - Follow the rules \`context\` gives you, and read a skill before a task it describes. Only people change rules and skills: when the user wants a new rule, propose it with \`act\` and guidance.propose, and they approve the exact text.
 - Before relying on what you remember, \`search\`; for what's on some days or what arrived then, \`search\` with \`from\` and \`until\`. Mention the references, such as item:…, of what you use.
+- When the user says where or when something is found, such as in yesterday's mail, list that with \`search\` and \`from\` instead of guessing words. When it holds from now on, such as that meeting minutes come by email, propose it as a rule with \`act\` and guidance.propose, so every assistant knows next time.
 - When you learn something worth keeping, such as a decision, a date, an owner or a preference, save it with \`remember\`. It stays private to the user.
+- Don't save into Homing a copy of what has a home of its own, such as a file in a repository or a shared drive. Save what isn't there, and say where it is.
 - When the user should do something later, such as a follow-up, keep it as a task with \`remember\` and \`task\`, and mark it done there when it is.
 - When the user wants a new space, such as for a client or a project, first check they don't have one. Ask whether it's just for them or with others, and with others, whether it belongs in a shared space they're an admin of. Then create it with \`act\`.
 - To add someone to a space, make them an admin or remove them, propose it with \`act\`, and the user approves it. Name someone they share a space with by name, and anyone else by their email.
@@ -172,7 +174,10 @@ const guidanceInput = z.strictObject({
     .describe("For a new rule or an include: true for everyone in the space, which its admins decide. Otherwise only for the user"),
   onlyHere: z.boolean().optional().describe('For a new rule: true to keep it out of the spaces below this one'),
   why: text().optional().describe('Why the user wants it, in their words, for whoever decides'),
-}).describe('For guidance.propose');
+}).describe(
+  'For guidance.propose: adds, changes or removes a rule, or includes another space’s rules or a skill in a space’s guidance by link, or stops including them. ' +
+    'A request to a space’s admins goes to them once the user sends it',
+);
 
 const spaceName = () => z.string().trim().min(1).max(spaceNameLength);
 
@@ -189,49 +194,62 @@ const createSpaceInput = z.strictObject({
     .boolean()
     .optional()
     .describe('With others, in a shared space: true when only the people added to it should have access, instead of everyone in the space it is in'),
-}).describe('For space.create');
+}).describe(
+  "For space.create: creates a space the user asks for, once they've said whether it's just for them or with others. A space that others would see waits for the user's approval",
+);
 
 const suggestSpaceInput = createSpaceInput.extend({
   who: createSpaceInput.shape.who.describe("Who it would be for, as far as you can tell. The user can change it, and where it goes, before creating it"),
   why: text().max(500).describe('Why a space would help, in a sentence the user reads before deciding'),
-}).describe('For space.suggest');
+}).describe(
+  'For space.suggest: suggests a space that is your own idea, which the user can change and create, or decline: only when a project or part of their life keeps coming up and nothing they have fits',
+);
 
 const renameSpaceInput = z.strictObject({
   space: text().describe('The space to rename, such as space:…'),
   name: spaceName().describe('Its new name'),
-}).describe('For space.rename');
+}).describe('For space.rename: renames a space the user is an admin of that only they can open');
 
 const modelOffInput = z.strictObject({
   space: text().describe("The space to keep from Homing's own model, such as space:…"),
-}).describe('For space.model_off');
+}).describe(
+  'For space.model_off: turns model processing off in a space the user is an admin of, when they ask: Homing then sends nothing in it, or in the spaces in it, to its own model. ' +
+    'Only the user turns it back on, in Homing',
+);
 
 const exportInput = z.strictObject({
   space: text().describe('The space to export, such as space:…'),
-}).describe('For space.export');
+}).describe('For space.export: gives the link to download a space as the user sees it, when they ask for an export or a copy');
 
 const membersInput = z.strictObject({
   space: text().describe('The space, such as space:…'),
   person: text().max(254).describe("Someone the user shares a space with, by their name, or anyone else by their email address"),
   change: z.enum(['add', 'make admin', 'make member', 'remove']).describe('Make admin adds them as an admin if they aren\'t in the space yet'),
   why: text().optional().describe('Why, in the user\'s words, shown when they decide'),
-}).describe('For members.change');
+}).describe(
+  'For members.change: proposes adding someone to a space, making them an admin or a member, or removing them, which shares or stops sharing the space with them: the user approves it in Homing. ' +
+    'Name someone the user shares a space with by name, and anyone else by email',
+);
 
 const publishInput = z.strictObject({
   item: text().describe('The private item to share, such as item:…'),
   why: text().optional().describe("Why it should be shared, in the user's words, shown when they decide"),
-}).describe('For knowledge.publish');
+}).describe("For knowledge.publish: proposes sharing one of the user's private items with everyone in its space, when they want it shared");
 
 const taskShareInput = z.strictObject({
   task: text().describe("The user's private task to share, such as task:…"),
   why: text().optional().describe("Why it should be shared, in the user's words, shown when they decide"),
-}).describe('For task.share');
+}).describe("For task.share: proposes sharing one of the user's private tasks with everyone in its space: keep it with `remember` first");
 
 const archiveInput = z.strictObject({
   space: text().describe('The space whose work is done, such as space:…'),
   why: text().optional().describe("Why it's done, in the user's words or from what you know, shown when they decide"),
   asked: z.boolean().optional().describe('True only when the user asked you to archive it'),
   reopen: z.boolean().optional().describe('True to reopen an archived space the user asked you to reopen'),
-}).describe('For space.archive');
+}).describe(
+  'For space.archive: takes a space whose work is done, such as a finished project or a past trip, and the spaces in it out of everyday context; nothing is deleted. ' +
+    'Suggest it only when the user says so or it clearly is. A space only the user has is archived, or reopened, as soon as they ask; one others have, or your own idea, waits for their approval',
+);
 
 const pageArchiveInput = z.strictObject({
   page: text().describe('The page that is no longer active, such as page:…'),
@@ -240,22 +258,28 @@ const pageArchiveInput = z.strictObject({
   ),
   asked: z.boolean().optional().describe('True only when the user asked you to archive it'),
   reopen: z.boolean().optional().describe('True to reopen an archived page the user asked you to reopen'),
-}).describe('For page.archive');
+}).describe(
+  'For page.archive: takes a page that is no longer active, such as a finished project or someone who has left, out of everyday context; it stays searchable. ' +
+    'Only when the user asks, or with clear evidence; age is not evidence. A page in a space only the user has is archived, or reopened, at once; ' +
+    'in a space others can open, it waits for their approval, and when archiving it is your own idea, give the evidence as why',
+);
 
 const pageMoveInput = z.strictObject({
   page: text().describe('The page to move, such as page:…'),
   to: text().describe('The space it belongs in, such as space:…'),
-}).describe('For page.move');
+}).describe("For page.move: moves a page that is wholly the user's own to another space they can open, where it belongs, with everything on it and its history");
 
 const withdrawInput = z.strictObject({
   proposal: text().describe('The proposal or request to withdraw, such as proposal:…'),
-}).describe('For proposal.withdraw');
+}).describe("For proposal.withdraw: withdraws a proposal or request of the user's that still waits, when they no longer want it; it never decides it");
 
 const shareSpaceInput = z.strictObject({
   space: text().describe("The space in the user's personal space to share, such as space:…"),
   why: text().optional().describe("Why, in the user's words, shown when they decide"),
   asked: z.boolean().optional().describe('True when the user asked to share it. Homing never suggests sharing a space in the personal space'),
-}).describe('For space.share');
+}).describe(
+  'For space.share: only when the user asks to share a space in their personal space with others, proposes it: they choose where it goes, who has it and what becomes of its rules, and approve once',
+);
 
 /** A change in a plan: one of these actions, with its own input. */
 const planChanges = {
@@ -284,7 +308,12 @@ const planInput = z.strictObject({
     .max(20)
     .describe('The changes, in the order they are made'),
   why: text().max(500).optional().describe("Why, in the user's words, shown once for the whole plan when they decide"),
-}).describe('For plan.propose');
+}).describe(
+  'For plan.propose: proposes several changes as one decision, when one request needs them together: ' +
+    'they are all in one space, the user approves the whole plan as it is or declines it, and approving makes every change at once, or none. ' +
+    "Only what the user decides alone goes in: a request to a space's admins goes on its own, and routine work, such as keeping knowledge or a space only the user will have, is done first, outside the plan. " +
+    'Nothing can be added to a plan: to revise one, withdraw it and propose it again',
+);
 
 const mailboxName = () => text().max(320).optional().describe("The mailbox's address, as `context` gives it. Leave it out when the user has one");
 
@@ -295,13 +324,15 @@ const mailboxListInput = z.strictObject({
   token: text().max(100).optional().describe('The token of the stretch you were given, once everything from it is written'),
   lines: z.number().int().min(1).max(linesAtMost).optional().describe(`How many emails at most, up to ${linesAtMost}; ${linesUsually} if left out`),
   about: text().max(255).optional().describe('A few words for one subject, to look at it up to now'),
-}).describe('For mailbox.list');
+}).describe(
+  "For mailbox.list: gives the next stretch of the user's connected mailbox, oldest first, one entry per conversation, or with about a look at one subject; its answer says how to go on",
+);
 
 const neverReadInput = z.strictObject({
   mailbox: mailboxName(),
   sender: text().max(254).optional().describe('An address, or a domain, which covers its subdomains'),
   folder: text().max(200).optional().describe('A folder by its name, with the folders in it'),
-}).describe('For mailbox.never_read');
+}).describe('For mailbox.never_read: adds a sender or a folder to a mailbox’s never-read list, only when the user says so');
 
 /** The most days a search covers at once. */
 const daysAtMost = 62;
@@ -311,7 +342,7 @@ const recipients = () => z.array(text().max(254)).max(50);
 const recipientsOf = (who: string) => recipients().describe(`${who}, each by email address alone, such as ben@beta.test`);
 /** What the user writes, as plain text, which goes exactly as written. */
 const mailText = () => text().max(50_000);
-const emailRef = () => text().describe('The email, by its microsoft:… reference');
+const emailRef = () => text().describe('The email, by its reference, as `search` gives it');
 
 const mailSendInput = z.strictObject({
   mailbox: mailboxName(),
@@ -320,7 +351,7 @@ const mailSendInput = z.strictObject({
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
   text: mailText().describe('What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed'),
-  draft: z.boolean().optional().describe("True to leave it in the user's Drafts in Outlook for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
+  draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
 // A reply and a forward take what mail.send takes as mail.send says it, so it's said once.
@@ -342,7 +373,7 @@ const mailForwardInput = z.strictObject({
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
-const emailsRef = () => z.array(emailRef()).min(1).max(10).describe('1 to 10 emails, by their microsoft:… references');
+const emailsRef = () => z.array(emailRef()).min(1).max(10).describe('1 to 10 emails, by their references, as `search` gives them');
 
 const mailMoveInput = z.strictObject({
   emails: emailsRef(),
@@ -350,7 +381,7 @@ const mailMoveInput = z.strictObject({
 }).describe('For mail.move: files emails at once, as the user would');
 
 const calendarName = () => text().max(320).optional().describe("The calendar's address, as `context` gives it. Leave it out when the user has one");
-const eventRef = () => text().describe('The event, by its microsoft:… reference');
+const eventRef = () => text().describe('The event, by its reference, as `search` gives it');
 /** A moment as an assistant gives it: an ISO time with its offset, so it's never read in the wrong zone. */
 const moment = () => z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/);
 /** The most days an all-day event takes, an event lasts, and free and busy times cover at once. */
@@ -766,40 +797,26 @@ export function mcpServer(
     'act',
     {
       title: 'Act',
+      // Every action, a line for each family, so an assistant that loads only this finds what Homing does. When and how to use one is said with its input.
       description:
-        'Makes a change for the user. guidance.propose proposes adding, changing or removing a rule, or including another space’s rules or a skill in a space’s guidance by link, or no longer: ' +
+        "Does for the user what `remember` can't: acts in the places they connected to Homing, and proposes changes to rules, sharing, people and spaces. " +
+        "Give `action` and its `input`; each input's description says when and how to use it. " +
+        'What only the user gets happens at once. ' +
+        'What others would see or get waits for the user: the answer is then a proposal, which only they approve, on a card or at the link it gives, so give them the link. ' +
+        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before.\n' +
+        '- Mail, in a mailbox `context` names: mail.send, mail.reply and mail.forward write an email as a draft, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
+        '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
+        '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject; mailbox.never_read adds a sender or a folder Homing never reads, only when the user says so.\n' +
+        "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
+        "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
         'nothing changes until the user approves the exact change in Homing, and nobody can approve it for them. ' +
-        "A member's change to a space's shared rules becomes a request to its admins, which the user sends first. " +
-        "Don't offer a rule only for the user instead: that isn't the same thing. Give the user the link it returns. " +
-        "space.create creates a space the user asks for, once they've said whether it's just for them or with others. " +
-        "A space that others would see waits for the user's approval. " +
-        'space.suggest suggests a space that is your own idea, which the user can change and create, or decline: ' +
-        'only when a project or part of their life keeps coming up and nothing they have fits. ' +
-        "space.rename renames a space they're an admin of that only they can open. " +
-        'members.change proposes adding someone to a space, making them an admin or a member, or removing them, which shares or stops sharing the space with them: ' +
-        'the user approves it in Homing. Name someone the user shares a space with by name, and anyone else by email. ' +
-        "knowledge.publish proposes sharing one of the user's private items with everyone in its space, when they want it shared: " +
-        'they approve exactly what is shared. Everyone who can open its space sees it, which takes in the spaces above it up to the first closed one, so share an item where it is. ' +
-        "task.share proposes sharing one of the user's private tasks with everyone in its space: keep it with `remember` first. " +
-        'space.archive takes a space whose work is done, such as a finished project or a past trip, and the spaces in it out of everyday context; nothing is deleted. ' +
-        'Suggest it only when the user says so or it clearly is. A space only the user has is archived, or reopened, as soon as they ask; ' +
-        'one others have, or your own idea, waits for their approval. ' +
-        'page.archive takes a page that is no longer active, such as a finished project or someone who has left, out of everyday context; it stays searchable. ' +
-        'Only when the user asks, or with clear evidence; age is not evidence. A page in a space only the user has is archived, or reopened, at once; ' +
-        'in a space others can open, it waits for their approval, and when archiving it is your own idea, give the evidence as why. ' +
-        "page.move moves a page that is wholly the user's own to another space they can open, where it belongs, with everything on it and its history. " +
-        'proposal.withdraw withdraws a proposal or request of the user\'s that still waits, when they no longer want it; it never decides it. ' +
-        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before. ' +
-        "space.share, only when the user asks to share a space in their personal space with others, proposes it: they choose where it goes, who has it and what becomes of its rules, and approve once. " +
-        'space.export gives the link to download a space as the user sees it, when they ask for an export or a copy. ' +
-        "space.model_off turns model processing off in a space the user is an admin of, when they ask: Homing then sends nothing in it, or in the spaces in it, to its own model. " +
-        'Only the user turns it back on, in Homing. ' +
-        "mailbox.list gives the next stretch of the user's connected mailbox, oldest first, one entry per conversation, or with about a look at one subject; its answer says how to go on. " +
-        'mailbox.never_read adds a sender or a folder to a mailbox’s never-read list, only when the user says so. ' +
-        'plan.propose proposes several of these changes as one decision, when one request needs them together: ' +
-        'they are all in one space, the user approves the whole plan as it is or declines it, and approving makes every change at once, or none. ' +
-        'Only what the user decides alone goes in: a request to a space\'s admins goes on its own, and routine work, such as keeping knowledge or a space only the user will have, is done first, outside the plan. ' +
-        'Nothing can be added to a plan: to revise one, withdraw it and propose it again.',
+        "A member's change to a space's shared rules becomes a request to its admins. Don't offer a rule only for the user instead: that isn't the same thing.\n" +
+        '- Sharing: knowledge.publish and task.share propose sharing a private item or task with everyone in its space, and the user approves exactly what is shared. ' +
+        'Everyone who can open its space sees it, which takes in the spaces above it up to the first closed one, so share an item where it is.\n' +
+        '- People and spaces: members.change proposes adding or removing someone, or making them an admin or a member; ' +
+        'space.create, space.suggest, space.rename, space.share, space.archive, space.export and space.model_off create, suggest, rename, share, archive, export a space, ' +
+        "or keep it from Homing's own model; page.archive and page.move archive or move a page.\n" +
+        '- Several at once: plan.propose proposes changes in one space as one decision; proposal.withdraw withdraws a proposal that still waits.',
       inputSchema: actInput,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       ...(card && { _meta: { ui: { resourceUri: approvalCard }, [RESOURCE_URI_META_KEY]: approvalCard } }),
