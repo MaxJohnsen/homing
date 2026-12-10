@@ -16,8 +16,9 @@
 // and its git blob id; a folder with its first 1,000 entries, without saying there are more; a
 // symbolic link to a file in the repository followed to that file, as GitHub answers it: the link's
 // own name, path and blob id with the file's size and content; a link to anything else as a link;
-// and a submodule. A repository without commits answers 409. It refuses in GitHub's own shape, with
-// a message and where it's documented.
+// and a submodule. A repository without commits answers 409. Its history can be rewritten, as a
+// force-push does, after which GitHub doesn't keep the commits it left out. It refuses in GitHub's
+// own shape, with a message and where it's documented.
 //
 // It counts what it's asked, and can limit how often it's asked, saying until when, go down, answer
 // slowly or badly: cut short, not JSON, not what GitHub documents, or a 404 that isn't GitHub's own.
@@ -170,6 +171,17 @@ export class GitHubStandIn {
     const sha = createHash('sha1').update(`${repository.id} ${repository.commits.length} ${randomBytes(8).toString('hex')}`).digest('hex');
     repository.commits.unshift({ sha, message, author: by, at: new Date(Math.floor(at.getTime() / 1000) * 1000), files: snapshot });
     return sha;
+  }
+
+  /**
+   * Someone rewrites the default branch's history from before this commit, as a force-push does, and
+   * GitHub keeps neither it nor those after it: asked for at one of them, it answers that there's no
+   * such commit, a 404.
+   */
+  rewrite(repository: Repository, from: string) {
+    const at = repository.commits.findIndex((commit) => commit.sha === from);
+    if (at < 0) throw new Error(`${repository.name} has no commit ${from}`);
+    repository.commits.splice(0, at + 1);
   }
 
   /** An organization's owner installs the app, for these repositories of the organization. */

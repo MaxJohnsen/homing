@@ -69,6 +69,12 @@ export function pathOf(id: string): { path: string; commit?: string } | undefine
   return { path, ...(commit && { commit }) };
 }
 
+/** For an id pinned to a commit, that it's pinned to one, and the id by its path alone, which opens the file or folder as it is now. */
+export function pinned(id: string): { to: string; now: string } | undefined {
+  const named = pathOf(id);
+  return named?.commit ? { to: 'commit', now: pathId(named.path) } : undefined;
+}
+
 /** A private key block, as PEM, OpenSSH and PGP write one. */
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
 
@@ -116,6 +122,8 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
   const fields: Item['fields'] = [['Path', { text: at.path || '/' }], ['Commit', { text: at.commit.slice(0, 10) }]];
   const now: Item['now'] = at.newest && [['Committed, the newest on the default branch', { at: at.newest.at }]];
   const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, ...(now && { now }), text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
+  // A file whose text Homing doesn't read, saying why, of which a source keeps nothing.
+  const unread = (why: string): Item => ({ ...item(null), unread: why });
   switch (contents.type) {
     case 'folder':
       // Only a path a reference can name, so every line opens what it lists.
@@ -127,14 +135,14 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
         envelope: { ...envelope, words: folder },
       };
     case 'link':
-      return item(null, 'It’s a symbolic link, which Homing doesn’t follow.');
+      return unread('It’s a symbolic link, which Homing doesn’t follow.');
     case 'submodule':
-      return item(null, 'It’s another repository inside this one, a submodule, which Homing doesn’t follow.');
+      return unread('It’s another repository inside this one, a submodule, which Homing doesn’t follow.');
     case 'file': {
       if (neverRead(contents.name)) return 'withheld';
-      if (contents.bytes === null || contents.size > documentBytes) return item(null, `It’s ${(contents.size / 1_048_576).toFixed(1)} MB, and Homing reads text files up to 1 MB.`);
+      if (contents.bytes === null || contents.size > documentBytes) return unread(`It’s ${(contents.size / 1_048_576).toFixed(1)} MB, and Homing reads text files up to 1 MB.`);
       const read = fileText(contents.bytes);
-      if ('refused' in read && read.refused === 'not text') return item(null, 'It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.');
+      if ('refused' in read && read.refused === 'not text') return unread('It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.');
       const text = 'text' in read ? read.text : '';
       return neverRead(contents.name, text) ? 'withheld' : item(text);
     }

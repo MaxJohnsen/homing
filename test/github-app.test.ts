@@ -193,6 +193,11 @@ const b2Line = b2.indexOf('Status:');
 test('Ana’s assistant remembers the B2 deadline citing the file and the words, and after the file changes the citation still shows them, the path and the commit', async () => {
   const { ana, acme, org, handbook, newest, connection, place } = await world();
   const claude = await assistantOf(ana);
+  // Her assistant is told that `read` opens a file by its reference, and what `remember` keeps of one.
+  const { tools } = await claude.client.listTools();
+  const described = (name: string) => JSON.stringify(tools.find((tool) => tool.name === name));
+  assert.match(described('read'), /a github:… reference a file or a folder in their repository/);
+  assert.match(described('remember'), /a file in a repository \(github:…\), give its reference: Homing reads it itself\. .* Of a file it keeps its path, the commit and the sentences with the words you quote, and nothing without them\./);
   const asked = { ...github.asked };
   const saved = await claude.call('remember', {
     space: `space:${acme}`,
@@ -282,6 +287,7 @@ test('words not in the file, or none, save nothing, and nor do a file Homing doe
     'data/export.csv': 'a,b\n'.repeat(300_000),
     'logo.png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
     'handbook.md': { link: 'status/B2.md' },
+    vendor: { submodule: 'https://github.com/acme/vendor.git' },
   });
   const claude = await assistantOf(ana);
   const cite = (id: string, excerpt?: string) =>
@@ -289,18 +295,23 @@ test('words not in the file, or none, save nothing, and nor do a file Homing doe
 
   // Words it doesn't say: what an earlier commit said, read as it is now, what it says now, read at that earlier commit, and words it never said.
   const notIn = { failed: true, text: 'Nothing was saved: those words aren’t in the file as Homing reads it. Quote them exactly as `read` shows them, with the reference it gave.' };
-  for (const [id, words] of [['status/B2.md', 'The test plan is late'], [`status/B2.md@${earlier}`, 'Cara sends the test plan'], ['status/B2.md', 'the review moved to 20 December'], ['notes/.gitkeep', 'Cara sends the test plan']]) {
+  for (const [id, words] of [['status/B2.md', 'The test plan is late'], [`status/B2.md@${earlier}`, 'Cara sends the test plan'], ['status/B2.md', 'the review moved to 20 December']]) {
     assert.deepEqual(await cite(id, words), notIn, `${id}: ${words}`);
+  }
+  // An empty file has no words to quote, whatever words are given.
+  for (const words of ['Cara sends the test plan', undefined]) {
+    assert.deepEqual(await cite('notes/.gitkeep', words), { failed: true, text: 'Nothing was saved: that file has too few words to quote, so Homing keeps nothing of it.' }, String(words));
   }
   // Without words, or too few, nothing of what the file says would be kept.
   const needs = { failed: true, text: 'Nothing was saved: citing a file needs the words the knowledge rests on as its excerpt, 12 to 600 characters quoted exactly as `read` shows them.' };
   for (const words of [undefined, 'on track']) assert.deepEqual(await cite('status/B2.md', words), needs, String(words));
 
-  // A file Homing doesn't read keeps nothing, saying why; a folder isn't kept; a file that isn't there says so.
+  // A file Homing doesn't read keeps nothing, saying why, as does a submodule; a folder isn't kept; a file that isn't there says so.
   const unread = (why: string) => ({ failed: true, text: `Nothing was saved: Homing doesn’t read that file’s text, so it keeps nothing of it. ${why}` });
   assert.deepEqual(await cite('data/export.csv', 'a,b a,b a,b a,b'), unread('It’s 1.1 MB, and Homing reads text files up to 1 MB.'));
   assert.deepEqual(await cite('logo.png'), unread('It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.'));
   assert.deepEqual(await cite('handbook.md', 'Cara sends the test plan'), unread('It’s a symbolic link, which Homing doesn’t follow.'));
+  assert.deepEqual(await cite('vendor', 'Cara sends the test plan'), unread('It’s another repository inside this one, a submodule, which Homing doesn’t follow.'));
   for (const id of ['status/', 'status', '/']) {
     assert.deepEqual(await cite(id, 'status/B2.md'), { failed: true, text: "Nothing was saved: Homing doesn't keep a folder as a source. Save what the user wants kept without it." }, id);
   }
@@ -351,6 +362,65 @@ test('citing the same words of the same file at the same commit twice is one sou
     [`${pinned}#${b2Line}`, keptOfB2(newest)],
     [`${ref(place, `status/B2.md@${pushed}`)}#${b2Line}`, keptOfB2(pushed)],
   ]);
+  await claude.close();
+});
+
+test('the same words twice in a file: cited from its start the first passage is kept, and from a place at or in the second, the second', async () => {
+  const { ana, acme, handbook, place } = await world();
+  const steering = '# Steering\n\nAna: the review moved to 19 December.\n\nCara, a week later: the review moved to 19 December.\n';
+  const pushed = github.commit(handbook, { 'notes/steering.md': steering });
+  const claude = await assistantOf(ana);
+  const cite = async (reference: string) => {
+    const saved = await claude.call('remember', { space: `space:${acme}`, text: 'The review is on 19 December.', sources: [{ reference, excerpt: 'the review moved to 19 December' }] });
+    assert.ok(!saved.failed, saved.text);
+  };
+  const pinned = ref(place, `notes/steering.md@${pushed}`);
+  const [first, second] = [steering.indexOf('Ana:'), steering.indexOf('Cara,')];
+  for (const reference of [ref(place, 'notes/steering.md'), `${pinned}#${second}`, `${pinned}#${second + 10}`]) await cite(reference);
+  const kept = (words: string) => `Path: notes/steering.md\nCommit: ${pushed.slice(0, 10)}\n\n${words}`;
+  assert.deepEqual((await sourcesOf(ana)).map((one) => [one.reference, one.excerpt]), [
+    [`${pinned}#${first}`, kept('Ana: the review moved to 19 December.')],
+    [`${pinned}#${second}`, kept('Cara, a week later: the review moved to 19 December.')],
+  ]);
+  await claude.close();
+});
+
+test('after a force-push takes away the commit a citation was read at, what Homing kept stays, and reading it says what may be gone and how to read the file now', async () => {
+  const { ana, acme, org, handbook, newest, place } = await world();
+  const claude = await assistantOf(ana);
+  const excerpt = 'Cara sends the test plan by 12 December';
+  const saved = await claude.call('remember', { space: `space:${acme}`, page: 'B2', text: 'Cara sends the B2 test plan by 12 December.', sources: [{ reference: ref(place, 'status/B2.md'), excerpt }] });
+  assert.ok(!saved.failed, saved.text);
+  const reference = `${ref(place, `status/B2.md@${newest}`)}#${b2Line}`;
+
+  // Someone rewrites the history without that commit, and pushes a new status at the same path.
+  github.rewrite(handbook, newest);
+  const later = github.commit(handbook, { 'status/B2.md': '# B2 Integration\n\nStatus: at risk. The test plan slipped to 9 January.\n' }, { message: 'B2 is at risk again' });
+
+  // The citation opens nothing, and says why in words true whether the file or the commit went, asking GitHub no more than before.
+  const gone = `that file isn't in the user's repository "${org}/handbook" at that commit, or the repository no longer keeps that commit. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B2.md')}.`;
+  const asked = github.asked.api;
+  assert.deepEqual(await claude.call('read', { ref: reference }), { failed: true, text: `T${gone.slice(1)}` });
+  assert.equal(github.asked.api, asked + 2, 'the file at the commit, and whether GitHub still shows her the repository');
+  // By its path alone, the file as it is now.
+  const now = (await claude.call('read', { ref: ref(place, 'status/B2.md') })).text;
+  assert.ok(now.includes(`Commit: "${later.slice(0, 10)}"`) && now.includes('slipped to 9 January') && !now.includes('12 December'), now);
+
+  // What Homing kept stays: the passage, the path and the commit, in the source and the item that rests on it.
+  const [source] = await sourcesOf(ana);
+  assert.deepEqual([source.reference, source.excerpt], [reference, keptOfB2(newest)]);
+  const cites = `${reference}, a file Homing read in the user's repository: ${JSON.stringify(keptOfB2(newest).replace(/\s+/g, ' '))}`;
+  const item = /item:[0-9a-f-]{36}/.exec(saved.text)![0];
+  assert.ok((await claude.call('read', { ref: item })).text.includes(`- Source: ${cites}`), cites);
+  const read = (await claude.call('read', { ref: `source:${source.id}` })).text;
+  for (const kept of ['status/B2.md', newest.slice(0, 10), excerpt]) assert.ok(read.includes(kept), read);
+
+  // Citing the pinned reference again saves nothing, and says the same.
+  assert.deepEqual(await claude.call('remember', { space: `space:${acme}`, text: 'Cara sends the B2 test plan by 12 December.', sources: [{ reference, excerpt }] }), {
+    failed: true,
+    text: `Nothing was saved: ${gone}`,
+  });
+  assert.equal((await sourcesOf(ana)).length, 1);
   await claude.close();
 });
 
@@ -525,10 +595,13 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
     'data/export.csv': 'a,b\n'.repeat(300_000),
     'logo.png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
     vendor: { submodule: 'https://github.com/acme/vendor.git' },
+    'notes/.gitkeep': '',
   });
   const claude = await assistantOf(ana);
   const box = `the user's repository "${org}/handbook"`;
   const never = `That file is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
+  // Where `remember` would keep nothing of a file, `read` doesn't offer it.
+  const offers = (text: string) => text.includes('To keep something it says, `remember` it');
 
   // Never read, by its name before GitHub is asked for it, or by its text: in a commit or as it is now.
   const contents = github.asked.contents;
@@ -538,19 +611,27 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
   // A link to it isn't followed, though GitHub follows it, answering with the link's own name and the file's text; nor is a link to an ordinary file, or to a folder.
   for (const [id, text] of [['env-link', 'hunter2'], ['settings.txt', 'hunter2'], ['handbook.md', 'B2 Integration'], ['status-link', 'B2.md']]) {
     const link = await claude.call('read', { ref: ref(place, id) });
-    assert.ok(!link.failed && link.text.includes('It’s a symbolic link, which Homing doesn’t follow.') && !link.text.includes(text) && !link.text.includes('```'), `${id}: ${link.text}`);
+    assert.ok(!link.failed && link.text.includes('It’s a symbolic link, which Homing doesn’t follow.') && !link.text.includes(text) && !link.text.includes('```') && !offers(link.text), `${id}: ${link.text}`);
   }
 
-  // A file over 1 MB, a binary file and a submodule say why Homing doesn't read them.
+  // A file over 1 MB, a binary file and a submodule say why Homing doesn't read them, and an empty file that it has no text.
   const large = await claude.call('read', { ref: ref(place, 'data/export.csv') });
-  assert.ok(!large.failed && large.text.includes('It’s 1.1 MB, and Homing reads text files up to 1 MB.') && !large.text.includes('```'), large.text);
+  assert.ok(!large.failed && large.text.includes('It’s 1.1 MB, and Homing reads text files up to 1 MB.') && !large.text.includes('```') && !offers(large.text), large.text);
   const binary = await claude.call('read', { ref: ref(place, 'logo.png') });
-  assert.ok(binary.text.includes('It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.') && !binary.text.includes('```'), binary.text);
-  assert.ok((await claude.call('read', { ref: ref(place, 'vendor') })).text.includes('a submodule, which Homing doesn’t follow'));
+  assert.ok(binary.text.includes('It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.') && !binary.text.includes('```') && !offers(binary.text), binary.text);
+  const submodule = (await claude.call('read', { ref: ref(place, 'vendor') })).text;
+  assert.ok(submodule.includes('a submodule, which Homing doesn’t follow') && !offers(submodule), submodule);
+  const empty = (await claude.call('read', { ref: ref(place, 'notes/.gitkeep') })).text;
+  assert.ok(empty.includes('The file has no text.') && !offers(empty), empty);
+  assert.ok(offers((await claude.call('read', { ref: ref(place, 'status/B2.md') })).text));
 
-  // A file that isn't there, as it is now or at a commit.
+  // A file that isn't there, as it is now or at a commit, which may also be one GitHub no longer keeps.
   const missing = `That file isn't in ${box} any more, or it was renamed, moved or deleted.`;
-  for (const id of ['status/B3.md', `status/B3.md@${pushed}`]) assert.deepEqual(await claude.call('read', { ref: ref(place, id) }), { failed: true, text: missing }, id);
+  assert.deepEqual(await claude.call('read', { ref: ref(place, 'status/B3.md') }), { failed: true, text: missing });
+  assert.deepEqual(await claude.call('read', { ref: ref(place, `status/B3.md@${pushed}`) }), {
+    failed: true,
+    text: `That file isn't in ${box} at that commit, or the repository no longer keeps that commit. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B3.md')}.`,
+  });
   // A path a reference doesn't write that way names nothing: .. isn't a reference at all, and a / or a dot percent-encoded opens nothing.
   const contentsNow = github.asked.contents;
   assert.match((await claude.call('read', { ref: ref(place, 'status/../.env') })).text, /isn't a reference/);

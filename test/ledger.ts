@@ -19,13 +19,14 @@ export interface LedgerAccount {
   companies: { id: string; name: string }[];
 }
 
-/** An invoice, as Ledger keeps it: fields only. */
+/** An invoice, as Ledger keeps it: fields only, and what its connector says it leaves out, if anything, such as lines it hides. */
 export interface Invoice {
   number: string;
   customer: string;
   amount: string;
   due: Date;
   status: string;
+  withheld?: string;
 }
 
 /** Ledger refused, with what that means for Homing. */
@@ -131,6 +132,7 @@ export class Ledger {
               text: null,
               related: [],
               moreRelated: { earlier: false, later: false },
+              ...(invoice.withheld && { withheld: invoice.withheld }),
             };
           },
         },

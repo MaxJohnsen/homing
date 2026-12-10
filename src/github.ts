@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Access, Connector, Grant, Tokens } from './connectors.ts';
-import { ids, itemOf, neverRead, pathId, pathOf, repository, type Contents } from './repository.ts';
+import { ids, itemOf, neverRead, pathId, pathOf, pinned, repository, type Contents } from './repository.ts';
 
 /** How this Homing reaches GitHub: its GitHub App. */
 export interface GitHubSettings {
@@ -123,6 +123,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
           return resource === undefined ? repositoriesOf(get) : { places: await oneOf(get, resource) };
         },
         read: async (access, id) => readAt(asking(settings, await access.token(), access.signal), repositoryOf(access), id),
+        pinned,
         more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
       },
     },
@@ -252,9 +253,10 @@ const objectType = 'application/vnd.github.object+json';
 /**
  * A file or folder in a repository by its id: as it is now, on the default branch, read at its
  * newest commit, or pinned to a commit. A name Homing never reads is never asked for. A path that
- * isn't there gives undefined, as does a repository without commits; a repository GitHub no longer
- * shows the person is refused as not allowed, told apart by GitHub's answer to the newest commit, or,
- * at a commit, by one more request.
+ * isn't there gives undefined, as does a commit GitHub no longer keeps, which it answers the same
+ * way, and a repository without commits; a repository GitHub no longer shows the person is refused
+ * as not allowed, told apart by GitHub's answer to the newest commit, or, at a commit, by one more
+ * request.
  */
 async function readAt(get: Asking, repo: string, id: string): Promise<ReturnType<typeof itemOf> | undefined> {
   const named = pathOf(id);

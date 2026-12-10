@@ -531,6 +531,11 @@ export function passageIn(text: string, point: number, words?: string): { at: nu
   return 'missing';
 }
 
+/** Whether a text holds enough words for `passageIn` to find any quoted from it: never an empty file's. */
+export function quotable(text: string): boolean {
+  return paragraphsOf(text).paragraphs.join(' ').length >= quoteLength.least;
+}
+
 /** What a passage keeps: which document, on its first line, then the words. */
 export function passageExcerpt(name: string, words: string): string {
   return `Document: ${oneLine(name)}\n\n${words}`;
