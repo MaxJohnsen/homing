@@ -492,6 +492,63 @@ test('a channel mentioned that Slack refuses for another reason than that it isn
   await closeAll(w);
 });
 
+test('a message mentioning 45 channels Slack doesn’t have, then a real one, names it in a few reads, ten channels a read, and uses up nothing else', async () => {
+  const w = await world();
+  const { place, channel, people, claude } = w;
+  // What an app, or anyone posting through Slack's API, can write.
+  const fake = Array.from({ length: 45 }, (_, n) => `C0FAKE${String(n).padStart(4, '0')}`);
+  const general = slack.channel(w.workspace, 'general', [people.ana]);
+  const reference = `slack:${place}:${channel}/${slack.post(channel, { user: people.cara, text: `See ${[...fake, general].map((id) => `<#${id}>`).join(' ')}.` })}`;
+  // Each read asks about ten it doesn't remember, and remembers those Slack doesn't have, so the count falls to nothing.
+  const counts: number[] = [];
+  let read = '';
+  for (let reads = 0; reads < 5; reads++) {
+    const asked = slack.asked['conversations.info'] ?? 0;
+    read = (await claude.call('read', { ref: reference })).text;
+    assert.ok((slack.asked['conversations.info'] ?? 0) - asked <= 11, `${(slack.asked['conversations.info'] ?? 0) - asked} requests`);
+    counts.push(Number(/Homing didn't look up (\d+) names? this time/.exec(read)?.[1] ?? 0));
+  }
+  assert.deepEqual(counts, [36, 26, 16, 6, 0]);
+  assert.ok(read.includes(`See ${fake.map(() => '#a private channel').join(' ')} #general.\n`), read);
+  // Slack's limit for conversations.info is left for the rest.
+  const other = slack.channel(w.workspace, 'acme-other', [people.ana]);
+  const elsewhere = await claude.call('read', { ref: `slack:${place}:${other}/${slack.post(other, { user: people.ana, text: 'Elsewhere.' })}` });
+  assert.ok(!elsewhere.failed && elsewhere.text.includes('In the channel: "acme-other"\n'), elsewhere.text);
+  await closeAll(w);
+});
+
+test('a channel Ana wasn’t in when it was mentioned reads at once once she joins it, and is named in the mention after', async () => {
+  const w = await world();
+  const { place, channel, people, claude } = w;
+  const board = slack.channel(w.workspace, 'acme-board', [people.cara], { private: true });
+  const mention = `slack:${place}:${channel}/${slack.post(channel, { user: people.cara, text: `Notes in <#${board}>.` })}`;
+  assert.ok((await claude.call('read', { ref: mention })).text.includes('Notes in #a private channel.\n'));
+  slack.join(board, people.ana);
+  const read = await claude.call('read', { ref: `slack:${place}:${board}/${slack.post(board, { user: people.cara, text: 'The board meets on Friday.' })}` });
+  assert.ok(!read.failed && read.text.includes('In the private channel: "acme-board"\n'), read.text);
+  assert.ok((await claude.call('read', { ref: mention })).text.includes('Notes in #acme-board.\n'));
+  await closeAll(w);
+});
+
+test('a token Slack refuses while Homing looks up a channel mentioned fails the read as a refused token does, never as a name not looked up', async () => {
+  const w = await world();
+  const { place, channel, review, people, claude } = w;
+  // Ana has read in the launch channel, so Homing remembers where it is.
+  assert.ok(!(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` })).failed);
+  const general = slack.channel(w.workspace, 'general', [people.ana]);
+  const reference = `slack:${place}:${channel}/${slack.post(channel, { user: people.cara, text: `See <#${general}>.` })}`;
+  slack.refuse(w.workspace, 'conversations.info', 'token_revoked');
+  const read = await claude.call('read', { ref: reference });
+  slack.refuse(w.workspace, 'conversations.info');
+  // The same as when Slack refuses the token for the message itself, though its check of the sign-in passes.
+  slack.refuse(w.workspace, 'conversations.history', 'token_revoked');
+  const refusedToken = await claude.call('read', { ref: reference });
+  slack.refuse(w.workspace, 'conversations.history');
+  assert.deepEqual(read, refusedToken);
+  assert.deepEqual(read, { failed: true, text: `Slack refused reading the user's chat ${w.address}. Tell the user if it keeps happening.` });
+  await closeAll(w);
+});
+
 test('search in the chat by its place says Homing doesn’t search or list it, and how to read a message there, without asking Slack', async () => {
   const w = await world();
   const { place, claude, address } = w;

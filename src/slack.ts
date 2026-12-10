@@ -256,13 +256,15 @@ type Remembered = { sort: 'channel'; name: string | null; private: boolean; shar
  * What Homing remembers of a connection's people and conversations, by their ids, for ten minutes,
  * so it asks Slack for each once in that time, not for each message or use: a name changed meanwhile
  * shows once it's forgotten. Of a hundred connections at most, the oldest forgotten first, 2,000 of
- * each. Someone Slack refuses to show is remembered too, as someone unknown. A conversation Slack
- * says isn't there never is: it may be there for the person a moment later, once they joined it.
+ * each. Someone Slack refuses to show is remembered too, as someone unknown. A conversation a message
+ * mentions that Slack says isn't there is remembered apart, for mentions only: the conversation being
+ * read is always asked, since it may be there for the person a moment later, once they joined it.
  */
 interface Known {
   until: number;
   people: Map<string, Person>;
   conversations: Map<string, Remembered>;
+  absent: Set<string>;
 }
 const knownFor = 10 * 60_000;
 const connectionsKnown = 100;
@@ -274,17 +276,21 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
   if (!known || known.until < Date.now()) {
     memory.delete(connection);
     if (memory.size >= connectionsKnown) memory.delete(memory.keys().next().value!);
-    known = { until: Date.now() + knownFor, people: new Map(), conversations: new Map() };
+    known = { until: Date.now() + knownFor, people: new Map(), conversations: new Map(), absent: new Set() };
     memory.set(connection, known);
   }
   return known;
 }
+
+/** How many conversations a message mentions Homing asks Slack about in one use, besides those it remembers. */
+const mentionsLookedUp = 10;
 
 /** One use of the account's chat: Slack as its owner, at most so many requests, and who's who there. */
 interface Using {
   call(method: string, args: Record<string, string>): Promise<Record<string, unknown>>;
   person(id: string): Promise<Person | null>;
   conversation(id: string): Promise<Remembered | null>;
+  mention(id: string): Promise<Remembered | null>;
 }
 
 async function usingSlack(settings: SlackSettings, access: Access, memory: Map<string, Known>): Promise<Using> {
@@ -352,7 +358,19 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
       const name = typeof channel.name === 'string' ? oneLine(channel.name) : '';
       return { sort: 'channel' as const, name: name || null, private: channel.is_private === true || channel.is_group === true, shared: channel.is_ext_shared === true || channel.is_pending_ext_shared === true };
     });
-  return { call: ask, person, conversation };
+  // A conversation a message mentions, which anyone posting through Slack's API may make up: one Slack said isn't there is
+  // remembered as that, and at most so many others are asked for, so mentions can't use up what a use may ask.
+  let mentionsAsked = 0;
+  const mention = async (id: string): Promise<Remembered | null> => {
+    const found = known.conversations.get(id);
+    if (found) return found;
+    if (known.absent.has(id)) return null;
+    if (++mentionsAsked > mentionsLookedUp) throw new AskedEnough();
+    const answer = await conversation(id);
+    if (answer === null && known.absent.size < namesKnown) known.absent.add(id);
+    return answer;
+  };
+  return { call: ask, person, conversation, mention };
 }
 
 /** The most characters of a name Homing keeps. */
@@ -404,8 +422,8 @@ const before = 10;
 
 /**
  * A name Homing didn't look up this time, since Slack didn't answer for it, the use had asked as much
- * as it may, or, for a channel mentioned, Slack refused it for another reason than that it isn't
- * there: never someone Slack won't show.
+ * as it may, or, for a channel mentioned, had asked about as many mentioned as it may, or Slack refused
+ * it for another reason than that it isn't there: never someone Slack won't show.
  */
 const notLookedUp = Symbol('not looked up');
 
@@ -434,14 +452,14 @@ export async function readMessage(use: Using, id: string, { related }: { related
   // named: who the conversation is named by, who wrote what it shows, and then who's mentioned there.
   const people = [...new Set([...('people' in where ? where.people : []), ...shown.flatMap(writers), ...shown.flatMap((raw) => mentioned(raw).people)])];
   const channels = [...new Set(shown.flatMap((raw) => mentioned(raw).channels))].filter((channel) => channel !== conversation);
-  // What Homing didn't look up this time: the use had asked as much as it may, Slack didn't answer, or it refused a channel
-  // mentioned for another reason than that it isn't there. A token it refuses is everyone's problem.
+  // What Homing didn't look up this time: the use had asked as much as it may, or about as many channels mentioned, Slack didn't
+  // answer, or it refused a channel mentioned for another reason than that it isn't there. A token it refuses is everyone's problem.
   const unanswered = (error: unknown) => error instanceof AskedEnough || error instanceof SlackUnreachable || (error instanceof SlackRefused && !tokenRefused.has(error.code));
   const lookUp = async <T>(ids: string[], one: (id: string) => Promise<T | null>): Promise<Map<string, T | null | typeof notLookedUp>> => {
     const all = await Promise.all(ids.map((id) => one(id).catch((error: unknown) => (unanswered(error) ? notLookedUp : Promise.reject(error)))));
     return new Map(ids.map((id, at) => [id, all[at]] as const));
   };
-  const [named, channelNames] = await Promise.all([lookUp(people, use.person), lookUp(channels, use.conversation)]);
+  const [named, channelNames] = await Promise.all([lookUp(people, use.person), lookUp(channels, use.mention)]);
   const names: Names = {
     person: (person) => {
       const one = named.get(person);
