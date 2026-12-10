@@ -1557,7 +1557,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
       ...item.sources.map((source) => `  - Source: ${describeSource(links, source, Boolean(source.readThrough))}`),
     ].join('\n'));
     // Going on, after the item last shown, wherever it is now: itself, or what took its place since, so
-    // nothing is skipped or shown twice as items are added, replaced or folded meanwhile.
+    // nothing is skipped as items are added, replaced or folded meanwhile.
     let start = 0;
     if (part) {
       const now = await nowOnPage(s, page.id, part.after);

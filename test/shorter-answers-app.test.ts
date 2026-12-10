@@ -5,7 +5,7 @@
 // few lines of it, with what waits for her and how many more a search without days finds. A list
 // from her mailbox or calendar opens with only what it must say, and a long page reads a part at a
 // time, whole items in the order they were first written, each part going on after the last item it
-// showed, so nothing is skipped or shown twice as items are added, replaced or folded meanwhile.
+// showed, so nothing is skipped as items are added, replaced or folded meanwhile.
 // Microsoft is a stand-in that keeps Microsoft's side of the rules.
 
 import assert from 'node:assert/strict';
