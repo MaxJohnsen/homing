@@ -143,8 +143,8 @@ export interface PlaceKind {
   withholdsAs?: string;
   /**
    * One item by its id, with what it's read with unless left out, or undefined when it isn't there
-   * any more, withheld when it's on the place's never-read list, or, for an id pinned to a version,
-   * not kept when the system doesn't keep that version, or never did.
+   * any more, withheld when it's on the place's never-read list, or, for an id pinned to a version or
+   * naming one, such as a commit, not kept when the system doesn't keep that version, or never did.
    */
   read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | 'not kept' | undefined>;
   /**
