@@ -1,7 +1,8 @@
 /** An account Homing signs in to for you, such as your work Microsoft 365. Never its credentials. */
 export interface ConnectionData {
   id: string;
-  /** The service, such as "Microsoft 365". */
+  /** The service's connector, such as microsoft or slack, and the service, such as "Microsoft 365". */
+  provider?: string;
   service: string;
   /** The account's address and name, as the service gives them. */
   address: string;
@@ -51,9 +52,10 @@ export type NeverReadEntry = { sender: string } | { folder: string };
 /** What Homing never reads in a place, with who added each entry and when, beside those it starts with: your assistant by name, or null for you. */
 export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string })[];
 
-/** A space's Connections: yours there, and whether this Homing can connect Microsoft 365. */
+/** A space's Connections: yours there, and whether this Homing can connect Microsoft 365, and Slack. */
 export interface SpaceConnectionsData {
   microsoft: boolean;
+  slack?: boolean;
   /** Whether you look after this Homing, so you're told how to set it up. */
   looksAfter: boolean;
   places: PlaceData[];
@@ -66,10 +68,14 @@ export interface AccountConnectionData extends ConnectionData {
 
 export interface ConnectedAccountsData {
   microsoft: boolean;
+  slack?: boolean;
   connections: AccountConnectionData[];
 }
 
-/** What happened when you came back from signing in with Microsoft. */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account';
+/** What happened when you came back from signing in with a service, such as Microsoft. */
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization'];
+
+/** The company whose page a service's sign-in is on, as people know it: Microsoft, or Slack. */
+export const vendorOf = (provider?: string) => (provider === 'slack' ? 'Slack' : 'Microsoft');

@@ -150,12 +150,10 @@ export async function choosePlace(broker: Broker, principal: Principal, spaceId:
 
 /**
  * An item's reference: its connector, the place it's in, and its id there, such as microsoft:…:….
- * A place in its text follows as # and a number, so an id with # in it would name another item.
+ * A place in its text follows as # and a number, which no connector's ids hold, since each gives only
+ * ids its own rule takes.
  */
-export function referenceTo(place: Pick<Place, 'connector' | 'place'>, id: string): string {
-  if (id.includes('#')) throw new Error(`An id of ${place.connector}'s holds #, which starts a place in an item's text.`);
-  return `${place.connector}:${place.place}:${id}`;
-}
+export const referenceTo = (place: Pick<Place, 'connector' | 'place'>, id: string) => `${place.connector}:${place.place}:${id}`;
 
 /**
  * What a reference to an item in a place looks like: its connector's id, in lower case, the place,
@@ -628,10 +626,18 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   if (!connector) throw new SourceRefused(noItem(named));
   const ref = parseReference(broker.connectors, reference);
   if (!ref) throw new SourceRefused(`"${reference.trim()}" isn't ${named.anItem}'s reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
+  // Nothing is kept of a kind whose items aren't sources, by the place's own kind, and the system isn't asked.
+  const cited = await placeNamed(broker, principal, ref);
+  if (!cited) throw new SourceRefused(noItem(named));
+  const its = wordsOf(connector, cited.kind);
+  if (!its.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${its.anItem} as a source. Save what the user wants kept without it.`);
   const read = await readFor(broker, principal, ref, { related: false });
   if (!read) throw new SourceRefused(noItem(named));
   if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`);
   const { item, place } = read;
+  // A name Homing didn't look up this time would be kept as nobody's, so nothing is kept until it has them all.
+  const unnamed = item.namesNotLookedUp ?? 0;
+  if (unnamed) throw new SourceRefused(`Nothing was saved: Homing didn't look up ${unnamed} ${unnamed === 1 ? 'name' : 'names'} in the ${its.item} this time. Try again in a moment.`);
   return {
     spaceId: place.space,
     reference: referenceTo(place, item.envelope.id || ref.id),

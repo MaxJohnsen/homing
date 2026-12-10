@@ -43,9 +43,14 @@ export function AccountPage() {
             return error instanceof Error ? error.message : 'Something went wrong. Try again.';
           }
         },
-        async signInAgain(spaceId, id) {
+        async signInAgain(spaceId, id, service = 'microsoft') {
           try {
-            const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/microsoft`, { again: id });
+            const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, { again: id });
+            try {
+              sessionStorage.setItem('homing-connecting', service);
+            } catch {
+              // Without it, what happened is said in Microsoft's words.
+            }
             location.assign(url);
           } catch (error) {
             return error instanceof Error ? error.message : 'Something went wrong. Try again.';

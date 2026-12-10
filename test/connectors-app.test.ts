@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test';
 import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
-import { choosePlace, placesToChoose, readFor, referenceTo } from '../src/places.ts';
+import { choosePlace, placesToChoose, readFor } from '../src/places.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
@@ -118,7 +118,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   const claude = await assistantOf(ana);
   // Context says what Homing reaches, and that it reads it by reference, since Ledger isn't searched live.
   const context = (await claude.call('context', { request: 'What does Northwind owe?', space: `space:${acme}` })).text;
-  assert.ok(context.includes(`The user's company "Acme AS" in Acme (space:${acme}) is connected to Homing: \`read\` opens an invoice by its ledger:… reference.`), context);
+  assert.ok(context.includes(`The user's company "Acme AS" in Acme (space:${acme}) is connected to Homing: \`read\` opens an invoice by its ledger:… reference, and \`remember\` keeps what one says, cited by that reference.`), context);
   assert.doesNotMatch(context, /searches it live/);
   const reads = ledger.asked.reads;
   assert.equal((await claude.call('search', { query: 'Northwind' })).text, 'No matches.');
@@ -177,8 +177,6 @@ test('an invoice of fields reads the same from its start, and has no text to rea
   assert.ok(!read.failed, read.text);
   assert.deepEqual(await claude.call('read', { ref: `${reference}#0` }), read);
   assert.deepEqual(await claude.call('read', { ref: `${reference}#5` }), { failed: true, text: `That invoice has no text. Read it with ${reference}.` });
-  // No id holds #, so what follows one is always a place in the text, never part of another invoice's id.
-  assert.throws(() => referenceTo({ connector: 'ledger', place }, `${invoice}#5`), /holds #/);
   // Cited from its start, the source is the invoice itself.
   assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 240 000.', sources: [{ reference: `${reference}#0` }] })).failed);
   assert.deepEqual((await admin`select reference from sources where reference like ${`ledger:${place}:%`}`).map((source) => source.reference), [reference]);

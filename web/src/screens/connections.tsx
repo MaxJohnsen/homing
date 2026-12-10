@@ -1,20 +1,20 @@
 import { Fragment, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
-import { Check, Copy, Lock, X } from 'lucide-react';
+import { Check, Copy, Hash, Lock, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
 import { MicrosoftLogo } from '@/components/provider-logos';
 import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import type { AccountConnectionData, ConnectedAccountsData, ConnectionNotice, DoneData, NeverReadData, NeverReadEntry, PlaceData, SpaceConnectionsData } from '@/lib/connections';
+import { vendorOf, type AccountConnectionData, type ConnectedAccountsData, type ConnectionNotice, type DoneData, type NeverReadData, type NeverReadEntry, type PlaceData, type SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
 /** What a space's Connections does. Each resolves to a message to show, or nothing when it worked. */
 export interface ConnectionActions {
-  /** Sends you to Microsoft's page to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
-  connect: (again?: string, act?: boolean) => Promise<string | undefined>;
+  /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
+  connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
   /** Stops using something of yours in this space. The account stays connected. */
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
@@ -23,25 +23,31 @@ export interface ConnectionActions {
 
 const deploymentGuide = 'https://github.com/MaxJohnsen/homing/blob/main/docs/deployment.md#microsoft-365';
 
-/** Said once, after coming back from Microsoft's page. */
-const notices: Record<ConnectionNotice, { text: string; problem: boolean }> = {
+/** Said once, after coming back from the service's page, such as Microsoft's. */
+const notices = (vendor: string): Record<ConnectionNotice, { text: string; problem: boolean }> => ({
   connected: { text: 'Connected. Only you see it.', problem: false },
-  declined: { text: 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.', problem: true },
+  declined: {
+    text: vendor === 'Slack'
+      ? 'Nothing was connected, because Slack didn’t let Homing in. If your workspace approves apps first, ask its owners to approve Homing.'
+      : 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.',
+    problem: true,
+  },
   'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
   expired: { text: 'That sign-in expired, so nothing was connected. Try again.', problem: true },
-  failed: { text: 'Microsoft didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.', problem: true },
-  unreachable: { text: 'Homing couldn’t reach Microsoft, so nothing was connected. Try again in a moment.', problem: true },
+  failed: { text: `${vendor} didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.`, problem: true },
+  unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
   'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
-  'another-account': { text: 'You signed in with another Microsoft account, so nothing changed. Sign in again with the account that needs you.', problem: true },
-};
+  'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
+  organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
+});
 
 /**
  * A space's Connections: what Homing can reach for you there, such as your work mailbox, and
  * connecting it. What you connect is only yours, even in a space others share, so nobody else
  * sees it here, or that it's there.
  */
-export function Connections({ space, data, notice, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; actions?: ConnectionActions }) {
-  const shown = notice && notices[notice];
+export function Connections({ space, data, notice, from, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; from?: string; actions?: ConnectionActions }) {
+  const shown = notice && notices(vendorOf(from))[notice];
   return (
     <div className="flex max-w-2xl flex-col gap-10">
       <Section
@@ -63,7 +69,9 @@ export function Connections({ space, data, notice, actions }: { space: SpaceData
           </ul>
         )}
       </Section>
-      {data.microsoft ? <Connect space={space} first={data.places.length === 0} connect={actions?.connect} /> : <NotSetUp looksAfter={data.looksAfter} />}
+      {data.microsoft && <Connect space={space} first={!data.places.some((place) => place.kind === 'mailbox')} connect={actions?.connect} />}
+      {data.slack && <ConnectSlack space={space} connect={actions?.connect} />}
+      {!data.microsoft && !data.slack && <NotSetUp looksAfter={data.looksAfter} />}
     </div>
   );
 }
@@ -94,7 +102,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3">
       <div className="flex items-start gap-3">
-        <span className="pt-1"><MicrosoftLogo /></span>
+        <span className="pt-1"><ServiceMark provider={connection.provider} /></span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{connection.address}</span>
@@ -118,7 +126,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
       {place.done && place.done.length > 0 && <DoneLately place={place} done={place.done} />}
       {connection.status === 'needs attention' && (
-        <p className="text-sm text-destructive">Microsoft stopped letting Homing in, so it isn’t used until you sign in again.</p>
+        <p className="text-sm text-destructive">{vendorOf(connection.provider)} stopped letting Homing in, so it isn’t used until you sign in again.</p>
       )}
       {notAllowed(place) && (
         <p className="text-sm text-destructive">Microsoft no longer lets Homing act for you, so it isn’t used until you allow it again.</p>
@@ -126,7 +134,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {actions && !removing && (
         <div className="flex flex-wrap gap-2">
           {connection.status === 'needs attention' && (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id))}>Sign in again</Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, false, connection.provider))}>Sign in again</Button>
           )}
           {notAllowed(place) && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
@@ -417,6 +425,51 @@ function Connect({ space, first, connect }: { space: SpaceData; first: boolean; 
   );
 }
 
+/**
+ * Connecting your Slack account here, only for you, on Slack's own page: your chat, which Homing reads
+ * when your assistant asks.
+ */
+function ConnectSlack({ space, connect }: { space: SpaceData; connect?: ConnectionActions['connect'] }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const go = async () => {
+    if (!connect) return;
+    setBusy(true);
+    setProblem(undefined);
+    const answer = await connect(undefined, false, 'slack');
+    // On its way to Slack, the page stays busy until it's gone.
+    if (answer) {
+      setProblem(answer);
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="Connect Slack" tone="raised" description="Sign in on Slack’s own page, in the workspace this Homing’s Slack app is for. Homing may then read your messages when your assistant asks, and posts nothing.">
+      <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
+        <span className="flex items-center gap-2 text-base font-semibold">
+          <Lock aria-hidden="true" className="size-4 text-private-foreground" />
+          Only for me
+        </span>
+        <span className="pl-6 text-sm text-muted-foreground">
+          {space.private ? 'Nobody else can see it.' : `Nobody else in ${space.name} can see it, what Homing reads from it, or that it’s connected.`}
+        </span>
+      </div>
+      <div>
+        <Button variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy} onClick={go}>
+          <ServiceMark provider="slack" />Connect Slack
+        </Button>
+      </div>
+      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening Slack’s sign-in…</p>}
+      {problem && <FieldError>{problem}</FieldError>}
+    </Section>
+  );
+}
+
+/** The service's mark beside what's connected: Microsoft's own, and for Slack a plain sign of a channel. */
+function ServiceMark({ provider }: { provider?: string }) {
+  return provider === 'slack' ? <Hash aria-hidden="true" className="size-4 text-muted-foreground" /> : <MicrosoftLogo />;
+}
+
 /** Without Microsoft set up, whoever looks after Homing learns how, and nobody is offered what can't work. */
 function NotSetUp({ looksAfter }: { looksAfter: boolean }) {
   if (!looksAfter) {
@@ -435,8 +488,8 @@ function NotSetUp({ looksAfter }: { looksAfter: boolean }) {
 export interface AccountConnectionActions {
   /** Deletes Homing's sign-in for the account, and stops everything relying on it at once. */
   revoke: (id: string) => Promise<string | undefined>;
-  /** Signs in again for the account, from a space it's used in. */
-  signInAgain: (spaceId: string, id: string) => Promise<string | undefined>;
+  /** Signs in again for the account, from a space it's used in, on its service's page. */
+  signInAgain: (spaceId: string, id: string, service?: string) => Promise<string | undefined>;
 }
 
 /**
@@ -478,7 +531,7 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
       <div className="flex items-center gap-3">
-        <MicrosoftLogo />
+        <ServiceMark provider={connection.provider} />
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="text-base font-semibold [overflow-wrap:anywhere]">{connection.address}</span>
           <span className="text-sm text-pretty text-muted-foreground">
@@ -504,10 +557,10 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
       {connection.status === 'needs attention' && (
         <div className="flex flex-col items-start gap-2">
           <p className="text-sm text-destructive">
-            Microsoft stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
+            {vendorOf(connection.provider)} stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
           </p>
           {actions && spaces.length > 0 && (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.signInAgain(spaces[0].id, connection.id))}>Sign in again</Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.signInAgain(spaces[0].id, connection.id, connection.provider))}>Sign in again</Button>
           )}
         </div>
       )}

@@ -533,20 +533,28 @@ function readStretch(text: string) {
 test('Ana’s assistant reads a long email a stretch at a time, each saying where the next starts, with nothing skipped or shown twice', async () => {
   const { ana, acme, account, place, claude } = await world();
   // 30,000 characters: lines in Norwegian, then a line of emoji of two code units and more, flags,
-  // joined ones and an accent written apart, too long to cut at a space or a line break, then more lines.
+  // joined ones and an accent written apart, too long to cut at a space or a line break, then more
+  // lines, ended as Graph's text ends them, with a carriage return, one of them alone.
   const prose = (first: number) => Array.from({ length: 95 }, (_, i) => `Avsnitt ${first + i}: Styret i Nordvind godkjente budsjettet på 2 millioner kroner, og årsmøtet blir i Tromsø.`).join('\n');
   const emoji = '😀👩\u200d💻🇳🇴e\u0301';
-  const text = [prose(1), emoji.repeat(830), prose(96), 'Hilsen Gunnar'].join('\n');
+  const text = [prose(1), emoji.repeat(830), prose(96).replaceAll('\n', '\r\n').replace('\r\nAvsnitt 150:', '\rAvsnitt 150:'), 'Hilsen Gunnar'].join('\n');
   assert.ok(text.length > 30_000, `${text.length}`);
+  /** Text as `read` shows it: its lines ended by line breaks alone. */
+  const shown = (part: string) => part.replace(/\r\n?/g, '\n');
   const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
-  const id = microsoft.deliver(account, { from: gunnar, to: [{ name: account.name, address: account.address }], subject: 'Budsjett 2027', html: asHtml(text), at: new Date() });
+  // It answers Ana's question, so its thread lists two emails.
+  const conversation = `AAQk${crypto.randomUUID()}=`;
+  const question = microsoft.deliver(account, { from: { name: account.name, address: account.address }, to: [gunnar], subject: 'Budsjett 2027?', html: '<p>Hvor står budsjettet?</p>', at: new Date(Date.now() - 60_000), conversation });
+  const id = microsoft.deliver(account, { from: gunnar, to: [{ name: account.name, address: account.address }], subject: 'Budsjett 2027', html: asHtml(text), at: new Date(), conversation });
   const reference = `microsoft:${place}:${id}`;
 
+  const answers: string[] = [];
   const stretches: ReturnType<typeof readStretch>[] = [];
   for (let next: string | null | undefined = reference; next; next = stretches.at(-1)!.next) {
     const answer = await claude.call('read', { ref: next });
     assert.ok(!answer.failed, answer.text);
     assert.doesNotMatch(answer.text, /more characters/);
+    answers.push(answer.text);
     stretches.push(readStretch(answer.text));
     assert.ok(stretches.length <= 5, 'it ends');
   }
@@ -554,15 +562,22 @@ test('Ana’s assistant reads a long email a stretch at a time, each saying wher
   assert.equal(stretches.length, 4);
   assert.deepEqual(stretches.map((one) => one.read), [reference, ...stretches.slice(1).map((one) => `${reference}#${one.from}`)]);
   assert.equal(stretches[0].from, 0);
+  // Its places count Graph's text as it came, carriage returns too.
   for (const [i, one] of stretches.entries()) {
     assert.equal(one.length, text.length);
     assert.ok(one.to - one.from <= 10_000 && one.to > one.from, `${one.from} to ${one.to}`);
-    assert.equal(one.shown, text.slice(one.from, one.to));
+    assert.equal(one.shown, shown(text.slice(one.from, one.to)));
     if (i > 0) assert.equal(one.from, stretches[i - 1].to);
     assert.equal(one.next, one.to < text.length ? `${reference}#${one.to}` : null);
   }
   assert.equal(stretches.at(-1)!.to, text.length);
-  assert.equal(stretches.map((one) => one.shown).join(''), text);
+  assert.equal(stretches.map((one) => one.shown).join(''), shown(text));
+  // The first lists its thread. Each later one keeps the email's fields and says where the thread is listed instead, so reading it through gives the thread once.
+  assert.ok(answers[0].includes('\n## Its thread, oldest first\n') && answers[0].includes(`(microsoft:${place}:${question})`), answers[0]);
+  for (const later of answers.slice(1)) {
+    assert.ok(later.includes('\nSubject: "Budsjett 2027"\n') && later.includes(`\n\nIts thread is listed at ${reference}, which reads the email from its start.\n`), later);
+    assert.ok(!later.includes('## Its thread') && !later.includes(question), later);
+  }
   // One cut is inside the line of emoji, between two of them, never inside one.
   const inside = stretches.slice(1).map((one) => one.from).filter((at) => text[at - 1] !== '\n');
   const line = prose(1).length + 1;

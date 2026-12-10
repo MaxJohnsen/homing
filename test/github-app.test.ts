@@ -121,7 +121,7 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   const claude = await assistantOf(ana);
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(
-    context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}.`),
+    context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}, and \`remember\` keeps what one says, cited by that reference.`),
     context,
   );
 
