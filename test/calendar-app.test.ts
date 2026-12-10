@@ -357,7 +357,7 @@ test('a personal account’s calendar is read and listed by days, not searched b
   const { acme, events, calendar, claude, carasClaude } = await world({ account });
   const context = (await claude.call('context', { request: 'My week', space: `space:${acme}` })).text;
   assert.ok(
-    context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` with \`from\` and \`until\` gives its agenda between two days, \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card. \`search\` doesn't look for words in it.`),
+    context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` with \`from\` and \`until\` gives its agenda between two days, \`read\` opens an event by its microsoft:… reference, \`remember\` keeps what one says, cited by that reference, and \`act\` calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card. \`search\` doesn't look for words in it.`),
     context,
   );
   const searches = microsoft.asked.eventSearches;
@@ -501,13 +501,13 @@ describe('what context says Homing can do in each place, and where Ana allows ac
     const { acme, account, claude, carasClaude } = await world();
     const context = (await claude.call('context', { request: 'My week', space: `space:${acme}` })).text;
     assert.ok(
-      context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` gives its agenda between two days, \`read\` opens an event by its microsoft:… reference, and \`act\` calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card.`),
+      context.includes(`The user's calendar ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` gives its agenda between two days, \`read\` opens an event by its microsoft:… reference, \`remember\` keeps what one says, cited by that reference, and \`act\` calendar.free shows when people in the user's organization are busy; calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: what only the user gets happens at once, and what others get waits for the user to send it on a card.`),
       context,
     );
     assert.ok(
       context.includes(
         `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` lists what was sent or received between two days, \`read\` opens an email with its thread by its microsoft:… reference, ` +
-          'and `act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, which the user sends only by approving it on a card, or leave it in their Drafts.',
+          '`remember` keeps what one says, cited by that reference, and `act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, which the user sends only by approving it on a card, or leave it in their Drafts.',
       ),
       context,
     );

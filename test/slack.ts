@@ -32,7 +32,9 @@
 // empty cursor, and a page may be empty with a cursor still set, which history
 // and a thread can be made to give too. Two messages can share a second. An edit keeps
 // the ts and no old text; a deleted message with replies leaves a placeholder
-// until its last reply goes; a link preview arrives later without an edit. Text
+// until its last reply goes; a link preview arrives later without an edit; a
+// message shared without a comment has no text of its own, only the one it
+// attaches. Text
 // is kept as Slack keeps it, escaped, with mentions, conversations, links and
 // dates in angle brackets. Some messages have no text, no user, or a subtype
 // nobody knows. Names can be empty, hold characters that hide or turn text
@@ -298,6 +300,27 @@ export class SlackStandIn {
     kept.messages = kept.messages.filter((one) => one !== message);
     const parent = typeof message.thread_ts === 'string' && message.thread_ts !== ts ? this.messageIn(kept, message.thread_ts) : undefined;
     if (parent?.subtype === 'tombstone' && !kept.messages.some((one) => one.thread_ts === parent.ts && one.ts !== parent.ts)) kept.messages = kept.messages.filter((one) => one !== parent);
+  }
+
+  /**
+   * Someone shares a message into a conversation without a comment: a message of theirs with no text
+   * of its own, attaching the one shared, with its author, text and where it's from, as others saw
+   * Slack's own app share one. Returns the new message's ts.
+   */
+  share(conversation: string, by: Person, from: string, ts: string): string {
+    const shared = this.messageIn(this.conversations.get(from)!, ts)!;
+    const author = typeof shared.user === 'string' ? this.people.get(shared.user) : undefined;
+    const link = `https://${by.workspace.domain}.slack.com/archives/${from}/p${ts.replace('.', '')}`;
+    return this.post(conversation, {
+      user: by,
+      text: '',
+      more: {
+        attachments: [{
+          id: 1, is_share: true, is_msg_unfurl: true, ts, channel_id: from, author_id: shared.user, author_subname: author?.displayName ?? '',
+          text: shared.text, fallback: `[${ts}] ${author?.displayName ?? ''}: ${String(shared.text ?? '')}`, from_url: link, original_url: link, mrkdwn_in: ['text'],
+        }],
+      },
+    });
   }
 
   /** A link preview arrives a moment after a message was posted: attachments, and no edit. */

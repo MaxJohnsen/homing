@@ -641,7 +641,7 @@ export function mcpServer(
           .optional()
           .describe(
             'Where it came from, such as a document, and the words it rests on. ' +
-              "For an email in the user's mailbox, give its microsoft:… reference: Homing reads it and keeps its sender, date, subject and the sentences with the words you quote from what its sender wrote, or its opening",
+              "For something Homing read in the user's places, such as an email (microsoft:…) or a message (slack:…), give its reference: Homing reads it itself and keeps who it's from, when, and the sentences with the words you quote, or its opening.",
           ),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -1555,7 +1555,7 @@ async function remember(
       citedAsIs.push(existing.id);
       continue;
     }
-    if (!excerpt) throw new Refused("Nothing was saved: give each source the words it rests on as its excerpt, or an email's microsoft:… reference.");
+    if (!excerpt) throw new Refused("Nothing was saved: give each source the words it rests on as its excerpt, or the reference of something Homing read, such as an email's.");
     sources.push((await addSource(s, { spaceId, reference, excerpt })).id);
   }
   if (passagesElsewhere.length) {
@@ -3097,6 +3097,8 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
           ? [`\`search\` ${where} also searches ${searched.length === working.length ? (one ? 'it' : 'them') : searched.map(placeName).join(' and ')} live${byDays && `, and ${byDays}`}`]
           : byDays ? [`\`search\` ${byDays}`] : []),
         `\`read\` opens ${words.anItem}${words.related ? ` with its ${words.related}` : ''} by its ${connector.id}:… reference`,
+        // How to keep what one says, for a kind whose items Homing keeps as sources.
+        ...(words.keeps ? [`\`remember\` keeps what one says, cited by that reference`] : []),
         ...actions,
       ];
       said.push(
