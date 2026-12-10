@@ -1194,10 +1194,11 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     assert.doesNotMatch(found, /[‮​⁦]/u);
     for (const id of [people.ana.id, people.ben.id, people.cara.id]) assert.ok(!found.includes(id), id);
 
-    // Without the names Slack doesn't always give, or with an id where a name would be, it says so in Homing's words.
+    // Without the names Slack doesn't always give, or with an id where a name would be, even one with a character that hides, it says so in Homing's words.
     slack.reshapeHits = (hit) => {
       if (hit.message_ts === lunch) return without(hit, 'author_name', 'channel_name');
-      if (hit.message_ts === forged) return { ...hit, author_name: hit.author_user_id, channel_name: hit.channel_id };
+      if (hit.message_ts === notes) return { ...hit, author_name: hit.author_user_id };
+      if (hit.message_ts === forged) return { ...hit, author_name: `${hit.author_user_id}​`, channel_name: `⁦${hit.channel_id}` };
       if (hit.message_ts === build) return without(hit, 'author_name');
       return hit;
     };
@@ -1206,11 +1207,12 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
       for (const line of [
         `- ${minute(build)}, an app in "acme-ops": "Build 902 is live" ${reference(ops, build)}`,
         `- ${minute(lunch)}, someone Homing didn't look up in a conversation the search didn’t name: "Build lunch on Friday?" ${reference(group, lunch)}`,
+        `- ${minute(notes)}, someone Homing didn't look up in a direct message: "Build notes are in the drive." ${reference(direct, notes)}`,
       ]) {
         assert.ok(unnamed.split('\n').includes(line), `${line}\n\n${unnamed}`);
       }
       assert.ok(unnamed.includes(`- ${minute(forged)}, someone Homing didn't look up in a conversation the search didn’t name: "Build log:`), unnamed);
-      for (const id of [people.cara.id, ops]) assert.equal(unnamed.split(id).length - 1, id === ops ? 2 : 0, id);
+      for (const id of [people.ben.id, people.cara.id, ops]) assert.equal(unnamed.split(id).length - 1, id === ops ? 2 : 0, id);
     } finally {
       slack.reshapeHits = undefined;
     }
