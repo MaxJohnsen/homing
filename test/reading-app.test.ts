@@ -564,6 +564,22 @@ describe('reading an email gives its thread around it, from which every email of
     assert.deepEqual(await read(old.ids.at(-1)!), { ids: statements.slice(4), self: statements[28], earlier: true, later: false });
     await session.close();
   });
+
+  test('a thread of 48 with long subjects lists every email it holds around the one read, none cut to fit the answer', async () => {
+    const { account, place, session } = await world();
+    const conversation = `AAQk${crypto.randomUUID()}=`;
+    const subject = `Re: ${'Northwind budget for next year, '.repeat(8)}`.slice(0, 255);
+    const sender = { name: 'Gunnar Lie (Northwind Holdings, Finance)', address: 'gunnar.lie@finance.northwind-holdings.test' };
+    const thread = Array.from({ length: 48 }, (_, index) =>
+      microsoft.deliver(account, { from: sender, to: [owner(account)], subject, html: `<p>Part ${index + 1}.</p>`, at: new Date(Date.UTC(2025, 0, 1 + index, 9)), conversation }),
+    );
+    const read = (await session.call('read', { ref: `microsoft:${place}:${thread[30]}` })).text;
+    // The 25 up to it and the 17 after it, each with its whole subject, and that there are earlier ones.
+    assert.deepEqual(threadOf(read), { ids: thread.slice(6), self: thread[30], earlier: true, later: false });
+    assert.equal(read.split(`, subject ${JSON.stringify(subject)} (`).length - 1, 42, read);
+    assert.doesNotMatch(read, /to go on from there/);
+    await session.close();
+  });
 });
 
 describe('never read', () => {

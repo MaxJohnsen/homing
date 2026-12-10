@@ -14,6 +14,7 @@
 
 import type { Agenda } from './calendar.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
+import { slackConnector, type SlackSettings } from './slack.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
 export interface Connector {
@@ -254,8 +255,8 @@ export interface Words {
   item: string;
   items: string;
   anItem: string;
-  /** What names an item there: subject. */
-  title: string;
+  /** What names an item there: subject. A kind whose items have no title, such as a message, leaves it out. */
+  title?: string;
   /** Who writes one: sender. */
   author?: string;
   /** How a list says who made one, before their name, where it isn't From: Organized by. */
@@ -264,14 +265,18 @@ export interface Words {
   related?: string;
   /** Why an item may not be there any more, besides being gone: or it moved to an archive. */
   lost?: string;
-  /** What a source keeps of an item, as an assistant is told. */
-  keeps: string;
+  /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources, such as a message, leaves it out. */
+  keeps?: string;
 }
 
 /** Someone in an outside system: their name, as they or the system chose it, and how the system knows them, such as an email address. */
 export interface Party {
   name: string | null;
   address: string | null;
+  /** An app, such as one posting in a chat, whose name says nothing of who wrote what it posted. */
+  app?: boolean;
+  /** Someone whose name Homing didn't look up this time, as when one use had asked the system as much as it may. */
+  notLookedUp?: boolean;
 }
 
 /** Who could see an item where it lives, as Homing read it: people, such as an email's To and Cc, or unknown. */
@@ -290,8 +295,11 @@ export interface Envelope {
   conversation?: string | null;
 }
 
-/** An item a search found, with its first words, as the system gives them. */
-export type Found = Envelope & { preview?: string };
+/**
+ * An item a search found, with its first words, as the system gives them, or a placeholder the
+ * system left where one was deleted, such as a message a thread began with.
+ */
+export type Found = Envelope & { preview?: string; deleted?: boolean };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {
@@ -304,14 +312,20 @@ export interface Item {
   fields: [label: string, value: Value][];
   /** Its text, for a kind with prose, such as an email's; null for one of fields only. */
   text: string | null;
-  /** What it's read with, itself among them, oldest first, such as its thread around it. */
-  related: Envelope[];
+  /**
+   * What it's read with, oldest first: what it belongs with, by the envelope's conversation, itself
+   * among them, such as its thread around it, or, for an item that belongs with none, those just
+   * before it, as what it came after. Each may carry its words, so a thread reads in one answer.
+   */
+  related: Found[];
   /** The names of what's attached to it, for a kind whose `file` fetches one by name, such as an email's attachments. */
   files?: string[];
-  /** Whether there's more of that than Homing read, before what it read and after. */
+  /** Whether there's more of what it belongs with than Homing read, before what it read and after. Nothing goes on from those just before it. */
   moreRelated: { earlier: boolean; later: boolean };
   /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
   withheld?: string;
+  /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
+  namesNotLookedUp?: number;
   /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
   excerpt?(words?: string): string;
 }
@@ -336,10 +350,11 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID, or there but not ready without them. Tests add stand-ins of their own.
+ * MICROSOFT_CLIENT_ID or SLACK_CLIENT_ID, or there but not ready without them. Tests add stand-ins of
+ * their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings }, more: Connector[] = []): Connectors {
-  const all = [microsoftConnector(settings.microsoft), ...more];
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: SlackSettings }, more: Connector[] = []): Connectors {
+  const all = [microsoftConnector(settings.microsoft), slackConnector(settings.slack), ...more];
   for (const connector of all) {
     if (reserved.has(connector.id) || !/^[a-z][a-z0-9]{1,30}$/.test(connector.id) || all.filter((other) => other.id === connector.id).length > 1) {
       throw new Error(`A connector can't be called ${connector.id}.`);

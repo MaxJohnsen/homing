@@ -1,0 +1,85 @@
+// test/slack-live.ts asks real Slack what Homing relies on, with its maintainer's token, and must
+// say only method names, counts, Slack's codes and yes or no. Here it asks the stand-in, which keeps
+// Slack's side of the rules, so its answers are known, and nothing it prints may hold a name, an
+// id, a word of a message or the token.
+
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { scopes } from '../src/slack.ts';
+import { askSlack, reading } from './slack-live.ts';
+import { SlackStandIn } from './slack.ts';
+
+let slack: SlackStandIn;
+
+before(async () => {
+  slack = await new SlackStandIn().start();
+});
+
+after(() => slack.close());
+
+test('the live check answers each question, and prints no name, id, word of a message or token', async () => {
+  const workspace = slack.workspace('northwind');
+  const [ana, cara, ben] = [slack.person(workspace, 'Ana Berg'), slack.person(workspace, 'Cara Lund'), slack.person(workspace, 'Ben Moe')];
+  const channel = slack.channel(workspace, 'launch-plans', [ana, cara]);
+  const words = ['Kickoff is on Monday', 'Budget approved', 'Vendor call moved', 'Draft ready', 'Room booked', 'Agenda attached', 'Slides are late', 'Lunch at noon', 'Testing starts'];
+  const posted = words.map((text, n) => slack.post(channel, { user: n % 2 ? ana : cara, text }));
+  const thread = posted[2];
+  const answers = ['First reply here', 'Second reply here', 'Third reply here', 'Fourth reply here'];
+  const replies = answers.map((text, n) => slack.post(channel, { user: ana, text, thread, broadcast: n === 3 }));
+  const deleted = slack.post(channel, { user: cara, text: 'Gone soon' });
+  slack.post(channel, { user: ana, text: 'Still here', thread: deleted });
+  slack.remove(channel, deleted);
+  slack.post(slack.direct(ana, cara), { user: cara, text: 'Private note' });
+  const group = slack.group([ana, cara, ben]);
+  slack.post(group, { user: ben, text: 'Group note' });
+  const token = slack.tokenFor(ana);
+
+  const lines: string[] = [];
+  await askSlack(slack.url, token, (line) => lines.push(line));
+  const said = lines.join('\n');
+  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', ...posted, ...replies]) {
+    assert.ok(!said.includes(secret), `it printed ${secret}`);
+  }
+  for (const answer of [
+    'auth.test answers ok: yes',
+    'a user token, not a rotating one: yes',
+    'the token holds every scope connecting asks for: yes',
+    'the token holds the search scopes: yes; todos:read: yes; anything else: no',
+    "a ts that isn't there, asked as latest: gives the nearest older message: yes; gives nothing: no",
+    "a ts that isn't there, as both bounds: 0 messages",
+    'ten quick conversations.history requests: 10 passed, 0 asked to wait',
+    'a placeholder of a deleted message with replies: found, with fields hidden,latest_reply,reply_count,reply_users_count,subtype,text,thread_ts,ts,type,user; user is USLACKBOT: yes',
+    'conversations.replies by the placeholder: the placeholder first: yes; its subtype tombstone there: yes; replies after it: 1',
+    'users.info for 2 people: 2 answered; profile.display_name there: 2, empty: 0; real_name there: 0; profile.real_name there: 0; is_bot there: 0',
+    'conversations.members for a group conversation: ok, 3 members; next_cursor set: no',
+    'a latest with eight digits after the second: invalid_ts_latest',
+    'history kept its pace while holding the search scopes: not checkable',
+    'conversations.replies: the message that began it first: yes; oldest first: yes',
+    'conversations.replies narrowed to one reply: 2 messages; the one that began it among them: yes; the reply: yes',
+    "conversations.replies asked by a reply's ts: the whole thread: yes; the one that began it first: yes",
+    "conversations.replies asked by a ts that isn't there: thread_not_found",
+    'conversations.replies with limit 2: 2 messages; the one that began it among them: yes; it counts toward the limit: yes; next_cursor set: yes',
+    "its next page: 2 messages; repeats the one that began it: no; its first reply is the one after the first page's: yes",
+    'PR 5: history leaves the thread\'s replies out: yes; replies also sent to the channel in history: 1 of 1',
+    'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
+    'assistant.search.context: unknown_method',
+    'todos.list: unknown_method',
+  ]) {
+    assert.ok(said.includes(answer), `${answer}\n\n${said}`);
+  }
+
+  // A token with only what connecting asks for, the scopes Homing has, asks nothing of what it wasn't granted.
+  assert.deepEqual(reading, scopes);
+  const narrow: string[] = [];
+  await askSlack(slack.url, slack.tokenFor(ana, scopes), (line) => narrow.push(line));
+  for (const answer of ['the token holds every scope connecting asks for: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
+    assert.ok(narrow.includes(answer), `${answer}\n\n${narrow.join('\n')}`);
+  }
+
+  // A revoked token says which error Slack gives it, and asks nothing more.
+  slack.revoke(ana);
+  const revoked: string[] = [];
+  await askSlack(slack.url, token, (line) => revoked.push(line));
+  assert.equal(revoked[1], 'auth.test answers ok: no (token_revoked)');
+  assert.equal(revoked.length, 3);
+});

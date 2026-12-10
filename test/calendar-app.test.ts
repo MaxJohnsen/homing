@@ -506,7 +506,7 @@ describe('what context says Homing can do in each place, and where Ana allows ac
     );
     assert.ok(
       context.includes(
-        `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` lists what was sent or received between two days, \`read\` opens an email by its microsoft:… reference, ` +
+        `The user's mailbox ${account.address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches it live, and with \`from\` and \`until\` lists what was sent or received between two days, \`read\` opens an email with its thread by its microsoft:… reference, ` +
           'and `act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, which the user sends only by approving it on a card, or leave it in their Drafts.',
       ),
       context,

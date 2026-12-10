@@ -113,6 +113,19 @@ export const sampleConnections: SpaceConnectionsData = {
   }],
 };
 
+// Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
+export const sampleSlack: SpaceConnectionsData = {
+  ...sampleConnections,
+  slack: true,
+  places: [
+    sampleConnections.places[0],
+    {
+      id: 'chat-acme', kind: 'chat', addedAt: '2026-12-04T10:15:00+01:00', elsewhere: [], allowed: true, reading: null, neverRead: null,
+      connection: { ...sampleConnection, id: 'slack-ana', provider: 'slack', service: 'Slack', address: 'acme.slack.com', can: ['read messages'], acting: null, connectedAt: '2026-12-04T10:15:00+01:00' },
+    },
+  ],
+};
+
 // The same mailbox once Ana let Homing act for her, which brought her calendar.
 export const sampleActing: SpaceConnectionsData = {
   ...sampleConnections,
