@@ -20,7 +20,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { fileFor, keepSource, placesFor, placeToAct, readFor } from '../src/places.ts';
+import { fileFor, keepSource, placesFor, placeToAct, readFor, searchPlaces } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -1889,6 +1889,19 @@ describe('through a chat', () => {
     }
   });
 
+  test('a search in a chat finds only its owner’s messages, as its owner, with or without row-level security', async () => {
+    for (const [who, own] of [[ana, anas], [ben, bens]] as const) {
+      for (const sql of [db, admin]) {
+        const searched = slack.searchedAs.length;
+        const places = await as({ person: who.id, agent: 'Claude' }, (s) => placesFor(s), sql);
+        const found = await searchPlaces(broker(sql), { person: who.id, agent: 'Claude', clientId: 'claude' }, places, 'launches March');
+        assert.deepEqual(found.map((one) => [one.place.place, 'found' in one ? one.found.map((hit) => hit.id) : one.problem]), [[own.place, [own.message]]]);
+        // Slack was asked once, as them, through their own connection.
+        assert.deepEqual(slack.searchedAs.slice(searched), [own.person.id]);
+      }
+    }
+  });
+
   test('Cara, in the space where Ana’s chat is, neither reads it nor keeps a source from it, nor finds what Ana kept, with or without row-level security', async () => {
     const reference = `slack:${anas.place}:${anas.message}`;
     const principal = { person: cara.id, agent: 'Claude', clientId: 'claude' };
@@ -1913,6 +1926,10 @@ describe('through a chat', () => {
     const nothing = { failed: true, text: 'There is no message with that reference that you can see.' };
     assert.deepEqual(await hers.call('read', { ref: reference }), nothing);
     assert.deepEqual(await hers.call('remember', { space: `space:${anas.space}`, text: 'Acme launches on 1 March.', sources: [{ reference, excerpt: 'Acme launches on 1 March' }] }), nothing);
+    // Her search, in the space where Ana's chat is, finds nothing of it, and Slack isn't asked.
+    const searched = slack.searchedAs.length;
+    assert.doesNotMatch((await hers.call('search', { query: 'launches March', space: `space:${anas.space}` })).text, new RegExp(`slack:|chat|Acme launches|${anas.place}`));
+    assert.equal(slack.searchedAs.length, searched);
     assert.equal((await admin`select count(*)::int as count from sources where private_to = ${cara.id}`)[0].count, 0);
     await hers.close();
   });
@@ -1926,10 +1943,13 @@ describe('through a chat', () => {
     assert.deepEqual(theirs, { failed: true, text: 'There is no message with that reference that you can see.' });
     assert.deepEqual(await his.call('read', { ref: `slack:${crypto.randomUUID()}:${anas.message}` }), theirs);
     assert.doesNotMatch((await his.call('context', { request: 'When does Acme launch?' })).text, /acme\.slack\.com|Acme launches/);
-    // Nor what Ana kept from her message: his search finds only his own, and her source opens, and is cited, as one that doesn't exist.
+    // Nor what Ana kept from her message, or the message: his search finds only his own, in Homing and in his chat, as him, and her source opens, and is cited, as one that doesn't exist.
+    const searched = slack.searchedAs.length;
     const found = (await his.call('search', { query: 'launches on 1 March' })).text;
-    assert.ok(found.includes(`source:${bens.source}`), found);
-    assert.doesNotMatch(found, new RegExp(`Acme|acme-launch|${anas.source}|${anas.place}`));
+    assert.ok(found.includes(`source:${bens.source}`) && found.includes(`(slack:${bens.place}:${bens.message})`), found);
+    assert.doesNotMatch(found, new RegExp(`Acme|acme-launch|${anas.source}|${anas.place}|${anas.message.split('/')[0]}`));
+    assert.deepEqual(slack.searchedAs.slice(searched), [bens.person.id]);
+    asked['assistant.search.context'] = (asked['assistant.search.context'] ?? 0) + 1;
     assert.deepEqual(await his.call('read', { ref: `source:${anas.source}` }), await his.call('read', { ref: `source:${crypto.randomUUID()}` }));
     assert.deepEqual(await his.call('remember', { space: `space:${bens.space}`, text: 'Acme launches on 1 March.', sources: [{ reference: `source:${anas.source}` }] }), {
       failed: true,

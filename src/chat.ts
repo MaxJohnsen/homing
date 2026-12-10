@@ -1,9 +1,9 @@
 // Messaging in general, for any connector with a chat (spec §7, §10): how
 // Homing words a chat and the messages in it, what it reads of a message as an
-// item, and what a source keeps of one. What's a system's own, such as its
-// markup and methods, stays in its connector, as Slack's does in slack.ts, and
-// what's the same for every system, such as finding places and framing, is in
-// places.ts and mcp.ts.
+// item, what a search found as a found line, and what a source keeps of one.
+// What's a system's own, such as its markup and methods, stays in its
+// connector, as Slack's does in slack.ts, and what's the same for every
+// system, such as finding places and framing, is in places.ts and mcp.ts.
 
 import type { Found, Item, Party, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
@@ -75,6 +75,36 @@ export function messageFound(message: Message): Found {
     conversation: message.thread,
     ...(words !== undefined && { preview: words }),
     ...(message.deleted && { deleted: true }),
+  };
+}
+
+/**
+ * A message a search found, as far as the search's answer says, which is all Homing has of it, since
+ * nothing more is asked: its id, its thread, when, who wrote it, where, and its words, readable. A
+ * conversation is a channel by its name, or a direct message or a group conversation, or null when
+ * the answer didn't say which.
+ */
+export interface Hit {
+  id: string;
+  thread: string | null;
+  at: Date | null;
+  by: { person: Party } | { app: string | null };
+  where: { sort: 'channel'; name: string } | { sort: 'direct message' | 'group conversation' } | null;
+  text: string;
+}
+
+/** A message a search found, as a search lists it: who wrote it, when, in which conversation, and its words. */
+export function hitFound(hit: Hit): Found {
+  const { where } = hit;
+  return {
+    id: hit.id,
+    title: null,
+    at: hit.at,
+    author: writerOf(hit.by),
+    audience: 'unknown',
+    conversation: hit.thread,
+    within: where?.sort === 'channel' ? { name: where.name } : { said: where ? `a ${where.sort}` : 'a conversation the search didn’t name' },
+    ...(hit.text.trim() ? { preview: hit.text } : {}),
   };
 }
 

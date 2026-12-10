@@ -19,9 +19,9 @@ import { join } from 'node:path';
 /** A message as Slack gives it. */
 type Raw = Record<string, unknown> & { ts: string };
 
-/** The user scopes connecting asks for, as src/slack.ts has them, and those the manifest holds for later pull requests. */
+/** The user scopes connecting asks for, reading's and searching's, as src/slack.ts has them; the manifest holds more, for later pull requests. */
 export const reading = ['channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read'];
-const searching = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
+export const searching = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
 
 /** Which of two ts comes first. */
 const order = (a: string, b: string) => {
@@ -74,7 +74,7 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   }
   say(`a user token, not a rotating one: ${yes(token.startsWith('xoxp-'))}`);
   const missing = reading.filter((scope) => !who.scopes.includes(scope));
-  say(`the token holds every scope connecting asks for: ${yes(missing.length === 0)}${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
+  say(`the token holds every scope reading needs: ${yes(missing.length === 0)}${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
   const searches = searching.every((scope) => who.scopes.includes(scope));
   const todos = who.scopes.includes('todos:read');
   say(`the token holds the search scopes: ${yes(searches)}; todos:read: ${yes(todos)}; anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, 'todos:read'].includes(scope)))}`);
@@ -196,14 +196,17 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     say(`conversations.members for a group conversation: ${members.body.ok === true ? `ok, ${Array.isArray(members.body.members) ? members.body.members.length : 'no'} members; next_cursor set: ${yes(cursorOf(members.body) !== undefined)}` : failed(members)}`);
   } else say('conversations.members for a group conversation: no group conversation to ask about');
 
-  // A thread with three replies or more.
+  // A thread with three replies or more, and one of its replies, for PR 2 to look for.
   const threadIn = histories.find((history) => history.messages.some((one) => Number(one.reply_count) >= 3));
   const parent = threadIn?.messages.find((one) => Number(one.reply_count) >= 3);
+  let aReply: { channel: string; message: Raw; thread: string } | undefined;
   if (threadIn && parent) {
     const whole = await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, limit: '1000' });
     const thread = messagesOf(whole.body);
     say(`conversations.replies: the message that began it first: ${yes(thread[0]?.ts === parent.ts)}; oldest first: ${yes(thread.every((one, at) => at === 0 || order(thread[at - 1].ts, one.ts) < 0))}; its last page has response_metadata: ${yes('response_metadata' in whole.body)}`);
     const replies = thread.filter((one) => one.ts !== parent.ts);
+    const reply = replies.find((one) => typeof one.text === 'string' && one.subtype === undefined);
+    if (reply) aReply = { channel: threadIn.id, message: reply, thread: parent.ts };
     if (replies.length >= 2) {
       const second = replies[1];
       const narrowed = await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, latest: second.ts, inclusive: 'true' });
@@ -255,9 +258,55 @@ export async function askSlack(site: string, token: string, say: (line: string) 
 
   say('# PR 2: finding by words');
   if (searches) {
-    const search = await ask('assistant.search.context', { query: 'the', limit: '20' });
-    const results = (search.body.results as { messages?: unknown } | undefined)?.messages;
-    say(`assistant.search.context: ${search.body.ok === true ? `ok, ${Array.isArray(results) ? results.length : 'no'} messages; fields of the answer ${keysOf(search.body)}; of a message ${keysOf(Array.isArray(results) ? results[0] : undefined)}` : failed(search)}`);
+    // As src/slack.ts asks: every sort of conversation, apps' messages too, by keyword alone. Six searches, within Slack's ten a minute.
+    const search = (query: string) =>
+      ask('assistant.search.context', { query, content_types: 'messages', channel_types: 'public_channel,private_channel,mpim,im', include_bots: 'true', disable_semantic_search: 'true', limit: '20' });
+    const hitsOf = (body: Record<string, unknown>): Record<string, unknown>[] => {
+      const results = (body.results as { messages?: unknown } | undefined)?.messages;
+      return Array.isArray(results) ? results.filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null) : [];
+    };
+    const broad = await search('the');
+    const hits = hitsOf(broad.body);
+    const results = (broad.body.results as { messages?: unknown } | undefined)?.messages;
+    say(`assistant.search.context: ${broad.body.ok === true ? `ok, ${Array.isArray(results) ? results.length : 'no'} messages; fields of the answer ${keysOf(broad.body)}; of the results ${keysOf(broad.body.results)}` : failed(broad)}`);
+    if (broad.body.ok === true) {
+      const fields = [...new Set(hits.flatMap((hit) => Object.keys(hit).map(code)))].sort();
+      const count = (field: string) => hits.filter((hit) => hit[field] !== undefined && hit[field] !== null && hit[field] !== '').length;
+      const taken = hits.filter((hit) => typeof hit.channel_id === 'string' && /^[A-Z][A-Z0-9]{1,40}$/.test(hit.channel_id) && typeof hit.message_ts === 'string' && /^\d{1,12}\.\d{1,8}$/.test(hit.message_ts)).length;
+      say(`its hits: ${hits.length}; fields any has ${fields.join(',') || 'none'}; with channel_id and message_ts as Homing takes them: ${taken}`);
+      say(`of them with author_name: ${count('author_name')}; channel_name: ${count('channel_name')}; thread_ts: ${count('thread_ts')}; is_author_bot: ${count('is_author_bot')}, true: ${hits.filter((hit) => hit.is_author_bot === true).length}; content: ${count('content')}`);
+      say(`a thread_ts that isn't the message's own: ${hits.filter((hit) => typeof hit.thread_ts === 'string' && hit.thread_ts !== hit.message_ts).length}; warnings: ${code([broad.body.warning, ...(((broad.body.response_metadata as { warnings?: unknown[] } | undefined)?.warnings) ?? [])].filter(Boolean).join(',')) || 'none'}`);
+    }
+    // A message's own words as a query: its longest few, which go only to Slack, and are never printed.
+    const wordsOf = (raw: Raw) => [...new Set(String(raw.text ?? '').replace(/<[^>]*>/g, ' ').split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 4))].sort((a, b) => b.length - a.length).slice(0, 3);
+    const look = async (what: string, channel: string, raw: Raw | undefined, also: (hit: Record<string, unknown>) => string = () => '') => {
+      const words = raw ? wordsOf(raw) : [];
+      if (!raw || !words.length) return say(`${what}: none to look for`);
+      const answer = await search(words.join(' '));
+      if (answer.body.ok !== true) return say(`${what}: ${failed(answer)}`);
+      const hit = hitsOf(answer.body).find((one) => one.channel_id === channel && one.message_ts === raw.ts);
+      say(`${what}: found: ${yes(Boolean(hit))}${hit ? `; content is its text as history gives it: ${yes(hit.content === raw.text)}${also(hit)}` : ''}`);
+    };
+    const shape = (hit: Record<string, unknown>, people: string[]) => {
+      const others = [...people, String(hit.author_user_id)];
+      const name = hit.channel_name;
+      const given = typeof name === 'string' && name !== '';
+      return `; channel_name given: ${yes(given)}${given ? `, looks like an id: ${yes(/^[A-Z][A-Z0-9]{6,40}$/.test(name))}, is someone's id there: ${yes(others.includes(name))}, begins with mpdm-: ${yes(name.startsWith('mpdm-'))}` : ''}; channel_id begins with D: ${yes(String(hit.channel_id).startsWith('D'))}`;
+    };
+    const firstWithText = async (conversation: Record<string, unknown> | undefined) =>
+      conversation ? messagesOf((await ask('conversations.history', { channel: String(conversation.id), limit: '20' })).body).find((one) => typeof one.text === 'string' && one.text.trim()) : undefined;
+    await look("a reply's hit", aReply?.channel ?? '', aReply?.message, (hit) => `; carries its thread's ts: ${yes(hit.thread_ts === aReply?.thread)}`);
+    const closed = conversations.find((one) => one.is_private === true && one.is_im !== true && one.is_mpim !== true && histories.some((history) => history.id === one.id && history.messages.some((raw) => typeof raw.text === 'string' && raw.text.trim())));
+    await look('a message in a private channel', String(closed?.id ?? ''), histories.find((history) => history.id === closed?.id)?.messages.find((raw) => typeof raw.text === 'string' && raw.text.trim()), (hit) => shape(hit, []));
+    const direct = conversations.find((one) => one.is_im === true);
+    await look('a direct message', String(direct?.id ?? ''), await firstWithText(direct), (hit) => shape(hit, [String(direct?.user ?? ''), String(who.body.user_id)]));
+    const groupConversation = conversations.find((one) => one.is_mpim === true);
+    await look('a group conversation', String(groupConversation?.id ?? ''), await firstWithText(groupConversation), (hit) => shape(hit, [String(who.body.user_id)]));
+    // A message shared without a comment, looked for by the words it shares: whether its hit shows them as its own.
+    const shared = all.find((raw) => !String(raw.text ?? '').trim() && Array.isArray(raw.attachments) && raw.attachments.some((one: { is_share?: unknown }) => one?.is_share === true));
+    const sharedIn = histories.find((history) => shared && history.messages.includes(shared));
+    const sharedText = (shared?.attachments as { text?: unknown }[] | undefined)?.find((one) => typeof one.text === 'string')?.text;
+    await look('a message shared without a comment, by the words it shares', sharedIn?.id ?? '', shared && { ...shared, text: sharedText }, (hit) => `; its hit shows words: ${yes(typeof hit.content === 'string' && hit.content.trim() !== '')}`);
     say(`history kept its pace while holding the search scopes: ${passed < 10 || (most <= 100 && busiest.next) ? 'no' : most > 100 ? 'yes' : 'not checkable, as no channel asked about has more than 100 messages'}`);
   } else say('assistant.search.context: not granted');
 

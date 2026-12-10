@@ -444,7 +444,7 @@ function ConnectSlack({ space, connect }: { space: SpaceData; connect?: Connecti
     }
   };
   return (
-    <Section title="Connect Slack" tone="raised" description="Sign in on Slack’s own page, in the workspace this Homing’s Slack app is for. Homing may then read your messages when your assistant asks, and posts nothing.">
+    <Section title="Connect Slack" tone="raised" description="Sign in on Slack’s own page, in the workspace this Homing’s Slack app is for. Homing may then search and read your messages when your assistant asks, and posts nothing.">
       <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
         <span className="flex items-center gap-2 text-base font-semibold">
           <Lock aria-hidden="true" className="size-4 text-private-foreground" />

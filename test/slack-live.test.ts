@@ -5,8 +5,8 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { scopes } from '../src/slack.ts';
-import { askSlack, reading } from './slack-live.ts';
+import { readingScopes, scopes } from '../src/slack.ts';
+import { askSlack, reading, searching } from './slack-live.ts';
 import { SlackStandIn } from './slack.ts';
 
 let slack: SlackStandIn;
@@ -21,7 +21,7 @@ test('the live check answers each question, and prints no name, id, word of a me
   const workspace = slack.workspace('northwind');
   const [ana, cara, ben] = [slack.person(workspace, 'Ana Berg'), slack.person(workspace, 'Cara Lund'), slack.person(workspace, 'Ben Moe')];
   const channel = slack.channel(workspace, 'launch-plans', [ana, cara]);
-  const words = ['Kickoff is on Monday', 'Budget approved', 'Vendor call moved', 'Draft ready', 'Room booked', 'Agenda attached', 'Slides are late', 'Lunch at noon', 'Testing starts'];
+  const words = ['Kickoff is on Monday', 'Budget approved', 'Vendor call moved', 'Draft ready', 'Room booked', 'Agenda attached', 'Slides are late', 'Lunch at noon', 'Testing starts', 'Notes from the sync'];
   const posted = words.map((text, n) => slack.post(channel, { user: n % 2 ? ana : cara, text }));
   const thread = posted[2];
   const answers = ['First reply here', 'Second reply here', 'Third reply here', 'Fourth reply here'];
@@ -32,18 +32,21 @@ test('the live check answers each question, and prints no name, id, word of a me
   slack.post(slack.direct(ana, cara), { user: cara, text: 'Private note' });
   const group = slack.group([ana, cara, ben]);
   slack.post(group, { user: ben, text: 'Group note' });
+  const board = slack.channel(workspace, 'board-room', [ana, cara], { private: true });
+  const numbers = slack.post(board, { user: cara, text: 'Quarterly numbers ready' });
+  slack.share(channel, ana, board, numbers);
   const token = slack.tokenFor(ana);
 
   const lines: string[] = [];
   await askSlack(slack.url, token, (line) => lines.push(line));
   const said = lines.join('\n');
-  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', ...posted, ...replies]) {
+  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, board, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', 'board-room', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', 'Quarterly numbers ready', numbers, ...posted, ...replies]) {
     assert.ok(!said.includes(secret), `it printed ${secret}`);
   }
   for (const answer of [
     'auth.test answers ok: yes',
     'a user token, not a rotating one: yes',
-    'the token holds every scope connecting asks for: yes',
+    'the token holds every scope reading needs: yes',
     'the token holds the search scopes: yes; todos:read: yes; anything else: no',
     "a ts that isn't there, asked as latest: gives the nearest older message: yes; gives nothing: no",
     "a ts that isn't there, as both bounds: 0 messages",
@@ -62,17 +65,25 @@ test('the live check answers each question, and prints no name, id, word of a me
     "its next page: 2 messages; repeats the one that began it: no; its first reply is the one after the first page's: yes",
     'PR 5: history leaves the thread\'s replies out: yes; replies also sent to the channel in history: 1 of 1',
     'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
-    'assistant.search.context: unknown_method',
+    'assistant.search.context: ok, 1 messages; fields of the answer ok,response_metadata,results; of the results messages',
+    'its hits: 1; fields any has author_name,author_user_id,channel_id,channel_name,content,is_author_bot,message_ts,permalink,team_id; with channel_id and message_ts as Homing takes them: 1',
+    'of them with author_name: 1; channel_name: 1; thread_ts: 0; is_author_bot: 1, true: 0; content: 1',
+    "a thread_ts that isn't the message's own: 0; warnings: none",
+    "a reply's hit: found: yes; content is its text as history gives it: yes; carries its thread's ts: yes",
+    'a message in a private channel: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: no, is someone\'s id there: no, begins with mpdm-: no; channel_id begins with D: no',
+    'a direct message: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: yes, is someone\'s id there: yes, begins with mpdm-: no; channel_id begins with D: yes',
+    'a group conversation: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: no, is someone\'s id there: no, begins with mpdm-: yes; channel_id begins with D: no',
+    'a message shared without a comment, by the words it shares: found: no',
     'todos.list: unknown_method',
   ]) {
     assert.ok(said.includes(answer), `${answer}\n\n${said}`);
   }
 
-  // A token with only what connecting asks for, the scopes Homing has, asks nothing of what it wasn't granted.
-  assert.deepEqual(reading, scopes);
+  // A token with only what reading needs, as a sign-in from before Homing searched has, asks nothing of what it wasn't granted.
+  assert.deepEqual([reading, [...reading, ...searching]], [readingScopes, scopes]);
   const narrow: string[] = [];
-  await askSlack(slack.url, slack.tokenFor(ana, scopes), (line) => narrow.push(line));
-  for (const answer of ['the token holds every scope connecting asks for: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
+  await askSlack(slack.url, slack.tokenFor(ana, readingScopes), (line) => narrow.push(line));
+  for (const answer of ['the token holds every scope reading needs: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
     assert.ok(narrow.includes(answer), `${answer}\n\n${narrow.join('\n')}`);
   }
 

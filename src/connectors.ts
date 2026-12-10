@@ -108,10 +108,20 @@ export interface PlaceKind {
   needs?: string[];
   /** The places of this kind the account reaches, for the person to choose from. A kind without it is the account's own, which connecting adds. */
   discover?(access: Access): Promise<{ resource: string; name: string }[]>;
-  /** Live search, newest first, where it makes sense. A kind without it is still read by reference. */
-  search?(access: Access, words: string, limit: number): Promise<Found[]>;
+  /**
+   * Live search, where it makes sense, at most so many found, and how many more the system found
+   * without what a reference needs, which Homing leaves out rather than guess. A kind without it is
+   * still read by reference.
+   */
+  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; leftOut?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
+  /**
+   * The permissions searching it needs besides those any use needs, such as a chat's search, which a
+   * sign-in from before Homing searched there lacks. Homing checks them before it asks the system, and
+   * without them says its owner signs in again.
+   */
+  searchNeeds?: string[];
   /**
    * Another kind of the same account whose never-read list applies here too, such as a calendar
    * following its mailbox's, so someone never read in one is never read in the other. The connector
@@ -304,9 +314,11 @@ export interface Envelope {
 
 /**
  * An item a search found, with its first words, as the system gives them, or a placeholder the
- * system left where one was deleted, such as a message a thread began with.
+ * system left where one was deleted, such as a message a thread began with. For a kind whose items
+ * are in several places within it, such as a chat's conversations, where it is: by its name there,
+ * which is outside content, or in the kind's own words, such as a direct message.
  */
-export type Found = Envelope & { preview?: string; deleted?: boolean };
+export type Found = Envelope & { preview?: string; deleted?: boolean; within?: { name: string } | { said: string } };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {

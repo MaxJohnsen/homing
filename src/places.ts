@@ -221,14 +221,17 @@ export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined
 /** Whether a place's kind is searched live, for the account it's in. */
 export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
-/** What searching one place found, or why it couldn't. */
-export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem: Problem };
+/**
+ * What searching one place found, and how many more the system found without what a reference needs,
+ * or why it couldn't search, with how long the system asked Homing to wait.
+ */
+export type FoundIn = { place: Place; found: Found[]; leftOut?: number } | { place: Place; problem: Problem; retryAfter?: number };
 
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
- * instead, and one revoked meanwhile gives nothing. Never throws, so it never breaks the rest of an
- * answer.
+ * instead, as does one whose sign-in lacks what searching needs, and one revoked meanwhile gives
+ * nothing. Never throws, so it never breaks the rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
@@ -236,8 +239,11 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
       const kind = kindOf(broker.connectors.get(place.connector), place.kind);
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
-      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
-      return searched && ('problem' in searched ? { place, problem: searched.problem } : { place, found: searched.done });
+      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown), searchTimeLimit, kind.searchNeeds);
+      if (!searched) return undefined;
+      if ('problem' in searched) return { place, ...searched };
+      const { found, leftOut } = searched.done;
+      return { place, found, ...(leftOut ? { leftOut } : {}) };
     }),
   );
   return found.filter((one) => one !== undefined);
@@ -284,15 +290,25 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
 
 /**
  * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
- * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
- * again, or undefined when it was revoked meanwhile. Never throws.
+ * or why it gave nothing, such as that it was slow, unreachable, with how long the system asked
+ * Homing to wait, or waiting for its owner to sign in again, as when the sign-in lacks what this use
+ * also needs, or undefined when it was revoked meanwhile. Never throws.
  */
-async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem } | undefined> {
+async function inTime<T>(
+  broker: Broker,
+  principal: AgentPrincipal,
+  place: Place,
+  fn: (access: Access) => Promise<T>,
+  limit = searchTimeLimit,
+  alsoNeeds?: string[],
+): Promise<{ done: T } | { problem: Problem; retryAfter?: number } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector.ready) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
+  // Signing in again asks for everything Homing uses there.
+  if (!grants(place, alsoNeeds)) return { problem: 'needs attention' };
   const deadline = AbortSignal.timeout(limit);
   const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
   const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
@@ -306,7 +322,8 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
     return { done: result };
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    return problem === 'gone' ? undefined : { problem };
+    const retryAfter = (error as { retryAfter?: number } | undefined)?.retryAfter;
+    return problem === 'gone' ? undefined : { problem, ...(retryAfter ? { retryAfter } : {}) };
   }
 }
 
@@ -581,7 +598,8 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':
-      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
+      // Searching again finds only what moved, and so has a new id.
+      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}.${searchable(kind, place) ? ' Search for it again.' : ''}` : '.'}`;
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
     case 'slow':

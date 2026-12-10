@@ -8,10 +8,12 @@
 // asks Slack whether it still works once a day and whenever Slack refuses it.
 // Then Slack's Web API reads a message with its thread, or with the ten before
 // it, its markup made readable and people and conversations by name, which
-// Homing remembers for a while. What's about messaging in general is in chat.ts.
+// Homing remembers for a while, and Slack's search for assistants finds
+// messages by words, which Homing shows and forgets. What's about messaging in
+// general is in chat.ts.
 
-import { chat, messageItem, type Conversation, type Message, type Writer } from './chat.ts';
-import type { Access, Connector, Grant, Item, Party, Tokens } from './connectors.ts';
+import { chat, hitFound, messageItem, type Conversation, type Hit, type Message, type Writer } from './chat.ts';
+import type { Access, Connector, Found, Grant, Item, Party, Tokens } from './connectors.ts';
 import { oneLine, when } from './places.ts';
 
 /** How this Homing signs people in with Slack: its own Slack app, made from the manifest. */
@@ -24,16 +26,27 @@ export interface SlackSettings {
 }
 
 /**
- * What connecting asks for, the user scopes reading a message needs: the history of every sort of
- * conversation, what each is, and people's names. Nothing that writes. The manifest in
- * docs/deployment.md holds more, for what Homing will use later, and a person is asked only for what
- * it uses so far.
+ * The user scopes reading a message needs, which every use of a chat needs and a sign-in must grant:
+ * the history of every sort of conversation, what each is, and people's names.
  */
-export const scopes = [
+export const readingScopes = [
   'channels:history', 'groups:history', 'im:history', 'mpim:history',
   'channels:read', 'groups:read', 'im:read', 'mpim:read',
   'users:read',
 ];
+
+/**
+ * The user scopes finding messages by words needs, one for each sort of conversation. A sign-in from
+ * before Homing searched lacks them, and connects all the same, reading without searching.
+ */
+export const searchScopes = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
+
+/**
+ * What connecting asks for: reading and searching. Nothing that writes. The manifest in
+ * docs/deployment.md holds more, for what Homing will use later, and a person is asked only for what
+ * it uses so far.
+ */
+export const scopes = [...readingScopes, ...searchScopes];
 
 /**
  * This Homing's Slack settings, from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET. Undefined when Slack
@@ -80,8 +93,10 @@ const tokenRefused = new Set(['token_revoked', 'invalid_auth', 'account_inactive
 const settingsRefused = new Set(['invalid_client_id', 'bad_client_secret', 'invalid_client', 'bad_redirect_uri', 'invalid_grant_type', 'oauth_authorization_url_mismatch', 'token_rotation']);
 /** The account isn't allowed what was asked, such as a scope Slack doesn't grant it, or something its workspace forbids. */
 const notAllowed = new Set(['missing_scope', 'no_permission', 'restricted_action', 'not_allowed_token_type', 'ekm_access_denied', 'team_access_not_granted', 'app_access_restricted', 'access_denied']);
+/** Slack asking Homing to wait, as it says it with a 200, perhaps saying how long. */
+const waitFor = new Set(['ratelimited', 'rate_limited']);
 /** Slack's own trouble, as it says it with a 200: no answer, never a refusal. */
-const trouble = new Set(['ratelimited', 'rate_limited', 'internal_error', 'fatal_error', 'service_unavailable', 'request_timeout']);
+const trouble = new Set([...waitFor, 'internal_error', 'fatal_error', 'service_unavailable', 'request_timeout', 'assistant_search_context_disabled']);
 /** What isn't there, or isn't there for the person, which Slack says the same way, and a ts Slack can't have, such as an invented one. */
 const notThere = new Set(['channel_not_found', 'thread_not_found', 'message_not_found', 'invalid_ts_latest', 'invalid_ts_oldest']);
 
@@ -111,7 +126,7 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
     ready: settings !== undefined,
     settings: 'Check SLACK_CLIENT_ID and SLACK_CLIENT_SECRET, and that the Slack app has token rotation off, as its manifest has it. See docs/deployment.md.',
     ids: slackIds,
-    abilities: { 'channels:history': 'read messages' },
+    abilities: { 'channels:history': 'read messages', 'search:read.public': 'search messages' },
     auth: {
       callback: `/connections/${id}/callback`,
       scopes,
@@ -130,7 +145,9 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
     kinds: {
       chat: {
         words: chat,
-        needs: scopes,
+        needs: readingScopes,
+        search: (access, words, limit) => searchMessages(set(), access, words, limit),
+        searchNeeds: searchScopes,
         read: async (access, item, { related }) => readMessage(await usingSlack(set(), access, memory), item, { related }),
       },
     },
@@ -160,9 +177,10 @@ export function signInAddress(settings: SlackSettings, input: { redirectUri: str
 
 /**
  * The account behind a code Slack sent back, and its token, which isn't kept unless it's what this
- * Homing takes: a user's token for one workspace, which doesn't rotate, with every scope Homing asked
- * for. A token that rotates means the app's token rotation was turned on, which is Homing's
- * settings to fix; an install for a whole Enterprise organization is refused too.
+ * Homing takes: a user's token for one workspace, which doesn't rotate, with every scope reading
+ * needs, and whichever of searching's Slack granted. A token that rotates means the app's token
+ * rotation was turned on, which is Homing's settings to fix; an install for a whole Enterprise
+ * organization is refused too.
  */
 export async function redeem(settings: SlackSettings, input: { code: string; redirectUri: string }): Promise<Grant> {
   const method = 'oauth.v2.access';
@@ -175,8 +193,8 @@ export async function redeem(settings: SlackSettings, input: { code: string; red
   if (refreshes !== undefined || expires !== undefined || (typeof token === 'string' && token.startsWith('xoxe.'))) throw new SlackRefused(method, 'token_rotation');
   if (typeof token !== 'string' || !token || typeof account !== 'string' || !account || typeof team !== 'string' || !team) throw new SlackUnreachable(method);
   const granted = typeof scope === 'string' ? scope.split(',').map((one) => one.trim()).filter(Boolean) : [];
-  // Homing asked for them; without them it would connect something it can't use.
-  if (!scopes.every((one) => granted.includes(one))) throw new SlackRefused(method, 'scopes_not_granted');
+  // Homing asked for them; without them it would connect something it can't use. Without searching's, it reads.
+  if (!readingScopes.every((one) => granted.includes(one))) throw new SlackRefused(method, 'scopes_not_granted');
   return { tenant: team, account, username: null, scopes: granted, tokens: forADay(token) };
 }
 
@@ -653,6 +671,83 @@ function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: 
   };
 }
 
+/** The sorts of conversation a search looks in: every one the person is in, and the public channels they can open. */
+const searchedIn = 'public_channel,private_channel,mpim,im';
+
+/**
+ * Finds messages by words with Slack's search for assistants, the one search Homing uses there: one
+ * request, as the account's owner, in every sort of conversation, at most so many, by keyword alone,
+ * since Slack's answers from its semantic search are left to Slack's own connector. The words go to
+ * Slack as given. Nothing else is asked, not a name, a conversation or a thread, so a slow Slack costs
+ * one request's time: each found shows who wrote it and where by what the answer itself says, every
+ * name on one line without characters that hide or turn text around, and a mention as someone Homing
+ * didn't look up. One without what a reference needs, a conversation's id and a ts, and for a reply
+ * its thread's ts before its own, is left out and counted, never guessed. An answer without the list
+ * the method documents, or saying it couldn't search messages, is no answer, never nothing found.
+ * Slack's guide forbids storing or copying what it returns, so nothing of it outlives the answer: it
+ * isn't logged, and isn't among the names Homing remembers.
+ */
+async function searchMessages(settings: SlackSettings, access: Access, words: string, limit: number): Promise<{ found: Found[]; leftOut?: number }> {
+  const method = 'assistant.search.context';
+  const body = await call(
+    settings,
+    method,
+    { query: words, content_types: 'messages', channel_types: searchedIn, include_bots: 'true', disable_semantic_search: 'true', limit: String(limit) },
+    { token: await access.token(), signal: access.signal },
+  );
+  const results = body.results as { messages?: unknown } | null | undefined;
+  const messages = typeof results === 'object' && results !== null ? results.messages : undefined;
+  if (!Array.isArray(messages) || failedFor(body)) throw new SlackUnreachable(method);
+  const hits = messages.slice(0, limit).map(hitIn);
+  const found = hits.filter((hit) => hit !== undefined).map(hitFound);
+  const leftOut = hits.length - found.length;
+  return leftOut ? { found, leftOut } : { found };
+}
+
+/** Whether Slack's search says it couldn't search messages, which means they're missing, not that none matched. */
+function failedFor(body: Record<string, unknown>): boolean {
+  const metadata = body.response_metadata as { warnings?: unknown } | null | undefined;
+  const warnings = [body.warning, ...(Array.isArray(metadata?.warnings) ? metadata.warnings : [])].flatMap((warning) => (typeof warning === 'string' ? warning.split(',') : []));
+  return warnings.some((warning) => warning.trim() === 'content_type_search_failed') || (Array.isArray(body.failed_content_types) && body.failed_content_types.includes('messages'));
+}
+
+/** What looks like an id of Slack's rather than a name, such as a conversation's or a person's. */
+const idShape = /^[A-Z][A-Z0-9]{6,40}$/;
+
+/**
+ * A message Slack's search found, as its answer says it, or undefined for one without what its
+ * reference needs. Its author and conversation are named only by what the answer carries, and not
+ * by an id: an app says it's one, a direct message, whose id begins with D, is one, as is a group
+ * conversation, named by Slack as mpdm-, and anything else is a channel by its name, or one the
+ * search didn't name.
+ */
+function hitIn(raw: unknown): Hit | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const { channel_id: conversation, message_ts: ts, thread_ts: thread, author_user_id: author, author_name: by, is_author_bot: bot, channel_name: name, content } = raw as Record<string, unknown>;
+  if (typeof conversation !== 'string' || typeof ts !== 'string' || !tsShape.test(ts)) return undefined;
+  // A reply's reference names its thread, which began before it: one Homing can't tell is no reference.
+  if (thread != null && (typeof thread !== 'string' || !tsShape.test(thread) || order(thread, ts) > 0)) return undefined;
+  const reply = typeof thread === 'string' && thread !== ts;
+  const id = reply ? `${conversation}/${thread}/${ts}` : `${conversation}/${ts}`;
+  if (!slackIds.test(id)) return undefined;
+  const line = (value: unknown) => (typeof value === 'string' ? Array.from(oneLine(value)).slice(0, nameLength).join('') : '');
+  const named = line(by);
+  const writer = named && named !== author && !idShape.test(named) ? named : null;
+  const channel = line(name);
+  // Nobody is looked up, so a mention is of someone, or a channel, Homing didn't look up.
+  const text = typeof content === 'string' ? readable(content, { person: () => undefined, channel: () => undefined }) : '';
+  return {
+    id,
+    thread: typeof thread === 'string' ? `${conversation}/${thread}` : null,
+    at: timeOf(ts),
+    by: bot === true ? { app: writer } : { person: writer ? { name: writer, address: null } : { name: null, address: null, notLookedUp: true } },
+    where: conversation.startsWith('D')
+      ? { sort: 'direct message' }
+      : channel.startsWith('mpdm-') ? { sort: 'group conversation' } : channel && !idShape.test(channel) ? { sort: 'channel', name: channel } : null,
+    text,
+  };
+}
+
 /**
  * Slack's markup as plain text: a mention as @ and the person's name, or @someone for one Slack won't
  * show; a conversation as # and its name, or #a private channel for one Slack won't show; either
@@ -698,10 +793,11 @@ export function readable(text: string, names: Names): string {
 /**
  * Calls one of Slack's Web API methods, as the account with its token, or as this Homing's app with
  * its client id and secret. Arguments go as a form, which every method takes, since some take
- * nothing else and ignore a JSON body. Slack refuses with a 200 and ok false. A 429 says how long to
- * wait; anything else but a 200, such as an HTML page with a 5xx, a body that isn't a JSON object, or
- * ok false with an error of Slack's own trouble, is no answer, never a refusal or an empty list. Its
- * answer is never logged, and nor is the request.
+ * nothing else and ignore a JSON body. Slack refuses with a 200 and ok false. A 429, or ok false
+ * saying it's rate limited, says how long to wait where Slack does; anything else but a 200, such as
+ * an HTML page with a 5xx, a body that isn't a JSON object, or ok false with an error of Slack's own
+ * trouble, is no answer, never a refusal or an empty list. Its answer is never logged, and nor is the
+ * request.
  */
 async function call(settings: SlackSettings, method: string, args: Record<string, string>, { token, signal }: { token?: string; signal?: AbortSignal } = {}): Promise<Record<string, unknown>> {
   let response: Response;
@@ -719,15 +815,16 @@ async function call(settings: SlackSettings, method: string, args: Record<string
   } catch {
     throw new SlackUnreachable(method);
   }
-  if (response.status === 429) {
-    const wait = Number(response.headers.get('retry-after'));
-    throw new SlackUnreachable(method, wait > 0 ? Math.min(Math.ceil(wait), 3600) : undefined);
-  }
+  const wait = () => {
+    const seconds = Number(response.headers.get('retry-after'));
+    return seconds > 0 ? Math.min(Math.ceil(seconds), 3600) : undefined;
+  };
+  if (response.status === 429) throw new SlackUnreachable(method, wait());
   const body = response.status === 200 ? objectIn(text) : undefined;
   if (!body) throw new SlackUnreachable(method);
   if (body.ok === true) return body;
   const error = typeof body.error === 'string' ? body.error : '';
-  if (!error || trouble.has(error)) throw new SlackUnreachable(method);
+  if (!error || trouble.has(error)) throw new SlackUnreachable(method, waitFor.has(error) ? wait() : undefined);
   throw new SlackRefused(method, error);
 }
 
