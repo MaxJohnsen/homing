@@ -132,6 +132,13 @@ export interface PlaceKind {
    */
   read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | undefined>;
   /**
+   * For a kind whose ids can pin an item to a version of it, such as a file's to a commit, which opens
+   * nothing once the system no longer keeps that version: what an id is pinned to, such as commit,
+   * and the id of the item as it is now. Undefined for an id that isn't pinned. So reading a pinned
+   * one that finds nothing says what may be gone, and what opens the item as it is now.
+   */
+  pinned?(id: string): { to: string; now: string } | undefined;
+  /**
    * For a kind whose items have files attached, such as an email's attachments: one of an item's
    * files, by its name as `read` gives it, with its bytes once it's no larger than most, for Homing to
    * keep as a document. Undefined when the item isn't there any more, and withheld when it's on the
@@ -341,10 +348,16 @@ export interface Item {
    */
   fields: [label: string, value: Value][];
   /**
-   * Its text, for a kind with prose, such as an email's; null for one of fields only. A place in it
-   * counts characters of this text as the connector gives it, in UTF-16 units, before line endings and
-   * hidden characters are cleaned for showing, so a connector gives the same text on every read of the
-   * same item.
+   * What's so of it only as Homing read it this time, in fields as above, such as that its commit is
+   * the newest on the default branch. Shown after its fields, and never kept by a source, where it
+   * would go stale.
+   */
+  now?: [label: string, value: Value][];
+  /**
+   * Its text, for a kind with prose, such as an email's; null for one of fields only, or one whose text
+   * Homing doesn't read, which `unread` says. A place in it counts characters of this text as the
+   * connector gives it, in UTF-16 units, before line endings and hidden characters are cleaned for
+   * showing, so a connector gives the same text on every read of the same item.
    */
   text: string | null;
   /**
@@ -362,9 +375,17 @@ export interface Item {
    * such as that it's private, so only when it is shows, or that what it says isn't its author's own.
    */
   withheld?: string;
+  /**
+   * Why Homing doesn't read its text, for an item that has text, such as a file over 1 MB, in Homing's
+   * own words. Said before anything from it, and a source keeps nothing of it.
+   */
+  unread?: string;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
-  /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
+  /**
+   * What a source keeps of it, with the words given, the kind's own way. By default, its fields, and
+   * for an item with text, then the words given, found in it, with what's around them.
+   */
   excerpt?(words?: string): string;
 }
 

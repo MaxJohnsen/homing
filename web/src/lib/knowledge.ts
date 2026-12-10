@@ -154,24 +154,29 @@ export function theirAssistant(author: Author, agent: string): string {
  */
 export function restsOn(readFrom: string | null | undefined): string | null {
   if (readFrom == null) return null;
-  const [what, whose] = readFrom === 'mailbox' ? ['an email', 'the email’s'] : readFrom === 'chat' ? ['a message', 'the message’s'] : ['something', 'its'];
+  const [what, whose] = readFrom === 'mailbox'
+    ? ['an email', 'the email’s']
+    : readFrom === 'chat' ? ['a message', 'the message’s'] : readFrom === 'repository' ? ['a file', 'the file’s'] : ['something', 'its'];
   return `Rests on ${what} Homing read: what was taken from it, not ${whose} own words.`;
 }
 
-/** The kind of your own place Homing read a source in, as people say it, such as your mailbox or your chat, or else just your account. */
+/** The kind of your own place Homing read a source in, as people say it, such as your mailbox, your chat or your repository, or else just your account. */
 export function placeOf(readFrom: string | null | undefined): string {
-  return readFrom === 'mailbox' || readFrom === 'chat' || readFrom === 'calendar' ? readFrom : 'account';
+  return readFrom === 'mailbox' || readFrom === 'chat' || readFrom === 'calendar' || readFrom === 'repository' ? readFrom : 'account';
 }
 
 /**
  * What a source is called: a document's name, its reference, or, for an email Homing read in your
- * mailbox or a message in your chat, whose it is, and for what was kept from one of your documents,
- * which one, since their references are for assistants to open them again.
+ * mailbox or a message in your chat, whose it is, for a file in your repository, its path, and for
+ * what was kept from one of your documents, which one, since their references are for assistants to
+ * open them again.
  */
 export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null; name?: string | null; passageOf?: string | null }, unnamed = 'A source without a name'): string {
   if (source.name) return source.name;
   const document = passageOf(source);
   if (document) return `A passage of ${document}`;
+  // Its first line is Homing's own, the file's path on one line.
+  if (source.readFrom === 'repository') return /^Path: (.+)$/.exec(source.excerpt.split('\n', 1)[0])?.[1] ?? 'A file';
   if (source.readFrom === 'chat') {
     // Its first line names who wrote it, quoted, and an app says it's one, since the name it chose says nothing of who wrote it.
     // Only that line: the message's own words, further down, can say anything.
@@ -286,7 +291,10 @@ export interface SourceData {
   keptAt: string;
   by: Author;
   agent: string | null;
-  /** The account Homing read it in, by its address, when it read it itself, and the kind of place that is, such as a mailbox or a chat. */
+  /**
+   * Where Homing read it, when it read it itself: a place you chose by its name, such as a repository,
+   * or else the account by its address. And the kind of place that is, such as a mailbox or a chat.
+   */
   readIn: string | null;
   readFrom: string | null;
   space: { id: string; name: string; personal: boolean; private: boolean };

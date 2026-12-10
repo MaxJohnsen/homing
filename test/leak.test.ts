@@ -336,6 +336,13 @@ for (const [layer, sql] of [
         for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`]) {
           assert.equal(await readFor(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'github', place, id }), undefined, id);
         }
+        // Nor cites a file there: the same as a file that isn't anyone's, before GitHub is asked.
+        for (const id of ['status/B2.md', `status/B2.md@${'a'.repeat(40)}#17`]) {
+          await assert.rejects(keepSource(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, `github:${place}:${id}`, 'Cara sends the test plan by 12 December'), {
+            name: 'SourceRefused',
+            message: 'There is no file with that reference that you can see.',
+          });
+        }
         // Nor lists what Ana's account reaches, or adds her repository to a space, Acme or their own.
         assert.equal(await placesToChoose(broker, { person: intruder.id }, connection, 'repository'), undefined);
         for (const space of [acmeSpace, intruder.personalSpaceId]) assert.equal(await choosePlace(broker, { person: intruder.id, direct: true }, space, connection, 'repository', '4242'), undefined);
@@ -343,6 +350,21 @@ for (const [layer, sql] of [
       }
       // Nothing was added or changed.
       assert.deepEqual((await admin`select id from places where connection_id = ${connection}`).map((row) => row.id), [place]);
+      assert.equal((await admin`select count(*)::int as count from sources where private_to in ${admin([cara.id, ben.id])}`)[0].count, 0);
+
+      // A passage of a file Ana's assistant kept: Ana's view names her repository, and nobody else finds, reads or counts it.
+      const excerpt = 'Path: status/B2.md\nCommit: aaaaaaaaaa\n\nStatus: on track. Cara sends the test plan by 12 December.';
+      const source = await as({ person: ana.id, agent: 'Claude' }, (s) => addSource(s, { spaceId: acmeSpace, excerpt, reference: `github:${place}:status/B2.md@${'a'.repeat(40)}#17`, readThrough: connection }));
+      const view = await as(ana, (s) => sourceView(s, source.id), sql);
+      assert.deepEqual([view?.readIn, view?.readFrom], ['acme/handbook', 'repository']);
+      for (const intruder of [cara, ben]) {
+        await as(intruder, async (s) => {
+          assert.equal(await sourceView(s, source.id), undefined);
+          assert.equal(await readSource(s, source.id), undefined);
+          assert.deepEqual(await sourcesIn(s, acmeSpace), { sources: [], total: 0, all: 0, documents: 0 });
+          assert.deepEqual((await search(s, 'Cara sends the test plan')).filter((hit) => hit.id === source.id || hit.spaceId === acmeSpace), []);
+        }, sql);
+      }
     });
 
     test('nobody sees or follows another client’s guidance', async () => {

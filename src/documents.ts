@@ -510,14 +510,16 @@ export function passageIn(text: string, point: number, words?: string): { at: nu
   for (let index = 0, at = 0; index < paragraphs.length; at += paragraphs[index].length + 1, index++) starts.push(at);
   const inAll = (line: (typeof lines)[number]) => starts[line.paragraph] + line.start;
   const holding = lines.findLast((line) => line.at <= point) ?? lines[0];
-  if (!holding) return { at: 0, words: '' };
   if (!words?.trim()) {
+    if (!holding) return { at: 0, words: '' };
     const opening = all.slice(inAll(holding));
     const cut = opening.lastIndexOf(' ', openingLength);
     return { at: holding.at, words: opening.length > openingLength ? `${opening.slice(0, cut > 0 ? cut : openingLength)}…` : opening };
   }
   const wanted = flat(words);
   if (wanted.length < quoteLength.least || wanted.length > quoteLength.most) return 'length';
+  // A text without a line of words, such as an empty file, holds no words.
+  if (!holding) return 'missing';
   for (const from of inAll(holding) > 0 ? [inAll(holding), 0] : [0]) {
     const found = all.indexOf(wanted, from);
     if (found < 0) continue;
@@ -527,6 +529,11 @@ export function passageIn(text: string, point: number, words?: string): { at: nu
     return { at: begins.at, words: aroundAt(within, found - starts[begins.paragraph], wanted.length) };
   }
   return 'missing';
+}
+
+/** Whether a text holds enough words for `passageIn` to find any quoted from it: never an empty file's. */
+export function quotable(text: string): boolean {
+  return paragraphsOf(text).paragraphs.join(' ').length >= quoteLength.least;
 }
 
 /** What a passage keeps: which document, on its first line, then the words. */
