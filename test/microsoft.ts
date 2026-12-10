@@ -9,8 +9,8 @@
 // that a search gives ordinary ids whatever it's asked for, and an email read by
 // its ordinary id gives that id back, as Graph did on a real mailbox. It
 // translates ordinary ids into immutable ones when asked. It lists
-// a mailbox's emails by when they arrived, and a conversation's, as Graph
-// documents it: in order only with a filter on the same field first, at most
+// a mailbox's emails by when they arrived, a conversation's, and one
+// folder's own, not those in the folders within it, as Graph documents it: in order only with a filter on the same field first, at most
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
 // to follow, whose $skip counts items that aren't emails too, so only the
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
@@ -20,8 +20,14 @@
 // neither. An email's attachments are listed by what's selected, each saying
 // what it is, unless told to leave that out or give it without its #, in pages
 // with a next link too, never with their content, which Graph gives only for
-// one file fetched by its id, in base64. Its
-// folders go by their well-known names in any language. When it's asked too
+// one file fetched by its id, in base64. An email says whether it's read,
+// its flag and, asked for as an extended property, what its owner last did
+// with it in Outlook, which Exchange gives only where it's set. Where Graph's
+// documentation leaves it open, it can be told to refuse that property beside
+// a list or a search, and to give the emails of the folders within a folder
+// with its own. Its folders go by their well-known names in any language, and
+// a mailbox may lack one, such as an archive, which it answers for as told.
+// When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
 // documents. It counts every change it's asked for: translating ids and
@@ -113,6 +119,10 @@ export interface Email {
   draft?: boolean;
   /** Read already. */
   read?: boolean;
+  /** Its flag, as Outlook keeps it. */
+  flag?: 'flagged' | 'complete' | 'notFlagged';
+  /** What its owner last did with it in Outlook, which Exchange keeps as PidTagLastVerbExecuted. */
+  lastVerb?: 'replied' | 'replied all' | 'forwarded';
 }
 
 /** Something attached to an email. */
@@ -124,13 +134,12 @@ export interface Attachment {
   content?: string | Uint8Array;
 }
 
-/** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, what changes whenever it does, and its flag. */
+/** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, and what changes whenever it does. */
 export interface Kept extends Email {
   id: string;
   folder: string;
   conversation: string;
   changeKey: string;
-  flag?: 'flagged' | 'complete' | 'notFlagged';
   /** A draft made through Graph, which, as Graph may give it, says no From until Outlook saves it or it's sent. */
   noFrom?: boolean;
 }
@@ -162,7 +171,12 @@ interface Mailbox {
   others: { at: Date; folder: string; id: string }[];
   /** The most emails, or attachments, a page of a list holds, whatever was asked for. */
   pageCap?: number;
+  /** The well-known folders it lacks, each with the code Graph answers asking for one with. */
+  lacks?: Map<string, string>;
 }
+
+/** How Homing asks for the one extended property it reads, what an email's owner last did with it in Outlook. */
+const lastVerbExpand = "singleValueExtendedProperties($filter=id eq 'Integer 0x1081')";
 
 /** The folders Outlook makes in every mailbox, by their well-known names, with their names in English and Norwegian. */
 const wellKnown: [string, string, string][] = [
@@ -334,7 +348,7 @@ export class MicrosoftStandIn {
    */
   readonly asked = {
     codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0,
-    changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0,
+    changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0, lastVerbs: 0,
   };
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
@@ -675,6 +689,43 @@ export class MicrosoftStandIn {
 
   /** What Homing asked of a mailbox by when its emails arrived, as Graph got each filter. */
   readonly listings: string[] = [];
+  /** The folders whose own emails Homing listed or searched, by well-known name or else by name. */
+  readonly foldersListed: string[] = [];
+  /** The folders Homing asked for the folders in, by well-known name or else by name. */
+  readonly childFoldersAsked: string[] = [];
+  /** What Graph refuses Outlook's last-verb mark beside, and gives the emails of the folders within a folder with its own beside. */
+  private readonly lastVerbRefused = new Set<'list' | 'search'>();
+  private readonly foldersWithin = new Set<'list' | 'search'>();
+
+  /** Graph refuses expanding what an email's owner last did with it beside a list of a folder's emails by when they arrived, or a search in one, or neither again with none. */
+  refuseLastVerb(...beside: ('list' | 'search')[]) {
+    this.lastVerbRefused.clear();
+    for (const one of beside) this.lastVerbRefused.add(one);
+  }
+
+  /** A list of a folder's emails by when they arrived, or a search in one, gives the emails of the folders within it too, or neither again with none. */
+  giveFoldersWithin(...beside: ('list' | 'search')[]) {
+    this.foldersWithin.clear();
+    for (const one of beside) this.foldersWithin.add(one);
+  }
+
+  /** The account's mailbox has no folder of this well-known name, such as an archive Outlook never made, and Graph answers asking for it with this code. */
+  lack(account: Account, wellKnown: string, code: 'ErrorFolderNotFound' | 'ErrorItemNotFound' = 'ErrorFolderNotFound') {
+    const mailbox = this.mailboxOf(account);
+    mailbox.folders = mailbox.folders.filter((folder) => folder.wellKnown !== wellKnown);
+    (mailbox.lacks ??= new Map()).set(wellKnown, code);
+  }
+
+  /** Graph's answer for a folder it doesn't have, by the code for a well-known one the mailbox lacks. */
+  private noFolder(mailbox: Mailbox, named: string): { status: number; body: unknown } {
+    return { status: 404, body: { error: { code: mailbox.lacks?.get(named) ?? 'ErrorItemNotFound' } } };
+  }
+
+  /** The account's owner answers an email in Outlook: replies, to everyone or not, or forwards it, which Exchange marks it with. */
+  answerInOutlook(account: Account, id: string, verb: NonNullable<Email['lastVerb']>) {
+    const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
+    if (email) Object.assign(email, { lastVerb: verb, changeKey: changeKey() });
+  }
 
   private mailboxOf(account: Account): Mailbox {
     let mailbox = this.mailboxes.get(account.oid);
@@ -804,8 +855,9 @@ export class MicrosoftStandIn {
         const bad = this.badly.get(held.account.oid);
         return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
-      const folders = url.pathname.startsWith('/v1.0/me/mailFolders/');
-      if (folders || translating || url.pathname.startsWith('/v1.0/me/messages')) {
+      // A folder's own emails are listed as the mailbox's are; anything else under a folder is the folder.
+      const folders = url.pathname.startsWith('/v1.0/me/mailFolders/') && !/^\/v1\.0\/me\/mailFolders\/[^/]+\/messages$/.test(url.pathname);
+      if (folders || translating || url.pathname.startsWith('/v1.0/me/messages') || url.pathname.startsWith('/v1.0/me/mailFolders/')) {
         if ((folders || translating) && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
         const delay = this.slowness.get(held.account.oid) ?? 0;
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -837,9 +889,10 @@ export class MicrosoftStandIn {
     if (children) {
       const parentNamed = decodeURIComponent(children[1]);
       const parent = mailbox.folders.find((one) => one.id === parentNamed || one.wellKnown === parentNamed);
-      if (!parent) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+      if (!parent) return this.noFolder(mailbox, parentNamed);
       const named = /^displayName eq '((?:[^']|'')*)'$/.exec(url.searchParams.get('$filter') ?? '')?.[1].replace(/''/g, "'");
       if (named === undefined) return { status: 400, body: { error: { code: 'BadRequest' } } };
+      this.childFoldersAsked.push(parent.wellKnown ?? parent.name);
       // As Exchange, whatever its case.
       const found = mailbox.folders.filter((one) => one.parent === parent.id && one.name.toLowerCase() === named.toLowerCase());
       return { status: 200, body: { value: found.map((one) => ({ id: one.id, displayName: one.name, parentFolderId: one.parent })) } };
@@ -847,7 +900,7 @@ export class MicrosoftStandIn {
     const path = /^\/v1\.0\/me\/mailFolders\/([^/]+)$/.exec(url.pathname);
     const named = path && decodeURIComponent(path[1]);
     const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
-    if (!folder) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+    if (!folder) return this.noFolder(mailbox, named || '');
     // A folder without a name has none in Graph's answer.
     const all: Record<string, unknown> = { id: named.startsWith('AAkF') ? named : folder.id, displayName: folder.name || null, parentFolderId: folder.parent };
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
@@ -900,11 +953,13 @@ export class MicrosoftStandIn {
     const expand = url.searchParams.get('$expand');
     // Attachments by name, and for a draft Homing checks, by size too, never the files themselves.
     const expanded = ({ 'attachments($select=name,isInline)': ['name', 'isInline'], 'attachments($select=name,isInline,size)': ['name', 'isInline', 'size'] } as Record<string, string[]>)[expand ?? ''];
-    const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expanded });
+    // Or the one extended property Homing asks for, what its owner last did with it, which Exchange gives only where it's set.
+    const lastVerb = expand === lastVerbExpand;
+    const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expanded, lastVerb });
     const found = (id: string) => mailbox.emails.find((email) => email.id === id || ordinaryId(email) === id);
     const notFound = { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
-    if (expand !== null && !expanded) return bad;
+    if (expand !== null && !expanded && !lastVerb) return bad;
 
     const attachments = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments$/.exec(url.pathname);
     if (attachments) {
@@ -954,7 +1009,11 @@ export class MicrosoftStandIn {
   }
 
   /** An email as Graph gives it, with the fields selected, or all of them, its attachments' fields selected when they're expanded, and its id as asked for. */
-  private fieldsOf(account: Account, email: Kept, { immutable, prefer, select = [], attachments }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[] }): Record<string, unknown> {
+  private fieldsOf(
+    account: Account,
+    email: Kept,
+    { immutable, prefer, select = [], attachments, lastVerb = false }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[]; lastVerb?: boolean },
+  ): Record<string, unknown> {
     const mailbox = this.mailboxOf(account);
     const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
     const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
@@ -984,18 +1043,36 @@ export class MicrosoftStandIn {
         webLink: `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(email.id)}&exvsurl=1&viewmodel=ReadMessageItem`,
       };
       const chosen = Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+      if (lastVerb && email.lastVerb) chosen.singleValueExtendedProperties = [{ id: 'Integer 0x1081', value: { replied: '102', 'replied all': '103', forwarded: '104' }[email.lastVerb] }];
       const attachment = (one: NonNullable<Email['attachments']>[number]): Record<string, unknown> => ({ name: one.name, isInline: one.inline ?? false, size: one.size ?? 2048 });
       return attachments ? { ...chosen, attachments: (email.attachments ?? []).map((one) => Object.fromEntries(Object.entries(attachment(one)).filter(([name]) => attachments.includes(name)))) } : chosen;
     }
   }
 
-  /** A search of the mailbox, or its emails by when they arrived, as Graph lists them. */
+  /** A search of the mailbox, or its emails by when they arrived, as Graph lists them, or of one folder, by its id or well-known name, not the folders in it. */
   private list(account: Account, url: URL, fields: (email: Kept) => Record<string, unknown>): { status: number; body: unknown } {
     const mailbox = this.mailboxOf(account);
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
-    if (url.pathname !== '/v1.0/me/messages') return { status: 404, body: {} };
-
+    const ofFolder = /^\/v1\.0\/me\/mailFolders\/([^/]+)\/messages$/.exec(url.pathname);
+    if (url.pathname !== '/v1.0/me/messages' && !ofFolder) return { status: 404, body: {} };
+    const named = ofFolder && decodeURIComponent(ofFolder[1]);
+    const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
+    if (named && !folder) return this.noFolder(mailbox, named);
     const search = url.searchParams.get('$search');
+    const beside = search === null ? 'list' : 'search';
+    // Counting each list of a folder's emails that asks for the one extended property Homing reads, and refusing it, when told to, as Graph might beside a list or a search.
+    if (folder && url.searchParams.get('$expand') === lastVerbExpand) this.asked.lastVerbs++;
+    if (folder && url.searchParams.get('$expand') === lastVerbExpand && this.lastVerbRefused.has(beside)) {
+      return { status: 400, body: { error: { code: 'ErrorInvalidRequest', message: 'Expanding extended properties is not supported on this request.' } } };
+    }
+    // A folder's own emails, or, when told to, those of the folders within it too.
+    const inside = (id: string, depth = 0): boolean => {
+      const at = mailbox.folders.find((one) => one.id === id);
+      return Boolean(at && folder && depth < 20 && (at.id === folder.id || inside(at.parent ?? '', depth + 1)));
+    };
+    const inIt = (item: { folder: string }) => !folder || item.folder === folder.id || (this.foldersWithin.has(beside) && inside(item.folder));
+    if (folder) this.foldersListed.push(folder.wellKnown ?? folder.name);
+
     const filter = url.searchParams.get('$filter');
     const order = url.searchParams.get('$orderby');
     const top = Number(url.searchParams.get('$top') ?? 10);
@@ -1015,6 +1092,7 @@ export class MicrosoftStandIn {
       if (days && (Number.isNaN(days.from) || Number.isNaN(days.until))) return bad;
       const either = (received ? received[3] : words).split(/\s+OR\s+/).map((side) => side.toLowerCase().split(/\s+/).filter(Boolean));
       const matches = mailbox.emails
+        .filter(inIt)
         .filter((email) => {
           const text = `${email.from.name} ${email.from.address} ${email.subject} ${textOf(email.html)}`.toLowerCase();
           return either.some((terms) => terms.every((term) => text.includes(term))) && (!days || (email.at.getTime() >= days.from && email.at.getTime() < days.until));
@@ -1057,8 +1135,8 @@ export class MicrosoftStandIn {
     // With the items that aren't emails among them, which $skip counts too.
     const within = (item: Listable) => clauses.every((clause) => clause.holds(item));
     const items = [
-      ...mailbox.emails.filter(within).map((email) => ({ at: email.at, id: email.id, email })),
-      ...mailbox.others.filter(within).map((other) => ({ at: other.at, id: other.id, email: undefined })),
+      ...mailbox.emails.filter((email) => inIt(email) && within(email)).map((email) => ({ at: email.at, id: email.id, email })),
+      ...mailbox.others.filter((other) => inIt(other) && within(other)).map((other) => ({ at: other.at, id: other.id, email: undefined })),
     ];
     if (order) items.sort((a, b) => (order.endsWith('desc') ? -1 : 1) * (second(a.at) - second(b.at)) || a.id.localeCompare(b.id));
     const skip = Number(url.searchParams.get('$skip') ?? 0);

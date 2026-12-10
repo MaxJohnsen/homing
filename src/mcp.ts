@@ -61,13 +61,14 @@ import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, plac
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
-import type { Connector, Connectors, Found, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
+import type { Connector, Connectors, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Value, Words } from './connectors.ts';
 import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { inShare, linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
   connectorOf,
   entryName,
   fileFor,
+  fromTheStart,
   keepSource,
   neverReadIn,
   noItem,
@@ -90,6 +91,7 @@ import {
   referenceTo,
   searchDays,
   searchPlaces,
+  searchWhere,
   SourceRefused,
   withoutHidden,
   wordsOf,
@@ -137,7 +139,7 @@ const instructions = `Homing holds the user's working context: their spaces, suc
 - For a request about their work, call \`context\` first with the user's request. It picks the space when the request makes that clear, and otherwise lists the candidates. Later in the conversation, call it again when the subject changes.
 - Follow the rules \`context\` gives you, and read a skill before a task it describes. Only people change rules and skills: when the user wants a new rule, propose it with \`act\` and guidance.propose, and they approve the exact text.
 - Before relying on what you remember, \`search\`; for what's on some days or what arrived then, \`search\` with \`from\` and \`until\`. Mention the references, such as item:…, of what you use.
-- When the user says when something is found, such as in yesterday's mail, list that with \`search\` and \`from\` instead of guessing words. When it holds from now on, such as that meeting minutes come by email, propose it as a rule with \`act\` and guidance.propose, so every assistant knows next time.
+- When the user says where or when something is found, such as in yesterday's mail or in the inbox, list that with \`search\` and \`from\` or \`in\` instead of guessing words. When it holds from now on, such as that meeting minutes come by email, propose it as a rule with \`act\` and guidance.propose, so every assistant knows next time.
 - When you learn something worth keeping, such as a decision, a date, an owner or a preference, save it with \`remember\`. It stays private to the user.
 - Don't save into Homing a copy of what has a home of its own, such as a file in a repository or a shared drive, unless the user asks to keep it as a document. Save what isn't there, and say where it is.
 - When the user should do something later, such as a follow-up, keep it as a task with \`remember\` and \`task\`, and mark it done there when it is.
@@ -336,8 +338,9 @@ const mailboxListInput = z.strictObject({
   about: text().max(255).optional().describe('A few words for one subject, to look at it up to now'),
 }).describe(
   "For mailbox.list: gives the next stretch of the user's connected mailbox, oldest first, one entry per conversation, or, with `about`, a look at one subject; its answer says how to go on. " +
-    "Each line of a list of mail, here or by days in `search`, is one conversation: one email shows whether the user sent it or it arrived, when, who it's from and to, its subject, folder and id; " +
+    "Each line of a list of mail, here or in `search`, is one conversation: one email shows whether the user sent it or it arrived, when, who it's from and to, its subject, folder and id; " +
     "several show how many, from when to when, how many the user sent, and the newest's sender, subject and id. Three names or folders at most, then the newest's first words. " +
+    "Listed by `in`, how the mailbox marks the newest, such as unread or flagged, follows its folders. " +
     'A conversation that goes on shows again in a later stretch, with what Homing holds from it by then.',
 );
 
@@ -529,7 +532,41 @@ const searchInput = z.object({
   until: z.string().max(40).optional().describe(`The last day, or a moment to end before; ${daysAtMost} days at most`),
   timeZone: z.string().max(64).optional().describe("IANA name, such as Europe/Oslo; the user's own if left out"),
   place: z.string().max(60).optional().describe('Only this place, place:…, as an answer says to go on'),
+  // Which parts it names, and how it's described, come from the connectors (searchInputOf).
+  in: text().max(500).optional(),
 });
+
+/** search's input on each Homing, by its connectors, made once. */
+const searchInputs = new WeakMap<Connectors, ReturnType<typeof searchInputOf>>();
+function searchInputFor(connectors: Connectors) {
+  let input = searchInputs.get(connectors);
+  if (!input) searchInputs.set(connectors, (input = searchInputOf(connectors)));
+  return input;
+}
+
+/**
+ * search's input on a Homing with these connectors: in takes the name of a part every place of a
+ * kind has, as its connector names it, such as a mailbox's inbox, which a record of the call keeps as
+ * a word, or else a path, which it only counts.
+ */
+function searchInputOf(connectors: Connectors) {
+  const kinds = [...connectors.values()].flatMap((connector) =>
+    Object.entries(connector.kinds).flatMap(([kind, { inOrder }]) => {
+      const parts = Object.keys(inOrder?.parts ?? {});
+      return parts.length ? [{ place: wordsOf(connector, kind).place, parts, said: inOrder!.parts! }] : [];
+    }),
+  );
+  const names = [...new Set(kinds.flatMap((kind) => kind.parts))];
+  const path = text().max(500);
+  const where = (names.length ? z.union([z.enum(names as [string, ...string[]]), path]) : path) as z.ZodType<string>;
+  const parts = kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `).join('');
+  const within = kinds[0] ? `, or ${kinds[0].parts[0]}/Offers for one in ${kinds[0].said[kinds[0].parts[0]]}` : '';
+  return searchInput.extend({
+    in: where
+      .optional()
+      .describe(`Where in a place: ${parts}or a folder by its path, such as Clients/Acme${within}. Lists what's there, newest first; with from, then; with query, what its own search finds there`),
+  });
+}
 
 const readInput = z.object({ ref: text().describe('A reference, such as page:…') });
 
@@ -623,11 +660,12 @@ const inputNames = fieldsOf([...Object.values(toolInputs), ...Object.values(acti
 
 /**
  * What an assistant asked of a tool, for the record of its call: the tool, one of Homing's or
- * unknown, for `act` its action, and what was asked, by its shape, never its words (calls.ts).
+ * unknown, for `act` its action, and what was asked, by its shape, never its words (calls.ts), as
+ * the inputs are on a Homing with these connectors, such as the parts `in` names.
  */
-export function askedOf(name: string, input: unknown): { tool: string; action: string | null; asked: Shape } {
+export function askedOf(name: string, input: unknown, connectors?: Connectors): { tool: string; action: string | null; asked: Shape } {
   const tool = Object.hasOwn(toolInputs, name) ? name : 'unknown';
-  const asked = shapeOf(input, toolInputs[tool], inputNames);
+  const asked = shapeOf(input, tool === 'search' && connectors ? searchInputFor(connectors) : toolInputs[tool], inputNames);
   if (tool !== 'act') return { tool, action: null, asked };
   const { action, input: given } = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
   const known = typeof action === 'string' && (Object.hasOwn(actionInputs, action) || action === 'calendar.list') ? action : action === undefined ? null : 'unknown';
@@ -701,15 +739,18 @@ export function mcpServer(
         "Searches pages, knowledge, sources and tasks you can see, the user's proposals still waiting, and inside the documents the user keeps, optionally within a space and the spaces below it. " +
         "Where the user connected their mailbox, calendar or repository to Homing, it also searches their email, events and files, live: `read` opens one by its microsoft:… or github:… reference. " +
         'With from, everything between two days or moments: mail, events and tasks due, a part at a time. ' +
+        "With in, what's in one part of a place, such as a mailbox's inbox, newest first, and nothing else. " +
         'With known, only what Homing knows: to find where something belongs.',
-      inputSchema: searchInput,
+      inputSchema: searchInputFor(broker.connectors),
       annotations: { readOnlyHint: true },
     },
-    recorded(inZone(async ({ query, space, known, from, until, timeZone, place }) => {
+    recorded(inZone(async ({ query, space, known, from, until, timeZone, place, in: where }) => {
       // Kept and shown as its canonical name, such as Europe/Oslo for europe/oslo. Its days and every time in its answer are there.
       const given = timeZone === undefined ? undefined : canonicalZone(timeZone.trim());
       if (timeZone !== undefined && !given) return refusedWith(`"${plainLine(timeZone.trim())}" isn't a time zone. Give one by its IANA name, such as Europe/Oslo.`, 'bad input');
       if (given) tellIn({ zone: given, zoneFrom: 'given' });
+      // With in, only one part of the user's places answers, such as their inbox.
+      if (where !== undefined) return listWhere(sql, broker, principal, links, { where, query, space, known, from, until, place });
       if (place !== undefined && from === undefined && until === undefined && query === undefined) return refusedWith('place goes with from, or with query: give the days to list in it, or words to look for there.', 'bad input');
       if (place !== undefined && known) return refusedWith("known is for what Homing knows, and place for one of the user's places: give one or the other.", 'bad input');
       if (place !== undefined && space !== undefined) return refusedWith('place names where to go on by itself, so it goes without space: give place alone.', 'bad input');
@@ -2971,7 +3012,7 @@ const placeRef = (place: Pick<Place, 'place'>) => `place:${place.place}`;
  * What a search by days sets to go on in one place alone: the moment it gives, the place, and the
  * time zone, when the search was given one, so the days it goes on in read the same.
  */
-function goingOn(span: Span, place: Place, moment: string): string {
+function goingOn(span: Zone, place: Place, moment: string): string {
   const set = [moment, `\`place\` set to ${placeRef(place)}`, ...(span.zoneFrom === 'given' ? [`\`timeZone\` set to ${span.zone}`] : [])];
   return `${set.slice(0, -1).join(', ')} and ${set.at(-1)}`;
 }
@@ -3585,6 +3626,8 @@ function wrong() {
 
 /** "a, b and c". */
 const listed = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' and ');
+/** Some words in a list as one of them: inbox, archive or sent. */
+const either = (said: string[]) => [said.slice(0, -1).join(', '), said.at(-1)].filter(Boolean).join(' or ');
 
 /**
  * The user's own place of a kind an item's reference is in, such as the mailbox an email is in, for
@@ -4258,22 +4301,9 @@ const isoMoment = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\
  */
 function spanOf(from: string | undefined, until: string | undefined, { zone, zoneFrom }: Zone): Span | { refused: string; refusal: Refusal } {
   if (from === undefined) return { refused: 'until goes with from: give the first day as from, and the last as until.', refusal: 'bad input' };
-  const notADay = (value: string) => ({
-    refused: `"${plainLine(value)}" isn't a day or a moment. Give a day as YYYY-MM-DD, such as 2026-12-07, or a moment as an ISO time with its offset, such as 2026-12-07T09:30:00+01:00.`,
-    refusal: 'bad input' as const,
-  });
-  const real = (at: Date) => (Number.isNaN(at.getTime()) ? undefined : at);
-  const moment = (value: string, end: boolean) => {
-    const day = dayOf(value);
-    if (day) return real(midnightIn(end ? dayAfter(value) : value, zone));
-    const iso = isoMoment.exec(value);
-    const at = iso && dayOf(iso[1]) ? new Date(value) : undefined;
-    // Whole seconds, as a mailbox keeps when mail came: back to one for where it starts, on to one for where it ends.
-    return at && real(new Date((end ? Math.ceil : Math.floor)(at.getTime() / 1000) * 1000));
-  };
-  const start = moment(from.trim(), false);
+  const start = momentOf(from.trim(), false, zone);
   // Without until, to the end of the day from is on.
-  const end = until === undefined ? start && real(midnightIn(dayAfter(dayIn(start, zone)), zone)) : moment(until.trim(), true);
+  const end = until === undefined ? start && real(midnightIn(dayAfter(dayIn(start, zone)), zone)) : momentOf(until.trim(), true, zone);
   if (!start || !end) return notADay(!start || until === undefined ? from : until);
   if (end <= start) return { refused: 'until comes before from. Give the first day, or a moment, as from, and the last day, or the moment to end before, as until.', refusal: 'bad input' };
   const [first, last] = [dayIn(start, zone), dayIn(new Date(end.getTime() - 1), zone)];
@@ -4283,6 +4313,27 @@ function spanOf(from: string | undefined, until: string | undefined, { zone, zon
   if (days > daysAtMost) return { refused: `That's ${days} days, and a search covers at most ${daysAtMost} at once. Ask for fewer days at a time.`, refusal: 'too much' };
   const whole = start.getTime() === midnightIn(first, zone).getTime() && end.getTime() === midnightIn(dayAfter(last), zone).getTime();
   return { from: start, until: end, first, last, whole, zone, zoneFrom };
+}
+
+/** Why a value given for a day or a moment isn't one, saying how to give one. */
+const notADay = (value: string) => ({
+  refused: `"${plainLine(value)}" isn't a day or a moment. Give a day as YYYY-MM-DD, such as 2026-12-07, or a moment as an ISO time with its offset, such as 2026-12-07T09:30:00+01:00.`,
+  refusal: 'bad input' as const,
+});
+
+/** A moment, or undefined for an invalid one. */
+const real = (at: Date) => (Number.isNaN(at.getTime()) ? undefined : at);
+
+/**
+ * A day or a moment as the assistant gave it: a day from its start in a time zone, or, as an end, to
+ * its end; a moment to the whole second, as a mailbox keeps when mail came, back to one for where it
+ * starts, on to one for where it ends. Undefined when it's neither.
+ */
+function momentOf(value: string, end: boolean, zone: string): Date | undefined {
+  if (dayOf(value)) return real(midnightIn(end ? dayAfter(value) : value, zone));
+  const iso = isoMoment.exec(value);
+  const at = iso && dayOf(iso[1]) ? new Date(value) : undefined;
+  return at && real(new Date((end ? Math.ceil : Math.floor)(at.getTime() / 1000) * 1000));
 }
 
 /** The day after a day, YYYY-MM-DD. */
@@ -4449,34 +4500,225 @@ function describeMail(place: Place, spaces: Space[], span: Span, between: Betwee
   const lists = shown.length
     ? `It lists ${emails} in ${fit.conversations === 1 ? '1 conversation' : `${fit.conversations} conversations`}, newest first, sent or received ${said}${found}, leaving out what's on its never-read list.`
     : later
-      ? `Its newest ${later.count === null ? 'emails' : `${later.count} emails`} came in one second, ${when(later.at, 'second')}, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone.`
+      ? laterSaid(later)
       : goesOn
-        ? `Homing found nothing it may show from ${when(cut, 'second')} on, leaving out what's on its never-read list, and stopped there.`
+        ? stoppedThere(cut)
         : noneThen
           ? `The mailbox's search gave its ${capped.toLocaleString('en-US')} newest matches for ${quoted(words!)} on those days, as many as it gives, and none of them were sent or received ${said}, though more may match then: ${unlimited}.`
           : words === undefined
             ? `Nothing was sent or received in it ${said}, leaving out what's on its never-read list.`
             : `The mailbox's own search finds nothing for ${quoted(words)} sent or received ${said}, leaving out what's on its never-read list: ${withoutWords}.`;
-  const rest = !unlisted
-    ? ''
-    : unlisted.count === null
-      ? `More emails came within one second, ${when(unlisted.at, 'second')}, than Homing gets through at once, and the rest of them can't be listed: tell the user.`
-      : `${unlisted.count} more ${unlisted.count === 1 ? 'email' : 'emails'} came in the same second as the oldest here, ${when(unlisted.at, 'second')}, and can't be listed, since an answer holds only what can be read at once: tell the user.`;
   const all = noneThen
     ? ''
     : capped
       ? `The mailbox's search gives ${capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match ${said} than it gives: ${unlimited}.`
       : 'words' in between && between.stopped
-        ? "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these. Ask again the same way first, since Homing then gets further; only if it says this again, " +
-          `${narrower}.`
+        ? `${searchStopped}${narrower}.`
         : '';
   return [
     `# Mail sent or received in the user's mailbox ${placeName(place)}${connectedIn(spaces, place)}, ${said}`,
-    [lists, rest, all, goesOn].filter(Boolean).join(' '),
+    [lists, unlistedSaid(unlisted), all, goesOn].filter(Boolean).join(' '),
     ...(shown.length
       ? [entriesSaid(place), fit.text]
       : []),
   ].join('\n');
+}
+
+/** What a mailbox's part of an answer says of its newest emails, from one second, that it left for where it goes on alone. */
+const laterSaid = (later: NonNullable<Fitted['later']>) =>
+  `Its newest ${later.count === null ? 'emails' : `${later.count} emails`} came in one second, ${when(later.at, 'second')}, more than fit in its part of this answer, so they're listed where it goes on, in this mailbox alone.`;
+
+/** What a list of mail says when what's never read stopped it before it found any to show. */
+const stoppedThere = (cut: Date) => `Homing found nothing it may show from ${when(cut, 'second')} on, leaving out what's on its never-read list, and stopped there.`;
+
+/** What a list of mail says when Homing stopped before the mailbox's search gave all it found, up to what to do if it says so again. */
+const searchStopped =
+  "Homing stopped before the mailbox's search gave all it found, as it asks only so much at once, so more may match than this lists, newer or older than these. Ask again the same way first, since Homing then gets further; only if it says this again, ";
+
+/** What a list of mail says of the emails of one second it can't list, for the user to know, or nothing. */
+function unlistedSaid(unlisted: Unlisted | undefined): string {
+  if (!unlisted) return '';
+  return unlisted.count === null
+    ? `More emails came within one second, ${when(unlisted.at, 'second')}, than Homing gets through at once, and the rest of them can't be listed: tell the user.`
+    : `${unlisted.count} more ${unlisted.count === 1 ? 'email' : 'emails'} came in the same second as the oldest here, ${when(unlisted.at, 'second')}, and can't be listed, since an answer holds only what can be read at once: tell the user.`;
+}
+
+/**
+ * How far a list by where reaches: the days given, or, without them, from the start until now, or
+ * until the moment given, which it ends before, as an answer that goes on gives it.
+ */
+interface Reach extends Zone {
+  from: Date;
+  until: Date;
+  days?: Span;
+  given?: boolean;
+}
+
+/** How far a list by where reaches, as its answer says it: "on 2027-01-05", "before 2027-01-05 09:12:30", or "up to now". */
+const reachSaid = (reach: Reach) => (reach.days ? spanSaid(reach.days) : reach.given ? `before ${when(reach.until, 'second')}` : 'up to now');
+
+/**
+ * A part a list by where names, as a place's kind has it: one of its parts, by its name and how
+ * Homing says it, such as inbox, the inbox, or undefined for a path of the person's own.
+ */
+function partNamed(connectors: Connectors, place: Pick<Place, 'connector' | 'kind'>, where: string): { name: string; said: string } | undefined {
+  const parts = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.parts ?? {};
+  const name = Object.keys(parts).find((one) => one.toLowerCase() === where.toLowerCase());
+  return name === undefined ? undefined : { name, said: parts[name] };
+}
+
+/**
+ * `search` with `in`: one part of each of the user's places whose kind has parts, such as their
+ * mailboxes' inboxes or a folder by its path, newest first, from the start up to now, or before the
+ * moment given, or on the days given, or with words what each one's own search finds there. Each
+ * within its fair share of one answer, saying how to go on for itself, or in one line why it lists
+ * nothing. Nothing else is searched: no knowledge, tasks, documents or other places. Only the user's
+ * own places answer, as everywhere: with place, that one, as an answer names it.
+ */
+async function listWhere(
+  sql: Sql,
+  broker: Broker,
+  principal: AgentPrincipal,
+  links: Links,
+  asked: { where: string; query?: string; space?: string; known?: boolean; from?: string; until?: string; place?: string },
+): Promise<CallToolResult> {
+  const { where, query } = asked;
+  // A hidden character would make a folder that's there seem not to be, as a never-read folder's name refuses it.
+  if (/[\p{Cc}\p{Cf}]/u.test(where)) return refusedWith('A folder is its path as the user sees it in their mailbox, such as Clients/Acme, on one line.', 'bad input');
+  if (asked.known) return refusedWith("known is for what Homing knows, and in for one part of the user's places: give one or the other.", 'bad input');
+  if (asked.place !== undefined && asked.space !== undefined) return refusedWith('place names where to go on by itself, so it goes without space: give place alone.', 'bad input');
+  const zone = answerZone();
+  let reach: Reach;
+  if (asked.from !== undefined) {
+    const days = spanOf(asked.from, asked.until, zone);
+    if ('refused' in days) return refusedWith(days.refused, days.refusal);
+    reach = { ...zone, from: days.from, until: days.until, days };
+  } else {
+    // Without days, from the start until now, to the whole second after it, or until the moment an answer said to go on before.
+    const until = asked.until === undefined ? new Date(Math.ceil(Date.now() / 1000) * 1000) : momentOf(asked.until.trim(), true, zone.zone);
+    if (!until) return refusedWith(notADay(asked.until!.trim()).refused, 'bad input');
+    reach = { ...zone, from: fromTheStart, until, given: asked.until !== undefined };
+  }
+  // Only the user's own places, as everywhere: with place, the one it names, or none, whoever's it is.
+  const id = asked.place === undefined ? undefined : placeIdOf(asked.place);
+  let found: { places: Place[]; spaces: Space[] };
+  try {
+    found = await withPrincipal(sql, principal, async (s) => ({
+      places: asked.place !== undefined ? (id === undefined ? [] : await placesFor(s, undefined, id)) : await placesFor(s, asked.space === undefined ? undefined : await spaceIdOf(s, asked.space)),
+      spaces: await listSpaces(s),
+    }));
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message, error.refusal);
+    throw error;
+  }
+  const only = asked.place === undefined ? undefined : found.places[0];
+  if (asked.place !== undefined && !only) return refusedWith('There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….', 'not found');
+  const withParts = (place: Place) => Boolean(kindOf(links.connectors.get(place.connector), place.kind)?.inOrder?.parts);
+  if (only && !withParts(only)) {
+    const words = wordsOf(links.connectors.get(only.connector), only.kind);
+    const kind = kindOf(links.connectors.get(only.connector), only.kind);
+    const instead = kind?.agenda || kind?.inOrder ? "Give from to list what's in it between two days." : `\`read\` opens ${words.anItem} there by its ${only.connector}:… reference.`;
+    return { content: [{ type: 'text', text: `Homing doesn't list the user's ${words.place} ${placeName(only)} by where. ${instead}` }] };
+  }
+  const places = found.places.filter(withParts);
+  const listedIn = await searchWhere(broker, principal, places, where, reach.days ? { from: reach.from, until: reach.until } : { until: reach.until }, { words: query, most: mailShown });
+  // The kinds that list by where, as people call them, and the part as they say it, or, for one of the user's own, its path as given.
+  const kinds = [...links.connectors.values()].flatMap((connector) => Object.entries(connector.kinds).filter(([, kind]) => kind.inOrder?.parts).map(([kind]) => ({ connector: connector.id, kind })));
+  const known = kinds.map((kind) => partNamed(links.connectors, kind, where)).find(Boolean);
+  const named = kinds.map(({ connector, kind }) => wordsOf(links.connectors.get(connector), kind));
+  const box = only ? wordsOf(links.connectors.get(only.connector), only.kind) : named[0];
+  const what = query === undefined ? 'Everything' : `What ${places.length > 1 ? 'each' : 'the'} ${box.place}'s own search finds for ${quoted(query)}`;
+  const first =
+    `${what} in ${known?.said ?? quoted(where)}, newest first, ${reachSaid(reach)}.` +
+    (reach.days && reach.zoneFrom === 'none' ? " To list the user's own days, give their time zone as timeZone, such as Europe/Oslo." : '') +
+    (only ? ` Only the user's ${box.place} ${placeName(only)}, as asked: nothing else was searched.` : ` Only the user's ${listed([...new Set(named.map((words) => words.places))])} were asked: nothing else was searched.`);
+  const parts = await Promise.all(
+    listedIn.map(async (one): Promise<Part> => {
+      if ('between' in one) return wherePart(broker, principal, links, one.place, found.spaces, reach, where, one, Boolean(only));
+      const said = 'nowhere' in one ? nowhereSaid(links, one.place, where, one.nowhere) : one.problem === 'slow'
+        ? `The user's ${wordsOf(links.connectors.get(one.place.connector), one.place.kind).place} ${placeName(one.place)} didn't answer within ${readTimeLimit / 1000} seconds, so this leaves it out. Try again in a moment.`
+        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connections(one.place.space)));
+      if ('nowhere' in one) holds('emails', 0);
+      return { whole: 0, text: () => said };
+    }),
+  );
+  const beside = parts.reduce((sum, part) => sum + part.text(0).length + 2, first.length);
+  const shares = fairShares(parts.map((part) => part.whole), Math.max(daysLength - beside, parts.length * 2_000));
+  const sections = parts.map((part, index) => part.text(shares[index]));
+  for (const { held } of parts) {
+    if (held) holds(held.section, held.shown);
+    if (held?.cut) cutShort();
+  }
+  const none = sections.length || only ? [] : [`The user has no ${[...new Set(named.map((words) => words.place))].join(' or ')} connected to Homing that this search reaches.`];
+  return { content: [{ type: 'text', text: [first, ...sections, ...none].join('\n\n') }] };
+}
+
+/** Why a list by where lists nothing in a place: the part isn't there, saying what `in` takes, or it's on the place's never-read list. */
+function nowhereSaid(links: Links, place: Place, where: string, nowhere: Nowhere['nowhere']): string {
+  const part = partNamed(links.connectors, place, where);
+  const box = `the user's ${wordsOf(links.connectors.get(place.connector), place.kind).place} ${placeName(place)}`;
+  if (nowhere === 'never read') return `${capitalize(part?.said ?? quoted(where))} is on the never-read list of ${box}, so Homing lists nothing there.`;
+  const takes = either(Object.keys(kindOf(links.connectors.get(place.connector), place.kind)?.inOrder?.parts ?? {}));
+  return `${part ? `${capitalize(part.said)} of ${box} isn't there.` : `${quoted(where)} isn't in ${box}.`} \`in\` takes ${takes ? `${takes}, or ` : ''}a folder by its path, such as Clients/Acme.`;
+}
+
+/**
+ * What a place gave a list by where, newest first, in a stretch's entries, as many as fit in its share
+ * of the answer, never splitting a second, with how to go on: before the moment it was cut at, in
+ * that part of that place alone. Unless it's alone in the answer, a second that takes more than its
+ * share comes whole where it goes on alone.
+ */
+async function wherePart(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, spaces: Space[], reach: Reach, where: string, found: { between: Between; where?: string }, alone: boolean): Promise<Part> {
+  const listing = await inShare(broker, principal, place, found.between, { from: reach.from, most: mailShown }, framedStretch);
+  const part: Part = {
+    whole: listing.whole,
+    text: (characters) => {
+      const fit = listing.fit(characters, !alone);
+      part.held = { section: 'emails', shown: fit.shown.length, cut: fit.cut > reach.from };
+      return describeWhere(links, place, spaces, reach, where, found, fit);
+    },
+  };
+  return part;
+}
+
+/**
+ * One part of a mailbox as its assistant reads it: Homing's own words first, with where the mailbox
+ * is connected, what it lists, what it can't and how to go on, then its conversations, newest first,
+ * as a stretch frames them, each with how the mailbox marks its newest email.
+ */
+function describeWhere(links: Links, place: Place, spaces: Space[], reach: Reach, where: string, found: { between: Between; where?: string }, fit: Fitted & { conversations: number }): string {
+  const { between } = found;
+  const words = 'words' in between ? between.words : undefined;
+  const { shown, cut, unlisted, later } = fit;
+  const part = partNamed(links.connectors, place, where);
+  const box = `the user's mailbox ${placeName(place)}${connectedIn(spaces, place)}`;
+  const heading = part ? `# ${capitalize(part.said)} of ${box}` : `# ${quoted(found.where ?? where)} in ${box}`;
+  const goesOn = cut > reach.from ? `It goes on before ${when(cut, 'iso')}: search again with ${goingOn(reach, place, `\`until\` set to that, \`in\` set to ${part?.name ?? quoted(where)}`)}.` : '';
+  const emails = shown.length === 1 ? '1 email' : `${shown.length} emails`;
+  const capped = 'words' in between ? between.capped : undefined;
+  const narrower = 'search with more words';
+  // The search gave all it gives, its newest, and none of them within this reach.
+  const noneThen = !shown.length && !later && !goesOn && capped !== undefined;
+  const then = reach.days || reach.given ? ` ${reachSaid(reach)}` : '';
+  const lists = shown.length
+    ? `It lists ${emails} in ${fit.conversations === 1 ? '1 conversation' : `${fit.conversations} conversations`}, leaving out what's on its never-read list, and not the folders in it.`
+    : later
+      ? laterSaid(later)
+      : goesOn
+        ? stoppedThere(cut)
+        : noneThen
+          ? `The mailbox's search gave its ${capped.toLocaleString('en-US')} newest matches for ${quoted(words!)} there, as many as it gives, and none of them came${then}, though more may match: ${narrower}.`
+          : words === undefined
+            ? `There's nothing in it${then}, leaving out what's on its never-read list.`
+            : `The mailbox's own search finds nothing for ${quoted(words)} there${then}, leaving out what's on its never-read list: leave out \`query\` to see everything there.`;
+  const all = noneThen
+    ? ''
+    : capped
+      ? `The mailbox's search gives ${capped.toLocaleString('en-US')} emails at most, and it gave that many, so more may match than it gives: ${narrower}.`
+      : 'words' in between && between.stopped
+        ? `${searchStopped}${narrower}.`
+        : '';
+  return [heading, [lists, unlistedSaid(unlisted), all, goesOn].filter(Boolean).join(' '), ...(shown.length ? [entriesSaid(place), fit.text] : [])].join('\n');
 }
 
 /** The user's own answer to an event, as an agenda's line says it. */
@@ -4531,7 +4773,8 @@ const bounded = (someone: Party | null): Party | null =>
  * the folder the mailbox keeps what the user sent in was sent, and any other arrived, never by who
  * it says it's from. Each line ends with its newest email's first words. Everything from the
  * mailbox is quoted, who an email is from always as it gives it, and the mailbox's own address among
- * those it's to as the user. Times are in the answer's time zone.
+ * those it's to as the user. Listed by where, how the mailbox marks the newest follows its folders, in
+ * the connector's words, as given. Times are in the answer's time zone.
  */
 function framedStretch(place: Place, conversations: Conversation[]): string {
   const owner = place.address.toLowerCase();
@@ -4554,7 +4797,7 @@ function framedStretch(place: Place, conversations: Conversation[]): string {
     return (
       `- ${when} from ${some(emails.map((email) => party(bounded(email.author))))}${recipients && ` to ${recipients}`}` +
       `${one ? '' : `, the newest ${came(newest)} from ${party(bounded(newest.author))}`}: ${quoted(newest.title ?? '', 200)}` +
-      `${folders && `, in ${folders}`}, ${one ? 'id' : 'newest id'} ${newest.id}` +
+      `${folders && `, in ${folders}`}${newest.marks?.length ? `, ${newest.marks.join(', ')}` : ''}, ${one ? 'id' : 'newest id'} ${newest.id}` +
       (begins ? `. It begins: ${quoted(begins, beginsShown)}` : '')
     );
   };

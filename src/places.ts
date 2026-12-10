@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, TooMuch, Value, Words } from './connectors.ts';
+import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -294,10 +294,58 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
         broker,
         principal,
         place,
-        async (access) => (words === undefined ? inOrder.list(access, { ...asking, most, newest: true }) : { ...(await inOrder.search!(access, words, asking)), words }),
+        async (access) => (words === undefined ? everywhere(await inOrder.list(access, { ...asking, most, newest: true })) : { ...everywhere(await inOrder.search!(access, words, asking)), words }),
         readTimeLimit,
       );
       return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, between: listed.done });
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
+/** What a list without where gives: never nowhere, which only a list by where answers. */
+function everywhere<T extends object>(got: T | Nowhere): T {
+  if ('nowhere' in got) throw new Error('A list without where answered as a list by where.');
+  return got;
+}
+
+/** Where a list by where without days begins: before anything any system keeps. */
+export const fromTheStart = new Date(0);
+
+/**
+ * What a place gave a list by where: what's in that part of it, by the part's own name there if it
+ * says, or that the part isn't there or is on its never-read list, or why it gave nothing.
+ */
+export type FoundWhere = { place: Place; between: Between; where?: string } | { place: Place; nowhere: Nowhere['nowhere'] } | { place: Place; problem: Problem };
+
+/**
+ * Lists one part of the person's places, such as a mailbox's inbox or a folder by its path, in those
+ * whose kind has parts: what's in it newest first, from a moment, or else from the start, until
+ * another, at most so many, or with words what its own search finds there. Each as searchDays does,
+ * all at once, within the time reading an item has. Any other kind gives nothing.
+ */
+export async function searchWhere(broker: Broker, principal: AgentPrincipal, places: Place[], where: string, window: { from?: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundWhere[]> {
+  const found = await Promise.all(
+    places.map(async (place): Promise<FoundWhere | undefined> => {
+      const inOrder = kindOf(broker.connectors.get(place.connector), place.kind)?.inOrder;
+      if (!inOrder?.parts || (words !== undefined && !inOrder.search)) return undefined;
+      const asking = { until: window.until, asking: daysAsking, where };
+      const listed = await inTime(
+        broker,
+        principal,
+        place,
+        async (access): Promise<(Between & { where?: string }) | Nowhere> => {
+          if (words === undefined) return inOrder.list(access, { ...asking, from: window.from ?? fromTheStart, most, newest: true });
+          const got = await inOrder.search!(access, words, { ...asking, from: window.from });
+          return 'nowhere' in got ? got : { ...got, words };
+        },
+        readTimeLimit,
+      );
+      if (!listed) return undefined;
+      if ('problem' in listed) return { place, problem: listed.problem };
+      if ('nowhere' in listed.done) return { place, nowhere: listed.done.nowhere };
+      const { where: named, ...between } = listed.done;
+      return { place, between, where: named };
     }),
   );
   return found.filter((one) => one !== undefined);
@@ -478,7 +526,7 @@ export type ListedIn = { listed: Listed[]; through: Date; partly?: boolean } | {
 
 /** Lists one of the person's places in order, from one moment until another, for their assistant, as searching and reading do. */
 export function listPlace(broker: Broker, principal: AgentPrincipal, place: Place, window: { from: Date; until: Date; most: number }): Promise<ListedIn> {
-  return inOrder(broker, principal, place, 'list', (kind) => (access) => kind.list(access, { ...window, asking: listAsking }));
+  return inOrder(broker, principal, place, 'list', (kind) => async (access) => everywhere(await kind.list(access, { ...window, asking: listAsking })));
 }
 
 /** What the system's own search found in a place to list in order, and whether that's all, or why it couldn't search. */
@@ -486,7 +534,7 @@ export type SearchedIn = { listed: Listed[]; capped?: number; stopped?: boolean 
 
 /** Everything the system's own search finds for some words in one of the person's places, as listing it in order gives it, for their assistant. */
 export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: Place, words: string): Promise<SearchedIn> {
-  return inOrder(broker, principal, place, 'search', ({ search }) => search && ((access) => search(access, words, { asking: listAsking })));
+  return inOrder(broker, principal, place, 'search', ({ search }) => search && (async (access) => everywhere(await search(access, words, { asking: listAsking }))));
 }
 
 /** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */

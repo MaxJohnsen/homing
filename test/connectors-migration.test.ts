@@ -9,14 +9,13 @@ import { readdir } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import { connectorsFor } from '../src/connectors.ts';
 import { connect, withPrincipal, type Principal, type Session } from '../src/db.ts';
-import { migrate } from '../src/migrate.ts';
 import { redeem, signInAddress } from '../src/microsoft.ts';
 import { parseReference, placesFor, readFor } from '../src/places.ts';
 import { developmentSecret } from '../src/server.ts';
 import { createPerson, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
-import { freshDatabase } from './reset.ts';
+import { freshDatabase, migrateAlone } from './reset.ts';
 
 let urls: Awaited<ReturnType<typeof freshDatabase>>;
 let app: ReturnType<typeof connect>, admin: ReturnType<typeof connect>;
@@ -69,7 +68,7 @@ before(async () => {
       values (${acme}, ${ana}, ${`mail:${place}:${email}`}, 'From: Gunnar Lie <gunnar@northwind.test>', ${connection})
     `;
   });
-  await migrate(urls.admin, urls.app, urls.auth);
+  await migrateAlone(urls.admin, urls.app, urls.auth);
 });
 
 after(async () => {
