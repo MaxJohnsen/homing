@@ -1,7 +1,7 @@
 // Finding words in texts Homing holds in memory, such as a repository's files (spec §7): by search's
-// own rule for words, each weighing as much as it's rare among the texts, then by how close together
-// they come, then by words in a text's name and headings, then by name. Each match says where it is in
-// the text as it is, so a reference opens there, whatever lower case or line endings do to it.
+// own rule for words, each weighing as much as it's rare among the texts, and once more in a text's
+// name or headings, then by how close together they come, then by name. Each match says where it is
+// in the text as it is, so a reference opens there, whatever lower case or line endings do to it.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -36,10 +36,17 @@ test('a phrase comes before texts that merely hold all its words', () => {
   assert.deepEqual(names(texts, 'the test plan'), ['z.md', 'a.md', 'b.md']);
 });
 
-test('texts with the same words rank by how close they come, then by words in their name and headings, then by name', () => {
-  // Closer comes first, whatever the names say.
-  assert.deepEqual(names([{ name: 'a.md', text: 'budget and then much later the review' }, { name: 'z.md', text: 'budget review' }], 'budget review'), ['z.md', 'a.md']);
-  // As close: the one whose heading has them, then the one whose path has one.
+test('a word in a text’s name or a heading weighs once more, so the file named for a question comes first', () => {
+  // "owns" is rarer than any word the plan has, but not than its words in its path and heading too.
+  const corpus = [
+    { name: 'plans/test-plan.md', text: '# Test plan for B2\n\nOwner: Cara. It covers the integration end to end.\n' },
+    { name: 'notes/steering.md', text: '# Steering\n\nBen owns the next test of the backups.\n' },
+    { name: 'notes/retro.md', text: '# Retro\n\nThe load test went well.\n' },
+    ...Array.from({ length: 3 }, (_, n) => ({ name: `notes/weekly-${n + 1}.md`, text: `# Weekly ${n + 1}\n\nThe plan for the week was agreed.\n` })),
+    ...Array.from({ length: 6 }, (_, n) => ({ name: `notes/standup-${n + 1}.md`, text: `# Standup ${n + 1}\n\nThe team met and shared updates.\n` })),
+  ];
+  assert.deepEqual(names(corpus, 'who owns the test plan', 2), ['plans/test-plan.md', 'notes/steering.md']);
+  // As close: the one whose heading has both words, then the one whose path has one.
   const close = [
     { name: 'a.md', text: '  budget review\n' },
     { name: 'b.md', text: '# budget review\n' },
@@ -47,6 +54,12 @@ test('texts with the same words rank by how close they come, then by words in th
     { name: 'zz/budget.md', text: '  budget review\n' },
   ];
   assert.deepEqual(names(close, 'budget review'), ['b.md', 'zz/budget.md', 'a.md', 'aa/notes.md']);
+});
+
+test('texts that weigh the same rank by how close their words come, then by name', () => {
+  // Closer comes first, whatever the names say.
+  assert.deepEqual(names([{ name: 'a.md', text: 'budget and then much later the review' }, { name: 'z.md', text: 'budget review' }], 'budget review'), ['z.md', 'a.md']);
+  assert.deepEqual(names([{ name: 'b.md', text: 'budget review' }, { name: 'a.md', text: 'budget review' }], 'budget review'), ['a.md', 'b.md']);
 });
 
 test('short words match only whole, longer ones by how a word starts, and never inside a word', () => {

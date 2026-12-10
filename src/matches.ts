@@ -2,9 +2,10 @@
 // §10), by the rule Homing's own search finds them by: longer words by how they start, so "launch"
 // finds "launches", and shorter ones only whole. A word weighs as much as it's rare among the texts,
 // so "what is the status of B2" finds the text about B2 first, without a list of common words in any
-// language. A text matches by the weight of the words it has, then by how close together they come,
-// then by those in its name and headings, and shows the words around where the weightiest come
-// closest, cut as search cuts snippets (`snippetIn`), with where to read from to see them (`readFrom`).
+// language, and a word in a text's name or headings weighs once more, so the file named for a
+// question comes first. A text matches by the weight of the words it has, then by how close together
+// they come, and shows the words around where the weightiest come closest, cut as search cuts
+// snippets (`snippetIn`), with where to read from to see them (`readFrom`).
 
 import { readFrom } from './documents.ts';
 import { withoutHidden } from './framing.ts';
@@ -88,19 +89,19 @@ const around = { before: 400, after: 900 };
 
 /**
  * The texts that have any of the query's words, at most so many, best first, and how many have any.
- * Each word weighs by how rare it is among the texts, and a text ranks by the weight of the words it
- * has, then by the most of that weight that comes within a snippet's length, then by how close
- * together that comes, then by the weight of those in its name and headings, then by name. Each with
- * the words around where the weightiest come closest, and where to read from to see them, as a place
- * in the text as it is, never in a copy of it.
+ * Each word weighs by how rare it is among the texts, and once more where it's in a text's name or
+ * headings. A text ranks by the weight of the words it has, then by the most of the weight in its
+ * words that comes within a snippet's length, then by how close together that comes, then by name.
+ * Each with the words around where the weightiest come closest, and where to read from to see them,
+ * as a place in the text as it is, never in a copy of it.
  */
 export function bestMatches(texts: Named[], query: string, most: number): { matches: Match[]; total: number } {
   const words = wordsOf(query);
   if (!words.length) return { matches: [], total: 0 };
-  // Which of the words each text has, and how many texts have each.
+  // Which of the words each text has, and in its name and headings, and how many texts have each.
   const having = words.map(() => 0);
-  const found: { index: number; words: Some }[] = [];
-  for (const [index, { text }] of texts.entries()) {
+  const found: { index: number; words: Some; named: Some }[] = [];
+  for (const [index, { name, text }] of texts.entries()) {
     const lower = text.toLowerCase();
     let some = 0;
     for (const [n, word] of words.entries()) {
@@ -108,32 +109,25 @@ export function bestMatches(texts: Named[], query: string, most: number): { matc
       some += 2 ** n;
       having[n]++;
     }
-    if (some) found.push({ index, words: some });
+    if (!some) continue;
+    const titled = `${name.toLowerCase()}\n${headings(lower)}`;
+    found.push({ index, words: some, named: words.reduce((named, word, n) => (placeOf(titled, word) >= 0 ? named + 2 ** n : named), 0) });
   }
   const weights = having.map((count) => weightOf(texts.length, count));
   // Summed in the same order each time, so texts with the same words weigh exactly the same.
   const weighed = new Map<Some, number>();
   const weightOfSome = (some: Some) => weighed.get(some) ?? weighed.set(some, weights.reduce((sum, weight, n) => (has(some, n) ? sum + weight : sum), 0)).get(some)!;
-  const heaviest = found.map((one) => ({ ...one, weight: weightOfSome(one.words) })).sort((a, b) => b.weight - a.weight);
+  // A word in the name or a heading weighs once more: a file named for the words is strong evidence.
+  const heaviest = found.map((one) => ({ ...one, weight: weightOfSome(one.words) + weightOfSome(one.named) })).sort((a, b) => b.weight - a.weight);
   // Past the last that shows, only those as heavy as it can still show, so only those are looked at closer.
   const last = heaviest[Math.min(most, heaviest.length) - 1]?.weight;
   const ranked = heaviest
     .filter((one, n) => n < most || one.weight === last)
     .map(({ index, weight }) => {
-      const { name, text } = texts[index];
-      const lower = text.toLowerCase();
-      const titled = `${name.toLowerCase()}\n${headings(lower)}`;
-      const named = weightOfSome(words.reduce((some, word, n) => (placeOf(titled, word) >= 0 ? some + 2 ** n : some), 0));
-      return { index, weight, named, place: placeIn(text, lower, words, weightOfSome) };
+      const { text } = texts[index];
+      return { index, weight, place: placeIn(text, text.toLowerCase(), words, weightOfSome) };
     });
-  ranked.sort(
-    (a, b) =>
-      b.weight - a.weight ||
-      b.place.weight - a.place.weight ||
-      a.place.span - b.place.span ||
-      b.named - a.named ||
-      (texts[a.index].name < texts[b.index].name ? -1 : 1),
-  );
+  ranked.sort((a, b) => b.weight - a.weight || b.place.weight - a.place.weight || a.place.span - b.place.span || (texts[a.index].name < texts[b.index].name ? -1 : 1));
   return { matches: ranked.slice(0, Math.max(most, 0)).map(({ index, place }) => ({ index, ...matchIn(texts[index].text, words, place) })), total: found.length };
 }
 
