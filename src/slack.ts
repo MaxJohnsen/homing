@@ -243,7 +243,7 @@ const atOnce = 4;
 /** One use of a chat has asked Slack as much as it may. */
 class AskedEnough extends Error {}
 
-/** A person as Homing names them: their name in Slack, or null when it has none, and whether they're an app's. */
+/** A person as Homing names them: their name in Slack, or null when they have none or Slack won't show them, and whether they're an app's. */
 interface Person {
   name: string | null;
   bot: boolean;
@@ -256,8 +256,8 @@ type Remembered = { sort: 'channel'; name: string | null; private: boolean; shar
  * What Homing remembers of a connection's people and conversations, by their ids, for ten minutes,
  * so it asks Slack for each once in that time, not for each message or use: a name changed meanwhile
  * shows once it's forgotten. Of a hundred connections at most, the oldest forgotten first, 2,000 of
- * each. Only what Slack found is remembered: a conversation it said isn't there may be there for the
- * person a moment later, once they joined it.
+ * each. Someone Slack refuses to show is remembered too, as someone unknown. A conversation Slack
+ * says isn't there never is: it may be there for the person a moment later, once they joined it.
  */
 interface Known {
   until: number;
@@ -309,7 +309,7 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
   const known = knownOf(memory, access.connection);
   // Within the use, each id is asked for once, whatever Slack said.
   const asking = { people: new Map<string, Promise<Person | null>>(), conversations: new Map<string, Promise<Remembered | null>>() };
-  /** What Homing remembers of an id, or what Slack says of it, asked once in this use; what it found is remembered. */
+  /** What Homing remembers of an id, or what Slack says of it, asked once in this use; anything but null is remembered. */
   const remembered = <T>(kept: Map<string, T>, now: Map<string, Promise<T | null>>, id: string, work: () => Promise<T | null>): Promise<T | null> => {
     const found = kept.get(id);
     if (found) return Promise.resolve(found);
@@ -323,13 +323,14 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
     }
     return answer;
   };
-  // Who Slack won't show, or doesn't have, is someone; a token it refuses is everyone's problem.
-  const refusedOnly = (error: unknown) => {
-    if (error instanceof SlackRefused && !tokenRefused.has(error.code)) return null;
+  // Who Slack won't show, or doesn't have, is someone unknown, remembered as anyone it found is, so asking again doesn't use up
+  // what a use may ask; a token it refuses is everyone's problem.
+  const unknown = (error: unknown): Person => {
+    if (error instanceof SlackRefused && !tokenRefused.has(error.code)) return { name: null, bot: false };
     throw error;
   };
   const person = (id: string) =>
-    remembered(known.people, asking.people, id, () => ask('users.info', { user: id }).then((body) => personIn(body.user) ?? Promise.reject(new SlackUnreachable('users.info')), refusedOnly));
+    remembered(known.people, asking.people, id, () => ask('users.info', { user: id }).then((body) => personIn(body.user) ?? Promise.reject(new SlackUnreachable('users.info')), unknown));
   const conversation = (id: string) =>
     remembered(known.conversations, asking.conversations, id, async (): Promise<Remembered | null> => {
       let body: Record<string, unknown>;
@@ -401,7 +402,11 @@ interface Located {
 const threadLength = 100;
 const before = 10;
 
-/** A name Homing didn't look up this time, since Slack didn't answer for it or the use had asked as much as it may: never someone Slack won't show. */
+/**
+ * A name Homing didn't look up this time, since Slack didn't answer for it, the use had asked as much
+ * as it may, or, for a channel mentioned, Slack refused it for another reason than that it isn't
+ * there: never someone Slack won't show.
+ */
 const notLookedUp = Symbol('not looked up');
 
 /**
@@ -411,8 +416,9 @@ const notLookedUp = Symbol('not looked up');
  * asked for, and anything else is not there: nothing is ever read from a neighbor. A message with
  * replies reads with its thread, and one outside any with those before it, without lines the system
  * wrote itself. People and conversations are named, as Homing remembers them, within the requests one
- * use may make, and the answer says how many it didn't look up. Undefined when it isn't there, or the
- * conversation isn't, for the person.
+ * use may make, who the conversation is named by and who wrote what it shows first, and the answer
+ * says how many it didn't look up. Undefined when it isn't there, or the conversation isn't, for the
+ * person.
  */
 export async function readMessage(use: Using, id: string, { related }: { related: boolean }): Promise<Item | undefined> {
   const [, conversation, first, second] = idParts.exec(id) ?? [];
@@ -424,13 +430,15 @@ export async function readMessage(use: Using, id: string, { related }: { related
   const writers = (raw: Raw) => (writerKind(raw) === 'person' && typeof raw.user === 'string' ? [raw.user] : []);
   const kept = related ? found.related : [];
   const shown = [found.message, ...kept];
-  // Everyone Homing names, as few times as it can: who wrote what it shows, who's mentioned there, and who's in the conversation.
-  const people = [...new Set([...shown.flatMap((raw) => [...writers(raw), ...mentioned(raw).people]), ...('people' in where ? where.people : [])])];
+  // Everyone Homing names, as few times as it can, in this order, so what a message says can't keep its authors from being
+  // named: who the conversation is named by, who wrote what it shows, and then who's mentioned there.
+  const people = [...new Set([...('people' in where ? where.people : []), ...shown.flatMap(writers), ...shown.flatMap((raw) => mentioned(raw).people)])];
   const channels = [...new Set(shown.flatMap((raw) => mentioned(raw).channels))].filter((channel) => channel !== conversation);
+  // What Homing didn't look up this time: the use had asked as much as it may, Slack didn't answer, or it refused a channel
+  // mentioned for another reason than that it isn't there. A token it refuses is everyone's problem.
+  const unanswered = (error: unknown) => error instanceof AskedEnough || error instanceof SlackUnreachable || (error instanceof SlackRefused && !tokenRefused.has(error.code));
   const lookUp = async <T>(ids: string[], one: (id: string) => Promise<T | null>): Promise<Map<string, T | null | typeof notLookedUp>> => {
-    const all = await Promise.all(
-      ids.map((id) => one(id).catch((error: unknown) => (error instanceof AskedEnough || error instanceof SlackUnreachable ? notLookedUp : Promise.reject(error)))),
-    );
+    const all = await Promise.all(ids.map((id) => one(id).catch((error: unknown) => (unanswered(error) ? notLookedUp : Promise.reject(error)))));
     return new Map(ids.map((id, at) => [id, all[at]] as const));
   };
   const [named, channelNames] = await Promise.all([lookUp(people, use.person), lookUp(channels, use.conversation)]);
@@ -461,8 +469,8 @@ const listedOf = (messages: Raw[], ...asked: string[]) => messages.filter((raw) 
 
 /**
  * A message outside a thread, or one that began one, by its ts in its conversation's history, with
- * those before it. One that began a thread reads with its thread instead, and a reply also sent to the
- * channel as the reply it is.
+ * the ten before it, as what it was said after, and nothing more. One that began a thread reads with
+ * its thread instead, and a reply also sent to the channel as the reply it is.
  */
 async function onItsOwn(use: Using, conversation: string, ts: string, related: boolean): Promise<Located | undefined> {
   const method = 'conversations.history';
@@ -483,11 +491,7 @@ async function onItsOwn(use: Using, conversation: string, ts: string, related: b
     const replies = await threadFrom(use, conversation, ts);
     return replies && { message: replies.messages[0], related: listedOf(replies.messages, ts), more: { earlier: false, later: replies.next !== undefined } };
   }
-  // Reading the oldest one listed has to show what came before it, so those in a thread, which read with their thread
-  // instead, are left off the old end, and reached by reading the one after them. With none left, nothing goes on.
-  const listed = listedOf([...page.messages].reverse(), ts);
-  const from = listed.findIndex((raw) => raw === message || !inAThread(raw));
-  return { message, related: listed.slice(from), more: { earlier: listed[from] !== message && (from > 0 || page.next !== undefined), later: false } };
+  return { message, related: listedOf([...page.messages].reverse(), ts), more: { earlier: false, later: false } };
 }
 
 /** A thread from its beginning, up to a hundred of its messages, the one that began it first, or undefined when there's no thread by that ts. */

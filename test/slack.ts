@@ -19,7 +19,7 @@
 // made in, which also gives at most 15 messages a request: over it, a 429 with
 // Retry-After. When Slack is down it answers 503 with an HTML page, and it can
 // answer badly, with a 200 that isn't JSON, or ok true without what the method
-// documents.
+// documents, or refuse one method for reasons of its own.
 //
 // A conversation's history is newest first, without replies, except one also
 // sent to the channel, and ends without response_metadata; its cursor names
@@ -168,6 +168,8 @@ export class SlackStandIn {
   private readonly outages = new Map<string, number>();
   /** Workspaces it answers badly, how, and for which methods. */
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
+  /** Methods it refuses for a workspace, by `<workspace> <method>`, with the error it gives. */
+  private readonly refusals = new Map<string, string>();
   /** Whether a GET with a body is refused, as it is from 17 February 2027. */
   refusesGetBodies = true;
   /** How long each answer takes, in milliseconds, so requests at the same time overlap. */
@@ -321,6 +323,16 @@ export class SlackStandIn {
   }
 
   /**
+   * Slack refuses a workspace's requests to one method with this error, as a 200 with ok false, for
+   * whatever reason it has, such as one conversation saying another thing than the next; or answers
+   * them again without an error.
+   */
+  refuse(workspace: Workspace, method: string, error?: string) {
+    if (error) this.refusals.set(`${workspace.id} ${method}`, error);
+    else this.refusals.delete(`${workspace.id} ${method}`);
+  }
+
+  /**
    * The person signs in on Slack's page at this address and allows the app what it asks for, adding to
    * what they allowed it before, or, with enterprise, installs it for their whole Enterprise
    * organization: where Slack sends their browser back to, with a code and the state. With without,
@@ -411,6 +423,8 @@ export class SlackStandIn {
     const most = this.limits[method] ?? (this.unlisted && /^conversations\.(history|replies)$/.test(method) ? 1 : tiers[method]);
     if (recent.length >= most) return { status: 429, body: { ok: false, error: 'ratelimited' }, headers: { ...headers, 'retry-after': String(Math.max(1, Math.ceil(((recent[0] ?? now) + 60_000 - now) / 1000))) } };
     this.recent.set(key, [...recent, now]);
+    const refused = this.refusals.get(key);
+    if (refused) return { status: 200, body: { ok: false, error: refused }, headers };
     const answer = this.answer(method, held, args);
     const bad = this.badly.get(workspace.id);
     if (answer.ok === true && bad?.only.test(method)) {

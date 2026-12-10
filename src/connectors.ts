@@ -315,12 +315,12 @@ export interface Item {
   /**
    * What it's read with, oldest first: what it belongs with, by the envelope's conversation, itself
    * among them, such as its thread around it, or, for an item that belongs with none, those just
-   * before it. Each may carry its words, so a thread reads in one answer.
+   * before it, as what it came after. Each may carry its words, so a thread reads in one answer.
    */
   related: Found[];
   /** The names of what's attached to it, for a kind whose `file` fetches one by name, such as an email's attachments. */
   files?: string[];
-  /** Whether there's more of that than Homing read, before what it read and after. */
+  /** Whether there's more of what it belongs with than Homing read, before what it read and after. Nothing goes on from those just before it. */
   moreRelated: { earlier: boolean; later: boolean };
   /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
   withheld?: string;

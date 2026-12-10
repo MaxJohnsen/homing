@@ -57,7 +57,7 @@ import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, plac
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, canonicalZone, eventHas, isZone, midnightIn, offsetIn, reachesOthers, unknownTime, wallTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
-import type { Connector, Connectors, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
+import type { Connector, Connectors, Found, Item as OutsideItem, Listed, NeverRead, Party, Sent, Value, Words } from './connectors.ts';
 import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { inShare, linesAtMost, linesUsually, listStretch, neverReadFor, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
@@ -2884,43 +2884,45 @@ function describeItem(links: Links, place: Place, item: OutsideItem): string {
 
 /**
  * What an item is read with, as a list, oldest first, each with its words where the kind gives them,
- * saying when they're cut. A thread too long for one answer shows the item it began with, then this
- * item and whole lines after it up to a size, at least one, and says which it goes on from. A list
- * of those before an item is as short as its connector keeps it.
+ * saying when they're cut. A thread whose lines carry words, as a chat's do, and that is too long for
+ * one answer, shows the item it began with, then this item and whole lines after it up to a size, at
+ * least one, and says which it goes on from; an email's lines carry none, and its thread is listed as
+ * it is. Those just before an item are what it came after, and nothing goes on from them.
  */
 function relatedList(place: Place, words: Words, item: OutsideItem): string[] {
   const { envelope, related, moreRelated } = item;
   if (!related.some((other) => other.id !== envelope.id)) return [];
   // What it belongs with, such as its thread, or else the items just before it.
   const together = envelope.conversation != null && related.every((other) => other.conversation === envelope.conversation);
-  const list = together ? (words.related ?? 'related items') : `${words.items} before it`;
+  // The words of each but this one, where the kind gives them.
+  const saidIn = (other: Found) => (other.id !== envelope.id && other.preview ? plainLine(other.preview) : '');
   const lines = related.map((other) => {
-    const self = other.id === envelope.id;
-    const said = !self && other.preview ? plainLine(other.preview) : '';
+    const said = saidIn(other);
     const cut = Array.from(said).length > relatedWordsShown ? `, its first ${relatedWordsShown.toLocaleString('en-US')} characters` : '';
     return (
       `- ${other.at ? when(other.at) : 'Undated'}, ${other.deleted ? 'deleted' : `from ${party(other.author)}`}${words.title ? `, ${words.title} ${quoted(other.title ?? '')}` : ''}` +
-      `${said ? `: ${quoted(said, relatedWordsShown)}${cut}` : ''} (${referenceTo(place, other.id)})${self ? `, this ${words.item}` : ''}`
+      `${said ? `: ${quoted(said, relatedWordsShown)}${cut}` : ''} (${referenceTo(place, other.id)})${other.id === envelope.id ? `, this ${words.item}` : ''}`
     );
   });
   const at = Math.max(0, related.findIndex((other) => other.id === envelope.id));
   let [start, end] = [0, lines.length];
-  if (together && lines.reduce((size, line) => size + line.length + 1, 0) > relatedShown) {
+  if (together && related.some(saidIn) && lines.reduce((size, line) => size + line.length + 1, 0) > relatedShown) {
     [start, end] = [at, at + 1];
     let size = (at > 0 ? lines[0].length + 1 : 0) + lines[at].length + 1;
     for (; end < lines.length && (end === at + 1 || size + lines[end].length + 1 <= relatedShown); end++) size += lines[end].length + 1;
   }
   const next = end < lines.length ? related[end] : undefined;
+  const list = words.related ?? 'list';
   return [
     '',
-    `## ${together ? `Its ${list}` : capitalize(list)}, oldest first`,
+    `## ${together ? `Its ${words.related ?? 'related items'}` : `${capitalize(words.items)} before it`}, oldest first`,
     ...(start > 0 ? [lines[0]] : []),
     ...lines.slice(start, end),
-    ...(moreRelated.earlier || start > 1 ? [`${together ? `The ${list} has` : 'There are'} earlier ${words.items}, which this leaves out: read the oldest one listed here to see them.`] : []),
+    ...(moreRelated.earlier || start > 1 ? [`The ${list} has earlier ${words.items}, which this leaves out: read the oldest one listed here to see them.`] : []),
     ...(next
       ? [`The ${list} has later ${words.items}, which this leaves out: read ${referenceTo(place, next.id)} to go on from there.`]
       : moreRelated.later
-        ? [`${together ? `The ${list} has` : 'There are'} later ${words.items}, which this leaves out: read the newest one listed here to see them.`]
+        ? [`The ${list} has later ${words.items}, which this leaves out: read the newest one listed here to see them.`]
         : []),
   ];
 }
