@@ -150,12 +150,10 @@ export async function choosePlace(broker: Broker, principal: Principal, spaceId:
 
 /**
  * An item's reference: its connector, the place it's in, and its id there, such as microsoft:…:….
- * A place in its text follows as # and a number, so an id with # in it would name another item.
+ * A place in its text follows as # and a number, which no connector's ids hold, since each gives only
+ * ids its own rule takes.
  */
-export function referenceTo(place: Pick<Place, 'connector' | 'place'>, id: string): string {
-  if (id.includes('#')) throw new Error(`An id of ${place.connector}'s holds #, which starts a place in an item's text.`);
-  return `${place.connector}:${place.place}:${id}`;
-}
+export const referenceTo = (place: Pick<Place, 'connector' | 'place'>, id: string) => `${place.connector}:${place.place}:${id}`;
 
 /**
  * What a reference to an item in a place looks like: its connector's id, in lower case, the place,

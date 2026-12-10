@@ -29,7 +29,8 @@ export interface Connector {
   settings: string;
   /**
    * What the ids of its items are made of, so a reference is told apart before anything is asked.
-   * Never #, which starts a place in an item's text after its id.
+   * Never #, which starts a place in an item's text after its id. Every id it gives back is one of
+   * these: one the system gives that isn't is no answer, so a list leaves its item out.
    */
   ids: RegExp;
   /** What Homing may do through an account, by the permission the system granted, such as Mail.Read: "read mail". */
@@ -179,9 +180,12 @@ export interface Sends<Held = never> {
   refusal(error: unknown): string | undefined;
 }
 
-/** What Homing sent or changed in a place, by its id there, and a link to it in the system's own app, if there is one. */
+/**
+ * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't
+ * one of its ids, which names nothing, and a link to it in the system's own app, if there is one.
+ */
 export interface Sent {
-  id: string;
+  id: string | null;
   link: string | null;
 }
 
@@ -305,7 +309,12 @@ export interface Item {
    * value is outside content, which Homing frames.
    */
   fields: [label: string, value: Value][];
-  /** Its text, for a kind with prose, such as an email's; null for one of fields only. */
+  /**
+   * Its text, for a kind with prose, such as an email's; null for one of fields only. A place in it
+   * counts characters of this text as the connector gives it, in UTF-16 units, before line endings and
+   * hidden characters are cleaned for showing, so a connector gives the same text on every read of the
+   * same item.
+   */
   text: string | null;
   /** What it's read with, itself among them, oldest first, such as its thread around it. */
   related: Envelope[];

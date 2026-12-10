@@ -255,6 +255,16 @@ describe('keeping a transcript from an email', () => {
     await close(w);
   });
 
+  test('an email named by a place in its text is the email itself: its transcript is kept by the email’s own reference', async () => {
+    const w = await world();
+    const { website, ref, meeting, claude } = w;
+    const kept = await claude.keep({ email: `${ref(meeting)}#12`, attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' });
+    assert.equal(kept.failed, false, kept.text);
+    const id = /source:([0-9a-f-]{36})/.exec(kept.text)![1];
+    assert.deepEqual((await admin`select reference from sources where id = ${id}`).map((row) => row.reference), [ref(meeting)]);
+    await close(w);
+  });
+
   test('the same file kept again adds nothing, and the same name is refused before Microsoft is asked', async () => {
     const w = await world();
     const { ana, website, account, ref, meeting, claude } = w;

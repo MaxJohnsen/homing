@@ -2533,11 +2533,13 @@ const unsentSaid = (proposal: Proposal) => (proposal.change.mail ? ' Nothing was
 /** What went once it was sent, for an agent: the sent email, or the event it made, changed, cancelled or answered. */
 function wentSaid(proposal: Proposal): string {
   const event = proposal.change.event;
-  if (!event) return `it was sent. The sent email is ${proposal.result}, which \`read\` opens.`;
-  if (event.what === 'invitation') return `the event was made and the invitations sent. The event is ${proposal.result}, which \`read\` opens.`;
-  if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}. The event is ${proposal.result}, which \`read\` opens.`;
+  // By its reference, unless the system gave it an id that names nothing.
+  const named = (what: string) => (proposal.result ? ` The ${what} is ${proposal.result}, which \`read\` opens.` : '');
+  if (!event) return `it was sent.${named('sent email')}`;
+  if (event.what === 'invitation') return `the event was made and the invitations sent.${named('event')}`;
+  if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}.${named('event')}`;
   if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
-  return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer. The event is ${proposal.result}, which \`read\` opens.`;
+  return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer.${named('event')}`;
 }
 
 /** How sending what the user approved ended, for an agent: never to be sent again. */
@@ -2837,7 +2839,8 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
 /**
  * An item as an assistant reads it: Homing's words around it, and everything from it quoted or fenced
  * off. A text longer than a stretch, or read from a place in it, says where the stretch is and where
- * it goes on.
+ * it goes on. Read from a later place, it lists what it's read with only by where that's listed, so
+ * reading a long text through gives its thread once.
  */
 function describeItem(links: Links, place: Place, item: OutsideItem, stretch: Stretch): string {
   const words = wordsOf(links.connectors.get(place.connector), place.kind);
@@ -2860,7 +2863,8 @@ function describeItem(links: Links, place: Place, item: OutsideItem, stretch: St
           ...(cut || stretch.shown.trim() ? fenced(stretch.shown, words.item) : [`The ${words.item} has no text.`]),
           ...(cut ? [stretchNext(reference, stretch, length)] : []),
         ]),
-    ...(related.length > 1
+    ...(related.length > 1 && stretch.from > 0 ? ['', `Its ${words.related ?? 'list'} is listed at ${reference}, which reads the ${words.item} from its start.`] : []),
+    ...(related.length > 1 && stretch.from === 0
       ? [
           '',
           `## Its ${words.related ?? 'related items'}, oldest first`,
@@ -3320,6 +3324,7 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
       throw new Refused('Say what to mark: read, flag, or both. Nothing changed.');
     }
     const lines: string[] = [];
+    const seen = new Set<string>();
     let done = 0;
     for (const value of [...new Set(asked.emails.map((email) => email.trim()))]) {
       let email: { place: Place; id: string };
@@ -3332,6 +3337,9 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
       }
       const { place, id } = email;
       const reference = referenceTo(place, id);
+      // Each email once, however its reference names it, such as by a place in its text.
+      if (seen.has(reference)) continue;
+      seen.add(reference);
       const acted = to
         ? await actIn<{ email: string; to: Destination }, { folder: string } | { refused: string } | 'withheld' | undefined>(broker, principal, place, 'move', { email: id, to }, action)
         : await actIn<{ email: string } & Marks, { marked: Marks } | 'withheld' | undefined>(broker, principal, place, 'mark', { email: id, read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined }, action);
@@ -3777,13 +3785,14 @@ async function ownChange(broker: Broker, principal: AgentPrincipal, links: Links
     }
     return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter));
   }
-  const reference = referenceTo(place, acted.done.id);
+  // By its reference, unless the system gave it an id that names nothing.
+  const reference = acted.done.id === null ? '' : ` It's ${referenceTo(place, acted.done.id)}.`;
   const event = `${quoted(held.subject ?? '')}, ${whenOf(timesOf(held))}`;
   const done =
-    held.what === 'invitation' ? `Made ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody. It's ${reference}.`
-    : held.what === 'update' ? `Changed ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody. It's ${reference}.`
+    held.what === 'invitation' ? `Made ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody.${reference}`
+    : held.what === 'update' ? `Changed ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody.${reference}`
     : held.what === 'cancellation' ? `Deleted ${event} at once from the user's calendar ${placeName(place)}; Outlook keeps it in Deleted Items. Nobody was invited, so nobody was told.`
-    : `Answered at once, ${answerSaid[held.answer ?? 'accept']} ${event}: its organizer, ${held.organizer ? recipientLine(held.organizer) : 'in the user\'s organization'}, was told. It's ${reference}.`;
+    : `Answered at once, ${answerSaid[held.answer ?? 'accept']} ${event}: its organizer, ${held.organizer ? recipientLine(held.organizer) : 'in the user\'s organization'}, was told.${reference}`;
   return { content: [{ type: 'text', text: `${done} Recorded for the user with you as the assistant.` }] };
 }
 

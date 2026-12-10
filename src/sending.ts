@@ -27,8 +27,11 @@ const giveUpAfter = 60 * 60_000;
 /** What a send proposal holds, with what approving it is checked against: an email's draft, or what goes from a calendar. */
 type Held = OutgoingMail | OutgoingEvent;
 
-/** How a send ended: sent, with the reference of what it sent or changed, refused, with why, or unknown. */
-type Ended = { outcome: 'sent'; result: string } | { outcome: 'refused'; result: string } | { outcome: 'unknown'; result: null };
+/** How a send ended: sent, with the reference of what it sent or changed, unless its id names nothing, refused, with why, or unknown. */
+type Ended = { outcome: 'sent'; result: string | null } | { outcome: 'refused'; result: string } | { outcome: 'unknown'; result: null };
+
+/** That it was sent, with the reference of what it sent or changed, or none when the system gave no id that names it. */
+const sentFrom = (place: Place, { id }: Sent): Ended => ({ outcome: 'sent', result: id === null ? null : referenceTo(place, id) });
 
 /** The person's own send proposal, as it stands, with what it holds and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
@@ -140,10 +143,10 @@ async function send(broker: Broker, person: string, found: Found): Promise<Ended
   try {
     const sent = await asOwner(broker, connector, { person }, place, 'send', AbortSignal.timeout(sendTimeLimit), async (access) => {
       const done = await from.sends.send(access, held);
-      await access.acted(done.id, done.link);
+      if (done.id !== null) await access.acted(done.id, done.link);
       return done;
     }, found.agent ?? undefined);
-    return { outcome: 'sent', result: referenceTo(place, sent.id) };
+    return sentFrom(place, sent);
   } catch (error) {
     // Without a token, nothing was asked of the system.
     if (error instanceof ConnectionUnusable) return { outcome: 'refused', result: error.reason === 'needs attention' ? 'the account needs its owner to sign in again' : 'Homing couldn’t send from the account any more' };
@@ -151,7 +154,7 @@ async function send(broker: Broker, person: string, found: Found): Promise<Ended
     const why = from.sends.refusal(error);
     if (why) return { outcome: 'refused', result: why };
     const went = await wentNow(broker, person, found);
-    return isSent(went) ? { outcome: 'sent', result: referenceTo(place, went.id) } : { outcome: 'unknown', result: null };
+    return isSent(went) ? sentFrom(place, went) : { outcome: 'unknown', result: null };
   }
 }
 
@@ -175,7 +178,7 @@ export async function settleSend(broker: Broker, person: string, proposalId: str
   const went = await wentNow(broker, person, found);
   if (went && 'problem' in went) return;
   const ended: Ended | undefined = isSent(went)
-    ? { outcome: 'sent', result: referenceTo(found.place, went.id) }
+    ? sentFrom(found.place, went)
     : went === undefined
       ? { outcome: 'unknown', result: null }
       : Date.now() - found.outcomeAt.getTime() <= giveUpAfter
