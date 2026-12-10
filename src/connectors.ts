@@ -265,7 +265,7 @@ export interface Words {
   related?: string;
   /** Why an item may not be there any more, besides being gone: or it moved to an archive. */
   lost?: string;
-  /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources, such as a message, leaves it out. */
+  /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources leaves it out. */
   keeps?: string;
 }
 

@@ -126,7 +126,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
 
   // Context says what Homing reaches there, and only that: reading by reference.
   const context = (await claude.call('context', { request: 'What happened to the review?', space: `space:${acme}` })).text;
-  assert.ok(context.includes(`The user's chat ${address} is connected to Homing: \`read\` opens a message with its thread by its slack:… reference.`), context);
+  assert.ok(context.includes(`The user's chat ${address} is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, and \`remember\` keeps what one says, cited by that reference as a source.`), context);
 
   const reference = `slack:${place}:${channel}/${review}`;
   const read = await claude.call('read', { ref: reference });
@@ -150,6 +150,8 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
       `- ${at(replies[0])}, from "Ana Berg": "Fine with me. I'll move the room." (${reference}/${replies[0]})`,
       `- ${at(replies[1])}, from "Ben Moe": "19th works." (${reference}/${replies[1]})`,
       `- ${at(replies[2])}, from "Cara Lund": "Thanks, I'll tell QA & the vendor." (${reference}/${replies[2]})`,
+      '',
+      "To keep something it says, `remember` it with this message's reference as a source: Homing keeps who wrote it, when, where and the sentences with the words you quote.",
     ].join('\n'),
   );
 
@@ -157,10 +159,6 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   const reply = await claude.call('read', { ref: `${reference}/${replies[1]}` });
   assert.ok(reply.text.includes('From: "Ben Moe"\n'), reply.text);
   assert.ok(reply.text.includes(`- ${at(replies[1])}, from "Ben Moe" (${reference}/${replies[1]}), this message`), reply.text);
-
-  // Homing doesn't keep a message as a source, so citing one saves nothing.
-  const saved = await claude.call('remember', { space: `space:${acme}`, text: 'The review moved to 19 December.', sources: [{ reference, excerpt: 'Review moved to 19 December' }] });
-  assert.deepEqual(saved, { failed: true, text: "Nothing was saved: Homing doesn't keep a message as a source. Save what the user wants kept without it." });
 
   // Cara, in the same Slack channel and in Acme, and Ben, at Beta, get the same as for a reference to nothing, before Slack is asked.
   const asked = { ...slack.asked };
@@ -224,7 +222,7 @@ test('Slack’s markup reads as plain text, people and channels by name, and an 
   // An app's message says it's an app in a list too.
   assert.ok(latest.includes(`- ${at(release)}, from "Release bot", an app: "Released." (slack:${place}:${channel}/${release})\n`), latest);
   assert.ok(latest.includes(`- ${at(ts)}, from "Ana Berg": "Q&A on the <draft> with @Cara Lund`), latest);
-  assert.ok(latest.endsWith(`(slack:${place}:${channel}/${nothing}), this message`), latest);
+  assert.ok(latest.includes(`(slack:${place}:${channel}/${nothing}), this message\n`), latest);
   for (const left of [joined, odd]) assert.ok(!latest.includes(left), latest);
   await closeAll(w);
 });
@@ -372,7 +370,7 @@ test('a message outside a thread reads with the ten just before it, threads amon
   const listed = [...read.matchAll(new RegExp(`^- .* \\(slack:${place}:${notes}/(\\d+\\.\\d+)\\)$`, 'gm'))].map((match) => match[1]);
   assert.deepEqual(listed, before.slice(5), read);
   assert.ok(read.includes(`\n## Messages before it, oldest first\n- ${at(before[5])}, from "Ana Berg": "Note 6." (slack:${place}:${notes}/${before[5]})\n`), read);
-  assert.ok(read.endsWith(`- ${at(ts)}, from "Ana Berg" (slack:${place}:${notes}/${ts}), this message`), read);
+  assert.ok(read.includes(`- ${at(ts)}, from "Ana Berg" (slack:${place}:${notes}/${ts}), this message\n`), read);
   assert.doesNotMatch(read, /earlier|later|oldest one|newest one|About note/);
   await closeAll(w);
 });
@@ -570,6 +568,214 @@ test('a reference Slack can’t have reads as not there, never as Slack not answ
     assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${id}` }), { failed: true, text: `That message isn't in the user's chat ${address} any more.` }, id);
   }
   await closeAll(w);
+});
+
+/** What Slack was asked since then, by method. */
+const askedSince = (before: Record<string, number>) =>
+  Object.fromEntries(Object.entries(slack.asked).flatMap(([method, count]) => (count > (before[method] ?? 0) ? [[method, count - (before[method] ?? 0)]] : [])));
+
+/** The sources Homing read itself for someone, oldest first, with all they keep. */
+const sourcesOf = async (who: Member) => [
+  ...(await admin<{ id: string; spaceId: string; privateTo: string; reference: string; excerpt: string; readThrough: string; audience: unknown; conversation: string | null; agent: string }[]>`
+    select id, space_id, private_to, reference, excerpt, read_through, audience, conversation, agent from sources where private_to = ${who.id} and read_through is not null order by created_at
+  `),
+];
+
+describe('citing a message: Homing reads it itself and keeps only the passage, who wrote it, when and where', () => {
+  test('Ana’s assistant keeps the review date citing Cara’s message, and after Cara edits it the citation still shows the words as read, while read shows the new text', async () => {
+    const w = await world();
+    const { ana, cara, acme, channel, review, connection, place, address, claude } = w;
+    const reference = `slack:${place}:${channel}/${review}`;
+    const asked = { ...slack.asked };
+    const saved = await claude.call('remember', {
+      space: `space:${acme}`,
+      page: 'Acme launch',
+      text: 'The review moved to 19 December.',
+      sources: [{ reference, excerpt: "Review moved to 19 December. @Ben Moe can't make the 12th" }],
+    });
+    assert.ok(!saved.failed, saved.text);
+    // Homing read the message from its conversation, and named who wrote it, who it mentions and where it is: never a search.
+    assert.deepEqual(askedSince(asked), { 'conversations.history': 1, 'conversations.info': 1, 'users.info': 2 });
+
+    // On Ana's private side in Acme, read through her connection, with who could see it unknown, and nothing but the passage, who wrote it, when and where.
+    const kept = [
+      'From: "Cara Lund"',
+      `Date: ${at(review)}`,
+      'In the private channel: "acme-launch"',
+      '',
+      "Review moved to 19 December. @Ben Moe can't make the 12th, and the test plan isn't done.",
+    ].join('\n');
+    const [source] = await sourcesOf(ana);
+    assert.deepEqual({ ...source, id: undefined }, {
+      id: undefined, spaceId: acme, privateTo: ana.id, reference, excerpt: kept, readThrough: connection, audience: null, conversation: `${channel}/${review}`, agent: 'Claude',
+    });
+    const item = /item:[0-9a-f-]{36}/.exec(saved.text)![0];
+    const cites = `- Source: ${reference}, a message Homing read in the user's chat: ${JSON.stringify(kept.replace(/\s+/g, ' '))}`;
+    assert.ok((await claude.call('read', { ref: item })).text.includes(cites), cites);
+
+    // Cara edits her message. Reading it shows the new text and that it was edited; the citation is the words as read, who, when and where.
+    slack.edit(channel, review, 'Review moved to 20 December.');
+    const read = (await claude.call('read', { ref: reference })).text;
+    assert.ok(read.includes('In the private channel: "acme-launch"\nEdited: ') && read.includes('```message\nReview moved to 20 December.\n```'), read);
+    const cited = (await claude.call('read', { ref: item })).text;
+    assert.ok(cited.includes(cites), cited);
+    assert.doesNotMatch(cited, /20 December/);
+    assert.deepEqual((await sourcesOf(ana)).map((one) => one.excerpt), [kept]);
+
+    // Cited again once edited, the source says when it was edited, and keeps the words it says now.
+    const again = await claude.call('remember', { space: `space:${acme}`, text: 'The review moved again.', sources: [{ reference }] });
+    assert.ok(!again.failed, again.text);
+    const edited = (await sourcesOf(ana)).at(-1)!.excerpt;
+    assert.match(edited, new RegExp(`^From: "Cara Lund"\nDate: ${at(review)}\nEdited: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\nIn the private channel: "acme-launch"\n\nReview moved to 20 December\\.$`));
+
+    // The app's view of it names whose message it is, the conversation and the time, and says Homing read it in Ana's chat. Cara can't open it.
+    const view = await ana.browser.json(`/api/sources/${source.id}`);
+    assert.deepEqual([view.status, view.body.readIn, view.body.readFrom, view.body.agent, view.body.shared, view.body.excerpt], [200, address, 'chat', 'Claude', false, kept]);
+    assert.equal((await cara.browser.json(`/api/sources/${source.id}`)).status, 404);
+    // Each citing is a read, recorded for Ana's assistant.
+    const uses = await admin`select operation from connection_uses where connection_id = ${connection} order by used_at`;
+    assert.deepEqual(uses.map((use) => use.operation), ['read', 'read', 'read']);
+    for (const secret of slack.issued) for (const text of [saved.text, read, cited, ...logged]) assert.ok(!text.includes(secret));
+    await closeAll(w);
+  });
+
+  test('words that aren’t in the message as Homing shows it, a deleted message, its placeholder and a line Slack wrote save nothing, and nothing is cited from a neighbor', async () => {
+    const w = await world();
+    const { ana, acme, place, channel, review, people, claude, address } = w;
+    const cite = (id: string, excerpt?: string) =>
+      claude.call('remember', { space: `space:${acme}`, text: 'The review moved.', sources: [{ reference: `slack:${place}:${channel}/${id}`, ...(excerpt !== undefined && { excerpt }) }] });
+    const notThere = { failed: true, text: `Nothing was saved: that message isn't in the user's chat ${address} any more.` };
+
+    // Words it doesn't say, words only a reply says, and words as Slack keeps them rather than as Homing shows them.
+    const notIn = { failed: true, text: 'Nothing was saved: those words aren’t in the message as Homing reads it. Quote them exactly as `read` shows them, or leave out the excerpt to keep its opening.' };
+    for (const words of ['Review moved to 20 December', "Fine with me. I'll move the room.", `<@${people.ben.id}> can't make the 12th`]) assert.deepEqual(await cite(review, words), notIn, words);
+    assert.deepEqual(await cite(review, 'Review'), {
+      failed: true,
+      text: "Nothing was saved: quote 12 to 600 characters of the message as its excerpt, the words the knowledge rests on, or leave it out to keep the message's opening.",
+    });
+
+    // A line Slack wrote, such as who joined, is nobody's message.
+    const joined = slack.post(channel, { user: people.ben, text: `<@${people.ben.id}> has joined the channel`, more: { subtype: 'channel_join' } });
+    assert.deepEqual(await cite(joined), { failed: true, text: 'Nothing was saved: the system wrote that line itself, such as one saying who joined, so it isn’t anyone’s message to cite.' });
+
+    // Between two messages, where Slack answers with the one before it, and deep in a thread, where it'd be the reply after.
+    const before = slack.post(channel, { user: people.ben, text: 'The test plan is done now, at last.' });
+    for (const id of [`${before.split('.')[0]}.999999`, `${review}/${review.split('.')[0]}.999999`]) {
+      assert.deepEqual(await cite(id, 'The test plan is done now'), notThere, id);
+      assert.deepEqual(await cite(id), notThere, id);
+    }
+
+    // A message deleted without a trace isn't there; one with replies leaves a placeholder, which keeps nothing.
+    slack.remove(channel, before);
+    assert.deepEqual(await cite(before), notThere);
+    slack.remove(channel, review);
+    assert.deepEqual(await cite(review), { failed: true, text: 'Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.' });
+    assert.deepEqual(await cite(review, 'Review moved to 19 December'), (await cite(review)));
+
+    assert.deepEqual(await sourcesOf(ana), []);
+    assert.equal((await admin`select count(*)::int as count from content where written_by = ${ana.id} and kind = 'text'`)[0].count, 0);
+    await closeAll(w);
+  });
+
+  test('a reply is cited through its thread, an app’s message as an app’s, and names and text without characters that hide or turn text around', async () => {
+    const w = await world();
+    const { ana, acme, place, channel, review, replies, people, claude } = w;
+    const cite = async (reference: string, excerpt?: string) => {
+      const saved = await claude.call('remember', { space: `space:${acme}`, text: 'Noted.', sources: [{ reference, ...(excerpt !== undefined && { excerpt }) }] });
+      assert.ok(!saved.failed, saved.text);
+      return (await sourcesOf(ana)).at(-1)!;
+    };
+
+    // Ben's reply, by its reference that names its thread: through the thread, and nothing of the thread is kept with it.
+    const asked = { ...slack.asked };
+    const reply = await cite(`slack:${place}:${channel}/${review}/${replies[1]}`);
+    assert.deepEqual(askedSince(asked), { 'conversations.replies': 1, 'conversations.info': 1, 'users.info': 1 });
+    assert.deepEqual([reply.reference, reply.conversation, reply.excerpt], [
+      `slack:${place}:${channel}/${review}/${replies[1]}`,
+      `${channel}/${review}`,
+      ['From: "Ben Moe"', `Date: ${at(replies[1])}`, 'In the private channel: "acme-launch"', '', '19th works.'].join('\n'),
+    ]);
+
+    // A message outside a thread keeps nothing of the ten before it.
+    const later = slack.post(channel, { user: people.ana, text: 'Room 4 is booked for the review.' });
+    assert.equal((await cite(`slack:${place}:${channel}/${later}`)).excerpt, ['From: "Ana Berg"', `Date: ${at(later)}`, 'In the private channel: "acme-launch"', '', 'Room 4 is booked for the review.'].join('\n'));
+
+    // An app says it's one, by the name it chose, which says nothing of who wrote it.
+    const deploys = slack.post(channel, { text: 'Build 902 is live on staging.', more: { subtype: 'bot_message', bot_id: 'B0DEPLOYS1', username: 'Cara\u202e Lund' } });
+    const app = await cite(`slack:${place}:${channel}/${deploys}`, 'Build 902 is live');
+    assert.equal(app.excerpt, ['From: "Cara Lund", an app', `Date: ${at(deploys)}`, 'In the private channel: "acme-launch"', '', 'Build 902 is live on staging.'].join('\n'));
+    const view = (await w.ana.browser.json(`/api/sources/${app.id}`)).body;
+    assert.deepEqual([view.readFrom, view.excerpt], ['chat', app.excerpt]);
+
+    // In a direct message with Dag, whose name turns text around, and whose text hides a character: kept without either.
+    const dag = slack.person(w.workspace, 'Dag\u202e Holm\u200b');
+    const direct = slack.direct(people.ana, dag);
+    const signed = slack.post(direct, { user: dag, text: 'The contract is\u200b signed.\n\nIt goes to <@' + people.cara.id + '> for filing on Friday.' });
+    const contract = await cite(`slack:${place}:${direct}/${signed}`, 'goes to @Cara Lund for filing');
+    assert.equal(contract.excerpt, ['From: "Dag Holm"', `Date: ${at(signed)}`, 'In a direct message with: "Dag Holm"', '', 'It goes to @Cara Lund for filing on Friday.'].join('\n'));
+    assert.equal((await cite(`slack:${place}:${direct}/${signed}`)).excerpt.split('\n\n')[1], 'The contract is signed. It goes to @Cara Lund for filing on Friday.');
+    for (const one of await sourcesOf(ana)) assert.doesNotMatch(one.excerpt, /[\u202e\u200b]/u);
+    await closeAll(w);
+  });
+
+  test('a message whose names Homing didn’t look up this time saves nothing, and saves once it can', async () => {
+    const w = await world();
+    const { ana, acme, place, people, claude } = w;
+    const quiet = slack.channel(w.workspace, 'acme-quiet', [people.ana]);
+    const ida = slack.person(w.workspace, 'Ida Holt');
+    const reference = `slack:${place}:${quiet}/${slack.post(quiet, { user: ida, text: 'The venue is confirmed for 19 December.' })}`;
+    const citing = () => claude.call('remember', { space: `space:${acme}`, text: 'The venue is confirmed.', sources: [{ reference, excerpt: 'The venue is confirmed' }] });
+    slack.limits['users.info'] = 0;
+    const refused = await citing();
+    delete slack.limits['users.info'];
+    assert.deepEqual(refused, { failed: true, text: "Nothing was saved: Homing didn't look up 1 name in the message this time. Try again in a moment." });
+    assert.deepEqual(await sourcesOf(ana), []);
+    assert.ok(!(await citing()).failed);
+    assert.ok((await sourcesOf(ana))[0].excerpt.startsWith('From: "Ida Holt"\n'));
+    await closeAll(w);
+  });
+
+  test('Cara and Ben can’t cite Ana’s message, and get the same as for a message that isn’t anyone’s, before Slack is asked', async () => {
+    const w = await world();
+    const { acme, beta, cara, ben, place, channel, review, carasClaude, bensClaude } = w;
+    const asked = { ...slack.asked };
+    for (const [someone, space] of [[carasClaude, acme], [bensClaude, beta]] as const) {
+      for (const reference of [`slack:${place}:${channel}/${review}`, `slack:${crypto.randomUUID()}:${channel}/${review}`]) {
+        assert.deepEqual(await someone.call('remember', { space: `space:${space}`, text: 'The review moved.', sources: [{ reference, excerpt: 'Review moved to 19 December' }] }), { failed: true, text: noMessage });
+      }
+    }
+    assert.deepEqual(slack.asked, asked);
+    for (const who of [cara, ben]) assert.equal((await admin`select count(*)::int as count from sources where private_to = ${who.id}`)[0].count, 0);
+    await closeAll(w);
+  });
+
+  test('what Ana shares from Cara’s message tells Acme only that it rests on a message Homing read, and never goes without her', async () => {
+    const w = await world();
+    const { ana, cara, acme, place, channel, review, address, claude, carasClaude } = w;
+    const reference = `slack:${place}:${channel}/${review}`;
+    const saved = await claude.call('remember', { space: `space:${acme}`, page: 'Acme launch', text: 'The review is on 19 December.', sources: [{ reference, excerpt: 'Review moved to 19 December' }] });
+    const item = /item:([0-9a-f-]{36})/.exec(saved.text)![1];
+    const [{ pageId }] = await admin<{ pageId: string }[]>`select page_id from content where id = ${item}`;
+    // Kept on her side only: nobody else in Acme sees it until she shares it.
+    assert.equal((await cara.browser.json(`/api/pages/${pageId}`)).status, 404);
+
+    const proposed = await claude.call('act', { action: 'knowledge.publish', input: { item: `item:${item}` } });
+    assert.match(proposed.text, /Nothing is shared yet/);
+    const proposal = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    const { publication } = (await ana.browser.json(`/api/proposals/${proposal}`)).body.proposal;
+    assert.deepEqual([publication.readFrom, publication.copy, publication.hidden.length], ['chat', true, 1]);
+    assert.equal((await cara.browser.json(`/api/pages/${pageId}`)).status, 404, 'nothing is shared before Ana decides');
+    assert.equal((await ana.browser.json(`/api/proposals/${proposal}/decide`, { approve: true, shown: publication.text })).status, 200);
+
+    // Cara sees what Ana shared and that it rests on a message Homing read, and nothing of the message: not its words, who wrote it, where, or Ana's chat.
+    const page = (await cara.browser.json(`/api/pages/${pageId}`)).body;
+    assert.deepEqual(page.items.map((one: { text: string; readFrom: string; sources: unknown[] }) => [one.text, one.readFrom, one.sources]), [['The review is on 19 December.', 'chat', []]]);
+    const forCara = (await carasClaude.call('read', { ref: `page:${pageId}` })).text;
+    assert.ok(forCara.includes("rests on a message Homing read: what was taken from it, not the message's own words"), forCara);
+    const found = (await carasClaude.call('search', { query: 'review December' })).text;
+    for (const text of [forCara, found, JSON.stringify(page)]) assert.doesNotMatch(text, new RegExp(`Review moved|acme-launch|Cara Lund|slack:|${address}|${channel}`));
+    await closeAll(w);
+  });
 });
 
 describe('each way Slack refuses or answers badly gives Ana one sentence, and needs her only when it’s hers to fix', () => {

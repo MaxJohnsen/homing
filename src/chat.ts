@@ -1,12 +1,15 @@
 // Messaging in general, for any connector with a chat (spec §7, §10): how
-// Homing words a chat and the messages in it, and what it reads of a message
-// as an item. What's a system's own, such as its markup and methods, stays in
-// its connector, as Slack's does in slack.ts, and what's the same for every
-// system, such as finding places and framing, is in places.ts and mcp.ts.
+// Homing words a chat and the messages in it, what it reads of a message as an
+// item, and what a source keeps of one. What's a system's own, such as its
+// markup and methods, stays in its connector, as Slack's does in slack.ts, and
+// what's the same for every system, such as finding places and framing, is in
+// places.ts and mcp.ts.
 
 import type { Found, Item, Party, Words } from './connectors.ts';
+import { around } from './knowledge.ts';
+import { oneLine, quoted, SourceRefused, when } from './places.ts';
 
-/** How Homing words a chat and the messages in it. A message has no title, and Homing doesn't keep one as a source. */
+/** How Homing words a chat and the messages in it. A message has no title. */
 export const chat: Words = {
   place: 'chat',
   places: 'chats',
@@ -15,6 +18,7 @@ export const chat: Words = {
   anItem: 'a message',
   author: 'author',
   related: 'thread',
+  keeps: 'who wrote it, when, where and the sentences with the words you quote',
 };
 
 /**
@@ -80,7 +84,7 @@ function writerOf(by: Writer): Party | null {
  * A message as Homing reads it: who wrote it, when, where, when it was edited, its files by name, its
  * text, and what it's read with, its thread or the messages just before it. Who could see it is
  * unknown to Homing. A placeholder for a deleted message says so, and shows only its thread; a line
- * the system wrote says so too.
+ * the system wrote says so too. Either way a source keeps nothing of it.
  */
 export function messageItem(message: Message, where: Conversation, related: Message[], more: Item['moreRelated']): Item {
   const fields: Item['fields'] = [];
@@ -98,6 +102,7 @@ export function messageItem(message: Message, where: Conversation, related: Mess
     ...(message.deleted
       ? { withheld: 'The message was deleted, so only its thread is left.' }
       : by === 'system' && { withheld: 'The system wrote it itself, such as a line saying who joined, so it isn’t anyone’s message.' }),
+    excerpt: (words) => messageExcerpt(message, where, words),
   };
 }
 
@@ -106,3 +111,65 @@ function whereField(where: Conversation): Item['fields'][number] {
   if (where.sort !== 'channel') return [`In a ${where.sort} with`, { parties: where.people }];
   return [`In the ${where.private ? 'private ' : ''}channel${where.shared ? ', shared with another organization' : ''}`, { text: where.name }];
 }
+
+/** The fewest and most characters an assistant may quote from a message for a source, and what a source keeps of one when no words are given: its opening. */
+const quoteLength = { least: 12, most: 600 };
+const openingLength = 500;
+/** How many of the people in a conversation a source names. */
+const peopleKept = 20;
+
+/**
+ * What a source keeps of a message Homing read: who wrote it, when, when it was edited if it was by
+ * then, where it is, by the conversation's name and what sort it is, and the words given with what's
+ * around them in their paragraph, or else its opening. The words are looked for in its text as
+ * Homing shows it, its markup made readable. Every name is quoted on one line, without characters
+ * that hide or turn text around, as `read` shows it, and nothing else of the message is kept: not
+ * its files, its thread or what came before it. A placeholder for a deleted message, and a line the
+ * system wrote, keep nothing. So what's kept is what Homing read, never what an assistant said it says.
+ */
+export function messageExcerpt(message: Message, where: Conversation, words?: string): string {
+  if (message.deleted) throw new SourceRefused('Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.');
+  if (message.by === 'system') throw new SourceRefused('Nothing was saved: the system wrote that line itself, such as one saying who joined, so it isn’t anyone’s message to cite.');
+  const text = paragraphs(message.text);
+  let kept: string;
+  if (words?.trim()) {
+    const wanted = flat(words);
+    if (wanted.length < quoteLength.least || wanted.length > quoteLength.most) {
+      throw new SourceRefused(`Nothing was saved: quote ${quoteLength.least} to ${quoteLength.most} characters of the message as its excerpt, the words the knowledge rests on, or leave it out to keep the message's opening.`);
+    }
+    const found = around(text, wanted);
+    if (!found) throw new SourceRefused('Nothing was saved: those words aren’t in the message as Homing reads it. Quote them exactly as `read` shows them, or leave out the excerpt to keep its opening.');
+    kept = found;
+  } else {
+    const opening = text.join(' ');
+    const cut = opening.lastIndexOf(' ', openingLength);
+    kept = opening.length > openingLength ? `${opening.slice(0, cut > 0 ? cut : openingLength)}…` : opening;
+  }
+  const [label, value] = whereField(where);
+  const named = 'parties' in value
+    ? value.parties.slice(0, peopleKept).map(nameOf).join(', ') + (value.parties.length > peopleKept ? `, and ${value.parties.length - peopleKept} more` : '')
+    : 'text' in value && value.text !== null ? quoted(value.text) : 'unknown';
+  return [
+    `From: ${nameOf(writerOf(message.by))}`,
+    `Date: ${message.at ? when(message.at) : 'unknown'}`,
+    ...(message.edited ? [`Edited: ${when(message.edited)}`] : []),
+    `${label}: ${named}`,
+    '',
+    kept || '(no text)',
+  ].join('\n');
+}
+
+/** Someone in a chat as a source names them: by their name, quoted, an app said to be one, or someone unknown. */
+function nameOf(someone: Party | null): string {
+  const name = someone?.name && oneLine(someone.name) ? quoted(someone.name) : '';
+  if (someone?.app) return name ? `${name}, an app` : 'an app';
+  return name || 'someone unknown';
+}
+
+/** A message's text as paragraphs, one line each: a blank line ends a paragraph. */
+function paragraphs(text: string): string[] {
+  return text.replace(/\r\n?/g, '\n').split(/\n\s*\n/).map(flat).filter(Boolean);
+}
+
+/** Text as compared and kept: in one form of Unicode, without characters that hide or turn text around, with single spaces. */
+const flat = (value: string) => oneLine(value.normalize('NFC'));

@@ -154,19 +154,35 @@ export function theirAssistant(author: Author, agent: string): string {
  */
 export function restsOn(readFrom: string | null | undefined): string | null {
   if (readFrom == null) return null;
-  const [what, whose] = readFrom === 'mailbox' ? ['an email', 'the email’s'] : ['something', 'its'];
+  const [what, whose] = readFrom === 'mailbox' ? ['an email', 'the email’s'] : readFrom === 'chat' ? ['a message', 'the message’s'] : ['something', 'its'];
   return `Rests on ${what} Homing read: what was taken from it, not ${whose} own words.`;
+}
+
+/** The kind of your own place Homing read a source in, as people say it, such as your mailbox or your chat. */
+export function placeOf(readFrom: string | null | undefined): string {
+  return readFrom === 'chat' || readFrom === 'calendar' ? readFrom : 'mailbox';
 }
 
 /**
  * What a source is called: a document's name, its reference, or, for an email Homing read in your
- * mailbox, whose email it is, and for what was kept from one of your documents, which one, since
- * their references are for assistants to open them again.
+ * mailbox or a message in your chat, whose it is, and for what was kept from one of your documents,
+ * which one, since their references are for assistants to open them again.
  */
 export function sourceName(source: { reference: string | null; excerpt: string; readFrom?: string | null; name?: string | null; passageOf?: string | null }, unnamed = 'A source without a name'): string {
   if (source.name) return source.name;
   const document = passageOf(source);
   if (document) return `A passage of ${document}`;
+  if (source.readFrom === 'chat') {
+    // Its first line names who wrote it, quoted, and an app says it's one, since the name it chose says nothing of who wrote it.
+    const [, name, app] = /^From: ("(?:[^"\\]|\\.)*")(, an app)?$/m.exec(source.excerpt) ?? [];
+    let said = '';
+    try {
+      said = name ? String(JSON.parse(name)) : '';
+    } catch {
+      // Not a name as Homing quotes one, so none.
+    }
+    return said ? `${app ? `The app ${said}` : said}’s message` : 'A message';
+  }
   if (source.readFrom !== 'mailbox') return source.reference ?? unnamed;
   const from = /^From: (.+?)(?: <[^>]*>)?$/m.exec(source.excerpt)?.[1];
   return from && from !== 'unknown' ? `${from}’s email` : 'An email';
@@ -268,7 +284,7 @@ export interface SourceData {
   keptAt: string;
   by: Author;
   agent: string | null;
-  /** The mailbox Homing read it in, when it read it itself, and the kind of place that is. */
+  /** The account Homing read it in, by its address, when it read it itself, and the kind of place that is, such as a mailbox or a chat. */
   readIn: string | null;
   readFrom: string | null;
   space: { id: string; name: string; personal: boolean; private: boolean };

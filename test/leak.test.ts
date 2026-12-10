@@ -39,6 +39,7 @@ import {
   publishItem,
   readItem,
   readPage,
+  readSource,
   search,
   sourcesIn,
   sourceView,
@@ -1810,13 +1811,14 @@ describe('through a document', () => {
 });
 
 describe('through a chat', () => {
-  // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own.
-  // Each tries to find, read, use and remove the other's chat, through Homing, with row-level
-  // security off too, through his assistant and the app, and straight against the database.
+  // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own, and
+  // each one's assistant kept a fact citing a message there. Each tries to find, read, use and remove
+  // the other's chat, and what was kept from it, through Homing, with row-level security off too,
+  // through his assistant and the app, and straight against the database.
   let slack: SlackStandIn;
   let homing: Homing;
   let ana: Member, ben: Member;
-  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson };
+  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson; source: string };
   let bens: typeof anas;
 
   const connectSlack = async (who: Member, name: string) => {
@@ -1831,7 +1833,15 @@ describe('through a chat', () => {
     const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
       select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack'
     `;
-    return { space, connection, place, message: `${channel}/${ts}`, person };
+    // Their assistant keeps when it launches, citing the message, which Homing reads itself. It's ChatGPT, so each can still connect Claude below.
+    const assistant = new Assistant(homing.url, assistants.chatgpt);
+    await assistant.connect(who.browser);
+    const claude = await assistant.open();
+    const saved = await claude.call('remember', { space: `space:${space}`, page: `${name} launch`, text: `The ${name} launch date is set.`, sources: [{ reference: `slack:${place}:${channel}/${ts}`, excerpt: `${name} launches on 1 March` }] });
+    assert.ok(!saved.failed, saved.text);
+    await claude.close();
+    const [{ source }] = await admin<{ source: string }[]>`select id as source from sources where read_through = ${connection}`;
+    return { space, connection, place, message: `${channel}/${ts}`, person, source };
   };
 
   before(async () => {
@@ -1864,6 +1874,15 @@ describe('through a chat', () => {
         assert.equal(await readFor(broker(sql), { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'slack', place: target.place, id: target.message }), undefined);
         assert.deepEqual(slack.asked, asked);
         await assert.rejects(accessToken(broker(sql), intruder.id, target.connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
+        // Nor what was kept from a message there: not the source, its passage, or a count of it.
+        await as(intruder, async (s) => {
+          assert.equal(await sourceView(s, target.source), undefined);
+          assert.equal(await readSource(s, target.source), undefined);
+          assert.deepEqual(await sourcesIn(s, target.space), { sources: [], total: 0, all: 0, documents: 0 });
+          const hits = await search(s, 'launches on 1 March');
+          assert.ok(hits.some((hit) => hit.id === own.source));
+          assert.deepEqual(hits.filter((hit) => hit.spaceId !== own.space), []);
+        }, sql);
       }
     }
   });
@@ -1877,9 +1896,18 @@ describe('through a chat', () => {
     assert.deepEqual(theirs, { failed: true, text: 'There is no message with that reference that you can see.' });
     assert.deepEqual(await his.call('read', { ref: `slack:${crypto.randomUUID()}:${anas.message}` }), theirs);
     assert.doesNotMatch((await his.call('context', { request: 'When does Acme launch?' })).text, /acme\.slack\.com|Acme launches/);
-    assert.equal((await his.call('search', { query: 'launches' })).text, 'No matches.');
+    // Nor what Ana kept from her message: his search finds only his own, and her source opens, and is cited, as one that doesn't exist.
+    const found = (await his.call('search', { query: 'launches on 1 March' })).text;
+    assert.ok(found.includes(`source:${bens.source}`), found);
+    assert.doesNotMatch(found, new RegExp(`Acme|acme-launch|${anas.source}|${anas.place}`));
+    assert.deepEqual(await his.call('read', { ref: `source:${anas.source}` }), await his.call('read', { ref: `source:${crypto.randomUUID()}` }));
+    assert.deepEqual(await his.call('remember', { space: `space:${bens.space}`, text: 'Acme launches on 1 March.', sources: [{ reference: `source:${anas.source}` }] }), {
+      failed: true,
+      text: 'Nothing was saved: there is no source with that reference that you can see.',
+    });
     assert.deepEqual(slack.asked, asked);
     await his.close();
+    for (const path of [`/api/sources/${anas.source}`, `/api/spaces/${anas.space}/sources`]) assert.equal((await ben.browser.json(path)).status, 404, path);
     assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
     assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
     assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
@@ -1906,5 +1934,16 @@ describe('through a chat', () => {
     );
     await assert.rejects(as(ben, (s) => s.tx`update places set private_to = ${ben.id} where id = ${anas.place}`), refused);
     assert.equal((await admin`select private_to from places where id = ${anas.place}`)[0].privateTo, ana.id);
+    // Nor sees, takes or cites what she kept from her message, nor keeps one as read through her chat, in either space.
+    assert.equal((await as(ben, (s) => s.tx`select id from sources where id = ${anas.source} or read_through = ${anas.connection}`)).length, 0);
+    await assert.rejects(as(ben, (s) => s.tx`update sources set private_to = ${ben.id} where id = ${anas.source}`), refused);
+    const [{ his }] = await admin<{ his: string }[]>`select id as his from content where private_to = ${ben.id} and kind = 'text'`;
+    await assert.rejects(as(ben, (s) => s.tx`insert into citations (content_id, source_id) values (${his}, ${anas.source})`), refused);
+    for (const space of [anas.space, bens.space]) {
+      await assert.rejects(as(ben, (s) => s.tx`
+        insert into sources (space_id, private_to, reference, excerpt, read_through) values (${space}, ${ben.id}, ${`slack:${anas.place}:${anas.message}`}, 'Acme launches on 1 March', ${anas.connection})
+      `), refused);
+    }
+    assert.equal((await admin`select private_to from sources where id = ${anas.source}`)[0].privateTo, ana.id);
   });
 });
