@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchWhere, waitingIn } from '../src/places.ts';
+import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -323,8 +323,10 @@ for (const [layer, sql] of [
         return { connection, place };
       });
       // GitHub itself is somewhere nobody reaches, so anything that asked it would fail rather than find nothing.
-      const github = { clientId: 'Iv23', secret: 'shh', app: 'homing', login: 'http://127.0.0.1:9', api: 'http://127.0.0.1:9' };
+      const github = { clientId: 'Iv23', secret: 'shh', app: 'homing', login: 'http://127.0.0.1:9', api: 'http://127.0.0.1:9', archives: 'http://127.0.0.1:9' };
       const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ github }) };
+      const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
+      assert.equal(anas.place, place);
       for (const intruder of [cara, ben]) {
         await as(intruder, async (s) => {
           assert.deepEqual(await placesIn(s, acmeSpace), []);
@@ -337,6 +339,8 @@ for (const [layer, sql] of [
         for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`]) {
           assert.equal(await readFor(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'github', place, id }), undefined, id);
         }
+        // Nor searches its files, even handed her place itself: her connection isn't theirs.
+        assert.deepEqual(await searchPlaces(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, [anas], 'Cara sends the test plan'), []);
         // Nor cites a file there: the same as a file that isn't anyone's, before GitHub is asked.
         for (const id of ['status/B2.md', `status/B2.md@${'a'.repeat(40)}#17`]) {
           await assert.rejects(keepSource(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, `github:${place}:${id}`, 'Cara sends the test plan by 12 December'), {

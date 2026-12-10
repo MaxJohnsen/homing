@@ -232,7 +232,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
       mailbox: {
         // An immutable id lasts while an email moves between folders, though not to an archive mailbox.
         words: { ...mailbox, lost: 'or it moved to an archive' },
-        search: async (access, words, limit) => (await searchMail(await boxOf(access), words, limit)).map(emailFound),
+        search: async (access, words, limit) => ({ found: (await searchMail(await boxOf(access), words, limit)).map(emailFound) }),
         read: async (access, id, { related }) => {
           const read = await readMail(await boxOf(access), id, { thread: related });
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
@@ -311,7 +311,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         words: calendar,
         needs: ['Calendars.ReadWrite'],
         // The Search API finds events only in work and school accounts.
-        search: async (access, words, limit) => (await searchEvents(await calendarOf(access), words, limit)).map(eventFound),
+        search: async (access, words, limit) => ({ found: (await searchEvents(await calendarOf(access), words, limit)).map(eventFound) }),
         searchesIn: (tenant) => tenant.toLowerCase() !== personalAccounts,
         // Someone never read in the account's mailbox is never read in its calendar either.
         withholdsAs: 'mailbox',
