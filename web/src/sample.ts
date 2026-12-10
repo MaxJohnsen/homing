@@ -963,6 +963,7 @@ export const sendProposal: ProposalData = {
     endedAt: null,
     problem: null,
     shown: 'CQAAAB',
+    draft: null,
   },
 };
 
@@ -983,6 +984,7 @@ export const sampleDone: SpaceConnectionsData = {
     {
       ...sampleActing.places[0],
       done: [
+        { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
         { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
         { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
         { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },

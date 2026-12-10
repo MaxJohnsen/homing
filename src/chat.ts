@@ -7,7 +7,8 @@
 
 import type { Found, Item, Party, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
-import { oneLine, quoted, SourceRefused, when } from './places.ts';
+import { oneLine, quoted, SourceRefused } from './places.ts';
+import { stamped } from './times.ts';
 
 /** How Homing words a chat and the messages in it. A message has no title. */
 export const chat: Words = {
@@ -174,7 +175,7 @@ const peopleKept = 20;
  * nothing. So what's kept is what Homing read, never what an assistant said it says.
  */
 export function messageExcerpt(message: Message, where: Conversation, words?: string): string {
-  if (message.deleted) throw new SourceRefused('Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.');
+  if (message.deleted) throw new SourceRefused('Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.', 'not found');
   if (message.by === 'system') throw new SourceRefused('Nothing was saved: the system wrote that line itself, such as one saying who joined, so it isn’t anyone’s message to cite.');
   if (othersWords(message)) throw new SourceRefused('Nothing was saved: the message has no text of its own, only what it attaches, such as another message shared into it. Cite the original instead, where Homing can read it.');
   const text = paragraphs(message.text);
@@ -198,8 +199,8 @@ export function messageExcerpt(message: Message, where: Conversation, words?: st
     : 'text' in value && value.text !== null ? quoted(value.text) : 'unknown';
   return [
     `From: ${nameOf(writerOf(message.by))}`,
-    `Date: ${message.at ? when(message.at) : 'unknown'}`,
-    ...(message.edited ? [`Edited: ${when(message.edited)}`] : []),
+    `Date: ${message.at ? stamped(message.at) : 'unknown'}`,
+    ...(message.edited ? [`Edited: ${stamped(message.edited)}`] : []),
     `${label}: ${named}`,
     '',
     kept || '(no text)',

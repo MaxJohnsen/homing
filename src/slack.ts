@@ -14,7 +14,8 @@
 
 import { chat, hitFound, messageItem, type Conversation, type Hit, type Message, type Writer } from './chat.ts';
 import type { Access, Connector, Found, Grant, Item, Party, Tokens } from './connectors.ts';
-import { oneLine, when } from './places.ts';
+import { oneLine } from './places.ts';
+import { stamped } from './times.ts';
 
 /** How this Homing signs people in with Slack: its own Slack app, made from the manifest. */
 export interface SlackSettings {
@@ -775,7 +776,7 @@ export function readable(text: string, names: Names): string {
     if (target.startsWith('!subteam^')) return label ? `@${label.replace(/^@/, '')}` : '@a group';
     if (target.startsWith('!date^')) {
       const seconds = Number(target.split('^')[1]);
-      return label || (Number.isFinite(seconds) ? when(new Date(seconds * 1000)) : 'a date');
+      return label || (Number.isFinite(seconds) ? stamped(new Date(seconds * 1000)) : 'a date');
     }
     if (target.startsWith('!')) return label || target.slice(1);
     const address = decoded(target);

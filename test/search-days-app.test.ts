@@ -141,7 +141,7 @@ test('“what’s on today?” is one search with the day: the agenda, the mail 
   assert.ok(took < searchTimeLimit, `took ${Math.round(took)} ms`);
   assert.equal(
     today.text.split('\n')[0],
-    "On 2027-01-05, the whole day in UTC (Homing doesn't know the user's time zone: give theirs as timeZone, such as Europe/Oslo). Every time below is in that time zone. Knowledge wasn't searched, since no words were given.",
+    "On 2027-01-05, the whole day. To list the user's own days, give their time zone as timeZone, such as Europe/Oslo. Knowledge wasn't searched, since no words were given.",
   );
   // Her day, in order, each with its own time zone, since that isn't UTC, and nothing of Monday's.
   assert.deepEqual(agendaOf(today.text).map((line) => line.split(', organized by')[0]), [
@@ -502,10 +502,11 @@ test('a busy calendar goes on from the moment the first event left out starts, i
     calls++;
   } while (next && calls < 20);
   assert.ok(calls > 2 && calls < 20, `${calls} calls`);
-  // Every event, and once each, but what an answer said shows again: the conference, still on at each moment it went on from.
+  // Every event, each once but for what an answer said shows again: the conference, still on at each moment it went on from,
+  // and the meetings that start at the moment it goes on from, when it goes on among those starting together.
   assert.deepEqual([...counted.keys()].sort(), [conference, ...meetings].sort());
-  assert.ok(meetings.every((id) => counted.get(id) === 1));
-  assert.equal(counted.get(conference), 1 + again);
+  assert.equal([...counted.values()].reduce((sum, shown) => sum + shown, 0), counted.size + again);
+  assert.equal(counted.get(conference), calls);
   assert.ok(again > 0 && !counted.has(events.sync));
   await Promise.all([claude.close(), carasClaude.close()]);
 });
@@ -539,18 +540,18 @@ test('place takes one of the user’s own places, as an answer names it: anyone 
 
 test('a search by words shows the times it finds in one time zone, named once: the one asked for, or the user’s own', async () => {
   const { ana, events, mail, claude, carasClaude } = await world();
-  const utc = await claude.call('search', { query: 'Northwind budget' });
-  assert.ok(utc.text.includes("\n\nEvery time below is in UTC (Homing doesn't know the user's time zone: give theirs as timeZone, such as Europe/Oslo).\n\n"), utc.text);
+  const utc = await claude.answer('search', { query: 'Northwind budget' });
+  assert.ok(utc.text.startsWith("Days and times here are in UTC: Homing doesn't know the user's time zone until they use the app.\n\n"), utc.text);
   assert.ok(utc.text.includes(`, 2027-01-05 09:12, subject "Northwind budget, the numbers"`) && utc.text.includes(events.review), utc.text);
-  const oslo = await claude.call('search', { query: 'Northwind budget', timeZone: 'Europe/Oslo' });
+  const oslo = await claude.answer('search', { query: 'Northwind budget', timeZone: 'Europe/Oslo' });
   assert.equal(oslo.text.split('Europe/Oslo').length, 2, oslo.text);
-  assert.ok(oslo.text.includes('Every time below is in Europe/Oslo (as asked).') && oslo.text.includes(`, 2027-01-05 10:12, subject "Northwind budget, the numbers" (`), oslo.text);
+  assert.ok(oslo.text.startsWith('Days and times here are in Europe/Oslo, as asked.\n\n') && oslo.text.includes(`, 2027-01-05 10:12, subject "Northwind budget, the numbers" (`), oslo.text);
   assert.ok(oslo.text.includes(mail.late));
   assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Asia/Tokyo' })).status, 200);
-  const tokyo = await claude.call('search', { query: 'Northwind budget' });
-  assert.ok(tokyo.text.includes("Every time below is in Asia/Tokyo (the user's own, as Homing last saw it in the app).") && tokyo.text.includes(', 2027-01-05 18:12, subject'), tokyo.text);
+  const tokyo = await claude.answer('search', { query: 'Northwind budget' });
+  assert.ok(tokyo.text.startsWith("Days and times here are in Asia/Tokyo, the user's own time zone, as Homing last saw it in the app.\n\n") && tokyo.text.includes(', 2027-01-05 18:12, subject'), tokyo.text);
   // Nothing found live, no time zone said.
-  assert.doesNotMatch((await claude.call('search', { query: 'zebra crossing' })).text, /Every time below/);
+  assert.doesNotMatch((await claude.answer('search', { query: 'zebra crossing' })).text, /Days and times here/);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
@@ -567,8 +568,8 @@ test('days are the user’s: in the time zone asked for, or the one the app last
     oslo: microsoft.deliver(account, { from: ben, to: [me], subject: 'Oslo, half past midnight', html: '<p>G.</p>', at: at('2027-01-05T23:30:00') }),
   };
   const ids = (text: string) => idsOf(mailOf(text));
-  const losAngeles = await claude.call('search', { from: '2027-01-06', timeZone: 'America/Los_Angeles' });
-  assert.equal(losAngeles.text.split('\n')[0], "On 2027-01-06, the whole day in America/Los_Angeles (as asked). Every time below is in that time zone. Knowledge wasn't searched, since no words were given.");
+  const losAngeles = await claude.answer('search', { from: '2027-01-06', timeZone: 'America/Los_Angeles' });
+  assert.deepEqual(losAngeles.text.split('\n').slice(0, 3), ['Days and times here are in America/Los_Angeles, as asked.', '', "On 2027-01-06, the whole day. Knowledge wasn't searched, since no words were given."]);
   assert.ok(ids(losAngeles.text).includes(mail.laFirst) && ids(losAngeles.text).includes(mail.laLast));
   assert.ok(!ids(losAngeles.text).includes(mail.laBefore) && !ids(losAngeles.text).includes(mail.laAfter));
   assert.match(mailOf(losAngeles.text)[0], /^- arrived 2027-01-06 23:59 from "Ben Ek" <ben@beta\.test> to the user: "LA, last"/);
@@ -581,8 +582,8 @@ test('days are the user’s: in the time zone asked for, or the one the app last
   // Ana opens Homing in Oslo, so her assistant's days are Oslo's without naming it: mail at 00:30 there is Wednesday's.
   for (const zone of ['Europe/Oslo', 'Europe/Oslo']) assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: zone })).status, 200);
   assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Not a zone' })).status, 400);
-  const oslo = await claude.call('search', { from: '2027-01-06' });
-  assert.equal(oslo.text.split('\n')[0], "On 2027-01-06, the whole day in Europe/Oslo (the user's own, as Homing last saw it in the app). Every time below is in that time zone. Knowledge wasn't searched, since no words were given.");
+  const oslo = await claude.answer('search', { from: '2027-01-06' });
+  assert.deepEqual(oslo.text.split('\n').slice(0, 3), ["Days and times here are in Europe/Oslo, the user's own time zone, as Homing last saw it in the app.", '', "On 2027-01-06, the whole day. Knowledge wasn't searched, since no words were given."]);
   assert.ok(mailOf(oslo.text).some((line) => line.startsWith('- arrived 2027-01-06 00:30 from "Ben Ek" <ben@beta.test> to the user: "Oslo, half past midnight"')), oslo.text);
   // Tuesday's meeting at 10:00 UTC is at 11:00 in Oslo, whose offset W. Europe shares, so its own zone isn't named.
   const tuesday = await claude.call('search', { from: '2027-01-05' });
@@ -592,18 +593,18 @@ test('days are the user’s: in the time zone asked for, or the one the app last
   const pacific = microsoft.schedule(account, { subject: 'Seattle call', start: at('2027-01-05T17:00:00'), end: at('2027-01-05T17:30:00'), zone: 'Pacific Standard Time', organizer: me });
   assert.ok(agendaOf((await claude.call('search', { from: '2027-01-05' })).text).some((line) => line.startsWith('- 2027-01-05 18:00 to 18:30 (its own time zone: "Pacific Standard Time"): "Seattle call"') && line.endsWith(pacific)));
   // Given, the time zone asked for wins.
-  assert.match((await claude.call('search', { from: '2027-01-06', timeZone: 'UTC' })).text, /^On 2027-01-06, the whole day in UTC \(as asked\)\./);
+  assert.match((await claude.answer('search', { from: '2027-01-06', timeZone: 'UTC' })).text, /^Days and times here are in UTC, as asked\.\n\nOn 2027-01-06, the whole day\./);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
 test('from and until take a moment too, which until ends before, and a moment for from alone runs to the end of its day', async () => {
   const { mail, claude, carasClaude } = await world();
   const morning = await claude.call('search', { from: '2027-01-05T07:00:00Z', until: '2027-01-05T09:12:00Z' });
-  assert.ok(morning.text.startsWith('From 2027-01-05 07:00 until 2027-01-05 09:12 in UTC ('), morning.text);
+  assert.ok(morning.text.startsWith('From 2027-01-05 07:00 until 2027-01-05 09:12. '), morning.text);
   assert.deepEqual(idsOf(mailOf(morning.text)), [mail.early]);
   assert.deepEqual(idsOf(agendaOf(morning.text)), []);
   const rest = await claude.call('search', { from: '2027-01-05T09:00:00+01:00' });
-  assert.ok(rest.text.startsWith('From 2027-01-05 08:00 until 2027-01-06 00:00 in UTC ('), rest.text);
+  assert.ok(rest.text.startsWith('From 2027-01-05 08:00 until 2027-01-06 00:00. '), rest.text);
   assert.deepEqual(idsOf(mailOf(rest.text)), [mail.late]);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
@@ -678,8 +679,8 @@ test('going on repeats the time zone the search was given, so the next part read
     const seen = idsOf(read(first.text));
     let next: { timeZone?: string } | undefined = on;
     for (let calls = 0; next && calls < 10; calls++) {
-      const part = await claude.call('search', { from: '2027-01-06', ...next });
-      assert.match(part.text.split('\n')[0], / in America\/Los_Angeles \(as asked\)\./);
+      const part = await claude.answer('search', { from: '2027-01-06', ...next });
+      assert.match(part.text, /^Days and times here are in America\/Los_Angeles, as asked\.\n/);
       seen.push(...idsOf(read(part.text)));
       next = read === mailOf ? goesOn(part.text) : goesOnFrom(part.text);
     }
@@ -693,11 +694,11 @@ test('going on repeats the time zone the search was given, so the next part read
 
 test('a time zone is kept and shown by its canonical name, as search is given it and as the app posts it', async () => {
   const { ana, claude, carasClaude } = await world();
-  assert.match((await claude.call('search', { from: '2027-01-06', timeZone: 'asia/tokyo' })).text, /^On 2027-01-06, the whole day in Asia\/Tokyo \(as asked\)\./);
+  assert.match((await claude.answer('search', { from: '2027-01-06', timeZone: 'asia/tokyo' })).text, /^Days and times here are in Asia\/Tokyo, as asked\./);
   assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'europe/oslo' })).status, 200);
   const [{ zone }] = await admin<{ zone: string }[]>`select time_zone as zone from people where id = ${ana.id}`;
   assert.equal(zone, 'Europe/Oslo');
-  assert.match((await claude.call('search', { from: '2027-01-06' })).text, /^On 2027-01-06, the whole day in Europe\/Oslo \(the user's own, as Homing last saw it in the app\)\./);
+  assert.match((await claude.answer('search', { from: '2027-01-06' })).text, /^Days and times here are in Europe\/Oslo, the user's own time zone, as Homing last saw it in the app\./);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
@@ -744,15 +745,15 @@ test('Cara’s assistant learns nothing of Ana’s calendar or mailbox by days, 
   assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Pacific/Auckland' })).status, 200);
   const asked = microsoft.asked.graph;
   for (const input of [{ from: '2027-01-05' }, { from: '2027-01-04', until: '2027-01-10', space: `space:${acme}` }, { query: 'Gunnar budget', from: '2027-01-04', until: '2027-01-10' }]) {
-    const found = await carasClaude.call('search', input);
+    const found = await carasClaude.answer('search', input);
     assert.ok(!found.failed, found.text);
     assert.equal(found.text.split('\n\n').at(-1), 'The user has no mailbox or calendar connected to Homing that this search reaches.');
-    assert.match(found.text, /^(On|From) .* in UTC \(Homing doesn't know the user's time zone/);
+    assert.match(found.text, /^Days and times here are in UTC: Homing doesn't know the user's time zone/);
     for (const hers of [account.address, places.mailbox, places.calendar, events.review, mail.late, 'Northwind budget', 'Lunch', 'Auckland']) assert.ok(!found.text.includes(hers), `${hers}\n${found.text}`);
   }
   assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
   // Ana's own search of the same day has them, in her time zone.
-  const hers = await claude.call('search', { from: '2027-01-05' });
+  const hers = await claude.answer('search', { from: '2027-01-05' });
   assert.ok(hers.text.includes(mail.late) && hers.text.includes('Pacific/Auckland'));
   await Promise.all([claude.close(), carasClaude.close()]);
 });
@@ -798,9 +799,9 @@ test('days that aren’t days, until before from, more than 62 days, and neither
   assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
   // 62 days is fine, and so is the last day Postgres takes.
   const most = await claude.call('search', { from: '2027-01-01', until: '2027-03-03' });
-  assert.ok(!most.failed && most.text.startsWith('From 2027-01-01 to 2027-03-03, whole days in UTC ('), most.text);
+  assert.ok(!most.failed && most.text.startsWith('From 2027-01-01 to 2027-03-03, whole days. '), most.text);
   const last = await claude.call('search', { from: '9999-12-31' });
-  assert.ok(!last.failed && last.text.startsWith('On 9999-12-31, the whole day in UTC ('), last.text);
+  assert.ok(!last.failed && last.text.startsWith('On 9999-12-31, the whole day. '), last.text);
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 

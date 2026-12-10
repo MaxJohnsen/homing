@@ -136,7 +136,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
       'Number: "2026-118"',
       'Customer: "Northwind"',
       'Amount: "NOK 240 000"',
-      'Due: 2026-11-30 00:00 UTC',
+      'Due: 2026-11-30 00:00',
       'Status: "Sent"',
       '',
       'To keep something it says, `remember` it with this invoice\'s reference as a source: Homing keeps its number, customer, amount, due date and status.',

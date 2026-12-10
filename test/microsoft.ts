@@ -380,6 +380,8 @@ export class MicrosoftStandIn {
   private attachmentTypes: AttachmentTypes = 'as documented';
   /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
   private onFetch?: () => Promise<void>;
+  /** Who waits for Homing to ask Graph something, by what. */
+  private arrivals: { asked: RegExp; resolve: () => void }[] = [];
   /** Events deleted or cancelled, which Outlook keeps in Deleted Items. */
   readonly deletedEvents: CalendarEntry[] = [];
   /** Accounts whose sends Graph refuses, with its code for why. */
@@ -570,6 +572,14 @@ export class MicrosoftStandIn {
   }
 
   /**
+   * Resolves the next time Homing asks Graph something that matches, as "POST /v1.0/me/messages/…/move",
+   * as it arrives, before Graph answers it: with a slow mailbox, there's time to change something meanwhile.
+   */
+  arrival(asked: RegExp): Promise<void> {
+    return new Promise((resolve) => this.arrivals.push({ asked, resolve }));
+  }
+
+  /**
    * Outlook saves an email again without anyone changing what it says, as when the owner opens a
    * draft: other HTML around the same words, spaced and broken into lines its own way, recipients
    * and attachments in another order, the recipients named and cased as the directory has them, its
@@ -755,6 +765,9 @@ export class MicrosoftStandIn {
     if ((method === 'GET' || translating || searching || scheduling || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
       if (writing) this.asked.changes++;
+      const arrived = this.arrivals.filter((one) => one.asked.test(`${method} ${url.pathname}`));
+      this.arrivals = this.arrivals.filter((one) => !arrived.includes(one));
+      for (const one of arrived) one.resolve();
       const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
       const held = bearer ? this.accessTokens.get(bearer) : undefined;
       if (!held || held.expiresAt < Date.now()) return { status: 401, body: { error: { code: 'InvalidAuthenticationToken' } } };

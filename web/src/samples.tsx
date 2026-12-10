@@ -242,6 +242,11 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/space': { label: 'The card for a space Claude suggests', render: () => <CardPreview sample="space" /> },
   '/card-preview/done': { label: 'The card after a change that needed no approval', render: () => <CardPreview sample="done" /> },
   '/card-preview/refused': { label: 'The card when Homing refused a change', render: () => <CardPreview sample="refused" /> },
+  '/card-preview/send': { label: 'The card for sending an email', render: () => <CardPreview sample="send" /> },
+  '/card-preview/send-changed': { label: 'The card for an email changed in Outlook as it’s sent', render: () => <CardPreview sample="send-changed" /> },
+  '/card-preview/invitation': { label: 'The card for sending an invitation', render: () => <CardPreview sample="invitation" /> },
+  '/card-preview/update': { label: 'The card for sending a change to a meeting', render: () => <CardPreview sample="update" /> },
+  '/card-preview/decline': { label: 'The card for declining an invitation', render: () => <CardPreview sample="decline" /> },
 };
 
 /** The decision page, deciding on the sample instead of the server. */

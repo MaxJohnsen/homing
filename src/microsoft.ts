@@ -15,12 +15,13 @@ import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObje
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import {
-  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, isZone, offsetIn, shownOf, startPassed, wallTime,
+  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
 import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
+import { isZone, offsetIn, wallTime } from './times.ts';
 
 /** How this Homing signs people in with Microsoft: its app registration in Microsoft Entra ID. */
 export interface MicrosoftSettings {
@@ -271,6 +272,25 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
             return { waiting: now.inDrafts ? 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' : null };
           },
           refusal: sendRefusal,
+          // Once it won't be sent: to Deleted Items, while it's a draft in Drafts as Homing wrote it, never one its owner changed, sent or is sending.
+          // Graph can't make a move depend on that, so it's read once more after: one sent or changed meanwhile goes back where it was.
+          discard: async (access, mail) => {
+            const use = await asking(set(), access);
+            const before = await checkDraft(use, mail.draft, mail.from);
+            if (!before) return 'gone';
+            if (!before.draft) return 'sent';
+            if (!before.inDrafts || before.shown !== mail.shown) return 'kept';
+            const move = (to: string) => use.change('POST', `/v1.0/me/messages/${encodeURIComponent(mail.draft)}/move`, { destinationId: to }).catch(gone);
+            const moved = await move('deleteditems');
+            const after = moved && (await checkDraft(use, mail.draft, mail.from));
+            if (!moved || !after) return 'gone';
+            if (!after.draft || after.shown !== mail.shown) {
+              await move(after.draft ? 'drafts' : 'sentitems');
+              return after.draft ? 'kept' : 'sent';
+            }
+            await access.acted(typeof moved.id === 'string' && graphIds.test(moved.id) ? moved.id : mail.draft, outlookLink(moved.webLink));
+            return 'discarded';
+          },
         } satisfies Sends<OutgoingMail>,
       },
       calendar: {

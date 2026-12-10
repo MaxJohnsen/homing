@@ -283,7 +283,8 @@ describe('versions', () => {
     assert.equal(named.text, `Acme already has a document of the user’s called "Minutes.txt" (source:${earlier}, added ${new Date().toISOString().slice(0, 10)}). For a newer version of it, give replaces with that reference; to keep both, give this one another name. Nothing was added.`);
     const [one, two] = [await linkFor(claude, { space: ref, name: 'Agenda.txt' }), await linkFor(claude, { space: ref, name: 'Agenda.txt' })];
     assert.equal((await send(one, 'Agenda: the launch.')).status, 201);
-    assert.match((await send(two, 'Agenda: the budget.')).text, /^Acme already has a document of the user’s called "Agenda\.txt" \(source:[0-9a-f-]{36}, added [\d-]+\)\. .* Nothing was kept\.$/);
+    // A link answers outside any call, so no zone is named at its top, and its day names UTC.
+    assert.match((await send(two, 'Agenda: the budget.')).text, /^Acme already has a document of the user’s called "Agenda\.txt" \(source:[0-9a-f-]{36}, added [\d-]+ UTC\)\. .* Nothing was kept\.$/);
 
     // A newer version takes its place in search and the list; the earlier one still opens, saying so.
     const newer = referenceIn((await addByLink(claude, { space: ref, name: 'Minutes.txt', replaces: `source:${earlier}` }, 'Minutes, final.\nThe launch is in June.\n')).text)[1];
@@ -324,7 +325,7 @@ describe('removing', () => {
     });
     assert.deepEqual(await addByLink(claude, { space: ref, name: 'Call again.md' }, text).then(({ status, text }) => ({ status, text })), {
       status: 409,
-      text: `The user removed this document on ${today}. Only they put it back, in Homing. Nothing was added.`,
+      text: `The user removed this document on ${today} UTC. Only they put it back, in Homing. Nothing was added.`,
     });
     // Homing has no action for an assistant to remove or restore one, and the store refuses one on its own.
     assert.equal((await claude.call('act', { action: 'document.remove', input: { document: `source:${document}` } })).failed, true);
@@ -375,7 +376,7 @@ describe('removing', () => {
     // Sending its file again is refused.
     assert.deepEqual(await addByLink(claude, { space: ref, name: 'Board again.txt' }, first).then(({ status, text }) => ({ status, text })), {
       status: 409,
-      text: `The user removed this document on ${today}. Only they put it back, in Homing. Nothing was added.`,
+      text: `The user removed this document on ${today} UTC. Only they put it back, in Homing. Nothing was added.`,
     });
     // With the newer one removed too, none is current; put back, it is, though the one before it stays removed.
     assert.equal((await ana.browser.json(`/api/sources/${v2}/remove`, {})).status, 200);

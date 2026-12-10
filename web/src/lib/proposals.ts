@@ -136,6 +136,8 @@ export interface EmailSendData extends Sending {
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
+  /** Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed or moved in Outlook, sent from Outlook, or deleted there, or null while it's still in Drafts. */
+  draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
 }
 
 /**
@@ -476,6 +478,14 @@ export function eitherOf(names: string[]): string {
   return names.length <= 1 ? (names[0] ?? 'its admins') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`;
 }
 
+/** Where an email's draft is once Homing sent nothing, as Homing found it. */
+const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
+  discarded: ' Its draft is in your Deleted Items, where you can get it back.',
+  kept: ' Homing left its draft as it is, since it was changed or moved in Outlook.',
+  sent: ' It was sent from Outlook already, not by Homing.',
+  gone: ' Its draft was deleted in Outlook.',
+};
+
 /**
  * What happened, once it is decided, sent, expired, or no longer possible. Undefined while it waits
  * for the reader. A request someone sent waits for the space's admins, so for them it's sent.
@@ -486,9 +496,15 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const yours = Boolean(request?.yours);
   // Withdrawn by you or your assistant: it ended without being decided. Sharing ends when the page moves.
   if (state === 'withdrawn' && proposal.movedTo) return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy} moved its page to ${proposal.movedTo} before you decided it, so nothing was shared.` };
-  // What's left once nothing was sent: an email's draft; nothing in the calendar changed.
-  const left = proposal.send?.what === 'email' ? ' It’s still in your Drafts.' : proposal.send ? ' Nothing in your calendar changed.' : '';
-  if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'}, so nothing was sent.${left}` };
+  // What's left once Homing sent nothing: an email's draft, in Deleted Items, left as it was changed or moved, deleted, or still in Drafts; nothing in the calendar changed.
+  // An email sent from Outlook all the same says so instead.
+  const draft = proposal.send?.what === 'email' ? proposal.send.draft : undefined;
+  const left = proposal.send?.what === 'email'
+    ? draft ? draftLeft[draft] : ' It’s still in your Drafts.'
+    : proposal.send ? ' Nothing in your calendar changed.' : '';
+  const withdrew = proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it';
+  if (draft === 'sent') return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: 'Sent from Outlook', detail: `${state === 'withdrawn' ? `${withdrew}.` : ''}${draftLeft.sent}`.trim() };
+  if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
   if (action === 'send' && proposal.send) {
     const { send } = proposal;

@@ -5,11 +5,12 @@ import { archivePage, archivesSeen, current, itemColumns, publicationOf, publish
 import { readSkill } from './skills.ts';
 import { outside, type OutgoingMail } from './mail.ts';
 import type { OutgoingEvent } from './calendar.ts';
-import type { Party } from './connectors.ts';
+import type { Party, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
+import { when } from './times.ts';
 
 export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send';
 
@@ -72,6 +73,12 @@ export interface Proposal {
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
   outcomeAt: Date | null;
   result: string | null;
+  /**
+   * For an email whose send ended without going, what became of its draft: discarded to Deleted
+   * Items, kept as it is since it was changed or moved in Outlook, sent from Outlook, or gone from
+   * it, or null while it's still in Drafts as far as Homing knows.
+   */
+  draft: Unsent | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -309,7 +316,7 @@ async function ruleChange(
   const person = personOf(s.principal);
   if (!person) throw new AccessDenied('Only a person can approve changes to rules.');
   const space = (await listSpaces(s)).find((candidate) => candidate.id === input.spaceId);
-  if (!space) throw new AccessDenied('There is no space with that reference that you can see.');
+  if (!space) throw new AccessDenied('There is no space with that reference that you can see.', 'not found');
 
   if (input.action === 'add rule') {
     const shared = input.shared ?? false;
@@ -327,7 +334,7 @@ async function ruleChange(
   // Only rules in the space itself, not ones reaching it from above, which are changed where they are.
   const rule = await ruleFor(s, input.ruleId);
   if (!rule?.current || rule.spaceId !== space.id) {
-    throw new AccessDenied('There is no rule with that reference in this space that you can see.');
+    throw new AccessDenied('There is no rule with that reference in this space that you can see.', 'not found');
   }
   return {
     spaceId: space.id,
@@ -353,7 +360,7 @@ async function notTwice(s: Session, space: Space, text: string, shared: boolean)
   await s.tx`select pg_advisory_xact_lock(hashtext('homing.suggest:' || ${personOf(s.principal)!}))`;
   const same = (other: string | undefined) => other !== undefined && ruleText(other) === ruleText(text);
   const rule = (await rulesFor(s, space.id)).find((candidate) => candidate.spaceId === space.id && !candidate.includedIn && same(candidate.body) && (candidate.privateTo === null || !shared));
-  if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`);
+  if (rule) throw new AccessDenied(`That rule is already in ${space.name} (item:${rule.id}); nothing changed.`, 'already');
   // A plan that creates a space adds its rules there, not here.
   const waiting = await s.tx<(Pick<Proposal, 'id' | 'change'> & { state: string })[]>`
     select id, change, state from proposals
@@ -364,7 +371,7 @@ async function notTwice(s: Session, space: Space, text: string, shared: boolean)
   const proposal = waiting.find(({ change }) => same(change.text) || (change.steps ?? []).some((step) => step.action === 'add rule' && same(step.text)));
   if (proposal) {
     const who = proposal.state === 'requested' ? "the space's admins" : "the user's approval";
-    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`);
+    throw new AccessDenied(`That rule already waits for ${who} in proposal:${proposal.id}; nothing changed.`, 'waiting for the user');
   }
 }
 
@@ -402,10 +409,13 @@ export async function proposeInclude(
 /** Why Homing won't make a suggestion: one is already waiting, or the person declined this one. */
 export class NotSuggested extends Error {
   readonly proposalId: string;
+  /** Whether the user said no to it before, rather than one waiting for them. */
+  readonly declined: boolean;
 
-  constructor(message: string, proposalId: string) {
+  constructor(message: string, proposalId: string, { declined = false } = {}) {
     super(message);
     this.proposalId = proposalId;
+    this.declined = declined;
   }
 }
 
@@ -460,7 +470,7 @@ async function rare(s: Session, name: string) {
       and (state in ('rejected', 'withdrawn') or (state = 'open' and expires_at <= now()))
     limit 1
   `;
-  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${declined.at.toISOString().slice(0, 10)}. Don't suggest it again.`, declined.id);
+  if (declined) throw new NotSuggested(`The user didn’t create a space called ${name} when it was suggested on ${when(declined.at, 'day')}. Don't suggest it again.`, declined.id, { declined: true });
 }
 
 /**
@@ -568,9 +578,9 @@ export async function suggestArchive(s: Session, input: { spaceId: string; why?:
         and (state in ('approved', 'rejected') or (state = 'withdrawn' and not coalesce((change->>'asked')::boolean, false)))
       order by decided_at desc limit 1
     `;
-    const on = kept?.at.toISOString().slice(0, 10);
-    if (kept?.approved) throw new NotSuggested(`${space.name} was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
-    if (kept) throw new NotSuggested(`The user kept ${space.name} open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
+    const on = kept && when(kept.at, 'day');
+    if (kept?.approved) throw new NotSuggested(`${space.name} was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id, { declined: true });
+    if (kept) throw new NotSuggested(`The user kept ${space.name} open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id, { declined: true });
   }
   return insertProposal(s, { spaceId: space.id, action: 'archive space', itemId: null, change: asked ? { asked } : {}, request: false, reason: input.why?.trim() || null });
 }
@@ -616,9 +626,9 @@ export async function proposePageArchive(s: Session, input: { pageId: string; re
         and (state in ('approved', 'rejected') or (state = 'withdrawn' and not coalesce((change->>'asked')::boolean, false)))
       order by decided_at desc limit 1
     `;
-    const on = kept?.at.toISOString().slice(0, 10);
-    if (kept?.approved) throw new NotSuggested(`“${page.title}” was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id);
-    if (kept) throw new NotSuggested(`The user kept “${page.title}” open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id);
+    const on = kept && when(kept.at, 'day');
+    if (kept?.approved) throw new NotSuggested(`“${page.title}” was reopened after the user archived it on ${on}. Don't suggest archiving it again unless they ask.`, kept.id, { declined: true });
+    if (kept) throw new NotSuggested(`The user kept “${page.title}” open when archiving it was proposed on ${on}. Don't suggest it again unless they ask.`, kept.id, { declined: true });
   }
   return insertProposal(s, {
     spaceId: page.spaceId,
@@ -765,7 +775,7 @@ export async function proposePlan(
       await stepFits(s, destination, step);
     } catch (error) {
       if (error instanceof SpaceRefused) throw new SpaceRefused(error.reason, `Change ${index + 1}: ${error.message}`);
-      if (error instanceof AccessDenied) throw new AccessDenied(`Change ${index + 1}: ${error.message}`);
+      if (error instanceof AccessDenied) throw new AccessDenied(`Change ${index + 1}: ${error.message}`, error.refusal);
       throw error;
     }
   }
@@ -1976,6 +1986,7 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
     // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
     shown: mail.shown,
+    draft: proposal.draft,
   };
 }
 
@@ -2077,7 +2088,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.
     (
       select jsonb_strip_nulls(jsonb_build_object('space', x.space_included, 'skill', x.skill_included)) from (

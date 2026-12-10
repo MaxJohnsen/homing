@@ -11,12 +11,13 @@ import { after, afterEach, before, beforeEach, describe, test } from 'node:test'
 import { strFromU8, unzipSync } from 'fflate';
 import { authDatabaseUrl } from '../src/db.ts';
 import { bundleManifest } from '../src/export.ts';
-import { searchTimeLimit, when } from '../src/places.ts';
+import { searchTimeLimit } from '../src/places.ts';
+import { stamped } from '../src/times.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { readingScopes, searchScopes, slackConnector } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, member, db, type Member } from './helpers.ts';
+import { admin, as, member, db, until, type Member } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { SlackStandIn, type Person } from './slack.ts';
 
@@ -75,8 +76,9 @@ async function assistantOf(who: Member): Promise<Session> {
   return assistant.open();
 }
 
-/** When a message was written, as Homing shows it. */
-const at = (ts: string) => when(new Date(Number(ts.split('.')[0]) * 1000));
+/** When a message was written, as an answer tells it in UTC, Ana's zone until she uses the app, and as a source keeps it, in UTC, named. */
+const at = (ts: string) => new Date(Number(ts.split('.')[0]) * 1000).toISOString().slice(0, 16).replace('T', ' ');
+const stamp = (ts: string) => stamped(new Date(Number(ts.split('.')[0]) * 1000));
 
 /**
  * Ana and Cara in Acme, and Ben at Beta, in Homing; in Slack, Acme's workspace, where all three are
@@ -319,10 +321,12 @@ test('a thread of 250 replies goes on, a hundred at a time, with none skipped or
   const replies = Array.from({ length: 250 }, (_, n) => slack.post(channel, { user: n % 2 ? people.ana : people.ben, text: `Reply ${n + 1}.`, thread, sameSecond: n % 3 !== 0 }));
   const seen: string[] = [];
   let next = `${thread}`;
+  let reads = 0;
   for (let answers = 0; ; answers++) {
     assert.ok(answers < 5, 'it ends');
     const asked = slack.asked['conversations.replies'] ?? 0;
     const read = (await claude.call('read', { ref: `slack:${place}:${channel}/${next}` })).text;
+    reads++;
     assert.ok((slack.asked['conversations.replies'] ?? 0) - asked <= 2, 'two requests at most');
     const listed = [...read.matchAll(new RegExp(`\\(slack:${place}:${channel}/${thread}/(\\d+\\.\\d+)\\)`, 'g'))].map((match) => match[1]);
     assert.ok(listed.length <= 100);
@@ -339,6 +343,10 @@ test('a thread of 250 replies goes on, a hundred at a time, with none skipped or
   const missing = `${replies[150].split('.')[0]}.999999`;
   assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${thread}/${missing}` }), { failed: true, text: `That message isn't in the user's chat ${w.address} any more.` });
   await closeAll(w);
+  // The record of each read keeps the reference by its kind and holds one message, cut while the thread goes on past what it shows.
+  const calls = async () => (await admin<{ asked: object; held: object; refusal: string | null }[]>`select asked, held, refusal from assistant_calls where private_to = ${w.ana.id} order by at, nth`).map((call) => [call.asked, call.held, call.refusal]);
+  await until(async () => (await calls()).length === reads + 1);
+  assert.deepEqual(await calls(), [...Array(reads).fill([{ ref: 'slack' }, { messages: 1, cut: true }, null]), [{ ref: 'slack' }, {}, 'not found']]);
 });
 
 test('a thread of a hundred long replies goes on over several answers of about 20,000 characters, with none skipped or twice', async () => {
@@ -647,7 +655,7 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     // On Ana's private side in Acme, read through her connection, with who could see it unknown, and nothing but the passage, who wrote it, when and where.
     const kept = [
       'From: "Cara Lund"',
-      `Date: ${at(review)}`,
+      `Date: ${stamp(review)}`,
       'In the private channel: "acme-launch"',
       '',
       "Review moved to 19 December. @Ben Moe can't make the 12th, and the test plan isn't done.",
@@ -673,7 +681,7 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     const again = await claude.call('remember', { space: `space:${acme}`, text: 'The review moved again.', sources: [{ reference }] });
     assert.ok(!again.failed, again.text);
     const edited = (await sourcesOf(ana)).at(-1)!.excerpt;
-    assert.match(edited, new RegExp(`^From: "Cara Lund"\nDate: ${at(review)}\nEdited: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\nIn the private channel: "acme-launch"\n\nReview moved to 20 December\\.$`));
+    assert.match(edited, new RegExp(`^From: "Cara Lund"\nDate: ${stamp(review)}\nEdited: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\nIn the private channel: "acme-launch"\n\nReview moved to 20 December\\.$`));
 
     // The app's view of it names whose message it is, the conversation and the time, and says Homing read it in Ana's chat. Cara can't open it.
     const view = await ana.browser.json(`/api/sources/${source.id}`);
@@ -742,17 +750,17 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     assert.deepEqual([reply.reference, reply.conversation, reply.excerpt], [
       `slack:${place}:${channel}/${review}/${replies[1]}`,
       `${channel}/${review}`,
-      ['From: "Ben Moe"', `Date: ${at(replies[1])}`, 'In the private channel: "acme-launch"', '', '19th works.'].join('\n'),
+      ['From: "Ben Moe"', `Date: ${stamp(replies[1])}`, 'In the private channel: "acme-launch"', '', '19th works.'].join('\n'),
     ]);
 
     // A message outside a thread keeps nothing of the ten before it.
     const later = slack.post(channel, { user: people.ana, text: 'Room 4 is booked for the review.' });
-    assert.equal((await cite(`slack:${place}:${channel}/${later}`)).excerpt, ['From: "Ana Berg"', `Date: ${at(later)}`, 'In the private channel: "acme-launch"', '', 'Room 4 is booked for the review.'].join('\n'));
+    assert.equal((await cite(`slack:${place}:${channel}/${later}`)).excerpt, ['From: "Ana Berg"', `Date: ${stamp(later)}`, 'In the private channel: "acme-launch"', '', 'Room 4 is booked for the review.'].join('\n'));
 
     // An app says it's one, by the name it chose, which says nothing of who wrote it.
     const deploys = slack.post(channel, { text: 'Build 902 is live on staging.', more: { subtype: 'bot_message', bot_id: 'B0DEPLOYS1', username: 'Cara\u202e Lund' } });
     const app = await cite(`slack:${place}:${channel}/${deploys}`, 'Build 902 is live');
-    assert.equal(app.excerpt, ['From: "Cara Lund", an app', `Date: ${at(deploys)}`, 'In the private channel: "acme-launch"', '', 'Build 902 is live on staging.'].join('\n'));
+    assert.equal(app.excerpt, ['From: "Cara Lund", an app', `Date: ${stamp(deploys)}`, 'In the private channel: "acme-launch"', '', 'Build 902 is live on staging.'].join('\n'));
     const view = (await w.ana.browser.json(`/api/sources/${app.id}`)).body;
     assert.deepEqual([view.readFrom, view.excerpt], ['chat', app.excerpt]);
 
@@ -761,7 +769,7 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     const direct = slack.direct(people.ana, dag);
     const signed = slack.post(direct, { user: dag, text: 'The contract is\u200b signed.\n\nIt goes to <@' + people.cara.id + '> for filing on Friday.' });
     const contract = await cite(`slack:${place}:${direct}/${signed}`, 'goes to @Cara Lund for filing');
-    assert.equal(contract.excerpt, ['From: "Dag Holm"', `Date: ${at(signed)}`, 'In a direct message with: "Dag Holm"', '', 'It goes to @Cara Lund for filing on Friday.'].join('\n'));
+    assert.equal(contract.excerpt, ['From: "Dag Holm"', `Date: ${stamp(signed)}`, 'In a direct message with: "Dag Holm"', '', 'It goes to @Cara Lund for filing on Friday.'].join('\n'));
     assert.equal((await cite(`slack:${place}:${direct}/${signed}`)).excerpt.split('\n\n')[1], 'The contract is signed. It goes to @Cara Lund for filing on Friday.');
     for (const one of await sourcesOf(ana)) assert.doesNotMatch(one.excerpt, /[\u202e\u200b]/u);
     await closeAll(w);
@@ -795,7 +803,7 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     assert.doesNotMatch(opened, /no text of its own/);
     const saved = await claude.call('remember', { space: `space:${acme}`, text: 'Build-2 is nearly full.', sources: [{ reference: its, excerpt: 'Disk usage is at 91%' }] });
     assert.ok(!saved.failed, saved.text);
-    assert.equal((await sourcesOf(ana))[0].excerpt, ['From: "Alerts", an app', `Date: ${at(alert)}`, 'In the private channel: "acme-launch"', '', 'Disk usage is at 91% on build-2.'].join('\n'));
+    assert.equal((await sourcesOf(ana))[0].excerpt, ['From: "Alerts", an app', `Date: ${stamp(alert)}`, 'In the private channel: "acme-launch"', '', 'Disk usage is at 91% on build-2.'].join('\n'));
     await closeAll(w);
   });
 
