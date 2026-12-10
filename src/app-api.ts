@@ -1121,11 +1121,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (route.name === 'choose place' && typeof body.resource !== 'string') return answer(res, 400, { field: 'resource', message: `Choose one of the ${connector.kinds[route.kind].words.places}.` });
         try {
           if (route.name === 'places to choose') {
-            // What the account reaches now, as the system lists it, by name, each saying whether it's in this space already.
-            const places = await placesToChoose(app, { person }, route.connection, route.kind);
-            if (!places) return answer(res, 404, nothing);
-            places.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
-            json(res, 200, { places: places.map((place) => ({ ...place, added: added.includes(place.resource) })) });
+            // What the account reaches now, as the system lists it, by name, each saying whether it's in this space already, and whether there are more than it lists at once.
+            const found = await placesToChoose(app, { person }, route.connection, route.kind);
+            if (!found) return answer(res, 404, nothing);
+            const places = found.places.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+            json(res, 200, { places: places.map((place) => ({ ...place, added: added.includes(place.resource) })), cut: Boolean(found.cut) });
           } else {
             // Only one the account reaches now, as the system lists it, added on the person's private side of the space.
             const id = await choosePlace(app, { person, direct: true }, route.id, route.connection, route.kind, body.resource as string);

@@ -6,8 +6,12 @@
 
 import type { Envelope, Item, Words } from './connectors.ts';
 import { documentBytes, fileText } from './documents.ts';
+import { withoutHidden } from './framing.ts';
 
-/** How Homing words a repository and the files in it. */
+/**
+ * How Homing words a repository and the files in it. Nothing of a file is kept as a source yet, so
+ * `remember` refuses one, and neither context nor `read` offers it.
+ */
 export const repository: Words = {
   place: 'repository',
   places: 'repositories',
@@ -16,11 +20,10 @@ export const repository: Words = {
   anItem: 'a file',
   title: 'path',
   lost: 'or it was renamed, moved or deleted',
-  keeps: 'its path and the commit it was read at',
 };
 
 /** How Homing words a folder in a repository, beside its files. */
-const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path', keeps: 'its path and the commit it was read at' };
+const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path' };
 
 /**
  * A part of a path as a reference writes it: what survives being repeated as it is, and every other
@@ -30,10 +33,11 @@ const part = String.raw`(?!\.\.?(?:[/@]|$))(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 
 /**
  * What the id of a file or folder in a repository is made of: its path, or / for the root, and @
- * and the whole id of the commit it's pinned to, if it is. Never #, which percent-encoding writes
- * as %23, so a place in a file's text can follow it.
+ * and the whole id of the commit it's pinned to, if it is. A path may end in one /, as a folder's
+ * does where a folder lists it. Never #, which percent-encoding writes as %23, so a place in a
+ * file's text can follow it.
  */
-export const ids = new RegExp(String.raw`^(?:/|${part}(?:/${part})*)(?:@[0-9a-f]{40})?$`);
+export const ids = new RegExp(String.raw`^(?:/|${part}(?:/${part})*/?)(?:@[0-9a-f]{40})?$`);
 
 /** A path as a reference writes it: A to Z, a to z, 0 to 9, ., _, ~, - and / as they are, and every other byte of its UTF-8 as % and two hex digits. The root is /. */
 export function pathId(path: string): string {
@@ -48,12 +52,14 @@ export function pathId(path: string): string {
 
 /**
  * The path an id names, '' for the root, and the commit it's pinned to, if it is, or undefined when
- * it isn't written as pathId writes it, such as a / percent-encoded, whatever case its hex digits are.
+ * it isn't written as pathId writes it, such as a / percent-encoded, whatever case its hex digits
+ * are. A / it ends in, as a folder's does where a folder lists it, names the same path without it.
  */
 export function pathOf(id: string): { path: string; commit?: string } | undefined {
-  const [, written, commit] = /^([^@]+)(?:@([0-9a-f]{40}))?$/.exec(id) ?? [];
-  if (!written || !ids.test(id)) return undefined;
-  if (written === '/') return { path: '', ...(commit && { commit }) };
+  const [, whole, commit] = /^([^@]+)(?:@([0-9a-f]{40}))?$/.exec(id) ?? [];
+  if (!whole || !ids.test(id)) return undefined;
+  if (whole === '/') return { path: '', ...(commit && { commit }) };
+  const written = whole.replace(/\/$/, '');
   let path: string;
   try {
     const bytes = Uint8Array.from(written.match(/%[0-9A-Fa-f]{2}|[^%]/g) ?? [], (piece) => (piece.length === 3 ? parseInt(piece.slice(1), 16) : piece.charCodeAt(0)));
@@ -70,11 +76,14 @@ const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
 
 /**
  * Whether Homing never reads a file, for anyone: one whose name is .env or starts with .env., in any
- * case, or, once its text is known, one holding a private key. A floor, not a scan for secrets.
+ * case, or, once its text is known, one holding a private key, as it is and as `read` would show it,
+ * without what hides text, so a hidden character can't split a key's first line. A floor, not a
+ * scan for secrets.
  */
 export function neverRead(name: string, text?: string): boolean {
   const named = name.toLowerCase();
-  return named === '.env' || named.startsWith('.env.') || (text !== undefined && privateKey.test(text));
+  if (named === '.env' || named.startsWith('.env.')) return true;
+  return text !== undefined && (privateKey.test(text) || privateKey.test(withoutHidden(text.replace(/\r\n?/g, '\n'))));
 }
 
 /** Where a file or folder was read: its path, '' for the root, the commit, and, for one read as it is now, when that commit, the newest on the default branch, was made. */
@@ -86,12 +95,13 @@ export interface At {
 
 /**
  * What a code host gives for a path at a commit: a file with its bytes, or without them when it's
- * larger than the host gives; a folder with the paths in it, saying which are folders; or a link or
- * another repository inside this one, which Homing doesn't follow.
+ * larger than the host gives; a folder with the paths in it, saying which are folders, and, when
+ * there are as many as the host lists of a folder at most, how many that is, since there may be
+ * more; or a link or another repository inside this one, which Homing doesn't follow.
  */
 export type Contents =
   | { type: 'file'; name: string; size: number; bytes: Uint8Array | null }
-  | { type: 'folder'; entries: { path: string; folder: boolean }[] }
+  | { type: 'folder'; entries: { path: string; folder: boolean }[]; most?: number }
   | { type: 'link' | 'submodule' };
 
 /**
@@ -113,7 +123,10 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
     case 'folder':
       // Only a path a reference can name, so every line opens what it lists.
       return {
-        ...item(contents.entries.filter((entry) => ids.test(pathId(entry.path))).map((entry) => `${pathId(entry.path)}${entry.folder ? '/' : ''}\n`).join('')),
+        ...item(
+          contents.entries.filter((entry) => ids.test(pathId(entry.path))).map((entry) => `${pathId(entry.path)}${entry.folder ? '/' : ''}\n`).join(''),
+          contents.most ? `The list may be cut short: Homing is given at most ${contents.most.toLocaleString('en-US')} entries of a folder, so there may be more in it.` : undefined,
+        ),
         envelope: { ...envelope, words: folder },
       };
     case 'link':

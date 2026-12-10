@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
-import { Check, Copy, Hash, Lock, X } from 'lucide-react';
+import { Check, Copy, Hash, Lock, Plug, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
 import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
 import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
@@ -19,8 +19,8 @@ export interface ConnectionActions {
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
-  /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, or why the service couldn't list them. */
-  toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[] } | { problem: string }>;
+  /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
+  toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
   choose: (connectionId: string, kind: string, resource: string) => Promise<string | undefined>;
 }
@@ -565,6 +565,7 @@ const filterFrom = 10;
 function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData; account: ConnectionData; kind: ConnectorData['chosen'][number]; open: boolean; actions?: ConnectionActions }) {
   const here = space.personal ? 'your personal space' : space.name;
   const [list, setList] = useState<PlaceToChooseData[]>();
+  const [cut, setCut] = useState(false);
   const [asking, setAsking] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [filter, setFilter] = useState('');
@@ -584,6 +585,7 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
     setAsking(false);
     if ('problem' in answer) return setProblem(answer.problem);
     setList(answer.places);
+    setCut(Boolean(answer.cut));
     // Whoever asked for the list lands on it; just back from connecting, it's brought into view.
     requestAnimationFrame(() => (focus ? opened.current?.focus() : opened.current?.scrollIntoView({ block: 'center' })));
   };
@@ -615,7 +617,7 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
   const id = `choose-${account.id}-${kind.kind}`;
   const more = kind.more && (
     <a href={kind.more} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-      {list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
+      {cut ? `let Homing into fewer ${kind.places} on ${account.vendor}` : list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
     </a>
   );
   return (
@@ -650,6 +652,12 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
       )}
       {usable && list && list.length > 0 && (
         <div ref={opened} tabIndex={-1} aria-label={`The ${kind.places} ${account.address} reaches`} className="flex flex-col gap-2 rounded-sm outline-none">
+          {/* More than one answer lists: the list says so, and how to find one that isn't in it. */}
+          {cut && (
+            <p className="text-sm text-pretty text-muted-foreground">
+              {account.address} reaches more {kind.places} than Homing lists at once, so these are {list.length.toLocaleString('en-US')} of them. Filter by name to find yours{more ? <>, and if it isn’t among them, {more}</> : ''}.
+            </p>
+          )}
           {list.length > filterFrom && (
             <>
               <label htmlFor={`${id}-filter`} className="sr-only">Filter the {kind.places} by name</label>
@@ -683,7 +691,7 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
               <Button variant="outline" size="sm" onClick={() => setShown(shown + choicesShown)}>Show {Math.min(choicesShown, matching.length - shown)} more</Button>
             </div>
           )}
-          {more && <p className="text-sm text-pretty text-muted-foreground">Not in the list? {more}.</p>}
+          {more && !cut && <p className="text-sm text-pretty text-muted-foreground">Not in the list? {more}.</p>}
           <p role="status" className="sr-only">{added && `${added} is added to ${here}, only for you.`}</p>
         </div>
       )}
@@ -691,10 +699,12 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
   );
 }
 
-/** The service's mark beside what's connected: Microsoft's and GitHub's own, and for Slack a plain sign of a channel. */
+/** The service's mark beside what's connected: Microsoft's and GitHub's own, for Slack a plain sign of a channel, and for any other a plain sign of a connection, until its own is added. */
 function ServiceMark({ provider }: { provider?: string }) {
+  if (provider === undefined || provider === 'microsoft') return <MicrosoftLogo />;
+  if (provider === 'github') return <GitHubLogo />;
   if (provider === 'slack') return <Hash aria-hidden="true" className="size-4 text-muted-foreground" />;
-  return provider === 'github' ? <GitHubLogo /> : <MicrosoftLogo />;
+  return <Plug aria-hidden="true" className="size-4 text-muted-foreground" />;
 }
 
 /** Without Microsoft set up, whoever looks after Homing learns how, and nobody is offered what can't work. */

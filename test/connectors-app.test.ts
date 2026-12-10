@@ -99,7 +99,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
 
   // She chooses among the companies her account reaches, as Ledger lists them now, and only those.
   const anaInApp = { person: ana.id, direct: true as const };
-  assert.deepEqual(await placesToChoose(broker(), anaInApp, connection, 'company'), account.companies.map((company) => ({ resource: company.id, name: company.name })));
+  assert.deepEqual(await placesToChoose(broker(), anaInApp, connection, 'company'), { places: account.companies.map((company) => ({ resource: company.id, name: company.name })) });
   assert.equal(await choosePlace(broker(), anaInApp, acme, connection, 'company', crypto.randomUUID()), undefined);
   // Only Ana herself, in Homing's own app: never her assistant, nor a request that isn't her editing directly.
   for (const principal of [{ person: ana.id, agent: 'Claude' }, { person: ana.id }]) {

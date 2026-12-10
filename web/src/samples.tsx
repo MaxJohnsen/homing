@@ -122,6 +122,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/spaces/connections/github/connected': { label: 'Back from GitHub, choosing among a few repositories', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} notice="connected" from="github" actions={choosingFrom({ places: sampleRepositories })} /></Space></InApp> },
   '/spaces/connections/github/none': { label: 'A GitHub account that reaches no repositories Homing may read', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ places: [] })} /></Space></InApp> },
   '/spaces/connections/github/many': { label: 'Choosing among many repositories, with a filter', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories })} /></Space></InApp> },
+  '/spaces/connections/github/cut': { label: 'Choosing among more repositories than Homing lists at once', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories, cut: true })} /></Space></InApp> },
   '/spaces/connections/github/added': { label: 'A repository added to the space', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: sampleRepositoriesAdded })} /></Space></InApp> },
   '/spaces/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubNeedsYou} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /></Space></InApp> },
@@ -322,7 +323,7 @@ const sampleConnectionActions: ConnectionActions = {
 };
 
 /** The same, with what a service answers when asked for the places an account reaches, a moment later, as it would. */
-const choosingFrom = (answer: { places: PlaceToChooseData[] } | { problem: string }): ConnectionActions => ({
+const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | { problem: string }): ConnectionActions => ({
   ...sampleConnectionActions,
   toChoose: () => new Promise((resolve) => setTimeout(() => resolve(answer), 600)),
 });

@@ -109,7 +109,7 @@ export class Ledger {
           discover: async (access) => {
             this.asked.discovers++;
             const account = await token(access);
-            return account.companies.map((company) => ({ resource: company.id, name: company.name }));
+            return { places: account.companies.map((company) => ({ resource: company.id, name: company.name })) };
           },
           read: async (access, id): Promise<Item | undefined> => {
             this.asked.reads++;

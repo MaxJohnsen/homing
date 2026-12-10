@@ -7,17 +7,22 @@
 //
 // Its people have accounts, its organizations repositories, which some people can read, and the app
 // is installed on some organizations, each installation with the repositories it was given. A
-// person's token sees only the installations, and in them the repositories, the app was installed
-// on that the person can read; anything else answers 404, as a private repository does. A
+// person's token lists only the installations, and in them the repositories, the app was installed
+// on that the person can read, and reads only those, and any public repository, as GitHub lets an
+// app's token read public ones; anything else answers 404, as a private repository does. A
 // repository is reached by its numeric id, whatever it's called now. It's built from commits, each a
 // whole snapshot of its files, newest first, and read at any commit by path with the object media
-// type, as GitHub documents it: a file with its content in base64 up to 1 MB and without it above, a
-// folder with its entries, a symbolic link to a file in the repository followed to that file, and a
-// submodule. A repository without commits answers 409.
+// type, as GitHub documents it: a file with its content in base64 up to 1 MB and without it above,
+// and its git blob id; a folder with its first 1,000 entries, without saying there are more; a
+// symbolic link to a file in the repository followed to that file, as GitHub answers it: the link's
+// own name, path and blob id with the file's size and content; a link to anything else as a link;
+// and a submodule. A repository without commits answers 409. It refuses in GitHub's own shape, with
+// a message and where it's documented.
 //
 // It counts what it's asked, and can limit how often it's asked, saying until when, go down, answer
-// slowly or badly: cut short, not JSON, or not what GitHub documents. Commits between two days, the
-// archive of a commit and conditional requests come with what reads them.
+// slowly or badly: cut short, not JSON, not what GitHub documents, or a 404 that isn't GitHub's own.
+// Commits between two days, the archive of a commit and conditional requests come with what reads
+// them.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -43,12 +48,13 @@ interface Commit {
   files: Map<string, GitFile>;
 }
 
-/** A repository, by its numeric id, with who can read it and its commits, newest first. */
+/** A repository, by its numeric id, with who can read it, whether everyone can, and its commits, newest first. */
 export interface Repository {
   id: number;
   owner: string;
   name: string;
   readers: Set<number>;
+  public: boolean;
   commits: Commit[];
 }
 
@@ -59,11 +65,18 @@ interface Installation {
   repositories: Set<number>;
 }
 
-/** How GitHub answers a request badly, with a 200 all the same. */
-export type Badly = 'cut short' | 'not JSON' | 'not what GitHub documents';
+/** How GitHub answers a request badly: with a 200 all the same, or with a 404 page that isn't GitHub's, as from something in between. */
+export type Badly = 'cut short' | 'not JSON' | 'not what GitHub documents' | 'not GitHub’s 404';
 
-/** The most bytes of a file GitHub gives with it. */
+/** The most bytes of a file GitHub gives with it, and the most entries of a folder. */
 const contentMost = 1_048_576;
+const entriesMost = 1_000;
+
+/** Where GitHub documents an error, as each of its refusals says. */
+const documented = 'https://docs.github.com/rest';
+
+/** The id git gives these bytes as a file. */
+const blobId = (bytes: Uint8Array) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 
 let next = 1000;
 const nextId = () => ++next;
@@ -80,6 +93,9 @@ export class GitHubStandIn {
   lastSignIn?: URLSearchParams;
   /** The media types Homing asked for contents with. */
   readonly accepted: string[] = [];
+  /** The most requests it was answering at once since this was last set to 0. */
+  mostAtOnce = 0;
+  private atOnce = 0;
   private readonly accounts = new Map<number, GitHubAccount>();
   private readonly repositories = new Map<number, Repository>();
   private readonly installations: Installation[] = [];
@@ -96,10 +112,13 @@ export class GitHubStandIn {
 
   async start(): Promise<this> {
     this.server = createServer((req, res) => {
+      this.mostAtOnce = Math.max(this.mostAtOnce, ++this.atOnce);
+      res.on('close', () => this.atOnce--);
       void this.handle(req).then(
         ({ status, body, headers = {}, badly }) => {
           const text = JSON.stringify(badly === 'not what GitHub documents' ? {} : body);
           if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
+          if (badly === 'not GitHub’s 404') return res.writeHead(404, { 'content-type': 'text/html' }).end('<html><body>404 Not Found</body></html>');
           if (badly !== 'cut short') return res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(text);
           // The whole length promised, half of it sent, and the connection dropped.
           res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) });
@@ -131,9 +150,9 @@ export class GitHubStandIn {
     return account;
   }
 
-  /** A new repository of an organization, without commits, that these people can read. */
-  repository(owner: string, name: string, readers: GitHubAccount[]): Repository {
-    const repository = { id: nextId(), owner, name, readers: new Set(readers.map((reader) => reader.id)), commits: [] };
+  /** A new repository of an organization, without commits, that these people can read, or everyone, when it's public. */
+  repository(owner: string, name: string, readers: GitHubAccount[], { public: everyone = false } = {}): Repository {
+    const repository = { id: nextId(), owner, name, readers: new Set(readers.map((reader) => reader.id)), public: everyone, commits: [] };
     this.repositories.set(repository.id, repository);
     return repository;
   }
@@ -230,11 +249,11 @@ export class GitHubStandIn {
       for await (const chunk of req) text += chunk;
       return { status: 200, body: await this.token(new URLSearchParams(text)) };
     }
-    if (req.method !== 'GET') return { status: 404, body: { message: 'Not Found' } };
+    if (req.method !== 'GET') return { status: 404, body: { message: 'Not Found', documentation_url: documented } };
     this.asked.api++;
     const bearer = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
     const held = bearer ? this.accessTokens.get(bearer) : undefined;
-    if (!held || held.expiresAt < Date.now()) return { status: 401, body: { message: 'Bad credentials' } };
+    if (!held || held.expiresAt < Date.now()) return { status: 401, body: { message: 'Bad credentials', documentation_url: documented } };
     if (this.delay) await new Promise((resolve) => setTimeout(resolve, this.delay));
     if (this.limit?.status === 429) return { status: 429, body: { message: 'You have exceeded a secondary rate limit.' }, ...(this.limit.retryAfter !== undefined && { headers: { 'retry-after': String(this.limit.retryAfter) } }) };
     if (this.limit) return { status: 403, body: { message: `API rate limit exceeded for user ID ${held.account.id}.` }, headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(this.limit.reset) } };
@@ -276,13 +295,18 @@ export class GitHubStandIn {
     return { access_token: access, expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600, scope: '', token_type: 'bearer' };
   }
 
-  /** Whether the app was installed on a repository the person can read, which is all their token reaches. */
+  /** Whether the app was installed on a repository the person can read, which is all their token lists. */
   private reaches(account: GitHubAccount, repository: Repository | undefined): repository is Repository {
     return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => installation.repositories.has(repository.id)));
   }
 
+  /** Whether the person's token reads a repository: one it reaches, or any public one. */
+  private reads(account: GitHubAccount, repository: Repository | undefined): repository is Repository {
+    return Boolean(repository?.public) || this.reaches(account, repository);
+  }
+
   private api(account: GitHubAccount, url: URL, accept: string): { status: number; body: unknown } {
-    const notFound = { status: 404, body: { message: 'Not Found', documentation_url: 'https://docs.github.com/rest' } };
+    const notFound = { status: 404, body: { message: 'Not Found', documentation_url: documented } };
     const page = <T>(all: T[]) => {
       const size = Math.min(Number(url.searchParams.get('per_page') ?? 30), 100);
       const at = Math.max(Number(url.searchParams.get('page') ?? 1), 1);
@@ -314,22 +338,22 @@ export class GitHubStandIn {
       this.asked.contents++;
       this.accepted.push(accept);
     }
-    if (!this.reaches(account, repository)) return notFound;
+    if (!this.reads(account, repository)) return notFound;
     if (rest === '') return { status: 200, body: this.repositoryOf(repository) };
     if (rest === '/commits') {
-      if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.' } };
+      if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.', documentation_url: documented } };
       return { status: 200, body: page(repository.commits).map((commit, index) => this.commitOf(repository, commit, index)) };
     }
     if (!contents || repository.commits.length === 0) return notFound;
     const ref = url.searchParams.get('ref');
     const commit = ref ? repository.commits.find((one) => one.sha === ref) : repository.commits[0];
-    if (!commit) return { status: 404, body: { message: `No commit found for the ref ${ref}` } };
+    if (!commit) return { status: 404, body: { message: `No commit found for the ref ${ref}`, documentation_url: documented } };
     const wanted = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/').replace(/\/$/, '');
     return this.contentsAt(repository, commit, wanted, accept.includes('application/vnd.github.object')) ?? notFound;
   }
 
   private repositoryOf(repository: Repository) {
-    return { id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: true, owner: { login: repository.owner }, default_branch: 'main' };
+    return { id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: !repository.public, visibility: repository.public ? 'public' : 'private', owner: { login: repository.owner }, default_branch: 'main' };
   }
 
   private commitOf(repository: Repository, commit: Commit, index: number) {
@@ -338,22 +362,26 @@ export class GitHubStandIn {
   }
 
   /** What's at a path in a commit, as the contents endpoint gives it, or undefined when nothing is there. */
-  private contentsAt(repository: Repository, commit: Commit, path: string, object: boolean, followed = false): { status: number; body: unknown } | undefined {
+  private contentsAt(repository: Repository, commit: Commit, path: string, object: boolean): { status: number; body: unknown } | undefined {
     const at = (entry: string) => `https://api.github.com/repos/${repository.owner}/${repository.name}/contents/${entry}?ref=${commit.sha}`;
     const file = commit.files.get(path);
     const name = path.slice(path.lastIndexOf('/') + 1);
     const sha = (value: unknown) => createHash('sha1').update(JSON.stringify(value ?? path)).digest('hex');
+    // A file's content in base64, up to the most GitHub gives with it.
+    const given = (bytes: Buffer) => ({ size: bytes.length, encoding: bytes.length > contentMost ? 'none' : 'base64', content: bytes.length > contentMost ? '' : (bytes.toString('base64').match(/.{1,60}/g) ?? []).join('\n') + '\n' });
     if (file !== undefined) {
       if (typeof file === 'object' && 'link' in file) {
-        // A link to a file in the repository is followed to it; one to anything else is shown as a link.
+        // A link is a blob holding where it points. To a file in the repository, GitHub follows it:
+        // the link's own name, path and blob id, with the size and content of the file it points to.
+        // A link to anything else is shown as a link.
         const target = commit.files.get(file.link);
-        if (!followed && target !== undefined && (typeof target === 'string' || target instanceof Uint8Array)) return this.contentsAt(repository, commit, file.link, object, true);
-        return { status: 200, body: { type: 'symlink', name, path, sha: sha(file), size: file.link.length, target: file.link, url: at(path) } };
+        const own = blobId(Buffer.from(file.link));
+        if (typeof target === 'string' || target instanceof Uint8Array) return { status: 200, body: { type: 'file', name, path, sha: own, ...given(Buffer.from(target)), url: at(path) } };
+        return { status: 200, body: { type: 'symlink', name, path, sha: own, size: file.link.length, target: file.link, url: at(path) } };
       }
       if (typeof file === 'object' && 'submodule' in file) return { status: 200, body: { type: 'submodule', name, path, sha: sha(file), size: 0, submodule_git_url: file.submodule, url: at(path) } };
-      const bytes = typeof file === 'string' ? Buffer.from(file) : Buffer.from(file);
-      const content = bytes.length > contentMost ? '' : (bytes.toString('base64').match(/.{1,60}/g) ?? []).join('\n') + '\n';
-      return { status: 200, body: { type: 'file', name, path, sha: sha(bytes.toString('hex')), size: bytes.length, encoding: bytes.length > contentMost ? 'none' : 'base64', content, url: at(path) } };
+      const bytes = Buffer.from(file);
+      return { status: 200, body: { type: 'file', name, path, sha: blobId(bytes), ...given(bytes), url: at(path) } };
     }
     // A folder: what's directly in it, files and folders, by name, as GitHub orders them.
     const within = path ? `${path}/` : '';
@@ -364,7 +392,7 @@ export class GitHubStandIn {
       names.set(first, more.length ? 'dir' : typeof held === 'object' && 'link' in held ? 'symlink' : typeof held === 'object' && 'submodule' in held ? 'submodule' : 'file');
     }
     if (names.size === 0) return undefined;
-    const entries = [...names].sort(([a], [b]) => (a < b ? -1 : 1)).map(([entry, type]) => ({ type, name: entry, path: `${within}${entry}`, sha: sha(entry), size: 0, url: at(`${within}${entry}`) }));
+    const entries = [...names].sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, entriesMost).map(([entry, type]) => ({ type, name: entry, path: `${within}${entry}`, sha: sha(entry), size: 0, url: at(`${within}${entry}`) }));
     return { status: 200, body: object ? { type: 'dir', name: name || '', path, sha: sha(path), size: 0, url: at(path), entries } : entries };
   }
 }

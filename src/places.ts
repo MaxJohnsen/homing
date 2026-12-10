@@ -113,10 +113,11 @@ const discoverTimeLimit = 10_000;
 
 /**
  * The places of a kind that the person's account reaches, for them to choose from, as the system
- * lists them now, by its names for them. Undefined when the connection isn't theirs, or the kind's
- * places aren't chosen.
+ * lists them now, by its names for them, and whether there are more than it lists at once; with a
+ * resource, only that one, if the account reaches it. Undefined when the connection isn't theirs,
+ * or the kind's places aren't chosen.
  */
-export async function placesToChoose(broker: Broker, principal: Principal, connectionId: string, kind: string): Promise<{ resource: string; name: string }[] | undefined> {
+export async function placesToChoose(broker: Broker, principal: Principal, connectionId: string, kind: string, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean } | undefined> {
   const person = personOf(principal);
   if (!person) return undefined;
   const [connection] = await withPrincipal(broker.sql, principal, (s) => s.tx<{ provider: string; account: string }[]>`
@@ -126,7 +127,7 @@ export async function placesToChoose(broker: Broker, principal: Principal, conne
   const discover = kindOf(connector, kind)?.discover;
   if (!connector || !discover) return undefined;
   if (!connector.ready) throw new ConnectionUnusable('not set up');
-  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, AbortSignal.timeout(discoverTimeLimit), discover);
+  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, AbortSignal.timeout(discoverTimeLimit), (access) => discover(access, resource));
 }
 
 /** The most characters of a chosen place's name Homing keeps. */
@@ -140,7 +141,7 @@ const nameLength = 200;
  */
 export async function choosePlace(broker: Broker, principal: Principal, spaceId: string, connectionId: string, kind: string, resource: string): Promise<string | undefined> {
   if (!(await withPrincipal(broker.sql, principal, (s) => spaceView(s, spaceId)))) return undefined;
-  const chosen = (await placesToChoose(broker, principal, connectionId, kind))?.find((place) => place.resource === resource);
+  const chosen = (await placesToChoose(broker, principal, connectionId, kind, resource))?.places.find((place) => place.resource === resource);
   if (!chosen) return undefined;
   const name = Array.from(oneLine(chosen.name)).slice(0, nameLength).join('') || null;
   return withPrincipal(broker.sql, principal, async (s) => {

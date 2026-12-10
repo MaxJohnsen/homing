@@ -107,8 +107,13 @@ export interface PlaceKind {
   words: Words;
   /** The permissions any use of it needs, such as reading a calendar, which Homing checks before it asks the system. */
   needs?: string[];
-  /** The places of this kind the account reaches, in any order, for the person to choose from, which the app lists by name. A kind without it is the account's own, which connecting adds. */
-  discover?(access: Access): Promise<{ resource: string; name: string }[]>;
+  /**
+   * The places of this kind the account reaches, in any order, for the person to choose from, which
+   * the app lists by name, and whether there are more than one use lists. With a resource, only that
+   * one, if the account reaches it, which a system may tell without listing them all. A kind without
+   * it is the account's own, which connecting adds.
+   */
+  discover?(access: Access, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean }>;
   /** For a kind whose places are chosen: where on the system's own page the person lets Homing reach more of them, such as installing its app on another repository. */
   more?: string;
   /** Live search, newest first, where it makes sense. A kind without it is still read by reference. */

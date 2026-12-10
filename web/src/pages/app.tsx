@@ -337,7 +337,7 @@ function connectionActions(spaceId: string): ConnectionActions {
     // An account that needs its owner, or is gone, shows as it is now.
     toChoose: async (connectionId, kind) => {
       try {
-        return await api<{ places: PlaceToChooseData[] }>(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`);
+        return await api<{ places: PlaceToChooseData[]; cut: boolean }>(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`);
       } catch (error) {
         if (error instanceof ApiError && (error.status === 404 || error.status === 409)) await reload(`/api/spaces/${spaceId}/connections`);
         return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };

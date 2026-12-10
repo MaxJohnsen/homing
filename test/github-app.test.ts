@@ -125,7 +125,7 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   const claude = await assistantOf(ana);
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(
-    context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}, and \`remember\` keeps what one says, cited by that reference.`),
+    context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}.`),
     context,
   );
 
@@ -145,8 +145,6 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
       '```file',
       b2,
       '```',
-      '',
-      "To keep something it says, `remember` it with this file's reference as a source: Homing keeps its path and the commit it was read at.",
     ].join('\n'),
   );
 
@@ -171,8 +169,71 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   await claude.close();
 });
 
+test('nothing of a file is kept as a source yet: context and read don’t offer it, and remember refuses it, saving nothing', async () => {
+  const { ana, acme, org, newest, place } = await world();
+  const claude = await assistantOf(ana);
+  const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
+  const line = context.split('\n').find((one) => one.includes(`"${org}/handbook"`));
+  assert.ok(line && !line.includes('remember'), context);
+  for (const id of ['status/B2.md', '/']) assert.doesNotMatch((await claude.call('read', { ref: ref(place, id) })).text, /remember/);
+
+  const asked = github.asked.api;
+  for (const reference of [ref(place, 'status/B2.md'), ref(place, `status/B2.md@${newest}`), ref(place, 'status/')]) {
+    const saved = await claude.call('remember', { space: `space:${acme}`, page: 'B2', text: 'The B2 review moved to 19 December.', sources: [{ reference, excerpt: 'the review moved to 19 December' }] });
+    assert.deepEqual(saved, { failed: true, text: "Nothing was saved: Homing doesn't keep a file as a source. Save what the user wants kept without it." }, reference);
+  }
+  assert.equal(github.asked.api, asked, 'GitHub isn’t asked for what isn’t kept');
+  assert.equal((await admin`select count(*)::int as count from sources where reference like ${`github:${place}:%`}`)[0].count, 0);
+  assert.equal((await admin`select count(*)::int as count from content where space_id = ${acme}`)[0].count, 0);
+  await claude.close();
+});
+
+test('every line of a folder’s list reads, folders by their path ending in /, and a path written another way isn’t a reference', async () => {
+  const { ana, handbook, place } = await world();
+  github.commit(handbook, { 'notes/2026-12-02 steering.md': 'Steering.\n', 'notes/årsplan.md': 'Plan.\n', 'plans/b3/index.md': 'B3.\n', 'plans/b3/risks.md': 'Risks.\n' });
+  const claude = await assistantOf(ana);
+  const listOf = (answer: string) => /```folder\n([\s\S]*?)\n```/.exec(answer)?.[1].split('\n').filter(Boolean) ?? [];
+  const read: string[] = [];
+  const walk = async (id: string) => {
+    const answer = await claude.call('read', { ref: ref(place, id) });
+    assert.ok(!answer.failed, `${id}: ${answer.text}`);
+    read.push(id);
+    if (id === '/' || id.endsWith('/')) for (const line of listOf(answer.text)) await walk(line);
+  };
+  await walk('/');
+  assert.deepEqual(read.toSorted(), ['/', 'notes/', 'notes/%C3%A5rsplan.md', 'notes/2026-12-02%20steering.md', 'plans/', 'plans/b3/', 'plans/b3/index.md', 'plans/b3/risks.md', 'status/', 'status/B2.md', 'tasks.md'].toSorted());
+  // A folder read by its path with the / or without it is the same folder, pinned to the same commit.
+  assert.equal((await claude.call('read', { ref: ref(place, 'plans/b3/') })).text, (await claude.call('read', { ref: ref(place, 'plans/b3') })).text);
+  // Only one /, only at the end, and no part that is . or ..: anything else isn't a reference.
+  for (const id of ['status//', '/status/', './status/', 'status/./', 'plans//b3/', 'plans/../status/']) {
+    assert.match((await claude.call('read', { ref: ref(place, id) })).text, /isn't a reference/, id);
+  }
+  await claude.close();
+});
+
+test('a folder with as many entries as GitHub gives says its list may be cut short', async () => {
+  const { ana, handbook, place } = await world();
+  github.commit(handbook, Object.fromEntries(Array.from({ length: 1_001 }, (_, n) => [`minutes/${String(n).padStart(4, '0')}.md`, `Minutes ${n}.\n`])));
+  const claude = await assistantOf(ana);
+  const cut = await claude.call('read', { ref: ref(place, 'minutes/') });
+  assert.ok(!cut.failed, cut.text);
+  assert.ok(cut.text.includes('\nThe list may be cut short: Homing is given at most 1,000 entries of a folder, so there may be more in it.\n'), cut.text);
+  // Read through, a stretch at a time, it lists the 1,000 GitHub gave.
+  const lines: string[] = [];
+  for (let answer = cut.text; ; ) {
+    lines.push(...(/```folder\n([\s\S]*?)\n```/.exec(answer)?.[1].split('\n').filter(Boolean) ?? []));
+    const next = /It goes on at (github:\S+#\d+)\./.exec(answer)?.[1];
+    if (!next) break;
+    answer = (await claude.call('read', { ref: next })).text;
+  }
+  assert.equal(new Set(lines).size, 1_000);
+  // A folder with fewer says nothing of the kind.
+  assert.ok(!(await claude.call('read', { ref: ref(place, '/') })).text.includes('cut short'));
+  await claude.close();
+});
+
 test('only repositories the app was installed on and Ana can read are offered, and only those can be added', async () => {
-  const { ana, acme, org, site, payroll, plans, budget, installation, connection, handbook } = await world();
+  const { ana, acme, org, accounts, site, payroll, plans, budget, installation, connection, handbook } = await world();
   const choose = (resource?: string) => ana.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`, resource === undefined ? undefined : { resource });
 
   // The handbook, already in Acme, and the site, by name; not payroll, which she can't read, nor plans, which the app wasn't installed on, nor Beta's budget.
@@ -189,14 +250,63 @@ test('only repositories the app was installed on and Ana can read are offered, a
   }
   assert.equal((await admin`select count(*)::int as count from places where connection_id = ${connection}`)[0].count, 1);
 
+  // A public repository she reads, as anyone's token does, isn't one she can add unless the app was installed on it.
+  const open = github.repository(org, 'open-handbook', [], { public: true });
+  github.commit(open, { 'README.md': 'Open.\n' });
+  assert.equal((await choose(String(open.id))).status, 404);
+  const listedOpen = github.repository(org, 'docs', [accounts.ana], { public: true });
+  github.install(org, [listedOpen]);
+  assert.ok((await choose()).body.places.some((place: { name: string }) => place.name === `${org}/docs`));
+  assert.equal((await choose(String(listedOpen.id))).status, 200);
+  assert.equal((await choose(String(open.id))).status, 404);
+
   // Once the organization takes the site out of the app, it isn't offered, or added, any more.
   github.takeOut(installation, site);
-  assert.deepEqual((await choose()).body.places.map((place: { name: string }) => place.name), [`${org}/handbook`]);
+  assert.deepEqual((await choose()).body.places.map((place: { name: string }) => place.name), [`${org}/docs`, `${org}/handbook`]);
   assert.equal((await choose(String(site.id))).status, 404);
 
   // No kind that isn't chosen, and no connection that isn't hers.
   assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/${connection}/mailbox`)).status, 404);
   assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/${crypto.randomUUID()}/repository`)).status, 404);
+});
+
+test('an account that reaches 4,000 repositories lists as many as one use does, says the list is cut, and adds any of them', async () => {
+  const { ana, acme, org, accounts, connection } = await world();
+  const many = Array.from({ length: 4_000 }, (_, n) => github.repository(`${org}-big`, `service-${String(n).padStart(4, '0')}`, [accounts.ana]));
+  github.install(`${org}-big`, many);
+  const choose = (resource?: string) => ana.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`, resource === undefined ? undefined : { resource });
+
+  // Never a 503: as many as Homing lists in one use, four at once, by name, and that there are more.
+  const asked = github.asked.api;
+  github.slow(20);
+  github.mostAtOnce = 0;
+  const listed = await choose();
+  github.slow(0);
+  assert.equal(github.mostAtOnce, 4);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body).slice(0, 300));
+  assert.equal(listed.body.cut, true);
+  assert.ok(listed.body.places.length > 3_000 && listed.body.places.length < 4_002, String(listed.body.places.length));
+  assert.equal(github.asked.api - asked, 40, 'no more requests than one use makes');
+  const names = listed.body.places.map((place: { name: string }) => place.name);
+  assert.deepEqual(names, names.toSorted((a: string, b: string) => a.localeCompare(b, 'en', { sensitivity: 'base' })));
+  const last = many.at(-1)!;
+  assert.ok(!names.includes(`${org}-big/${last.name}`), 'the last GitHub lists is beyond what one use lists');
+
+  // Adding one asks GitHub for that repository alone, even one the list didn't reach.
+  const before = { ...github.asked };
+  const added = await choose(String(last.id));
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  assert.deepEqual([github.asked.repository - before.repository, github.asked.installations - before.installations, github.asked.repositories - before.repositories], [1, 0, 0]);
+  assert.deepEqual([...(await admin`select resource, name from places where id = ${added.body.id}`)], [{ resource: String(last.id), name: `${org}-big/${last.name}` }]);
+
+  // A list that isn't cut says so too.
+  const small = await member(homing.url, 'Dan');
+  const dans = await as(small, (s) => createSpace(s, { name: 'Dan’s' }));
+  const dan = github.account('Dan');
+  const one = github.repository(`${org}-small`, 'one', [dan]);
+  github.install(`${org}-small`, [one]);
+  const theirs = await connect(small, dans, dan);
+  assert.deepEqual((await small.browser.json(`/api/spaces/${dans}/connections/${theirs}/repository`)).body, { places: [{ resource: String(one.id), name: `${org}-small/one`, added: false }], cut: false });
 });
 
 test('a renamed repository still reads, under the name it had when it was added', async () => {
@@ -240,7 +350,12 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
     'config/.ENV.production': 'STRIPE_KEY=sk_live_123',
     'deploy/id_ed25519': key,
     'deploy/notes.md': `Keep this safe:\n${key}`,
+    // A key whose first line a hidden character splits, which read would show whole.
+    'deploy/hidden.md': `Keep this safe:\n${key.replace('PRIVATE KEY', 'PRI\u200bVATE KEY')}`,
     'env-link': { link: '.env' },
+    'settings.txt': { link: '.env' },
+    'handbook.md': { link: 'status/B2.md' },
+    'status-link': { link: 'status' },
     'data/export.csv': 'a,b\n'.repeat(300_000),
     'logo.png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
     vendor: { submodule: 'https://github.com/acme/vendor.git' },
@@ -253,10 +368,12 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
   const contents = github.asked.contents;
   for (const id of ['.env', `.env@${pushed}`, 'config/.ENV.production']) assert.deepEqual(await claude.call('read', { ref: ref(place, id) }), { failed: true, text: never }, id);
   assert.equal(github.asked.contents, contents, 'GitHub is never asked for a file named .env');
-  for (const id of ['deploy/id_ed25519', 'deploy/notes.md']) assert.deepEqual(await claude.call('read', { ref: ref(place, id) }), { failed: true, text: never }, id);
-  // A link to it isn't followed, though GitHub follows it.
-  const link = await claude.call('read', { ref: ref(place, 'env-link') });
-  assert.ok(link.text.includes('It’s a symbolic link, which Homing doesn’t follow.') && !link.text.includes('hunter2'), link.text);
+  for (const id of ['deploy/id_ed25519', 'deploy/notes.md', 'deploy/hidden.md']) assert.deepEqual(await claude.call('read', { ref: ref(place, id) }), { failed: true, text: never }, id);
+  // A link to it isn't followed, though GitHub follows it, answering with the link's own name and the file's text; nor is a link to an ordinary file, or to a folder.
+  for (const [id, text] of [['env-link', 'hunter2'], ['settings.txt', 'hunter2'], ['handbook.md', 'B2 Integration'], ['status-link', 'B2.md']]) {
+    const link = await claude.call('read', { ref: ref(place, id) });
+    assert.ok(!link.failed && link.text.includes('It’s a symbolic link, which Homing doesn’t follow.') && !link.text.includes(text) && !link.text.includes('```'), `${id}: ${link.text}`);
+  }
 
   // A file over 1 MB, a binary file and a submodule say why Homing doesn't read them.
   const large = await claude.call('read', { ref: ref(place, 'data/export.csv') });
@@ -310,7 +427,7 @@ test('throttling, an outage and a bad answer each say so, and how long to wait w
   github.throttle();
 
   // An answer cut short, or not JSON, or not as GitHub documents it, is no answer: never an empty repository or a missing file.
-  for (const how of ['cut short', 'not JSON', 'not what GitHub documents'] as const) {
+  for (const how of ['cut short', 'not JSON', 'not what GitHub documents', 'not GitHub’s 404'] as const) {
     for (const only of [/\/commits/, /\/contents/]) {
       github.answerBadly(how, only);
       assert.deepEqual(await reading(), { failed: true, text: unanswered }, `${how} ${only}`);

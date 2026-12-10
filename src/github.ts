@@ -7,8 +7,9 @@
 // or moving it changes nothing, and its default branch is GitHub's to say each time. What's about
 // repositories in general is in repository.ts.
 
+import { createHash } from 'node:crypto';
 import type { Access, Connector, Grant, Tokens } from './connectors.ts';
-import { ids, itemOf, neverRead, pathOf, repository, type Contents } from './repository.ts';
+import { ids, itemOf, neverRead, pathId, pathOf, repository, type Contents } from './repository.ts';
 
 /** How this Homing reaches GitHub: its GitHub App. */
 export interface GitHubSettings {
@@ -117,7 +118,10 @@ export function githubConnector(settings: GitHubSettings): Connector {
     kinds: {
       repository: {
         words: repository,
-        discover: async (access) => repositoriesOf(asking(settings, await access.token(), access.signal)),
+        discover: async (access, resource) => {
+          const get = asking(settings, await access.token(), access.signal);
+          return resource === undefined ? repositoriesOf(get) : { places: await oneOf(get, resource) };
+        },
         read: async (access, id) => readAt(asking(settings, await access.token(), access.signal), repositoryOf(access), id),
         more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
       },
@@ -143,51 +147,103 @@ function repositoryOf(access: Access): string {
   return access.resource;
 }
 
-/** How many requests one use makes to GitHub at most, such as listing the repositories to choose from, and how long each may take. */
+/** How many requests one use makes to GitHub at most, such as listing the repositories to choose from, how many at once, and how long each may take. */
 const mostRequests = 40;
+const mostAtOnce = 4;
 const requestTime = 10_000;
 /** How many repositories, or installations, GitHub gives on one page at most. */
 const pageSize = 100;
 
-/** GitHub's REST API as the person, for one use, which asks at most so many times. */
-type Asking = (path: string, accept?: string) => Promise<unknown>;
+/** GitHub's REST API as the person, for one use, which asks at most so many times, and how many it has left. */
+interface Asking {
+  (path: string, accept?: string): Promise<unknown>;
+  readonly left: number;
+}
 
 function asking(settings: GitHubSettings, token: string, signal: AbortSignal): Asking {
   let asked = 0;
-  return (path, accept) => {
+  const get = (path: string, accept?: string) => {
     if (++asked > mostRequests) throw new GitHubUnreachable('within the requests one use makes');
     return api(settings, token, path, { accept, signal });
   };
+  return Object.defineProperty(get, 'left', { get: () => Math.max(0, mostRequests - asked) }) as Asking;
 }
 
 /**
  * The repositories the person can choose: those of every installation of the app they can see, as
- * GitHub lists them, which are the ones the app was installed on that they can read.
+ * GitHub lists them, which are the ones the app was installed on that they can read. Cut when there
+ * are more than one use lists.
  */
-async function repositoriesOf(get: Asking): Promise<{ resource: string; name: string }[]> {
+async function repositoriesOf(get: Asking): Promise<{ places: { resource: string; name: string }[]; cut: boolean }> {
+  const installations = await everyPage(get, ['/user/installations'], 'installations');
+  if (installations.entries.some((installation) => typeof installation.id !== 'number')) throw new GitHubUnreachable('as it documents');
+  const repositories = await everyPage(get, installations.entries.map((installation) => `/user/installations/${installation.id}/repositories`), 'repositories');
   const found = new Map<string, string>();
-  for (const installation of await pages(get, '/user/installations', 'installations')) {
-    if (typeof installation.id !== 'number') throw new GitHubUnreachable('as it documents');
-    for (const one of await pages(get, `/user/installations/${installation.id}/repositories`, 'repositories')) {
-      if (typeof one.id !== 'number' || typeof one.full_name !== 'string') throw new GitHubUnreachable('as it documents');
-      found.set(String(one.id), one.full_name);
-    }
+  for (const one of repositories.entries) {
+    if (typeof one.id !== 'number' || typeof one.full_name !== 'string') throw new GitHubUnreachable('as it documents');
+    found.set(String(one.id), one.full_name);
   }
-  return [...found].map(([resource, name]) => ({ resource, name }));
+  return { places: [...found].map(([resource, name]) => ({ resource, name })), cut: installations.cut || repositories.cut };
 }
 
-/** Every page of one of GitHub's lists, until it has as many as GitHub says there are, or a page with fewer than asked for. */
-async function pages(get: Asking, path: string, field: string): Promise<Record<string, unknown>[]> {
-  const all: Record<string, unknown>[] = [];
-  for (let page = 1; ; page++) {
-    const body = (await get(`${path}?per_page=${pageSize}&page=${page}`)) as Record<string, unknown> | undefined;
+/**
+ * The one repository asked for, if the person can choose it, without listing them all. GitHub shows
+ * a person's token a private repository only where the app was installed and they can read it, so
+ * its answer says both; a public one any token reads, so it's looked for among those listed.
+ */
+async function oneOf(get: Asking, resource: string): Promise<{ resource: string; name: string }[]> {
+  if (!/^\d{1,20}$/.test(resource)) return [];
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = (await get(`/repositories/${resource}`)) as Record<string, unknown> | undefined;
+  } catch (error) {
+    if (error instanceof GitHubRefused && error.code === 'not_found') return [];
+    throw error;
+  }
+  if (body?.id !== Number(resource) || typeof body.full_name !== 'string' || typeof body.private !== 'boolean') throw new GitHubUnreachable('as it documents');
+  if (body.private) return [{ resource, name: body.full_name }];
+  return (await repositoriesOf(get)).places.filter((place) => place.resource === resource);
+}
+
+/**
+ * Every page of some of GitHub's lists, 100 a page: the first of each, then the rest, by how many
+ * GitHub says each has, at most four at once, for as long as the use has requests left. Cut when it
+ * ran out first.
+ */
+async function everyPage(get: Asking, lists: string[], field: string): Promise<{ entries: Record<string, unknown>[]; cut: boolean }> {
+  const page = async (path: string, number: number) => {
+    const body = (await get(`${path}?per_page=${pageSize}&page=${number}`)) as Record<string, unknown> | undefined;
     const listed = body?.[field];
-    if (!Array.isArray(listed) || typeof body?.total_count !== 'number' || listed.some((one) => typeof one !== 'object' || one === null)) {
+    const total = body?.total_count;
+    if (!Array.isArray(listed) || !Number.isSafeInteger(total) || (total as number) < 0 || listed.some((one) => typeof one !== 'object' || one === null)) {
       throw new GitHubUnreachable('as it documents');
     }
-    all.push(...listed);
-    if (listed.length < pageSize || all.length >= body.total_count) return all;
-  }
+    return { listed: listed as Record<string, unknown>[], pages: Math.ceil((total as number) / pageSize) };
+  };
+  const firsts = await atOnce(lists.slice(0, get.left).map((path) => () => page(path, 1)));
+  const rest = firsts.flatMap((first, index) => Array.from({ length: Math.max(0, Math.min(first.pages - 1, mostRequests)) }, (_, more) => [lists[index], more + 2] as const));
+  const after = await atOnce(rest.slice(0, get.left).map(([path, number]) => () => page(path, number)));
+  return { entries: [...firsts, ...after].flatMap((one) => one.listed), cut: firsts.length < lists.length || after.length < rest.length };
+}
+
+/** What each of these gives, in their order, running at most four at once, and none more once one failed. */
+async function atOnce<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
+  const given: T[] = [];
+  let next = 0;
+  let failed = false;
+  const runner = async () => {
+    while (next < tasks.length && !failed) {
+      const index = next++;
+      try {
+        given[index] = await tasks[index]();
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(mostAtOnce, tasks.length) }, runner));
+  return given;
 }
 
 /** The media type that gives a file's contents as an object, and a folder as one with its entries. */
@@ -209,7 +265,7 @@ async function readAt(get: Asking, repo: string, id: string): Promise<ReturnType
   if (!commit) return undefined;
   let body: unknown;
   try {
-    body = await get(`/repositories/${repo}/contents${named.path ? `/${id.replace(/@.*$/, '')}` : ''}?ref=${commit}`, objectType);
+    body = await get(`/repositories/${repo}/contents${named.path ? `/${pathId(named.path)}` : ''}?ref=${commit}`, objectType);
   } catch (error) {
     if (!(error instanceof GitHubRefused && error.code === 'not_found')) throw error;
     if (named.commit) await shown(get, repo);
@@ -247,31 +303,38 @@ async function shown(get: Asking, repo: string): Promise<void> {
   if ((body as Record<string, unknown> | undefined)?.id !== Number(repo)) throw new GitHubUnreachable('as it documents');
 }
 
+/** How many entries of a folder GitHub gives at most, without saying when there are more. */
+const folderMost = 1_000;
+
 /**
- * What GitHub gave for a path, as repository.ts takes it. A file another path than asked for is a
- * symbolic link GitHub followed, which Homing doesn't. Anything cut short, such as a file's content
- * shorter than its size, or not as GitHub documents it, is no answer.
+ * What GitHub gave for a path, as repository.ts takes it. A symbolic link to a file in the
+ * repository GitHub follows, giving the link's own name, path and id with the content of the file it
+ * points to; Homing doesn't follow it. It tells by the id, which names the bytes: a file whose bytes
+ * aren't what its id names, or at another path than asked for, is a link GitHub followed. Anything
+ * cut short, such as a file's content shorter than its size, or not as GitHub documents it, is no
+ * answer. A folder with as many entries as GitHub gives may have more.
  */
 function contentsOf(body: unknown, path: string): Contents {
   const contents = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
   const bad = () => new GitHubUnreachable('as it documents');
   switch (contents.type) {
     case 'file': {
-      const { name, size, encoding, content } = contents;
-      if (typeof name !== 'string' || typeof contents.path !== 'string' || typeof size !== 'number' || typeof content !== 'string') throw bad();
+      const { name, size, encoding, content, sha } = contents;
+      if (typeof name !== 'string' || typeof contents.path !== 'string' || typeof size !== 'number' || typeof content !== 'string' || typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw bad();
       if (contents.path !== path) return { type: 'link' };
       // Larger than GitHub gives, it gives the file without its content.
       if (encoding === 'none') return { type: 'file', name, size, bytes: null };
       if (encoding !== 'base64') throw bad();
       const bytes = Buffer.from(content, 'base64');
       if (bytes.length !== size) throw bad();
+      if (blobId(bytes) !== sha) return { type: 'link' };
       return { type: 'file', name, size, bytes };
     }
     case 'dir': {
       const within = path ? `${path}/` : '';
       const entries = Array.isArray(contents.entries) ? (contents.entries as Record<string, unknown>[]) : undefined;
       if (!entries || entries.some((entry) => typeof entry?.path !== 'string' || typeof entry.type !== 'string' || !entry.path.startsWith(within) || entry.path.slice(within.length).includes('/'))) throw bad();
-      return { type: 'folder', entries: entries.map((entry) => ({ path: entry.path as string, folder: entry.type === 'dir' })) };
+      return { type: 'folder', entries: entries.map((entry) => ({ path: entry.path as string, folder: entry.type === 'dir' })), ...(entries.length >= folderMost && { most: folderMost }) };
     }
     case 'symlink':
       return { type: 'link' };
@@ -282,14 +345,21 @@ function contentsOf(body: unknown, path: string): Contents {
   }
 }
 
+/** The id git gives these bytes as a file: SHA-1 of "blob", their length, a NUL and the bytes. */
+function blobId(bytes: Uint8Array): string {
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
 /** How Homing names itself to GitHub, which asks every client to. */
 const userAgent = 'Homing';
 
 /**
  * Calls GitHub's REST API with the person's token, at a path, following a redirect only within the
  * API, as when a repository moved, so the token never goes anywhere else. An answer that isn't JSON
- * is no answer. When GitHub limits how often Homing may ask, it says until when, which Homing passes
- * on; a 403 that isn't that is GitHub keeping something from the person.
+ * is no answer, and so is a refusal that isn't GitHub's own, with its message and where it's
+ * documented, such as a page from something in between: never "not there". When GitHub limits how
+ * often Homing may ask, it says until when, which Homing passes on; a 403 that isn't that is GitHub
+ * keeping something from the person.
  */
 async function api(settings: GitHubSettings, token: string, path: string, { accept = 'application/vnd.github+json', signal }: { accept?: string; signal: AbortSignal }): Promise<unknown> {
   let url = new URL(path, settings.api);
@@ -320,6 +390,8 @@ async function api(settings: GitHubSettings, token: string, path: string, { acce
     const wait = waitOf(response.headers);
     const limited = /rate limit/i.test(String((body as { message?: unknown } | undefined)?.message ?? ''));
     if (response.status === 429 || response.status >= 500 || (response.status === 403 && (wait !== undefined || limited))) throw new GitHubUnreachable('for now', wait);
+    const refusal = body as { message?: unknown; documentation_url?: unknown } | undefined;
+    if (typeof refusal?.message !== 'string' || typeof refusal.documentation_url !== 'string') throw new GitHubUnreachable('as it documents');
     if (response.status === 401) throw new GitHubRefused('http_401');
     if (response.status === 404) throw new GitHubRefused('not_found');
     // A repository without commits.
