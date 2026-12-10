@@ -11,9 +11,8 @@ import { readdir } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import { connect, withPrincipal, type Principal, type Session } from '../src/db.ts';
 import { readItem, readPage } from '../src/knowledge.ts';
-import { migrate } from '../src/migrate.ts';
 import { addMember, createPerson, createSpace, removeMember } from '../src/spaces.ts';
-import { freshDatabase } from './reset.ts';
+import { freshDatabase, migrateAlone } from './reset.ts';
 
 let urls: Awaited<ReturnType<typeof freshDatabase>>;
 let app: ReturnType<typeof connect>, admin: ReturnType<typeof connect>;
@@ -123,7 +122,7 @@ after(async () => {
 test('nothing anyone saw goes out of sight, and earlier updates take the shape they’d have now', async () => {
   const before = new Set((await admin<{ id: string }[]>`select id from content`).map((row) => row.id));
   await admin`drop table importing`;
-  await migrate(urls.admin, urls.app, urls.auth);
+  await migrateAlone(urls.admin, urls.app, urls.auth);
 
   // Ana's changes where nobody else touched the copy are her updates of it, in its place, saying what the others see.
   assert.deepEqual(await seen(ana, pages.A), [['The launch is on 21 November.', 'own', 'The launch is on 14 November.']]);
