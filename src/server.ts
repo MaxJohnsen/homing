@@ -17,6 +17,7 @@ import { setupLink } from './invites.ts';
 import { approvalCard, askedOf, mcpServer } from './mcp.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
+import { slackFromEnvironment, type SlackSettings } from './slack.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
 
@@ -53,6 +54,8 @@ export interface ServerOptions {
   shapeCalls?: typeof askedOf;
   /** How people connect Microsoft 365. By default from MICROSOFT_CLIENT_ID and the settings beside it; null for none. */
   microsoft?: MicrosoftSettings | null;
+  /** How people connect Slack. By default from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET; null for none. */
+  slack?: SlackSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
@@ -73,7 +76,8 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const secret = options.secret ?? secretFor(configured, options.host);
   const proxies = trustedProxies(options.trustedProxies ?? process.env.HOMING_TRUSTED_PROXIES);
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
-  const connectors = connectorsFor({ microsoft }, options.connectors);
+  const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
+  const connectors = connectorsFor({ microsoft, slack }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   const modelSettings = options.model === undefined ? modelFromEnvironment() : (options.model ?? undefined);

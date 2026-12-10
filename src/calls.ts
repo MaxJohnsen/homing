@@ -65,7 +65,7 @@ export type Refusal = (typeof refusals)[number];
 export type Outcome = 'answered' | 'refused' | 'failed' | 'unanswered';
 
 /** What an answer can hold, counted by kind. */
-export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'tasks' | 'proposals';
+export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'tasks' | 'proposals';
 
 /** How much an answer held of each kind it looked in, and whether it was cut short, saying how to go on. */
 export type Held = Partial<Record<Section, number>> & { cut?: true };
@@ -171,7 +171,7 @@ interface Described {
 const deepest = 10;
 
 /** The kinds of reference Homing gives, which are all a record keeps of one. */
-const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'mail']);
+const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'slack', 'mail']);
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const reference = new RegExp(`^\\s*([a-z]+):${uuid}(?:[:#]\\S*)?\\s*$`, 'i');
 const bareId = new RegExp(`^\\s*${uuid}\\s*$`, 'i');

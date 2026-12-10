@@ -14,7 +14,7 @@ docker compose logs homing
 
 The log shows a link for creating the first account. It works once, for an hour; restart Homing for a new one. That account looks after this Homing: it invites the people who use it, but gets no access to their spaces. Your account page then shows the address to add to your assistants as a connector.
 
-Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again.
+Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365 or Slack. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again.
 
 The log also shows what assistants ask Homing for, how long each answer took and how large it was, such as `mcp: Claude tools/call act, 420 ms, 2310 bytes`, but never what they send or get. What they read, other than Homing's own approval card, shows only as `skill` or `resource`, since an address can hold a skill's name or a file's path.
 
@@ -44,6 +44,8 @@ Put them in `.env`, next to `compose.yaml`.
 | `MICROSOFT_TENANT` | Which Microsoft accounts may connect: `common`, the default, for work and personal accounts; `organizations` for work accounts only; or one organization's directory (tenant) ID |
 | `MICROSOFT_CERTIFICATE` | The app's certificate and its private key, in one PEM file: the file's path as Homing sees it, or the PEM itself, with `\n` for line breaks |
 | `MICROSOFT_CLIENT_SECRET` | A client secret, instead of a certificate, if you can't use one |
+| `SLACK_CLIENT_ID` | Lets people connect their Slack account: the Client ID of this Homing's Slack app. See [Slack](#slack) |
+| `SLACK_CLIENT_SECRET` | The Slack app's Client Secret |
 | `MODEL_API_KEY` | Gives Homing a model of its own, for learning in the background: your API key at the provider. See [A model](#a-model) |
 | `MODEL_API_URL` | The provider's OpenAI-compatible API. Without it, Homing uses OpenRouter's, `https://openrouter.ai/api/v1`, and takes only an OpenRouter key |
 | `MODEL_DEFAULT` | The model for understanding and upkeep. On OpenRouter it defaults to `anthropic/claude-sonnet-5.5`; elsewhere it's required |
@@ -113,6 +115,56 @@ An organization decides in its own Entra ID who may connect, under Enterprise ap
 Microsoft limits how often an app may ask about one mailbox, and how many requests it has open at once. Homing asks at most 40 times for one stretch of a mailbox in order, a search or an email, at most four at once, and when Microsoft says to wait, the assistant is told for how long; nothing is lost. Homing also reads a mailbox's folders, under the same `Mail.Read`, and remembers them in memory for ten minutes, so a folder renamed or moved in Outlook shows in Homing within that time. A calendar's agenda takes at most 40 requests too, for at most 200 events, and a search of it uses Microsoft's Search API, which searches work and school accounts only.
 
 Revoking an account in Homing deletes Homing's sign-in for it. Someone who also wants to withdraw their consent on Microsoft's side does it at [My Apps](https://myapps.microsoft.com) for a work account, or at [account.live.com/consent/Manage](https://account.live.com/consent/Manage) for a personal one. An organization that deletes or disables Homing under its Enterprise applications, or withdraws its consent, stops it for everyone there: each of their connections needs attention the next time Homing uses it. If Microsoft instead refuses Homing itself, as with a certificate or secret it doesn't know, nobody's connection is marked: the log says which setting to check.
+
+## Slack
+
+People connect their Slack account from a space's Connections. For that, your Homing needs a Slack app of its own, created inside the workspace it serves. Homing uses it as the person who connected: it reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events.
+
+1. Open [api.slack.com/apps?new_app=1](https://api.slack.com/apps?new_app=1), choose "From a manifest", pick your workspace, and paste this with your own address:
+
+   ```yaml
+   display_information:
+     name: Homing
+     description: Lets my own assistant read Slack as me, through Homing.
+   oauth_config:
+     redirect_urls:
+       - https://homing.example.com/connections/slack/callback
+     scopes:
+       user:
+         - channels:history
+         - groups:history
+         - im:history
+         - mpim:history
+         - channels:read
+         - groups:read
+         - im:read
+         - mpim:read
+         - users:read
+         - search:read.public
+         - search:read.private
+         - search:read.im
+         - search:read.mpim
+         - todos:read
+   settings:
+     org_deploy_enabled: false
+     socket_mode_enabled: false
+     token_rotation_enabled: false
+   ```
+
+   The manifest holds every permission Homing's Slack support will use. Homing asks each person only for what it uses so far: reading messages, and people's names.
+
+2. Leave token rotation and PKCE off: neither can be turned off again, and Homing refuses a rotating token. Leave Manage Distribution as it is. An app installed outside the workspace it was created in is limited by Slack to one request a minute.
+3. Under Basic Information, App Credentials, copy the Client ID and the Client Secret into `.env` as `SLACK_CLIENT_ID` and `SLACK_CLIENT_SECRET`. Then `docker compose up -d`.
+
+### For a workspace
+
+- **Who can connect.** Full members of the workspace the app was created in. A guest can't: Slack lets guests authorize no app. Another workspace needs its own app and its own Homing setting, which Homing doesn't take yet. Neither does it take an install for a whole Enterprise organization.
+- **Approval.** Where the workspace approves apps first, a member's first sign-in becomes a request to its owners, listing the permissions Homing asks for. Slack shows a banner that the app isn't reviewed by Slack.
+- **Stopping.** An owner removes the app, or a person removes it under their own apps in Slack, and each connection needs attention the next time Homing uses it. Homing also asks Slack once a day whether each sign-in still works. Revoking an account in Homing deletes Homing's sign-in. It doesn't remove the app in Slack.
+- **What Homing keeps.** Each person's sign-in, sealed, and the passages people cite, on their private side, with who wrote each, when and where. Slack's [Developer Policy](https://docs.slack.dev/developer-policy) asks you, as the app's creator, to store them encrypted, so keep the database on an encrypted disk, and to delete them within 14 business days after a person disconnects. Homing doesn't do that by itself yet, so it's yours to do. It remembers the names of people and conversations it read, in memory, for ten minutes.
+- **Limits.** Slack allows about 50 requests a minute for reading. Homing asks at most 40 times for one message and its thread, and says when Slack asks it to wait.
+
+Slack's terms count an app that connects to a paid product as commercially distributed, which belongs in its Marketplace. If you charge for your Homing, read [them](https://slack.com/terms-of-service/api) first.
 
 ## A model
 
