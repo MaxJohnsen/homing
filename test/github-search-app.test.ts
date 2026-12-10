@@ -151,7 +151,7 @@ test('a search for "B2 status" in Acme shows the status card with the words arou
 });
 
 test('an unchanged repository costs one request, and a push two more and one download', async () => {
-  const { ana, acme, handbook } = await world();
+  const { ana, acme, handbook, place } = await world();
   const claude = await assistantOf(ana);
   const searching = async () => assert.match((await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text, /"status\/B2\.md"/);
   const asked = () => ({ ...github.asked });
@@ -179,6 +179,12 @@ test('an unchanged repository costs one request, and a push two more and one dow
   before = asked();
   await searching();
   assert.deepEqual(since(before), { api: 2, unchanged: 0, archives: 1, downloads: 1 });
+
+  // A list by where asks a repository nothing, since it has no parts, and says so of the repository itself.
+  before = asked();
+  assert.match((await claude.call('search', { in: 'inbox', space: `space:${acme}` })).text, /The user has no mailbox connected to Homing that this search reaches\./);
+  assert.match((await claude.call('search', { in: 'docs', place: `place:${place}` })).text, /Homing doesn't list the user's repository ".+\/handbook" by where\. `read` opens a file there by its github:… reference\./);
+  assert.deepEqual(since(before), { api: 0, unchanged: 0, archives: 0, downloads: 0 });
 
   // Nothing is answered from memory when GitHub can't be asked.
   github.outage(503);
