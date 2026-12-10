@@ -1,14 +1,15 @@
 // Repositories in general, for any connector to a code host (spec §3, §7): how Homing words a
-// repository and what's in it, how a reference writes a path, a file and a folder as items, what
-// Homing never reads there, for anyone, and how it searches a repository's files by words: from the
-// archive of one commit, read in memory and held there for a while, for each connection on its own.
-// What's GitHub's own, such as its API, stays in github.ts, and what's the same for every system,
-// such as finding places and framing, is in places.ts and mcp.ts.
+// repository and what's in it, how a reference writes a path, a file, a folder and a commit as
+// items, what Homing never reads there, for anyone, how it searches a repository's files by words:
+// from the archive of one commit, read in memory and held there for a while, for each connection on
+// its own, and how a list by days shows its commits. What's GitHub's own, such as its API, stays in
+// github.ts, and what's the same for every system, such as finding places and framing, is in
+// places.ts and mcp.ts.
 
 import { Unanswered } from './connections.ts';
-import type { Envelope, Found, Item, TooMuch, Words } from './connectors.ts';
+import type { Envelope, Found, Item, Party, TooMuch, Words } from './connectors.ts';
 import { documentBytes, fileText } from './documents.ts';
-import { withoutHidden } from './framing.ts';
+import { quoted, withoutHidden } from './framing.ts';
 import { bestMatches, type Named } from './matches.ts';
 import { ZipReader, ZipRefused } from './zip.ts';
 
@@ -23,7 +24,13 @@ export const archiveMost = 32 * 1_048_576;
 const unpackedMost = 64 * 1_048_576;
 const filesMost = 200_000;
 
-/** How Homing words a repository and the files in it. A source keeps a passage of a file, never one without words. */
+/** How Homing words a commit, beside a repository's files. A commit isn't kept as a source: a passage of a file at one is. */
+const commitWords: NonNullable<Envelope['words']> = { item: 'commit', items: 'commits', anItem: 'a commit', title: 'message', author: 'author', keeps: undefined };
+
+/**
+ * How Homing words a repository and the files in it, and the commits on its default branch, which a
+ * list by days gives. A source keeps a passage of a file, never one without words.
+ */
 export const repository: Words = {
   place: 'repository',
   places: 'repositories',
@@ -39,6 +46,7 @@ export const repository: Words = {
     files: `it holds more files than Homing searches, ${filesMost.toLocaleString('en-US')}`,
   },
   keeps: 'its path, the commit it was read at and the sentences with the words you quote, which it needs as the excerpt',
+  between: { ...commitWords, where: 'on its default branch' },
 };
 
 /** How Homing words a folder in a repository, beside its files. A folder isn't kept as a source. */
@@ -53,10 +61,13 @@ const part = String.raw`(?!\.\.?(?:[/@]|$))(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 /**
  * What the id of a file or folder in a repository is made of: its path, or / for the root, and @
  * and the whole id of the commit it's pinned to, if it is. A path may end in one /, as a folder's
- * does where a folder lists it. Never #, which percent-encoding writes as %23, so a place in a
- * file's text can follow it.
+ * does where a folder lists it. A commit's is @ and its whole id alone. Never #, which
+ * percent-encoding writes as %23, so a place in a file's or a commit's text can follow it.
  */
-export const ids = new RegExp(String.raw`^(?:/|${part}(?:/${part})*/?)(?:@[0-9a-f]{40})?$`);
+export const ids = new RegExp(String.raw`^(?:(?:/|${part}(?:/${part})*/?)(?:@[0-9a-f]{40})?|@[0-9a-f]{40})$`);
+
+/** The whole id of the commit an id names by itself, as @ and that id, or undefined for a file's or a folder's. */
+export const commitNamed = (id: string) => /^@([0-9a-f]{40})$/.exec(id)?.[1];
 
 /** A path as a reference writes it: A to Z, a to z, 0 to 9, ., _, ~, - and / as they are, and every other byte of its UTF-8 as % and two hex digits. The root is /. */
 export function pathId(path: string): string {
@@ -90,8 +101,12 @@ export function pathOf(id: string): { path: string; commit?: string } | undefine
   return { path, ...(commit && { commit }) };
 }
 
-/** For an id pinned to a commit, that it's pinned to one, and the id by its path alone, which opens the file or folder as it is now. */
-export function pinned(id: string): { to: string; now: string } | undefined {
+/**
+ * For an id pinned to a commit, that it's pinned to one, and the id by its path alone, which opens
+ * the file or folder as it is now; for a commit's, only that it names one.
+ */
+export function pinned(id: string): { to: string; now?: string } | undefined {
+  if (commitNamed(id)) return { to: 'commit' };
   const named = pathOf(id);
   return named?.commit ? { to: 'commit', now: pathId(named.path) } : undefined;
 }
@@ -168,6 +183,185 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
       return neverRead(contents.name, text) ? 'withheld' : item(text);
     }
   }
+}
+
+/**
+ * A commit as a code host gives it: its whole id, its message, the name its author gave, never their
+ * address, when it was committed, how many parents it has, more than one for a merge, the files it
+ * changed, and whether the host gives more of those than these.
+ */
+export interface Commit {
+  sha: string;
+  message: string;
+  author: string | null;
+  at: Date;
+  parents: number;
+  files: Changed[];
+  moreFiles: boolean;
+}
+
+/**
+ * A file a commit changed: its path, the one it had before, for one renamed or copied, how it
+ * changed, and the change's lines as a patch, where the host gives them, which it doesn't for a file
+ * that isn't text or a change too large to show.
+ */
+export interface Changed {
+  path: string;
+  before?: string;
+  how: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed';
+  patch?: string;
+}
+
+/** A commit's message's first line, as a list names it. */
+const firstLine = (message: string) => message.trimStart().split(/\r\n|\r|\n/)[0];
+
+/** A file's name, the last part of its path. */
+const nameIn = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+/**
+ * Who made a commit, as Homing shows it: the name they gave, without anything in it shaped like an
+ * email address, which some put there, so a commit never shows one; nobody known when nothing else
+ * is left.
+ */
+export function authorOf(name: string | null): Party | null {
+  const plain = name
+    ?.replace(/<[^<>]*>|[^\s<>()[\]]*@[^\s<>()[\]]+/g, '')
+    .replace(/\(\s*\)|\[\s*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plain ? { name: plain, address: null } : null;
+}
+
+/** Whether a commit has every word, whatever their case, in its message or the name its author gave, as Homing shows them, never in an address. */
+export function commitHas(commit: Pick<Commit, 'message' | 'author'>, words: string): boolean {
+  const flat = (value: string) => withoutHidden(value).normalize('NFC').toLowerCase();
+  const shown = flat(`${commit.message}\n${authorOf(commit.author)?.name ?? ''}`);
+  const each = flat(words).split(/\s+/).filter(Boolean);
+  return each.length > 0 && each.every((word) => shown.includes(word));
+}
+
+/** How many of the files a commit changed its line in a list names, and `read` among its fields. */
+const filesNamed = 3;
+const filesListed = 20;
+
+/** Paths, a few at most, then how many more, or more than that many where the host didn't say how many, as a field's value. */
+function pathsOf(paths: string[], most: number, over: boolean): Item['fields'][number][1] {
+  const more = paths.length - Math.min(paths.length, most);
+  return { texts: paths.slice(0, most), ...((more || over) && { more, ...(over && { over }) }) };
+}
+
+/**
+ * A commit as a list by days gives it: when it was committed, who made it, its message's first line,
+ * a few of the files it changed, by path, and its id, @ and its whole id.
+ */
+export function commitFound(commit: Commit): Found {
+  const paths = commit.files.map((file) => file.path);
+  return {
+    id: `@${commit.sha}`,
+    title: firstLine(commit.message),
+    at: commit.at,
+    author: authorOf(commit.author),
+    audience: 'unknown',
+    words: commitWords,
+    ...(paths.length && { fields: [['Files', pathsOf(paths, filesNamed, commit.moreFiles)]] }),
+  };
+}
+
+/** How much of what a commit changed Homing reads at most, in characters, as it reads a text file up to 1 MB. */
+const changesMost = documentBytes;
+
+/** Up to ten paths, quoted, in a sentence, and how many more. */
+function pathsSaid(paths: string[]): string {
+  const named = paths.slice(0, 10).map((path) => quoted(path, 200));
+  const more = paths.length - named.length;
+  if (more) return `${named.join(', ')} and ${more} more`;
+  return named.length > 1 ? `${named.slice(0, -1).join(', ')} and ${named.at(-1)}` : named.join('');
+}
+
+/** A file's change as `git show` writes it: which file it is, before and after, how it changed, then its lines. */
+function changeOf(file: Changed): string {
+  const before = file.how === 'added' ? null : (file.before ?? file.path);
+  const after = file.how === 'removed' ? null : file.path;
+  const moved = file.before && (file.how === 'renamed' || file.how === 'copied') ? [`${file.how === 'copied' ? 'copy' : 'rename'} from ${file.before}`, `${file.how === 'copied' ? 'copy' : 'rename'} to ${file.path}`] : [];
+  return [
+    `diff --git a/${before ?? file.path} b/${after ?? file.path}`,
+    ...(file.how === 'added' ? ['new file'] : file.how === 'removed' ? ['deleted file'] : moved),
+    `--- ${before === null ? '/dev/null' : `a/${before}`}`,
+    `+++ ${after === null ? '/dev/null' : `b/${after}`}`,
+    ...(file.patch ? [file.patch.replace(/\n$/, '')] : []),
+  ].join('\n');
+}
+
+/**
+ * A commit as Homing reads it, by its id, @ and its whole id: who made it, when it was committed and
+ * the files it changed, as fields, and as its text, its message and then each file's change, as `git
+ * show` writes it, up to 1 MB, read a stretch at a time. What Homing leaves out it says first, in its
+ * own words, naming the code host where it's the host's doing: the change to a file it never reads,
+ * by its name or by the change's text, whose path it still names; that the host gave no lines for a
+ * change, as for a file that isn't text; the changes past 1 MB; files past those the host gives; and
+ * that a merge's commits are listed on their own.
+ */
+export function commitItem(commit: Commit, host: string): Item {
+  const withheld: string[] = [];
+  const ungiven: string[] = [];
+  const past: string[] = [];
+  let text = commit.message.trimEnd();
+  for (const file of commit.files) {
+    if ([file.path, file.before].some((path) => path !== undefined && neverRead(nameIn(path), file.patch))) {
+      withheld.push(file.path);
+      continue;
+    }
+    if (past.length) {
+      past.push(file.path);
+      continue;
+    }
+    const change = changeOf(file);
+    if (text.length + change.length + 2 > changesMost) {
+      past.push(file.path);
+      continue;
+    }
+    text += `\n\n${change}`;
+    if (file.patch === undefined) ungiven.push(file.path);
+  }
+  const one = (paths: string[]) => paths.length === 1;
+  const said = [
+    ...(commit.parents > 1 ? [`It's a merge commit, joining ${commit.parents} lines of work: the commits it brings in are listed on their own, by days.`] : []),
+    ...(withheld.length ? [`Homing leaves out the change to ${pathsSaid(withheld)}, ${one(withheld) ? 'a file' : 'files'} it never reads, for anyone, since ${one(withheld) ? 'it' : 'they'} may hold a secret.`] : []),
+    ...(ungiven.length ? [`${host} gives no lines of the change to ${pathsSaid(ungiven)}, such as for a file that isn't text, or a change too large to show.`] : []),
+    ...(past.length ? [`The changes to ${pathsSaid(past)} are left out: with them, what it changed would come to more than Homing reads of a commit, ${changesMost / 1_048_576} MB.`] : []),
+    ...(commit.moreFiles ? [`${host} gives only the first ${commit.files.length.toLocaleString('en-US')} files a commit changed, and this one changed more, which this leaves out.`] : []),
+  ];
+  return {
+    envelope: { id: `@${commit.sha}`, title: firstLine(commit.message), at: commit.at, author: authorOf(commit.author), audience: 'unknown', words: commitWords },
+    fields: [
+      ['Commit', { text: commit.sha.slice(0, 10) }],
+      ['Author', { party: authorOf(commit.author) }],
+      ['Committed', { at: commit.at }],
+      ...(commit.files.length ? [['Files', pathsOf(commit.files.map((file) => file.path), filesListed, commit.moreFiles)] as Item['fields'][number]] : []),
+    ],
+    text,
+    related: [],
+    moreRelated: { earlier: false, later: false },
+    ...(said.length && { withheld: said.join(' ') }),
+  };
+}
+
+/** A moment to the whole second before it. */
+const second = (at: Date) => new Date(Math.floor(at.getTime() / 1000) * 1000);
+
+/**
+ * What a list by days shows of items listed newest first, each with its moment, such as commits: of
+ * those from the whole second the listing got back to, reached, at most so many, ending at a whole
+ * second, so none of a second is shown in one answer and the rest in the next. Through is the second
+ * it got back to, where the list goes on before, which is reached when it shows them all. When the
+ * newest second alone holds more than most, the first of it, partly, through that second.
+ */
+export function shownBetween<T extends { at: Date }>(listed: T[], { reached, most }: { reached: Date; most: number }): { shown: T[]; through: Date; partly?: boolean } {
+  const kept = listed.filter((one) => one.at >= reached);
+  if (kept.length <= most) return { shown: kept, through: reached };
+  const cut = new Date(second(kept[most].at).getTime() + 1000);
+  const shown = kept.filter((one) => one.at >= cut);
+  return shown.length ? { shown, through: cut } : { shown: kept.slice(0, most), through: second(kept[0].at), partly: true };
 }
 
 /**

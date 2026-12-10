@@ -32,7 +32,13 @@
 // slowly or badly: cut short, not JSON, not what GitHub documents, or a 404 that isn't GitHub's own.
 // It can keep a repository from the app with a 403, as an organization can. Its archive host can
 // answer slowly, and counts the most downloads it answered at once, and its zipball can lead
-// somewhere else. Commits between two days come with what reads them.
+// somewhere else.
+//
+// Its commits list newest first, 100 a page at most, between two moments by the committer's date,
+// both ends in, as git's own since and until take them. A commit is read by its whole id, with the
+// files it changed since its first parent, 300 a page, saying in a Link header when there are more,
+// each with its change's lines as a patch, but for a file that isn't text, or whose change is larger
+// than GitHub shows. A commit it doesn't keep answers 422, as GitHub's does.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -51,12 +57,14 @@ export interface GitHubAccount {
 /** A file as a commit holds it: text, bytes, a symbolic link to another path, or another repository, a submodule. */
 export type GitFile = string | Uint8Array | { link: string } | { submodule: string };
 
-/** A commit: who made it, when, its message, and every file in the repository then. */
+/** A commit: who made it, when it was committed, and authored, where that's earlier, as after a rebase, its message, the other commits it merges, and every file in the repository then. */
 interface Commit {
   sha: string;
   message: string;
   author: { name: string; email: string };
   at: Date;
+  authored?: Date;
+  merges: string[];
   files: Map<string, GitFile>;
 }
 
@@ -80,9 +88,10 @@ interface Installation {
 /** How GitHub answers a request badly: with a 200 all the same, or with a 404 page that isn't GitHub's, as from something in between. */
 export type Badly = 'cut short' | 'not JSON' | 'not what GitHub documents' | 'not GitHub’s 404';
 
-/** The most bytes of a file GitHub gives with it, and the most entries of a folder. */
+/** The most bytes of a file GitHub gives with it, the most entries of a folder, and how many files of a commit it gives a page. */
 const contentMost = 1_048_576;
 const entriesMost = 1_000;
+const filesPage = 300;
 
 /** Where GitHub documents an error, as each of its refusals says. */
 const documented = 'https://docs.github.com/rest';
@@ -99,11 +108,11 @@ export class GitHubStandIn {
   readonly app = 'homing-test';
   /**
    * What it was asked: codes redeemed, refreshes, calls to the API, and of those, lists of
-   * installations and of their repositories, repositories, commits, of those how many it answered
-   * unchanged, contents and archives; and downloads from its archive host, and of those how many
-   * carried a token, which it refused.
+   * installations and of their repositories, repositories, lists of commits, of those how many it
+   * answered unchanged, commits by their id, contents and archives; and downloads from its archive
+   * host, and of those how many carried a token, which it refused.
    */
-  readonly asked = { codes: 0, refreshes: 0, api: 0, installations: 0, repositories: 0, repository: 0, commits: 0, unchanged: 0, contents: 0, archives: 0, downloads: 0, tokened: 0 };
+  readonly asked = { codes: 0, refreshes: 0, api: 0, installations: 0, repositories: 0, repository: 0, commits: 0, commit: 0, unchanged: 0, contents: 0, archives: 0, downloads: 0, tokened: 0 };
   /** Every link to an archive it gave, so tests can look for them where they mustn't be. */
   readonly links: string[] = [];
   /** Every token it handed out, so tests can look for them where they mustn't be. */
@@ -195,16 +204,22 @@ export class GitHubStandIn {
 
   /**
    * Someone commits to a repository's default branch: these files, added or changed, and those given
-   * as null deleted, everything else as it was. Returns the commit's id.
+   * as null deleted, everything else as it was, at a moment, authored earlier where given, merging
+   * other commits where given. Returns the commit's id.
    */
-  commit(repository: Repository, files: Record<string, GitFile | null>, { message = 'Update', by = { name: 'Ana Berg', email: 'ana@acme.test' }, at = new Date() } = {}): string {
+  commit(
+    repository: Repository,
+    files: Record<string, GitFile | null>,
+    { message = 'Update', by = { name: 'Ana Berg', email: 'ana@acme.test' }, at = new Date(), authored, merges = [] }: { message?: string; by?: { name: string; email: string }; at?: Date; authored?: Date; merges?: string[] } = {},
+  ): string {
     const snapshot = new Map(repository.commits[0]?.files ?? []);
     for (const [path, file] of Object.entries(files)) {
       if (file === null) snapshot.delete(path);
       else snapshot.set(path, file);
     }
     const sha = createHash('sha1').update(`${repository.id} ${repository.commits.length} ${randomBytes(8).toString('hex')}`).digest('hex');
-    repository.commits.unshift({ sha, message, author: by, at: new Date(Math.floor(at.getTime() / 1000) * 1000), files: snapshot });
+    const whole = (moment: Date) => new Date(Math.floor(moment.getTime() / 1000) * 1000);
+    repository.commits.unshift({ sha, message, author: by, at: whole(at), ...(authored && { authored: whole(authored) }), merges, files: snapshot });
     return sha;
   }
 
@@ -454,9 +469,11 @@ export class GitHubStandIn {
     const repository = id ? this.repositories.get(Number(id)) : undefined;
     const contents = /^\/contents(?:\/(.*))?$/.exec(rest);
     const zipball = /^\/zipball\/([0-9a-f]{40})$/.exec(rest);
+    const one = /^\/commits\/([^/]+)$/.exec(rest);
     // Counted whether or not the person reaches it, which they learn nothing of.
     if (id && rest === '') this.asked.repository++;
     if (id && rest === '/commits') this.asked.commits++;
+    if (id && one) this.asked.commit++;
     if (id && zipball) this.asked.archives++;
     if (id && contents) {
       this.asked.contents++;
@@ -465,9 +482,23 @@ export class GitHubStandIn {
     if (!this.reads(account, repository)) return notFound;
     if (repository.id === this.forbidden) return { status: 403, body: { message: 'Resource not accessible by integration', documentation_url: documented } };
     if (rest === '') return { status: 200, body: this.repositoryOf(repository) };
-    if (rest === '/commits') {
+    if (rest === '/commits' || one) {
       if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.', documentation_url: documented } };
-      const body = page(repository.commits).map((commit, index) => this.commitOf(repository, commit, index));
+    }
+    if (one) {
+      const index = repository.commits.findIndex((commit) => commit.sha === one[1]);
+      if (index < 0) return { status: 422, body: { message: `No commit found for SHA: ${one[1]}`, documentation_url: documented } };
+      const files = this.changesOf(repository, index);
+      // The files 300 a page, the rest by the next page's link.
+      const at = Math.max(Number(url.searchParams.get('page') ?? 1), 1);
+      const next = files.length > at * filesPage ? { link: `<${this.url}${path}?page=${at + 1}>; rel="next", <${this.url}${path}?page=${Math.ceil(files.length / filesPage)}>; rel="last"` } : undefined;
+      return { status: 200, body: { ...this.commitOf(repository, repository.commits[index], index), files: files.slice((at - 1) * filesPage, at * filesPage) }, ...(next && { headers: next }) };
+    }
+    if (rest === '/commits') {
+      // Between two moments, by the committer's date, both ends in, as git takes them.
+      const [since, until] = ['since', 'until'].map((name) => (url.searchParams.has(name) ? new Date(url.searchParams.get(name)!) : undefined));
+      const listed = repository.commits.map((commit, index) => ({ commit, index })).filter(({ commit }) => (!since || commit.at >= since) && (!until || commit.at <= until));
+      const body = page(listed).map(({ commit, index }) => this.commitOf(repository, commit, index));
       // As GitHub does, of what it answers, so it's the same while nothing changed.
       const tag = `W/"${createHash('sha256').update(JSON.stringify(body)).digest('hex')}"`;
       if (etag === tag) {
@@ -539,8 +570,45 @@ export class GitHubStandIn {
   }
 
   private commitOf(repository: Repository, commit: Commit, index: number) {
-    const signature = { name: commit.author.name, email: commit.author.email, date: commit.at.toISOString().replace(/\.\d+Z$/, 'Z') };
-    return { sha: commit.sha, commit: { author: signature, committer: signature, message: commit.message }, author: null, committer: null, parents: repository.commits[index + 1] ? [{ sha: repository.commits[index + 1].sha }] : [] };
+    const date = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
+    const signature = { name: commit.author.name, email: commit.author.email, date: date(commit.at) };
+    const parents = [...(repository.commits[index + 1] ? [repository.commits[index + 1].sha] : []), ...commit.merges].map((sha) => ({ sha, url: `https://api.github.com/repos/${repository.owner}/${repository.name}/commits/${sha}` }));
+    return {
+      sha: commit.sha,
+      commit: { author: { ...signature, date: date(commit.authored ?? commit.at) }, committer: signature, message: commit.message },
+      author: null,
+      committer: null,
+      parents,
+    };
+  }
+
+  /**
+   * What a commit changed since its first parent, as GitHub lists it: each file by path, added,
+   * removed or modified, with its change's lines as one hunk, for a text file whose text is no larger
+   * than GitHub gives with it, and none for anything else.
+   */
+  private changesOf(repository: Repository, index: number) {
+    const commit = repository.commits[index];
+    const before = repository.commits[index + 1]?.files ?? new Map<string, GitFile>();
+    const same = (a: GitFile | undefined, b: GitFile | undefined) =>
+      a === undefined || b === undefined ? a === b : typeof a === 'string' || typeof b === 'string' ? a === b : a instanceof Uint8Array && b instanceof Uint8Array ? Buffer.compare(a, b) === 0 : JSON.stringify(a) === JSON.stringify(b);
+    const text = (file: GitFile | undefined) => (file === undefined ? '' : typeof file === 'string' && Buffer.byteLength(file) <= contentMost ? file : undefined);
+    const lines = (file: string) => (file === '' ? [] : file.replace(/\n$/, '').split('\n'));
+    return [...new Set([...before.keys(), ...commit.files.keys()])]
+      .sort()
+      .filter((path) => !same(before.get(path), commit.files.get(path)))
+      .map((path) => {
+        const [was, is] = [before.get(path), commit.files.get(path)];
+        const status = was === undefined ? 'added' : is === undefined ? 'removed' : 'modified';
+        const [old, now] = [text(was), text(is)];
+        const patch =
+          old === undefined || now === undefined
+            ? undefined
+            : [`@@ -${lines(old).length ? 1 : 0},${lines(old).length} +${lines(now).length ? 1 : 0},${lines(now).length} @@`, ...lines(old).map((line) => `-${line}`), ...lines(now).map((line) => `+${line}`)].join('\n');
+        const changes = { additions: patch ? lines(now!).length : 0, deletions: patch ? lines(old!).length : 0 };
+        const blob = `https://github.com/${repository.owner}/${repository.name}/blob/${commit.sha}/${path}`;
+        return { sha: blobId(Buffer.from(typeof is === 'string' || is instanceof Uint8Array ? is : '')), filename: path, status, ...changes, changes: changes.additions + changes.deletions, blob_url: blob, raw_url: blob, ...(patch !== undefined && { patch }) };
+      });
   }
 
   /** What's at a path in a commit, as the contents endpoint gives it, or undefined when nothing is there. */

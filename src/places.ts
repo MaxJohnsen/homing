@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Value, Words } from './connectors.ts';
+import type { Access, Attached, Audience, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -220,7 +220,7 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
 export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
-export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
+export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'): Refusal =>
   ({
     'needs attention': 'needs attention',
     'not set up': 'unreachable',
@@ -233,6 +233,7 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'nev
     failed: 'refused there',
     removed: 'not found',
     'not there': 'not found',
+    'not kept': 'not found',
     'never read': 'never read',
   } as const)[problem];
 
@@ -271,22 +272,35 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
  */
 export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { listed: Listed[]; words: string; capped?: number; stopped?: boolean };
 
-/** What a place gave a search with days: a calendar's agenda, what was in a place read in order, such as a mailbox, or why it gave nothing. */
-export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; problem: Problem };
+/**
+ * What a place gave a search with days: a calendar's agenda, what was in a place read in order, such
+ * as a mailbox, the items of a kind whose items each have a moment, such as a repository's commits,
+ * or why it gave nothing.
+ */
+export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; dated: Dated } | { place: Place; problem: Problem };
+
+/** Whether a kind gives what's in it by days: a calendar's agenda, a kind read in order, or one whose items each have a moment. */
+export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || kind?.inOrder || kind?.between);
 
 /**
  * Lists the person's places from one moment until another, those whose kind gives what's in it by
- * days: a calendar's agenda, in any account, and a kind read in order, such as a mailbox, newest
- * first, at most so many, or with words what its own search finds then. Each as searchPlaces does,
- * all at once, within the time reading an item has, since listing may take a few requests in turn.
+ * days: a calendar's agenda, in any account, a kind read in order, such as a mailbox, newest first,
+ * at most so many, or with words what its own search finds then, and a kind whose items each have a
+ * moment, such as a repository's commits, newest first, at most so many, or with words those that
+ * have them. Each as searchPlaces does, all at once, within the time reading an item has, since
+ * listing may take a few requests in turn.
  */
 export async function searchDays(broker: Broker, principal: AgentPrincipal, places: Place[], window: { from: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundBetween[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundBetween | undefined> => {
-      const { agenda, inOrder } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
+      const { agenda, inOrder, between } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
       if (agenda) {
         const listed = await inTime(broker, principal, place, (access) => agenda(access, window), readTimeLimit);
         return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, agenda: listed.done });
+      }
+      if (between) {
+        const listed = await inTime(broker, principal, place, (access) => between(access, { ...window, most }, words), readTimeLimit);
+        return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, dated: listed.done });
       }
       if (!inOrder || (words !== undefined && !inOrder.search)) return undefined;
       const asking = { ...window, asking: daysAsking };
@@ -380,8 +394,12 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
   }
 }
 
-/** What reading an item by its reference gives the person: the item, or why it can't be read, with how long the system asked Homing to wait. */
-export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'never read'; retryAfter?: number };
+/**
+ * What reading an item by its reference gives the person: the item, or why it can't be read, such as
+ * that the system doesn't keep the version its reference is pinned to, with how long the system
+ * asked Homing to wait.
+ */
+export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'; retryAfter?: number };
 
 /**
  * Reads an item by its reference, for the person whose place it's in. Undefined when the reference
@@ -401,6 +419,7 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
     const deadline = AbortSignal.timeout(readTimeLimit);
     const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read(access, ref.id, { related }));
     if (item === 'withheld') return { place, problem: 'never read' };
+    if (item === 'not kept') return { place, problem: 'not kept' };
     return item ? { place, item } : { place, problem: 'not there' };
   } catch (error) {
     const problem = problemOf(connector, place, error);
@@ -625,14 +644,14 @@ export function noItem(words: Words): string {
 /**
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
  * they sign in again when that's what it needs. Only ever said about the person's own place. An item
- * that isn't there, read by an id pinned to a version of it, such as a file's to a commit, may be
- * there as it is now, which says how to read it. A place too large to search by words says what it
- * holds too much of.
+ * that isn't there at the version its id is pinned to, such as a file's at a commit, or whose
+ * version the system doesn't keep, may be there as it is now, which says how to read it. A place too
+ * large to search by words says what it holds too much of.
  */
 export function problemText(
   connectors: Connectors,
   place: Place,
-  problem: Problem | 'removed' | 'not there' | 'never read',
+  problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read',
   doing: 'searching' | 'reading' | 'listing' | 'acting',
   signIn?: string,
   id?: string,
@@ -663,13 +682,13 @@ export function problemText(
       return kind?.inOrder || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
-    case 'not there': {
-      // Asked for at a version the system may no longer keep, such as a commit a rewritten history left out, which it answers as a missing item.
+    case 'not there':
+    case 'not kept': {
+      // Asked for at a version, such as a file at a commit: it isn't there then, or the system doesn't keep that version, as after a rewritten history.
       const pin = id === undefined ? undefined : kind?.pinned?.(id);
-      if (pin) {
-        return `that ${words.item} isn't in ${box} at that ${pin.to}, or the ${words.place} no longer keeps that ${pin.to}. ` +
-          `\`read\` by its ${words.title ?? 'reference'} alone shows the ${words.item} as it is now: ${referenceTo(place, pin.now)}.`;
-      }
+      const now = pin?.now === undefined ? '' : ` \`read\` by its ${words.title ?? 'reference'} alone shows the ${words.item} as it is now: ${referenceTo(place, pin.now)}.`;
+      if (problem === 'not kept') return `${box} doesn't keep that ${pin?.to ?? 'version'} any more, or never had it.${now}`;
+      if (pin) return `that ${words.item} isn't in ${box} at that ${pin.to}.${now}`;
       return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
     }
     case 'not set up':
@@ -799,7 +818,7 @@ function passageKept(item: Item, text: string, words: Words, point: number, quot
 /** A field's value as a source keeps it, on one line. */
 function plainValue(value: Value): string {
   if ('text' in value) return value.text === null ? 'unknown' : oneLine(value.text);
-  if ('texts' in value) return value.texts.map(oneLine).join(', ');
+  if ('texts' in value) return value.texts.map(oneLine).join(', ') + (value.more || value.over ? ` and ${value.over ? 'over ' : ''}${value.more} more` : '');
   if ('at' in value) return value.at ? stamped(value.at) : 'unknown';
   const party = ({ name, address }: { name: string | null; address: string | null }) => [name && oneLine(name), address && `<${oneLine(address)}>`].filter(Boolean).join(' ') || 'unknown';
   if ('party' in value) return value.party ? party(value.party) : 'unknown';
