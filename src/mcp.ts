@@ -2871,7 +2871,7 @@ function holdsHits(hits: Hit[]): void {
   holds('sources', sources);
 }
 
-/** What a place's items count as in an answer: a mailbox's emails, a calendar's events, a chat's messages, or nothing counted for any other kind. */
+/** What a place's items count as in an answer: a mailbox's emails, a calendar's events, a chat's messages, a repository's files, or nothing counted for any other kind. */
 function sectionOf(place: Pick<Place, 'kind'>): Section | undefined {
   return ({ mailbox: 'emails', calendar: 'events', chat: 'messages', repository: 'files' } as const)[place.kind as 'mailbox' | 'calendar' | 'chat' | 'repository'];
 }

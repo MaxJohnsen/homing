@@ -171,7 +171,7 @@ Slack's terms count an app that connects to a paid product as commercially distr
 
 ## GitHub
 
-People connect a GitHub account from a space's Connections and add a repository to the space. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files.
+People connect a GitHub account from a space's Connections and add a repository to the space. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files, beyond holding their text in memory for a while to search them (below).
 
 1. On GitHub, under Settings, Developer settings, GitHub Apps, choose New GitHub App.
    - **Name:** Homing, or what people know your Homing as.
@@ -196,7 +196,9 @@ Without these settings, nothing about GitHub shows in Homing.
 - **What the owner approves.** Reading the contents and metadata of the chosen repositories. Nothing is written.
 - **Stopping.** The owner uninstalls the app or takes a repository out, and Homing can't reach it from the next use. A person withdraws their own consent under Settings, Applications, Authorized GitHub Apps; their connection then needs them to sign in again.
 
-GitHub allows each person 5,000 requests an hour, shared with their other tools. Reading a file asks twice, once for the newest commit and once for the file, and once at a commit. When GitHub says to wait, the assistant is told for how long.
+GitHub allows each person 5,000 requests an hour, shared with their other tools. Reading a file asks twice, once for the newest commit and once for the file, and once at a commit. A search asks once, which GitHub doesn't count while nothing changed, and after each push downloads the repository's archive, from `codeload.github.com`, once. When GitHub says to wait, the assistant is told for how long.
+
+To search, Homing holds a repository's text in memory for ten minutes after its last use, once for each person who connected it: at most 8 MB a repository and 48 MB in all, never on disk. Plan for that much memory beside the rest of Homing. A repository with more text says so to the assistant, and its files are still read.
 
 ## A model
 
