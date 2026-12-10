@@ -7,7 +7,8 @@
 // shared and a private rule for their client, a skill, a rule their assistant proposed and
 // they haven't decided yet, their work mailbox connected in their client's
 // space, only for them, a call to Homing's model about their client, and the
-// record of a call their assistant made. Each tries to read and change the
+// record of a call their assistant made. A repository one adds through their
+// GitHub account is theirs alone, even beside a colleague. Each tries to read and change the
 // other's, in three ways: through Homing, through Homing with
 // row-level security off, and straight against the database with Homing's
 // filters bypassed. So each layer is shown to refuse on its own. Then two
@@ -21,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { fileFor, keepSource, placesFor, placeToAct, readFor, searchPlaces } from '../src/places.ts';
+import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchPlaces } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -301,6 +302,47 @@ for (const [layer, sql] of [
         }
       }
       await assertUntouched();
+    });
+
+    test('nobody finds, reads or adds another person’s repository, a colleague in the same space included', async () => {
+      // Ana adds her client's repository to Acme through her GitHub account. Cara works with her in Acme, and Ben for Beta.
+      const [ana, cara, ben] = [await person('Ana'), await person('Cara'), await person('Ben')];
+      const acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+        const space = await createSpace(s, { name: 'Acme' });
+        await addMember(s, space, cara.id);
+        return space;
+      });
+      await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+      const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
+        const [{ connection }] = await s.tx<{ connection: string }[]>`
+          select connect_account(${acmeSpace}::uuid, 'github', 'github.com', ${crypto.randomUUID()}, 'ana-acme', 'Ana', '{contents:read}') as connection
+        `;
+        const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'repository', '4242', 'acme/handbook') as place`;
+        await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of ana-acme')}, null, null)`;
+        return { connection, place };
+      });
+      // GitHub itself is somewhere nobody reaches, so anything that asked it would fail rather than find nothing.
+      const github = { clientId: 'Iv23', secret: 'shh', app: 'homing', login: 'http://127.0.0.1:9', api: 'http://127.0.0.1:9' };
+      const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ github }) };
+      for (const intruder of [cara, ben]) {
+        await as(intruder, async (s) => {
+          assert.deepEqual(await placesIn(s, acmeSpace), []);
+          assert.deepEqual(await connectionsOf(s), []);
+        }, sql);
+        await as({ ...intruder, agent: 'Claude' }, async (s) => {
+          assert.deepEqual(await placesFor(s), []);
+          assert.deepEqual(await placesFor(s, acmeSpace), []);
+        }, sql);
+        for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`]) {
+          assert.equal(await readFor(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'github', place, id }), undefined, id);
+        }
+        // Nor lists what Ana's account reaches, or adds her repository to a space, Acme or their own.
+        assert.equal(await placesToChoose(broker, { person: intruder.id }, connection, 'repository'), undefined);
+        for (const space of [acmeSpace, intruder.personalSpaceId]) assert.equal(await choosePlace(broker, { person: intruder.id, direct: true }, space, connection, 'repository', '4242'), undefined);
+        await assert.rejects(accessToken(broker, intruder.id, connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
+      }
+      // Nothing was added or changed.
+      assert.deepEqual((await admin`select id from places where connection_id = ${connection}`).map((row) => row.id), [place]);
     });
 
     test('nobody sees or follows another client’s guidance', async () => {

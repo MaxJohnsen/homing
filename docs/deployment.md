@@ -46,6 +46,9 @@ Put them in `.env`, next to `compose.yaml`.
 | `MICROSOFT_CLIENT_SECRET` | A client secret, instead of a certificate, if you can't use one |
 | `SLACK_CLIENT_ID` | Lets people connect their Slack account: the Client ID of this Homing's Slack app. See [Slack](#slack) |
 | `SLACK_CLIENT_SECRET` | The Slack app's Client Secret |
+| `GITHUB_CLIENT_ID` | Lets people add GitHub repositories to a space: the client ID of this Homing's GitHub App. See [GitHub](#github) |
+| `GITHUB_CLIENT_SECRET` | A client secret the GitHub App generated |
+| `GITHUB_APP` | The GitHub App's name, as in `github.com/apps/<name>`, for the link where people install it |
 | `MODEL_API_KEY` | Gives Homing a model of its own, for learning in the background: your API key at the provider. See [A model](#a-model) |
 | `MODEL_API_URL` | The provider's OpenAI-compatible API. Without it, Homing uses OpenRouter's, `https://openrouter.ai/api/v1`, and takes only an OpenRouter key |
 | `MODEL_DEFAULT` | The model for understanding and upkeep. On OpenRouter it defaults to `anthropic/claude-sonnet-5.5`; elsewhere it's required |
@@ -165,6 +168,35 @@ People connect their Slack account from a space's Connections. For that, your Ho
 - **Limits.** Slack allows about 50 requests a minute for reading and 10 searches a minute for each person. Homing asks at most 40 times for one message and its thread, and once for a search, and says when Slack asks it to wait.
 
 Slack's terms count an app that connects to a paid product as commercially distributed, which belongs in its Marketplace. If you charge for your Homing, read [them](https://slack.com/terms-of-service/api) first.
+
+## GitHub
+
+People connect a GitHub account from a space's Connections and add a repository to the space. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files.
+
+1. On GitHub, under Settings, Developer settings, GitHub Apps, choose New GitHub App.
+   - **Name:** Homing, or what people know your Homing as.
+   - **Homepage URL** and **Setup URL:** your `HOMING_URL`.
+   - **Callback URL:** your `HOMING_URL` followed by `/connections/github/callback`, such as `https://homing.example.com/connections/github/callback`.
+   - Leave "Request user authorization (OAuth) during installation" off, since connecting starts in Homing. Leave "Expire user authorization tokens" on: Homing doesn't take a token that never expires. Turn the webhook off.
+   - **Repository permissions:** Contents, read-only. GitHub adds Metadata, read-only. Nothing for organizations or accounts.
+   - **Where can it be installed:** "Any account" if people will add repositories of other organizations, such as a client's. Otherwise "Only on this account".
+2. Generate a client secret, and set the client ID, the secret and the app's name in `.env`. Then `docker compose up -d`. Homing won't start with only some of the three, and says so.
+
+   ```sh
+   GITHUB_CLIENT_ID=Iv23liExampleClientId
+   GITHUB_CLIENT_SECRET=0123456789abcdef0123456789abcdef01234567
+   GITHUB_APP=homing-example
+   ```
+
+Without these settings, nothing about GitHub shows in Homing.
+
+### For an organization
+
+- **Installing.** An organization's owner installs the app and chooses which repositories it reaches. [A repository's admin can install it](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party) for repositories they administer, since the app asks for no organization permissions, unless the owners turned that off. Anyone else who tries sends the owners a request.
+- **What the owner approves.** Reading the contents and metadata of the chosen repositories. Nothing is written.
+- **Stopping.** The owner uninstalls the app or takes a repository out, and Homing can't reach it from the next use. A person withdraws their own consent under Settings, Applications, Authorized GitHub Apps; their connection then needs them to sign in again.
+
+GitHub allows each person 5,000 requests an hour, shared with their other tools. Reading a file asks twice, once for the newest commit and once for the file, and once at a commit. When GitHub says to wait, the assistant is told for how long.
 
 ## A model
 

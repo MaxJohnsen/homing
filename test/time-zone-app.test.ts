@@ -2,9 +2,10 @@
 // opens Homing in Oslo, so her assistant gets every day and time in Europe/Oslo, named once at the
 // top of each answer that has any, and an event's own time zone only where it differs. A
 // conversation that touches every tool, from reading her week and keeping what Gunnar wrote to
-// moving a meeting, finding free time, reading a message in her chat and reading her mailbox in
-// order, never shows her a time in UTC. Cara is her colleague in Acme; Gunnar works for Northwind,
-// outside it. Microsoft and Slack are stand-ins that keep their side of the rules.
+// moving a meeting, finding free time, reading a message in her chat, a file in her repository and
+// her mailbox in order, never shows her a time in UTC. Cara is her colleague in Acme; Gunnar works
+// for Northwind, outside it. Microsoft, Slack and GitHub are stand-ins that keep their side of the
+// rules.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -13,6 +14,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { telling, when } from '../src/times.ts';
 import { Assistant, testAssistants } from './assistant.ts';
+import { GitHubStandIn } from './github.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { SlackStandIn } from './slack.ts';
@@ -20,19 +22,22 @@ import { inTestDatabase } from './reset.ts';
 
 let microsoft: MicrosoftStandIn;
 let slack: SlackStandIn;
+let github: GitHubStandIn;
 let homing: Homing;
 let n = 0;
 
 before(async () => {
   microsoft = await new MicrosoftStandIn().start();
   slack = await new SlackStandIn().start();
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), slack: slack.settings(), ...testAssistants });
+  github = await new GitHubStandIn().start();
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), slack: slack.settings(), github: github.settings(), ...testAssistants });
 });
 
 after(async () => {
   await homing.close();
   await microsoft.close();
   await slack.close();
+  await github.close();
 });
 
 /** A work account in Acme's directory, a new one each time so tests don't share connections. */
@@ -144,6 +149,20 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   const [{ id: chat }] = await admin<{ id: string }[]>`select p.id from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and c.provider = 'slack' and p.removed_at is null`;
   const message = await ask('read', { ref: `slack:${chat}:${launch}/${said}` });
   assert.ok(message.includes('Date: 2027-01-04 09:30\n') && message.includes('- 2027-01-04 10:30, from the user: "See you there."'), message);
+
+  // Her repository: the budget notes, committed at 13:02 UTC on 4 December, 14:02 in Oslo.
+  const onGitHub = github.account('Ana');
+  const notes = github.repository(`acme-${n}`, 'notes', [onGitHub]);
+  github.commit(notes, { 'budget.md': '# Budget\n\nNOK 2 million.\n' }, { at: at('2026-12-04T13:02:00') });
+  github.install(`acme-${n}`, [notes]);
+  const signIn = await ana.browser.json(`/api/spaces/${acme}/connections/github`, {});
+  const back = new URL(github.signIn(signIn.body.url as string, onGitHub));
+  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+  const [{ id: viaGitHub }] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and provider = 'github' and revoked_at is null`;
+  const added = await ana.browser.json(`/api/spaces/${acme}/connections/${viaGitHub}/repository`, { resource: String(notes.id) });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  const file = await ask('read', { ref: `github:${added.body.id}:budget.md` });
+  assert.ok(file.includes('\nCommitted: 2026-12-04 14:02\n'), file);
 
   // Her mail: a reply that waits, withdrawn; marking; reading in order from a Monday, as her day has it; a look at one subject; a transcript kept.
   const reply = idIn(await act('mail.reply', { email: ref('mailbox', late), text: 'Thanks, see you at eleven.' }), 'proposal');
