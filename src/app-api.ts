@@ -4,8 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { abilitiesOf, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, type Connection } from './connections.ts';
-import type { Connectors } from './connectors.ts';
+import { abilitiesOf, ConnectionUnusable, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, Unanswered, type Connection } from './connections.ts';
+import type { Connector, Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
 import { ImportRefused, importProgressOf, importsAgain, importSpace, preview as previewUpload, previewed, previewProgressOf, receive, turnNow, uploadTime, workFolder } from './import.ts';
@@ -14,7 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { entryName, grants, neverReadIn, placesFor, quoted, withoutHidden } from './places.ts';
+import { choosePlace, entryName, grants, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -1063,20 +1063,25 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
 
       case 'connections': {
         // The person's own connections in the space, never anyone else's, and whether more can be connected here.
-        const found = await read(async (s) => ((await spaceView(s, route.id)) ? placesIn(s, route.id) : undefined));
-        if (!found) return answer(res, 404, noSpace);
+        const here = await read(async (s) => ((await spaceView(s, route.id)) ? { found: await placesIn(s, route.id), connections: await connectionsOf(s) } : undefined));
+        if (!here) return answer(res, 404, noSpace);
+        const { found } = here;
         // Each account's places together, in the order its connector has its kinds, such as its mailbox, then its calendar.
         const accounts = [...new Set(found.map((place) => place.connection.id))];
         const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
         found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
+        const connectors = connectorsData(app.connectors);
         json(res, 200, {
           microsoft,
           slack,
+          connectors,
           // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
-          looksAfter: !microsoft && !slack && (await looksAfter()),
+          looksAfter: !connectors.length && (await looksAfter()),
           places: found.map((place) => ({
             id: place.id,
             kind: place.kind,
+            // The name of a place the person chose, as the system named it then, such as a repository's.
+            name: place.name,
             addedAt: place.addedAt,
             elsewhere: place.elsewhere,
             connection: connectionData(app.connectors, place.connection),
@@ -1091,7 +1096,47 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             // What Homing did there for you lately.
             done: place.done,
           })),
+          // The person's accounts that reach places they choose, wherever they're used, so a space can get one from an account with none here yet.
+          choosing: here.connections.flatMap((connection) => {
+            const kinds = chosenKinds(app.connectors.get(connection.provider));
+            return kinds.length ? [{ connection: connectionData(app.connectors, connection), kinds: kinds.map((chosen) => chosen.kind) }] : [];
+          }),
         });
+        break;
+      }
+
+      case 'places to choose':
+      case 'choose place': {
+        // One of the person's own accounts, and a space they can open, with the places of the kind already there.
+        const here = await read(async (s) => {
+          if (!(await spaceView(s, route.id))) return undefined;
+          const connection = (await connectionsOf(s)).find((one) => one.id === route.connection);
+          const added = (await placesIn(s, route.id)).filter((place) => place.connection.id === route.connection && place.kind === route.kind).map((place) => place.resource);
+          return connection && { connector: app.connectors.get(connection.provider), added };
+        });
+        const nothing = { message: 'There’s nothing of yours to choose from here.' };
+        if (!here?.connector || !chosenKinds(here.connector).some((chosen) => chosen.kind === route.kind)) return answer(res, 404, nothing);
+        const { connector, added } = here;
+        const body = route.name === 'choose place' ? await readJson(req) : {};
+        if (route.name === 'choose place' && typeof body.resource !== 'string') return answer(res, 400, { field: 'resource', message: `Choose one of the ${connector.kinds[route.kind].words.places}.` });
+        try {
+          if (route.name === 'places to choose') {
+            // What the account reaches now, as the system lists it, by name, each saying whether it's in this space already, and whether there are more than it lists at once.
+            const found = await placesToChoose(app, { person }, route.connection, route.kind);
+            if (!found) return answer(res, 404, nothing);
+            const places = found.places.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+            json(res, 200, { places: places.map((place) => ({ ...place, added: added.includes(place.resource) })), cut: Boolean(found.cut) });
+          } else {
+            // Only one the account reaches now, as the system lists it, added on the person's private side of the space.
+            const id = await choosePlace(app, { person, direct: true }, route.id, route.connection, route.kind, body.resource as string);
+            if (!id) return answer(res, 404, { message: `That isn’t one of the ${connector.kinds[route.kind].words.places} you can add here. Choose again from the list.` });
+            json(res, 200, { id });
+          }
+        } catch (error) {
+          const refused = choosingRefused(connector, error);
+          if (!refused) throw error;
+          return answer(res, refused.status, refused.body);
+        }
         break;
       }
 
@@ -1142,6 +1187,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         json(res, 200, {
           microsoft,
           slack,
+          connectors: connectorsData(app.connectors),
           connections: found.connections.map((connection) => ({
             ...connectionData(app.connectors, connection),
             // Where it's used, in the spaces the person can open.
@@ -1267,9 +1313,51 @@ function connectionData(connectors: Connectors, connection: Connection) {
   const { id, provider, address, name, status, connectedAt, refreshedAt } = connection;
   const connector = connectors.get(provider);
   const service = connector?.name ?? provider;
+  // Whose page signing in again is on, such as Microsoft's.
+  const vendor = connector?.vendor ?? service;
   // Whether Homing may act with it, or null where there's nothing more to allow.
   const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
-  return { id, provider, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
+  return { id, provider, service, vendor, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
+}
+
+/**
+ * The systems this Homing is set up to reach, for the app to offer connecting: each by its id, its
+ * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
+ * words them, and where they let Homing reach more of them on the system's own page.
+ */
+function connectorsData(connectors: Connectors) {
+  return [...connectors.values()]
+    .filter((connector) => connector.ready)
+    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: more ?? null })) }));
+}
+
+/** The kinds of place a person chooses among those their account reaches, in a system this Homing is set up to reach. */
+function chosenKinds(connector: Connector | undefined) {
+  if (!connector?.ready) return [];
+  return Object.entries(connector.kinds).flatMap(([kind, { discover, words, more }]) => (discover ? [{ kind, words, more }] : []));
+}
+
+/**
+ * Why the system couldn't list or add a place the person chooses, for the app: the account needs them
+ * to sign in again, this Homing isn't set up for the system any more, or the system didn't answer, with
+ * how long it asked Homing to wait, didn't allow it, or refused. Undefined for anything else.
+ */
+function choosingRefused(connector: Connector, error: unknown): { status: number; body: { message: string; status?: string; retryAfter?: number } } | undefined {
+  if (error instanceof ConnectionUnusable) {
+    if (error.reason === 'gone') return { status: 404, body: { message: 'There’s nothing of yours to choose from here.' } };
+    return error.reason === 'needs attention'
+      ? { status: 409, body: { message: `Sign in to ${connector.name} again first.`, status: 'needs attention' } }
+      : { status: 409, body: { message: `This Homing isn’t set up to reach ${connector.name} any more.`, status: 'not set up' } };
+  }
+  const meaning = error instanceof Unanswered ? 'try later' : connector.refused(error);
+  if (!meaning) return undefined;
+  if (meaning === 'try later') {
+    const retryAfter = (error as { retryAfter?: number }).retryAfter;
+    return { status: 503, body: { message: `${connector.vendor} didn’t answer. Try again ${retryAfter ? `in ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}` : 'in a moment'}.`, ...(retryAfter && { retryAfter }) } };
+  }
+  console.error(`connections: ${connector.vendor} refused listing what an account reaches (${error instanceof Error ? error.message : String(error)})`);
+  if (meaning === 'not allowed') return { status: 403, body: { message: `${connector.vendor} didn’t allow Homing to list them.` } };
+  return { status: 502, body: { message: `${connector.vendor} refused. Try again later.` } };
 }
 
 /** One of the person's documents as the app lists it. */
@@ -1320,6 +1408,7 @@ type Route =
   | { name: 'spaces' | 'waiting' | 'admin' | 'requests' | 'search' | 'changes' | 'create space' | 'import' | 'import preview' | 'import progress' | 'preview progress' | 'accounts' | 'model use' | 'model limit' | 'time zone' }
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
+  | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
@@ -1335,6 +1424,9 @@ function routeOf(method: string, path: string): Route | undefined {
     if (path === '/api/import/preview') return { name: 'preview progress' };
     if (path === '/api/connections') return { name: 'accounts' };
     if (path === '/api/model') return { name: 'model use' };
+    // The places of a kind an account of the person's reaches, to add one to a space.
+    const choosing = new RegExp(`^/api/spaces/${uuid}/connections/${uuid}/([a-z][a-z0-9_]*)$`, 'i').exec(path);
+    if (choosing) return { name: 'places to choose', id: choosing[1].toLowerCase(), connection: choosing[2].toLowerCase(), kind: choosing[3] };
     for (const [name, pattern] of [
       ['space', `/api/spaces/${uuid}`],
       ['pages', `/api/spaces/${uuid}/pages`],
@@ -1365,6 +1457,9 @@ function routeOf(method: string, path: string): Route | undefined {
     if (path === '/api/me/time-zone') return { name: 'time zone' };
     const member = new RegExp(`^/api/spaces/${uuid}/members/${uuid}$`, 'i').exec(path);
     if (member) return { name: 'change member', id: member[1].toLowerCase(), person: member[2].toLowerCase() };
+    // Adding a place an account of the person's reaches to a space, such as a repository.
+    const choosing = new RegExp(`^/api/spaces/${uuid}/connections/${uuid}/([a-z][a-z0-9_]*)$`, 'i').exec(path);
+    if (choosing) return { name: 'choose place', id: choosing[1].toLowerCase(), connection: choosing[2].toLowerCase(), kind: choosing[3] };
     // Connecting an account of a system, such as Microsoft 365, in a space.
     const connecting = new RegExp(`^/api/spaces/${uuid}/connections/([a-z][a-z0-9]*)$`, 'i').exec(path);
     if (connecting) return { name: 'connect', id: connecting[1].toLowerCase(), connector: connecting[2].toLowerCase() };

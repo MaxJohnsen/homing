@@ -1,9 +1,10 @@
 /** An account Homing signs in to for you, such as your work Microsoft 365. Never its credentials. */
 export interface ConnectionData {
   id: string;
-  /** The service's connector, such as microsoft or slack, and the service, such as "Microsoft 365". */
+  /** The service's connector, such as microsoft or slack, the service, such as "Microsoft 365", and whose page signing in is on, such as Microsoft's. */
   provider?: string;
   service: string;
+  vendor: string;
   /** The account's address and name, as the service gives them. */
   address: string;
   name: string | null;
@@ -21,6 +22,8 @@ export interface PlaceData {
   id: string;
   /** What kind of place it is, such as a mailbox. */
   kind: string;
+  /** The name of a place you chose, as the service named it then, such as a repository's. */
+  name?: string | null;
   addedAt: string;
   /** The other spaces you use the same account in. */
   elsewhere: { id: string; name: string; personal: boolean }[];
@@ -52,13 +55,40 @@ export type NeverReadEntry = { sender: string } | { folder: string };
 /** What Homing never reads in a place, with who added each entry and when, beside those it starts with: your assistant by name, or null for you. */
 export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string })[];
 
-/** A space's Connections: yours there, and whether this Homing can connect Microsoft 365, and Slack. */
+/**
+ * A service this Homing is set up to reach: its connector, its name, whose page signing in is on, and
+ * the kinds of place you choose there among those your account reaches, such as repositories, with
+ * where on the service's own page you let Homing reach more of them.
+ */
+export interface ConnectorData {
+  id: string;
+  name: string;
+  vendor: string;
+  chosen: { kind: string; place: string; places: string; more: string | null }[];
+}
+
+/** One of your accounts that reaches places you choose, such as repositories, wherever it's used, and which kinds. */
+export interface ChoosingData {
+  connection: ConnectionData;
+  kinds: string[];
+}
+
+/** A place your account reaches, for you to choose: by the service's id and name, and whether it's in the space already. */
+export interface PlaceToChooseData {
+  resource: string;
+  name: string;
+  added: boolean;
+}
+
+/** A space's Connections: yours there, what this Homing can connect, and your accounts that reach places you choose. */
 export interface SpaceConnectionsData {
   microsoft: boolean;
   slack?: boolean;
+  connectors: ConnectorData[];
   /** Whether you look after this Homing, so you're told how to set it up. */
   looksAfter: boolean;
   places: PlaceData[];
+  choosing: ChoosingData[];
 }
 
 /** One of your accounts, with the spaces it's used in. */
@@ -69,6 +99,7 @@ export interface AccountConnectionData extends ConnectionData {
 export interface ConnectedAccountsData {
   microsoft: boolean;
   slack?: boolean;
+  connectors: ConnectorData[];
   connections: AccountConnectionData[];
 }
 
@@ -76,6 +107,3 @@ export interface ConnectedAccountsData {
 export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization';
 
 export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization'];
-
-/** The company whose page a service's sign-in is on, as people know it: Microsoft, or Slack. */
-export const vendorOf = (provider?: string) => (provider === 'slack' ? 'Slack' : 'Microsoft');
