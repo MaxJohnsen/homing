@@ -19,6 +19,7 @@ export const chat: Words = {
   anItem: 'a message',
   author: 'author',
   related: 'thread',
+  mentions: "who's mentioned",
   keeps: 'who wrote it, when, where and the sentences with the words you quote, or its opening',
 };
 

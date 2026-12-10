@@ -76,8 +76,13 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   const missing = reading.filter((scope) => !who.scopes.includes(scope));
   say(`the token holds every scope reading needs: ${yes(missing.length === 0)}${missing.length ? ` (missing ${missing.join(', ')})` : ''}`);
   const searches = searching.every((scope) => who.scopes.includes(scope));
+  // Only some of them would leave the person told to connect again after every sign-in.
+  const lacking = searching.filter((scope) => !who.scopes.includes(scope));
   const todos = who.scopes.includes('todos:read');
-  say(`the token holds the search scopes: ${yes(searches)}; todos:read: ${yes(todos)}; anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, 'todos:read'].includes(scope)))}`);
+  say(
+    `the token holds the search scopes: ${yes(searches)}${lacking.length && lacking.length < searching.length ? ` (missing ${lacking.join(', ')})` : ''}; ` +
+      `todos:read: ${yes(todos)}; anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, 'todos:read'].includes(scope)))}`,
+  );
 
   // The conversations the person is in, a page of 200 at a time, following the cursor, ten pages at most.
   const conversations: Record<string, unknown>[] = [];
@@ -258,9 +263,18 @@ export async function askSlack(site: string, token: string, say: (line: string) 
 
   say('# PR 2: finding by words');
   if (searches) {
-    // As src/slack.ts asks: every sort of conversation, apps' messages too, by keyword alone. Six searches, within Slack's ten a minute.
+    // As src/slack.ts asks: every sort of conversation, apps' messages too, newest first, by keyword alone. Six searches, within Slack's ten a minute.
     const search = (query: string) =>
-      ask('assistant.search.context', { query, content_types: 'messages', channel_types: 'public_channel,private_channel,mpim,im', include_bots: 'true', disable_semantic_search: 'true', limit: '20' });
+      ask('assistant.search.context', {
+        query,
+        content_types: 'messages',
+        channel_types: 'public_channel,private_channel,mpim,im',
+        include_bots: 'true',
+        sort: 'timestamp',
+        sort_dir: 'desc',
+        disable_semantic_search: 'true',
+        limit: '20',
+      });
     const hitsOf = (body: Record<string, unknown>): Record<string, unknown>[] => {
       const results = (body.results as { messages?: unknown } | undefined)?.messages;
       return Array.isArray(results) ? results.filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null) : [];
@@ -276,6 +290,10 @@ export async function askSlack(site: string, token: string, say: (line: string) 
       say(`its hits: ${hits.length}; fields any has ${fields.join(',') || 'none'}; with channel_id and message_ts as Homing takes them: ${taken}`);
       say(`of them with author_name: ${count('author_name')}; channel_name: ${count('channel_name')}; thread_ts: ${count('thread_ts')}; is_author_bot: ${count('is_author_bot')}, true: ${hits.filter((hit) => hit.is_author_bot === true).length}; content: ${count('content')}`);
       say(`a thread_ts that isn't the message's own: ${hits.filter((hit) => typeof hit.thread_ts === 'string' && hit.thread_ts !== hit.message_ts).length}; warnings: ${code([broad.body.warning, ...(((broad.body.response_metadata as { warnings?: unknown[] } | undefined)?.warnings) ?? [])].filter(Boolean).join(',')) || 'none'}`);
+      // Homing calls the token's own user the user by this id, with nothing else asked.
+      say(`of them by the token's own user, by author_user_id: ${hits.filter((hit) => hit.author_user_id === who.body.user_id).length}`);
+      const stamps = hits.map((hit) => hit.message_ts).filter((ts): ts is string => typeof ts === 'string' && /^\d{1,12}\.\d{1,8}$/.test(ts));
+      say(`its hits newest first, as sort timestamp and sort_dir desc ask: ${stamps.length < 2 ? 'not checkable, with fewer than two' : yes(stamps.every((ts, at) => at === 0 || order(stamps[at - 1], ts) >= 0))}`);
     }
     // A message's own words as a query: its longest few, which go only to Slack, and are never printed.
     const wordsOf = (raw: Raw) => [...new Set(String(raw.text ?? '').replace(/<[^>]*>/g, ' ').split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 4))].sort((a, b) => b.length - a.length).slice(0, 3);

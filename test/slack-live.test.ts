@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { readingScopes, scopes } from '../src/slack.ts';
 import { askSlack, reading, searching } from './slack-live.ts';
-import { SlackStandIn } from './slack.ts';
+import { searchMethod, SlackStandIn } from './slack.ts';
 
 let slack: SlackStandIn;
 
@@ -21,7 +21,7 @@ test('the live check answers each question, and prints no name, id, word of a me
   const workspace = slack.workspace('northwind');
   const [ana, cara, ben] = [slack.person(workspace, 'Ana Berg'), slack.person(workspace, 'Cara Lund'), slack.person(workspace, 'Ben Moe')];
   const channel = slack.channel(workspace, 'launch-plans', [ana, cara]);
-  const words = ['Kickoff is on Monday', 'Budget approved', 'Vendor call moved', 'Draft ready', 'Room booked', 'Agenda attached', 'Slides are late', 'Lunch at noon', 'Testing starts', 'Notes from the sync'];
+  const words = ['Kickoff is on Monday', 'Budget approved', 'Vendor call moved', 'Draft ready', 'Room booked', 'Agenda attached', 'Slides are late', 'Lunch at noon', 'Testing starts', 'Notes from the sync', 'Read the plan'];
   const posted = words.map((text, n) => slack.post(channel, { user: n % 2 ? ana : cara, text }));
   const thread = posted[2];
   const answers = ['First reply here', 'Second reply here', 'Third reply here', 'Fourth reply here'];
@@ -65,10 +65,12 @@ test('the live check answers each question, and prints no name, id, word of a me
     "its next page: 2 messages; repeats the one that began it: no; its first reply is the one after the first page's: yes",
     'PR 5: history leaves the thread\'s replies out: yes; replies also sent to the channel in history: 1 of 1',
     'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
-    'assistant.search.context: ok, 1 messages; fields of the answer ok,response_metadata,results; of the results messages',
-    'its hits: 1; fields any has author_name,author_user_id,channel_id,channel_name,content,is_author_bot,message_ts,permalink,team_id; with channel_id and message_ts as Homing takes them: 1',
-    'of them with author_name: 1; channel_name: 1; thread_ts: 0; is_author_bot: 1, true: 0; content: 1',
+    `${searchMethod}: ok, 2 messages; fields of the answer ok,response_metadata,results; of the results messages`,
+    'its hits: 2; fields any has author_name,author_user_id,channel_id,channel_name,content,is_author_bot,message_ts,permalink,team_id; with channel_id and message_ts as Homing takes them: 2',
+    'of them with author_name: 2; channel_name: 2; thread_ts: 0; is_author_bot: 2, true: 0; content: 2',
     "a thread_ts that isn't the message's own: 0; warnings: none",
+    "of them by the token's own user, by author_user_id: 1",
+    'its hits newest first, as sort timestamp and sort_dir desc ask: yes',
     "a reply's hit: found: yes; content is its text as history gives it: yes; carries its thread's ts: yes",
     'a message in a private channel: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: no, is someone\'s id there: no, begins with mpdm-: no; channel_id begins with D: no',
     'a direct message: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: yes, is someone\'s id there: yes, begins with mpdm-: no; channel_id begins with D: yes',
@@ -83,8 +85,14 @@ test('the live check answers each question, and prints no name, id, word of a me
   assert.deepEqual([reading, [...reading, ...searching]], [readingScopes, scopes]);
   const narrow: string[] = [];
   await askSlack(slack.url, slack.tokenFor(ana, readingScopes), (line) => narrow.push(line));
-  for (const answer of ['the token holds every scope reading needs: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
+  for (const answer of ['the token holds every scope reading needs: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', `${searchMethod}: not granted`, 'todos.list: not granted']) {
     assert.ok(narrow.includes(answer), `${answer}\n\n${narrow.join('\n')}`);
+  }
+  // One with only some of searching's says which it lacks, as a sign-in Slack granted less would.
+  const partly: string[] = [];
+  await askSlack(slack.url, slack.tokenFor(ana, [...readingScopes, ...searching.filter((scope) => scope !== 'search:read.im')]), (line) => partly.push(line));
+  for (const answer of ['the token holds the search scopes: no (missing search:read.im); todos:read: no; anything else: no', `${searchMethod}: not granted`]) {
+    assert.ok(partly.includes(answer), `${answer}\n\n${partly.join('\n')}`);
   }
 
   // A revoked token says which error Slack gives it, and asks nothing more.

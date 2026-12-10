@@ -510,6 +510,11 @@ export class MicrosoftStandIn {
     if (event) Object.assign(event, change);
   }
 
+  /** The account's owner deletes an event in Outlook. */
+  deleteEventInOutlook(account: Account, id: string) {
+    this.calendars.set(account.oid, this.calendarOf(account).filter((one) => one.id !== id));
+  }
+
   /** The immutable ids of a series' occurrences, in order. */
   occurrences(account: Account, series: string): string[] {
     return this.expanded(account).filter((event) => event.series === series).map((event) => event.id);

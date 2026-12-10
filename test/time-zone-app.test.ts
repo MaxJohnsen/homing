@@ -143,7 +143,7 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
   const [{ id: chat }] = await admin<{ id: string }[]>`select p.id from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and c.provider = 'slack' and p.removed_at is null`;
   const message = await ask('read', { ref: `slack:${chat}:${launch}/${said}` });
-  assert.ok(message.includes('Date: 2027-01-04 09:30\n') && message.includes('- 2027-01-04 10:30, from "Ana Berg": "See you there."'), message);
+  assert.ok(message.includes('Date: 2027-01-04 09:30\n') && message.includes('- 2027-01-04 10:30, from the user: "See you there."'), message);
 
   // Her mail: a reply that waits, withdrawn; marking; reading in order from a Monday, as her day has it; a look at one subject; a transcript kept.
   const reply = idIn(await act('mail.reply', { email: ref('mailbox', late), text: 'Thanks, see you at eleven.' }), 'proposal');

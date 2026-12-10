@@ -71,7 +71,7 @@ export class Ledger {
       ready,
       settings: 'Check LEDGER_CLIENT_ID.',
       ids: /^[A-Z0-9-]{1,40}$/,
-      abilities: { 'invoices:read': 'read invoices' },
+      abilities: { 'read invoices': ['invoices:read'] },
       auth: {
         callback: '/connections/ledger/callback',
         scopes: ['invoices:read'],

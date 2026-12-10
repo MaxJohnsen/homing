@@ -89,7 +89,7 @@ function connectionOf(row: ConnectionRow): Connection {
 /** What Homing may do with a connection, by what the system allowed it, as its connector words it: "read mail". */
 export function abilitiesOf(connectors: Connectors, connection: Pick<Connection, 'provider' | 'scopes'>): string[] {
   const abilities = connectors.get(connection.provider)?.abilities ?? {};
-  return connection.scopes.flatMap((scope) => (Object.hasOwn(abilities, scope) ? [abilities[scope]] : []));
+  return Object.entries(abilities).flatMap(([can, needs]) => (needs.every((scope) => connection.scopes.includes(scope)) ? [can] : []));
 }
 
 /** A kind of place of the connector's, by its name, which comes from the database. */

@@ -194,10 +194,10 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     settings: 'Check MICROSOFT_CLIENT_ID, MICROSOFT_TENANT, and MICROSOFT_CERTIFICATE or MICROSOFT_CLIENT_SECRET, and the app registration. See docs/deployment.md.',
     ids: graphIds,
     abilities: {
-      'Mail.Read': 'read mail',
-      'Mail.ReadWrite': 'organize mail and write drafts',
-      'Mail.Send': 'send mail and invitations you approve',
-      'Calendars.ReadWrite': 'read and change your calendar',
+      'read mail': ['Mail.Read'],
+      'organize mail and write drafts': ['Mail.ReadWrite'],
+      'send mail and invitations you approve': ['Mail.Send'],
+      'read and change your calendar': ['Calendars.ReadWrite'],
     },
     acting,
     auth: {

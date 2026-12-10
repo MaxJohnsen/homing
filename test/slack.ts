@@ -114,6 +114,9 @@ export interface Post {
  */
 export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a cursor' | 'messages failed';
 
+/** The method of Slack's search, the one Homing uses, by which tests count and refuse it, whichever it is. */
+export const searchMethod = 'assistant.search.context';
+
 /** Each method's scopes, and whether it takes JSON as well as a form. */
 const methods: Record<string, { json?: boolean }> = {
   'oauth.v2.access': {},
@@ -124,7 +127,7 @@ const methods: Record<string, { json?: boolean }> = {
   'conversations.members': {},
   'conversations.history': { json: true },
   'conversations.replies': {},
-  'assistant.search.context': { json: true },
+  [searchMethod]: { json: true },
 };
 
 /** How many requests a minute each method takes for one workspace, as Slack's tiers have it, or, for a search, for one person. */
@@ -137,11 +140,11 @@ const tiers: Record<string, number> = {
   'conversations.members': 100,
   'conversations.history': 50,
   'conversations.replies': 50,
-  'assistant.search.context': 10,
+  [searchMethod]: 10,
 };
 
 /** The methods whose limit is for each person rather than each workspace. */
-const perPerson = new Set(['assistant.search.context']);
+const perPerson = new Set([searchMethod]);
 
 /** The scope each sort of conversation takes to read, to look up, and to search. */
 const historyScope = { public: 'channels:history', private: 'groups:history', im: 'im:history', mpim: 'mpim:history' } as const;
@@ -486,7 +489,7 @@ export class SlackStandIn {
       if (bad.how === 'messages failed') {
         return { status: 200, body: { ...answer, results: { messages: [] }, warning: 'content_type_search_failed', failed_content_types: ['messages'], response_metadata: { next_cursor: '', warnings: ['content_type_search_failed'] } }, headers };
       }
-      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels', 'assistant.search.context': 'results' }[method];
+      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels', [searchMethod]: 'results' }[method];
       if (documented) delete answer[documented];
     }
     return { status: 200, body: answer, headers };
@@ -560,7 +563,7 @@ export class SlackStandIn {
         for (const bound of ['latest', 'oldest'] as const) if (args[bound] !== undefined && !/^\d+(\.\d{1,6})?$/.test(args[bound])) return { ok: false, error: `invalid_ts_${bound}` };
         return method === 'conversations.history' ? this.history(kept, args) : this.replies(kept, args);
       }
-      case 'assistant.search.context': {
+      case searchMethod: {
         // A user token needs no action token, and one from anywhere else isn't this app's.
         if (args.action_token !== undefined) return { ok: false, error: 'invalid_action_token' };
         if (!has('search:read.public')) return missing('search:read.public');

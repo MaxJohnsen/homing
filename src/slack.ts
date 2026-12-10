@@ -37,8 +37,9 @@ export const readingScopes = [
 ];
 
 /**
- * The user scopes finding messages by words needs, one for each sort of conversation. A sign-in from
- * before Homing searched lacks them, and connects all the same, reading without searching.
+ * The user scopes finding messages by words needs, one for each sort of conversation, all of them, so
+ * Homing searches, and says it may, only with every one. A sign-in from before Homing searched lacks
+ * them, as one Slack granted fewer may, and connects all the same, reading without searching.
  */
 export const searchScopes = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
 
@@ -127,7 +128,7 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
     ready: settings !== undefined,
     settings: 'Check SLACK_CLIENT_ID and SLACK_CLIENT_SECRET, and that the Slack app has token rotation off, as its manifest has it. See docs/deployment.md.',
     ids: slackIds,
-    abilities: { 'channels:history': 'read messages', 'search:read.public': 'search messages' },
+    abilities: { 'read messages': readingScopes, 'search messages': searchScopes },
     auth: {
       callback: `/connections/${id}/callback`,
       scopes,
@@ -147,7 +148,7 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
       chat: {
         words: chat,
         needs: readingScopes,
-        search: (access, words, limit) => searchMessages(set(), access, words, limit),
+        search: (access, words, limit) => searchMessages(set(), access, words, limit, memory),
         searchNeeds: searchScopes,
         read: async (access, item, { related }) => readMessage(await usingSlack(set(), access, memory), item, { related }),
       },
@@ -159,6 +160,8 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
       if (tokenRefused.has(error.code)) return 'renew';
       if (settingsRefused.has(error.code)) return 'homing settings';
       if (notAllowed.has(error.code)) return 'not allowed';
+      // A search with fewer words passes.
+      if (error.code === 'query_too_long') return 'too long';
       return 'refused';
     },
   };
@@ -235,6 +238,8 @@ async function accountOf(settings: SlackSettings, grant: Grant): Promise<{ addre
 /** A message's id in Homing: its conversation, and its ts, after its thread's for a reply, such as C07A1B2C3/1796389320.000100. */
 export const slackIds = /^[A-Z][A-Z0-9]{1,40}\/\d{1,12}\.\d{1,8}(?:\/\d{1,12}\.\d{1,8})?$/;
 const idParts = /^([A-Z][A-Z0-9]{1,40})\/(\d{1,12}\.\d{1,8})(?:\/(\d{1,12}\.\d{1,8}))?$/;
+/** A conversation's id, as a message's id begins with it. */
+const conversationShape = /^[A-Z][A-Z0-9]{1,40}$/;
 /** A ts as Slack gives one: an id that looks like a time, kept and sent as the string it came as. */
 const tsShape = /^\d{1,12}\.\d{1,8}$/;
 
@@ -305,8 +310,9 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
 /** How many conversations a message mentions Homing asks Slack about in one use, besides those it remembers. */
 const mentionsLookedUp = 10;
 
-/** One use of the account's chat: Slack as its owner, at most so many requests, and who's who there. */
+/** One use of the account's chat: Slack as its owner, whose id is the account's, at most so many requests, and who's who there. */
 interface Using {
+  account: string;
   call(method: string, args: Record<string, string>): Promise<Record<string, unknown>>;
   person(id: string): Promise<Person | null>;
   conversation(id: string): Promise<Remembered | null>;
@@ -394,7 +400,7 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
     if (answer === null && known.absent.size < namesKnown) known.absent.add(id);
     return answer;
   };
-  return { call: ask, person, conversation, mention };
+  return { account: access.resource, call: ask, person, conversation, mention };
 }
 
 /** The most characters of a name Homing keeps. */
@@ -495,7 +501,7 @@ export async function readMessage(use: Using, id: string, { related }: { related
       return known && known.sort === 'channel' ? known.name : null;
     },
   };
-  const messageOf = (raw: Raw) => messageIn(raw, conversation, names, (person) => named.get(person));
+  const messageOf = (raw: Raw) => messageIn(raw, conversation, names, (person) => named.get(person), use.account);
   const party = (person: string): Party => (named.get(person) === notLookedUp ? { name: null, address: null, notLookedUp: true } : { name: names.person(person) ?? null, address: null });
   const at: Conversation = where.sort === 'channel' ? where : { sort: where.sort, people: where.people.map(party) };
   const item = messageItem(messageOf(found.message), at, kept.map(messageOf), related ? found.more : { earlier: false, later: false });
@@ -630,8 +636,11 @@ interface Names {
   channel(id: string): string | null | undefined;
 }
 
-/** A message as chat.ts takes it: its id, thread, time, who wrote it, its text made readable, when it was edited and its files by name. */
-function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: string) => Person | null | typeof notLookedUp | undefined): Message {
+/**
+ * A message as chat.ts takes it: its id, thread, time, who wrote it, the account's own person by
+ * their id, its text made readable, when it was edited and its files by name.
+ */
+function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: string) => Person | null | typeof notLookedUp | undefined, account: string): Message {
   const thread = typeof raw.thread_ts === 'string' && tsShape.test(raw.thread_ts) ? raw.thread_ts : undefined;
   const began = thread === raw.ts || (thread === undefined && Number(raw.reply_count) > 0);
   const kind = writerKind(raw);
@@ -644,8 +653,10 @@ function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: 
   else if (kind === 'app') by = { app: appName() };
   else if (kind === 'person') {
     const person = personOf(raw.user as string);
+    // The account's own person, by their id, and their name, which a source keeps, as far as Homing has it.
+    if (raw.user === account) by = { person: { name: person && person !== notLookedUp ? person.name : null, address: null, user: true } };
+    else if (person === notLookedUp) by = { person: { name: null, address: null, notLookedUp: true } };
     // A person's user that's an app's, whose name says nothing of who wrote it.
-    if (person === notLookedUp) by = { person: { name: null, address: null, notLookedUp: true } };
     else by = person?.bot ? { app: person.name ?? appName() } : person ? { person: { name: person.name, address: null } } : null;
   }
   const edited = (raw.edited as { ts?: unknown } | undefined)?.ts;
@@ -677,29 +688,50 @@ const searchedIn = 'public_channel,private_channel,mpim,im';
 
 /**
  * Finds messages by words with Slack's search for assistants, the one search Homing uses there: one
- * request, as the account's owner, in every sort of conversation, at most so many, by keyword alone,
- * since Slack's answers from its semantic search are left to Slack's own connector. The words go to
- * Slack as given. Nothing else is asked, not a name, a conversation or a thread, so a slow Slack costs
- * one request's time: each found shows who wrote it and where by what the answer itself says, every
- * name on one line without characters that hide or turn text around, and a mention as someone Homing
- * didn't look up. One without what a reference needs, a conversation's id and a ts, and for a reply
- * its thread's ts before its own, is left out and counted, never guessed. An answer without the list
- * the method documents, or saying it couldn't search messages, is no answer, never nothing found.
- * Slack's guide forbids storing or copying what it returns, so nothing of it outlives the answer: it
- * isn't logged, and isn't among the names Homing remembers.
+ * request, as the account's owner, in every sort of conversation, at most so many, newest first, which
+ * also keeps it by keyword alone, since Slack's answers from its semantic search are left to Slack's
+ * own connector. The words go to Slack as given. Nothing else is asked, not a name, a conversation or
+ * a thread, so a slow Slack costs one request's time: each found shows who wrote it and where by what
+ * the answer itself says, every name on one line without characters that hide or turn text around,
+ * and a mention by the name Homing remembers from reading, or as someone. One without what a reference
+ * needs, a conversation's id and a ts, and for a reply its thread's ts before its own, each as Slack
+ * shapes them, is left out and counted, never guessed. An answer without the list the method
+ * documents, or saying it couldn't search messages, is no answer, never nothing found. Slack's guide
+ * forbids storing or copying what it returns, so nothing of it outlives the answer: it isn't logged,
+ * and teaches the names Homing remembers nothing.
  */
-async function searchMessages(settings: SlackSettings, access: Access, words: string, limit: number): Promise<{ found: Found[]; leftOut?: number }> {
+async function searchMessages(settings: SlackSettings, access: Access, words: string, limit: number, memory: Map<string, Known>): Promise<{ found: Found[]; leftOut?: number }> {
   const method = 'assistant.search.context';
   const body = await call(
     settings,
     method,
-    { query: words, content_types: 'messages', channel_types: searchedIn, include_bots: 'true', disable_semantic_search: 'true', limit: String(limit) },
+    {
+      query: words,
+      content_types: 'messages',
+      channel_types: searchedIn,
+      include_bots: 'true',
+      sort: 'timestamp',
+      sort_dir: 'desc',
+      disable_semantic_search: 'true',
+      limit: String(limit),
+    },
     { token: await access.token(), signal: access.signal },
   );
   const results = body.results as { messages?: unknown } | null | undefined;
   const messages = typeof results === 'object' && results !== null ? results.messages : undefined;
   if (!Array.isArray(messages) || failedFor(body)) throw new SlackUnreachable(method);
-  const hits = messages.slice(0, limit).map(hitIn);
+  // What Homing remembers from reading, as it is, neither kept longer nor added to.
+  const kept = memory.get(access.connection);
+  const known = kept && kept.until >= Date.now() ? kept : undefined;
+  const names: Names = {
+    person: (id) => known?.people.get(id)?.name ?? null,
+    channel: (id) => {
+      const where = known?.conversations.get(id);
+      if (where) return where.sort === 'channel' ? where.name : null;
+      return known?.absent.has(id) ? null : undefined;
+    },
+  };
+  const hits = messages.slice(0, limit).map((raw) => hitIn(raw, access.resource, names));
   const found = hits.filter((hit) => hit !== undefined).map(hitFound);
   const leftOut = hits.length - found.length;
   return leftOut ? { found, leftOut } : { found };
@@ -712,36 +744,36 @@ function failedFor(body: Record<string, unknown>): boolean {
   return warnings.some((warning) => warning.trim() === 'content_type_search_failed') || (Array.isArray(body.failed_content_types) && body.failed_content_types.includes('messages'));
 }
 
-/** What looks like an id of Slack's rather than a name, such as a conversation's or a person's. */
-const idShape = /^[A-Z][A-Z0-9]{6,40}$/;
+/** What looks like an id of Slack's rather than a name, such as a conversation's or a person's: its shape, with a digit in it, unlike an app named JENKINS. */
+const idShape = /^(?=.*\d)[A-Z][A-Z0-9]{6,40}$/;
 
 /**
  * A message Slack's search found, as its answer says it, or undefined for one without what its
- * reference needs. Its author and conversation are named only by what the answer carries, and not
- * by an id: an app says it's one, a direct message, whose id begins with D, is one, as is a group
- * conversation, named by Slack as mpdm-, and anything else is a channel by its name, or one the
- * search didn't name.
+ * reference needs, each part as Slack shapes it. Its author and conversation are named only by what
+ * the answer carries, and not by an id: the account's own person is the user, by their id; an app
+ * says it's one; a direct message, whose id begins with D, is one, as is a group conversation, named
+ * by Slack as mpdm-, and anything else is a channel by its name, or one the search didn't name. A
+ * mention is by the name Homing already has, or of someone.
  */
-function hitIn(raw: unknown): Hit | undefined {
+function hitIn(raw: unknown, account: string, names: Names): Hit | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined;
   const { channel_id: conversation, message_ts: ts, thread_ts: thread, author_user_id: author, author_name: by, is_author_bot: bot, channel_name: name, content } = raw as Record<string, unknown>;
-  if (typeof conversation !== 'string' || typeof ts !== 'string' || !tsShape.test(ts)) return undefined;
+  // Each part on its own, before they make a reference, so a conversation's id can't bring a ts of its own.
+  if (typeof conversation !== 'string' || !conversationShape.test(conversation) || typeof ts !== 'string' || !tsShape.test(ts)) return undefined;
   // A reply's reference names its thread, which began before it: one Homing can't tell is no reference.
   if (thread != null && (typeof thread !== 'string' || !tsShape.test(thread) || order(thread, ts) > 0)) return undefined;
   const reply = typeof thread === 'string' && thread !== ts;
-  const id = reply ? `${conversation}/${thread}/${ts}` : `${conversation}/${ts}`;
-  if (!slackIds.test(id)) return undefined;
   const line = (value: unknown) => (typeof value === 'string' ? Array.from(oneLine(value)).slice(0, nameLength).join('') : '');
   const named = line(by);
   const writer = named && named !== author && !idShape.test(named) ? named : null;
   const channel = line(name);
-  // Nobody is looked up, so a mention is of someone, or a channel, Homing didn't look up.
-  const text = typeof content === 'string' ? readable(content, { person: () => undefined, channel: () => undefined }) : '';
+  const text = typeof content === 'string' ? readable(content, names) : '';
+  const person: Party = author === account ? { name: writer, address: null, user: true } : writer ? { name: writer, address: null } : { name: null, address: null, notLookedUp: true };
   return {
-    id,
+    id: reply ? `${conversation}/${thread}/${ts}` : `${conversation}/${ts}`,
     thread: typeof thread === 'string' ? `${conversation}/${thread}` : null,
     at: timeOf(ts),
-    by: bot === true ? { app: writer } : { person: writer ? { name: writer, address: null } : { name: null, address: null, notLookedUp: true } },
+    by: bot === true ? { app: writer } : { person },
     where: conversation.startsWith('D')
       ? { sort: 'direct message' }
       : channel.startsWith('mpdm-') ? { sort: 'group conversation' } : channel && !idShape.test(channel) ? { sort: 'channel', name: channel } : null,
