@@ -499,6 +499,32 @@ test('a channel mentioned that Slack refuses to show, for whatever reason, reads
   await closeAll(w);
 });
 
+test('a channel mentioned while Slack asks Homing to wait isn’t looked up, and isn’t remembered as not there: it reads by its name once Slack answers', async () => {
+  const w = await world();
+  const { ana, acme, place, channel, review, people, claude } = w;
+  // Ana has read in the launch channel, so Homing remembers where it is.
+  assert.ok(!(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` })).failed);
+  // With a 429, and with ok false saying it's rate limited.
+  const waits = [
+    { name: 'acme-plans', wait: () => (slack.limits['conversations.info'] = 0), answer: () => delete slack.limits['conversations.info'] },
+    { name: 'acme-venue', wait: () => slack.refuse(w.workspace, 'conversations.info', 'ratelimited'), answer: () => slack.refuse(w.workspace, 'conversations.info') },
+  ];
+  for (const { name, wait, answer } of waits) {
+    const mentioned = slack.channel(w.workspace, name, [people.ana]);
+    const reference = `slack:${place}:${channel}/${slack.post(channel, { user: people.cara, text: `The plan is in <#${mentioned}>.` })}`;
+    wait();
+    const read = (await claude.call('read', { ref: reference })).text;
+    const cited = await claude.call('remember', { space: `space:${acme}`, text: 'The plan is out.', sources: [{ reference, excerpt: 'The plan is in' }] });
+    answer();
+    assert.ok(read.includes("The plan is in #a channel Homing didn't look up.\n"), read);
+    assert.deepEqual(cited, { failed: true, text: "Nothing was saved: Homing didn't look up 1 name in the message this time. Try again in a moment." }, name);
+    assert.deepEqual(await sourcesOf(ana), []);
+    const named = (await claude.call('read', { ref: reference })).text;
+    assert.ok(named.includes(`The plan is in #${name}.\n`) && !/look up|a private channel/.test(named), named);
+  }
+  await closeAll(w);
+});
+
 test('a message mentioning 45 channels Slack doesn’t have, then a real one, names it in a few reads, ten channels a read, and uses up nothing else', async () => {
   const w = await world();
   const { place, channel, people, claude } = w;
@@ -761,6 +787,28 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     await closeAll(w);
   });
 
+  test('in a thread and among the messages before another, a message that only shares another shows who and when, never those words as its author’s, while an app’s shows its own', async () => {
+    const w = await world();
+    const { place, channel, review, people, claude } = w;
+    // Ana shares Cara's message without a comment, an app posts what it attaches, Ana writes a note after both, and replies under each.
+    const notes = slack.channel(w.workspace, 'ana-notes', [people.ana]);
+    const share = slack.share(notes, people.ana, channel, review);
+    const alert = slack.post(notes, { text: '', more: { subtype: 'bot_message', bot_id: 'B0ALERTS1', username: 'Alerts', attachments: [{ text: 'Disk usage is at 91% on build-2.', fallback: 'Disk usage is at 91%' }] } });
+    const note = slack.post(notes, { user: people.ana, text: 'Fine to move it, the room is free.' });
+    const replies = [slack.post(notes, { user: people.ana, text: 'Told QA.', thread: share }), slack.post(notes, { user: people.ana, text: 'Cleaned up.', thread: alert })];
+    const reference = (id: string) => `slack:${place}:${notes}/${id}`;
+    const shared = `- ${at(share)}, from "Ana Berg" (${reference(share)})\n`;
+    const its = `- ${at(alert)}, from "Alerts", an app: "Disk usage is at 91% on build-2." (${reference(alert)})\n`;
+    const before = (await claude.call('read', { ref: reference(note) })).text;
+    assert.ok(before.includes(`\n## Messages before it, oldest first\n${shared}${its}`), before);
+    const thread = (await claude.call('read', { ref: reference(`${share}/${replies[0]}`) })).text;
+    assert.ok(thread.includes(`\n## Its thread, oldest first\n${shared}`), thread);
+    for (const text of [before, thread]) assert.doesNotMatch(text, /Review moved|Ben Moe/);
+    const apps = (await claude.call('read', { ref: reference(`${alert}/${replies[1]}`) })).text;
+    assert.ok(apps.includes(`\n## Its thread, oldest first\n${its}`), apps);
+    await closeAll(w);
+  });
+
   test('the app names a message’s source by who wrote it, never by what the message says', async () => {
     const w = await world();
     const { ana, acme, place, channel, review, claude } = w;
@@ -772,10 +820,13 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
       assert.ok(!saved.failed, saved.text);
     }
     // As the app's screens name each, by the app's own code, which is checked with the app's settings, so it's loaded as it runs.
-    const { sourceName }: { sourceName(source: { reference: string | null; excerpt: string; readFrom: string | null }): string } = await import(`../web/src/lib/${'knowledge'}.ts`);
+    const { sourceName, placeOf }: { sourceName(source: { reference: string | null; excerpt: string; readFrom: string | null }): string; placeOf(readFrom: string | null): string } =
+      await import(`../web/src/lib/${'knowledge'}.ts`);
     const named: string[] = [];
     for (const source of await sourcesOf(ana)) named.push(sourceName((await ana.browser.json(`/api/sources/${source.id}`)).body as { reference: string | null; excerpt: string; readFrom: string | null }));
     assert.deepEqual(named, ['Cara Lund’s message', 'A message', 'A message']);
+    // A kind of place the screen doesn't name is just the person's account, never a mailbox.
+    assert.equal(placeOf('drive'), 'account');
     await closeAll(w);
   });
 

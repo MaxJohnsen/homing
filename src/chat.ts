@@ -60,10 +60,12 @@ export interface Message {
 /**
  * A message as a list of them gives it, such as its thread: who wrote it, when, and its words. A
  * placeholder says it was deleted. The system and someone Homing can't name are no one it names
- * there: reading the message says which.
+ * there: reading the message says which. A line the system wrote shows no words, and nor does a
+ * message whose text may be someone else's, so they're never taken for its author's: reading it
+ * says why.
  */
 export function messageFound(message: Message): Found {
-  const words = message.deleted || message.by === 'system' ? undefined : message.text;
+  const words = message.deleted || message.by === 'system' || othersWords(message) ? undefined : message.text;
   return {
     id: message.id,
     title: null,
