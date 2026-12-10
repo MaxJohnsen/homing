@@ -156,6 +156,22 @@ export async function searchTasks(s: Session, query: string, options: { spaceId?
 }
 
 /**
+ * How many tasks searchTasks finds besides the open ones due from one day to another, which a
+ * search with those days lists instead (tasksDue).
+ */
+export async function countTasksBesides(s: Session, query: string, first: string, last: string, options: { spaceId?: string } = {}): Promise<number> {
+  const terms = await termsOf(s, query);
+  if (!terms) return 0;
+  const within = options.spaceId ? s.tx`and space_id in (select space_subtree(${options.spaceId}::uuid))` : s.tx``;
+  const [{ count }] = await s.tx<{ count: number }[]>`
+    select count(*)::int as count from tasks
+    where search @@ to_tsquery('simple', ${terms}) and ${visible(s, 'tasks')} ${within}
+      and not (done_at is null and coalesce(due between ${first}::date and ${last}::date, false))
+  `;
+  return count;
+}
+
+/**
  * The open tasks the person can see that are due from one day to another, both included, soonest
  * due first and then the oldest: their own private ones, and the shared ones in spaces they can
  * open. With words, only those whose title or description matches them. Optionally within a space

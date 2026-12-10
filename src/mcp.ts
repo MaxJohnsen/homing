@@ -22,9 +22,11 @@ import {
   pagesIn,
   readItem,
   readPage,
+  nowOnPage,
   readSource,
   countMatches,
   search,
+  searchCounted,
   snippets,
   spaceOfPage,
   tellingWords,
@@ -54,7 +56,7 @@ import { afterDecision, type Notifier } from './notify.ts';
 import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, type PlanStep, type Proposal, type ProposalView } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
-import { addTask, changeTask, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, type Task } from './tasks.ts';
+import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
@@ -118,6 +120,7 @@ import {
   passageName,
   problemSaid,
   searchDocuments,
+  countDocuments,
   stretchAt,
   linkMinutes,
   type Document,
@@ -734,7 +737,7 @@ export function mcpServer(
       const found = await answer(async (s) => {
         const spaceId = space === undefined ? undefined : await spaceIdOf(s, space);
         if (!days) return ownMatches(s, links, query!, { spaceId, known });
-        if (query !== undefined) knownThen = await knownByDays(s, links, query, { spaceId, known });
+        if (query !== undefined) knownThen = await knownByDays(s, links, query, days, { spaceId, known });
         return describeDue(s, days, query, spaceId);
       });
       if ('isError' in found) return found;
@@ -1139,13 +1142,17 @@ function parseAnyRef(value: string): { kind: Kind; id: string } {
 }
 
 /**
- * A page from one of its items on, page:<id>#<n>, as `read` says where a long page goes on: n is an
- * item's place on the page, from 1, in the order its items were first written, so it stays right as
- * items are added. A document's # and a place's, by contrast, is a place in a text, in characters.
+ * A long page after one of its items, page:<id>#<item's id>, as `read` says where it goes on: after
+ * the last item it showed. After a page, # takes an item's id and nothing else. A document's # and a
+ * place's, by contrast, is a place in a text, in characters.
  */
-function parsePagePart(value: string): { kind: 'page'; id: string; from: number } | undefined {
-  const match = /^page:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})#(\d{1,9})$/i.exec(value.trim());
-  return match ? { kind: 'page', id: match[1].toLowerCase(), from: Math.max(1, Number(match[2])) } : undefined;
+function parsePagePart(value: string): { kind: 'page'; id: string; after: string } | undefined {
+  const match = /^page:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})#(.*)$/i.exec(value.trim());
+  if (!match) return undefined;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(match[2])) {
+    throw new Refused(`"${plainLine(value.trim())}" isn't a reference. After page:…, # takes the id of an item on it, as where a long page goes on names it.`, 'bad input');
+  }
+  return { kind: 'page', id: match[1].toLowerCase(), after: match[2].toLowerCase() };
 }
 
 /** Whether a value is shaped like a reference, such as page:…, rather than a name. */
@@ -1460,7 +1467,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
     if (document) return readDocument(s, document, place.at ?? 0);
     if (place.at !== undefined) throw new Refused('There is no source with that reference that you can see.', 'not found');
   }
-  // A page, from its first item or a later one.
+  // A page, from its start or after one of its items.
   const part = parsePagePart(value);
   const { kind, id } = part ?? parseAnyRef(value);
   const missing = new Refused(`There is no ${kind} with that reference that you can see.`, 'not found');
@@ -1537,7 +1544,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
           : []),
       ].join('\n');
     }
-    // Whole items, from the one asked for, up to so many characters, and at least that one.
+    // Whole items, up to so many characters, and at least one.
     const names = await peopleNames(s, page.items.map((item) => item.writtenBy));
     const lines = page.items.map((item) => [
       // Longer Markdown as written, so its structure shows and a passage can be copied exactly for an edit.
@@ -1549,9 +1556,17 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
         : []),
       ...item.sources.map((source) => `  - Source: ${describeSource(links, source, Boolean(source.readThrough))}`),
     ].join('\n'));
-    const start = (part?.from ?? 1) - 1;
-    if (start > 0 && start >= lines.length) {
-      throw new Refused(`That page has ${lines.length === 1 ? '1 item' : `${counting(lines.length)} items`}. Read it from its start with ${ref('page', page.id)}.`, 'bad input');
+    // Going on, after the item last shown, wherever it is now: itself, or what took its place since, so
+    // nothing is skipped or shown twice as items are added, replaced or folded meanwhile.
+    let start = 0;
+    if (part) {
+      const now = await nowOnPage(s, page.id, part.after);
+      if (!now.length) throw new Refused(`There is no item ${part.after} on that page that you can see.`, 'not found');
+      const at = page.items.findLastIndex((item) => now.includes(item.id));
+      const fromStart = `Read it from its start with ${ref('page', page.id)}.`;
+      if (at < 0) throw new Refused(`That page changed: ${ref('item', part.after)} is no longer on it, so where to go on is lost. ${fromStart}`, 'changed');
+      if (at === lines.length - 1) throw new Refused(`Nothing on that page comes after ${ref('item', part.after)} now. ${fromStart}`, 'changed');
+      start = at + 1;
     }
     let [end, size] = [Math.min(start + 1, lines.length), lines[start]?.length ?? 0];
     for (; end < lines.length && size + 1 + lines[end].length <= pageShown; end++) size += 1 + lines[end].length;
@@ -1560,7 +1575,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
     if (end < lines.length) cutShort();
     const { collections, mentionedOn } = await linksOf(s, page.id);
     // The pages a collection gathers come with its first part.
-    const gathered = start === 0 ? await pagesIn(s, page.spaceId, { in: page.id, order: 'name' }) : { total: 0, pages: [] };
+    const gathered = part ? { total: 0, pages: [] } : await pagesIn(s, page.spaceId, { in: page.id, order: 'name' });
     const moved = await lastMove(s, page.id);
     const movedFrom = moved && (await listSpaces(s)).find((candidate) => candidate.id === moved.movedFrom);
     const people = shown.filter(byPerson);
@@ -1585,7 +1600,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
       '',
       ...(lines.length ? lines.slice(start, end) : ['Nothing on this page yet.']),
       ...(start > 0 || end < lines.length
-        ? [`Items ${counting(start + 1)} to ${counting(end)} of ${counting(lines.length)}. ${end < lines.length ? `It goes on at ${ref('page', page.id)}#${end + 1}.` : 'It ends there.'}`]
+        ? [`Items ${counting(start + 1)} to ${counting(end)} of ${counting(lines.length)}. ${end < lines.length ? `It goes on at ${ref('page', page.id)}#${page.items[end - 1].id}.` : 'It ends there.'}`]
         : []),
       ...(gathered.total
         ? [
@@ -2858,33 +2873,38 @@ function sectionOf(place: Pick<Place, 'kind'>): Section | undefined {
 }
 
 /**
- * How many matches a search by words shows of what's known, then of the sources kept, so kept excerpts
- * never crowd knowledge out; and how many of what's known a search with days shows, after what's
- * listed by days.
+ * How many matches a search by words shows: of what's known at most so many, and kept sources in
+ * the lines it leaves, so kept excerpts never crowd knowledge out; and how many of what's known a
+ * search with days shows, after what's listed by days.
  */
 const knownShown = 12;
-const sourcesShown = 3;
+const matchesShown = 15;
 const knownWithDays = 5;
 
 /**
- * What Homing itself has that matches words: what's known, then a few sources, saying how many more
- * match, then tasks and the user's proposals still waiting, then inside their documents, in a section
- * of their own, ranked only among themselves. With known, only what's known, without documents.
+ * What Homing itself has that matches words: what's known, then sources in the lines it leaves, each
+ * saying how many more match, then tasks and the user's proposals still waiting, then inside their
+ * documents, in a section of their own, ranked only among themselves. With known, only what's known,
+ * without documents.
  */
 async function ownMatches(s: Session, links: Links, query: string, { spaceId, known }: { spaceId?: string; known?: boolean }): Promise<string> {
-  const knowledge = await search(s, query, { spaceId, only: 'content', limit: knownShown });
-  const sources = known ? [] : await search(s, query, { spaceId, only: 'sources', documents: true, limit: sourcesShown });
-  const moreSources = sources.length < sourcesShown ? 0 : (await countMatches(s, query, { spaceId, only: 'sources', documents: true })) - sources.length;
+  const knowledge = await searchCounted(s, query, { spaceId, only: 'content', limit: knownShown });
+  const sources = known ? { hits: [], total: 0 } : await searchCounted(s, query, { spaceId, only: 'sources', documents: true, limit: matchesShown - knowledge.hits.length });
+  const [moreKnown, moreSources] = [knowledge.total - knowledge.hits.length, sources.total - sources.hits.length];
   const tasks = await searchTasks(s, query, { spaceId });
   const waiting = await searchProposals(s, query, { spaceId });
-  const hits = [...knowledge, ...sources];
+  const hits = [...knowledge.hits, ...sources.hits];
   holdsHits(hits);
   holds('tasks', tasks.length);
   holds('proposals', waiting.length);
-  if (moreSources) cutShort();
+  if (moreKnown || moreSources) cutShort();
+  const described = hits.length ? await describeHits(s, links, hits, { query, within: spaceId }) : [];
   const lines = [
-    ...(hits.length ? [asSnippets, ...(await describeHits(s, links, hits, { query, within: spaceId }))] : []),
-    ...(moreSources ? [`${moreSources === 1 ? '1 more source matches' : `${moreSources} more sources match`}.`] : []),
+    ...(hits.length ? [asSnippets] : []),
+    ...described.slice(0, knowledge.hits.length),
+    ...(moreKnown ? [`${counting(moreKnown)} more of what's known ${moreKnown === 1 ? 'matches' : 'match'}. Search within a space, or with more words.`] : []),
+    ...described.slice(knowledge.hits.length),
+    ...(moreSources ? [`${moreSources === 1 ? '1 more source matches' : `${counting(moreSources)} more sources match`}.`] : []),
     ...(await describeTasks(s, tasks)),
     ...(await describeWaiting(s, waiting)),
   ];
@@ -2894,21 +2914,28 @@ async function ownMatches(s: Session, links: Links, query: string, { spaceId, kn
 }
 
 /**
- * What Homing knows that matches the words of a search with days, whatever its date, which comes after
- * everything listed by days: a few matches, without sources, saying how many more a search without
- * days finds, sources among them unless it's for what's known only.
+ * What Homing has that matches the words of a search with days, whatever its date, which comes after
+ * everything listed by days: a few matches of what's known, without sources, the user's proposals
+ * still waiting, since a cap never hides what waits for them, and how many more a search without days
+ * finds: of what's known, the tasks the days don't list, and, unless it's for what's known only, the
+ * sources and documents. So it says nothing matches only when a search without days finds nothing.
  */
-async function knownByDays(s: Session, links: Links, query: string, { spaceId, known }: { spaceId?: string; known?: boolean }): Promise<string> {
-  const knowledge = await search(s, query, { spaceId, only: 'content', limit: knownWithDays });
-  const moreKnown = knowledge.length < knownWithDays ? 0 : (await countMatches(s, query, { spaceId, only: 'content' })) - knowledge.length;
-  const more = moreKnown + (known ? 0 : await countMatches(s, query, { spaceId, only: 'sources', documents: true }));
-  holdsHits(knowledge);
+async function knownByDays(s: Session, links: Links, query: string, span: Span, { spaceId, known }: { spaceId?: string; known?: boolean }): Promise<string> {
+  const knowledge = await searchCounted(s, query, { spaceId, only: 'content', limit: knownWithDays });
+  const waiting = await searchProposals(s, query, { spaceId });
+  const more =
+    knowledge.total - knowledge.hits.length +
+    (await countTasksBesides(s, query, span.first, span.last, { spaceId })) +
+    (known ? 0 : (await countMatches(s, query, { spaceId, only: 'sources', documents: true })) + (await countDocuments(s, query, { spaceId })));
+  holdsHits(knowledge.hits);
+  holds('proposals', waiting.length);
   if (more) cutShort();
-  if (!knowledge.length && !more) return 'Nothing Homing knows matches the words.';
+  if (!knowledge.hits.length && !waiting.length && !more) return 'Nothing Homing knows matches the words.';
   return [
     '# What Homing knows that matches the words, whatever its date',
-    ...(knowledge.length ? [asSnippets, ...(await describeHits(s, links, knowledge, { query, within: spaceId }))] : []),
-    ...(more ? [`${more}${knowledge.length ? ' more' : ''} ${more === 1 ? 'matches' : 'match'}: search without days.`] : []),
+    ...(knowledge.hits.length ? [asSnippets, ...(await describeHits(s, links, knowledge.hits, { query, within: spaceId }))] : []),
+    ...(await describeWaiting(s, waiting)),
+    ...(more ? [`${counting(more)}${knowledge.hits.length || waiting.length ? ' more' : ''} ${more === 1 ? 'matches' : 'match'}: search without days.`] : []),
   ].join('\n');
 }
 

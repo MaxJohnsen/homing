@@ -570,6 +570,26 @@ export async function readPage(s: Session, pageId: string): Promise<Page | undef
 }
 
 /**
+ * Where an item on a page is now, as the viewer sees it, by its history: the item itself and every
+ * item that has since taken its place, by replacing it or having it folded into them. Nothing when
+ * the viewer sees no such item on the page.
+ */
+export async function nowOnPage(s: Session, pageId: string, itemId: string): Promise<string[]> {
+  const rows = await s.tx<{ id: string }[]>`
+    with recursive later (id) as (
+      select c.id from content c
+      where c.id = ${itemId}::uuid and c.page_id = ${pageId}::uuid and c.kind = 'text' and ${visibleContent(s, 'c')}
+      union
+      -- A removal that folded it into another names that one, which goes on from there.
+      select coalesce(r.folded_into, r.id) from content r join later on r.supersedes = later.id
+      where r.page_id = ${pageId}::uuid and ${visibleContent(s, 'r')}
+    )
+    select id from later
+  `;
+  return rows.map((row) => row.id);
+}
+
+/**
  * Moves a page that's wholly the person's own to another space they can open, by their assistant:
  * its items, with their citations and history. Its sources stay where they were kept, and the
  * collections it's in, or that it is, end, since a collection gathers pages of its own space.
@@ -1341,17 +1361,24 @@ export interface SearchOptions {
  * never passes it, can't draw from either.
  */
 export async function search(s: Session, query: string, options: SearchOptions = {}): Promise<Hit[]> {
+  return (await searchCounted(s, query, options)).hits;
+}
+
+/** What search gives, and how many matches it finds in all, counted in the same query. */
+export async function searchCounted(s: Session, query: string, options: SearchOptions = {}): Promise<{ hits: Hit[]; total: number }> {
   const terms = await termsOf(s, query);
-  if (!terms) return [];
-  const hits = await s.tx<Hit[]>`
-    select kind, id, space_id, page_id, page_type, title, text, private, superseded, archived, updates_shared, replaced_for_you, item_kind, written_by, agent, edit_agent, imported, read_by_homing, read_from, passage_of from (
+  if (!terms) return { hits: [], total: 0 };
+  const rows = await s.tx<(Hit & { total: number })[]>`
+    select kind, id, space_id, page_id, page_type, title, text, private, superseded, archived, updates_shared, replaced_for_you, item_kind, written_by, agent, edit_agent, imported, read_by_homing, read_from, passage_of,
+           count(*) over ()::int as total from (
     ${matching(s, terms, options)}
     ) best
     order by superseded, rank desc
     limit ${options.limit ?? 20}
   `;
-  const read = await readFromAll(s, hits.filter((hit) => hit.kind === 'item').map((hit) => hit.id));
-  return hits.map((hit) => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
+  const read = await readFromAll(s, rows.filter((hit) => hit.kind === 'item').map((hit) => hit.id));
+  const hits = rows.map(({ total: _, ...hit }): Hit => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
+  return { hits, total: rows[0]?.total ?? 0 };
 }
 
 /** How many matches search finds for a query, however many it gives. */
