@@ -7,8 +7,10 @@
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
 // assistant, or newest first between two moments for a search by days, as a
-// calendar gives its agenda then, and has actions, each with the permissions
-// it needs, which Homing checks before it asks the system anything. A kind
+// calendar gives its agenda then, or in one part of a place, such as a
+// mailbox's inbox, with how the system marks each item, and has actions, each
+// with the permissions it needs, which Homing checks before it asks the
+// system anything. A kind
 // where Homing does what others would get, such as a mailbox's drafts or a
 // calendar's invitations, says how to send what its owner approved.
 
@@ -220,9 +222,9 @@ export interface Sent {
 
 /**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
- * §8), or newest first, for a search by days (§10). Homing keeps where reading began, the place it
- * reached and what is never read; the connector lists, and withholds what's never read wherever it
- * reads the place.
+ * §8), or newest first, for a search by days or by where (§10). Homing keeps where reading began,
+ * the place it reached and what is never read; the connector lists, and withholds what's never read
+ * wherever it reads the place.
  */
 export interface InOrder {
   /**
@@ -231,6 +233,12 @@ export interface InOrder {
    */
   standard: Record<string, string>;
   /**
+   * For a kind listed by where: the parts every place of the kind has, by the name where takes and how
+   * Homing says it, such as a mailbox's inbox, the inbox, which a path may also start with. A kind
+   * whose places have only parts of their own, by a path, such as a chat's channels, has it with none.
+   */
+  parts?: Record<string, string>;
+  /**
    * The items that came from one moment until another, oldest first, without what's never read:
    * every one up to the whole second it says it got through, which is until when nothing more came
    * before it. It stops once it has more than most, or has asked the system as much as it may at once
@@ -238,25 +246,36 @@ export interface InOrder {
    * from: when the second it begins at alone holds more than it ever asks for at once, it gives what
    * it found of that second, through it, partly, and when time or requests ran out there, it fails,
    * so the next tries again. Newest first, the same the other way: every one from the whole second
-   * it got back to, which is from when nothing more came after it, until until.
+   * it got back to, which is from when nothing more came after it, until until. With where, a name
+   * from parts or a path, only what's in that part itself, not in the parts within it, each with its
+   * marks, and the part's own name in the system, such as a mailbox's word for its inbox; or, listing
+   * nothing, that the part is missing, or that it's on the never-read list or inside a part that is,
+   * whether or not it's there.
    */
-  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }>;
+  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string }): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere>;
   /**
    * The items the system's own search finds for some words, as a list in order gives them, in any
    * order, without what's never read, so Homing can follow one subject forward, or, from one moment
-   * until another, look for them then. Whether that's all it found: capped when its search gives so
-   * many at most and gave that many, stopped when it had asked the system as much as it may at once,
-   * or for as long as asking says. A kind without it is still read in order.
+   * until another, look for them then, or in one part, with where, as list takes it. Whether that's
+   * all it found: capped when its search gives so many at most and gave that many, stopped when it had
+   * asked the system as much as it may at once, or for as long as asking says. A kind without it is
+   * still read in order.
    */
-  search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }>;
+  search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date; where?: string }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean; where?: string } | Nowhere>;
 }
+
+/** Why a list by where lists nothing: the part isn't there, or it's on the place's never-read list. */
+export type Nowhere = { nowhere: 'missing' | 'never read' };
 
 /**
  * An item as a list in order gives it: its envelope, its first words, and where it is there, such
  * as an email's folder by name, and whether its owner sent it, as the system keeps what they sent,
- * never by who it says it's from, which anyone can write.
+ * never by who it says it's from, which anyone can write. Listed by where, how the system itself
+ * marks it for its owner, such as unread, flagged or replied to, which Homing shows as given and
+ * never reads anything into. A mark is one of the connector's own fixed words, never text from the
+ * system.
  */
-export type Listed = Found & { where: string | null; sent?: boolean };
+export type Listed = Found & { where: string | null; sent?: boolean; marks?: string[] };
 
 /**
  * What's never read in a place, whoever asks, until its owner takes it off: senders by an address

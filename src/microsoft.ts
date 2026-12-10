@@ -18,7 +18,7 @@ import {
   calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
-import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
+import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Tokens } from './connectors.ts';
 import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 import { isZone, offsetIn, wallTime } from './times.ts';
@@ -184,7 +184,13 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     if (!told) console.warn(`microsoft: Graph didn’t translate the ids of emails or events a search found into immutable ones (${how}), so Homing left those out. Said once.`);
     told = true;
   };
-  const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced, untranslated);
+  // And, once for a list and once for a search, that Graph refused Outlook's last-verb mark beside it, with Graph's code and nothing else.
+  const refusedBeside = new Set<Beside>();
+  const unmarked = (beside: Beside, code: string) => {
+    if (!refusedBeside.has(beside)) console.warn(`microsoft: Graph refused Outlook’s mark for replied to and forwarded beside ${beside === 'list' ? 'a list of a folder’s emails' : 'a search in a folder'} (${code}), so Homing lists them without it. Said once.`);
+    refusedBeside.add(beside);
+  };
+  const boxOf = (access: Access) => mailboxOf(set(), access, memory, { unplaced, untranslated, unmarked });
   const calendarOf = async (access: Access): Promise<Calendar> => ({ ...(await asking(set(), access)), never: access.neverRead ?? [], untranslated, acted: access.acted });
   return {
     id: 'microsoft',
@@ -234,6 +240,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
         inOrder: {
           standard,
+          parts: partsSaid,
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),
         },
@@ -460,6 +467,24 @@ const listLength = 25;
 /** The folders Outlook makes that the never-read list starts with, by their well-known names, and Outlook's English name for each. */
 const standard: Record<string, string> = { junkemail: 'Junk Email', deleteditems: 'Deleted Items', drafts: 'Drafts', outbox: 'Outbox' };
 
+/** The parts every mailbox has, which a list by where names, by their well-known names, and how Homing says each. */
+const parts = { inbox: 'inbox', archive: 'archive', sent: 'sentitems' } as const;
+const partsSaid: Record<keyof typeof parts, string> = { inbox: 'the inbox', archive: 'the archive', sent: 'the sent folder' };
+
+/**
+ * What a list by where asks of each email besides what a list selects: whether it's read and its
+ * flag, which are ordinary properties, and, in the same request, Outlook's own mark for what its owner
+ * last did with it, PidTagLastVerbExecuted, as an extended property, and what Homing calls each of its
+ * values. Graph documents expanding an extended property for one email, not for a list of them, so
+ * where it refuses that beside a list's filter or a search, the list goes on without it.
+ */
+const markFields = ',isRead,flag';
+const lastVerb = `&$expand=${encodeURIComponent("singleValueExtendedProperties($filter=id eq 'Integer 0x1081')")}`;
+const lastVerbs: Record<string, string> = { '102': 'replied to', '103': 'replied to', '104': 'forwarded' };
+
+/** What Outlook's last-verb mark is asked for beside: a list of a folder's emails by when they arrived, or a search in a folder. */
+type Beside = 'list' | 'search';
+
 /**
  * How many requests one use of a mailbox makes to Graph at most, such as one stretch of it in
  * order, a search or reading an email, so each stays well under a minute; how many at once, as
@@ -493,6 +518,13 @@ interface Mailbox extends Asking {
   sent(): Promise<string | null>;
   /** Says, once, that Graph didn't translate ids a search found, and how. */
   untranslated(how: string): void;
+  /** Says, once, that an email's folder didn't match the mailbox's folders. */
+  unplaced(): void;
+  /**
+   * What Graph refused Outlook's last-verb mark beside, while the mailbox's folders are remembered,
+   * and how to say, once, that it did, with Graph's code.
+   */
+  unmarked: { beside: Set<Beside>; say(beside: Beside, code: string): void };
   /** Records the email an action acted on, once Graph did it. */
   acted: Access['acted'];
 }
@@ -515,15 +547,17 @@ interface Folder {
 /**
  * What Homing remembers of a mailbox's folders for ten minutes, so it reads each once in that time,
  * not for each email or use: each folder by its id, the top of the mailbox, which the four the
- * never-read list starts with are in, with their names, and the folder of what its owner sent. A
- * folder renamed or moved meanwhile shows once it's forgotten. Of a hundred mailboxes at most, the
- * oldest forgotten first, 2,000 folders each.
+ * never-read list starts with are in, with their names, the folder of what its owner sent, and what
+ * Graph refused Outlook's last-verb mark beside, so it's asked for once in that time. A folder
+ * renamed or moved meanwhile shows once it's forgotten. Of a hundred mailboxes at most, the oldest
+ * forgotten first, 2,000 folders each.
  */
 interface Known {
   until: number;
   top?: Promise<{ id: string | null; names: Set<string> }>;
   sent?: Promise<string | null>;
   folders: Map<string, Promise<Folder | undefined>>;
+  unmarked: Set<Beside>;
 }
 const knownFor = 10 * 60_000;
 const mailboxesKnown = 100;
@@ -535,7 +569,7 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
   if (!known || known.until < Date.now()) {
     memory.delete(connection);
     if (memory.size >= mailboxesKnown) memory.delete(memory.keys().next().value!);
-    known = { until: Date.now() + knownFor, folders: new Map() };
+    known = { until: Date.now() + knownFor, folders: new Map(), unmarked: new Set() };
     memory.set(connection, known);
   }
   return known;
@@ -560,19 +594,35 @@ async function asking(settings: MicrosoftSettings, access: Access): Promise<Aski
   return { get, post, change };
 }
 
-async function mailboxOf(settings: MicrosoftSettings, access: Access, memory: Map<string, Known>, unplaced: () => void, untranslated: (how: string) => void): Promise<Mailbox> {
+async function mailboxOf(
+  settings: MicrosoftSettings,
+  access: Access,
+  memory: Map<string, Known>,
+  { unplaced, untranslated, unmarked }: { unplaced: () => void; untranslated: (how: string) => void; unmarked: (beside: Beside, code: string) => void },
+): Promise<Mailbox> {
   const { get, post, change } = await asking(settings, access);
   const never = access.neverRead ?? [];
   const known = knownOf(memory, access.connection);
   // The folder of what its owner sent, by its well-known name, read once while it's remembered.
   const sent = () =>
     (known.sent ??= get('/v1.0/me/mailFolders/sentitems?$select=id').then((body) => (typeof body.id === 'string' ? body.id : null), (error) => gone(error) ?? null));
-  return { get, post, change, never, where: whereIn(get, known, namesFolders(never), unplaced), sent: () => sent().catch((error) => ((known.sent = undefined), Promise.reject(error))), untranslated, acted: access.acted };
+  return {
+    get,
+    post,
+    change,
+    never,
+    where: whereIn(get, known, namesFolders(never), unplaced),
+    sent: () => sent().catch((error) => ((known.sent = undefined), Promise.reject(error))),
+    untranslated,
+    unplaced,
+    unmarked: { beside: known.unmarked, say: unmarked },
+    acted: access.acted,
+  };
 }
 
-/** Graph doesn't have it. */
+/** Graph doesn't have it: an item, or a folder, such as a well-known one a mailbox never made, as Exchange may say for an archive. */
 const gone = (error: unknown) => {
-  if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'http_404'].includes(error.detail ?? '')) return undefined;
+  if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorFolderNotFound', 'http_404'].includes(error.detail ?? '')) return undefined;
   throw error;
 };
 
@@ -687,9 +737,28 @@ export async function searchMail(box: Mailbox, words: string, top: number): Prom
  * none translates is no answer, never nothing found, and so is anything else that isn't what Graph
  * documents. How many emails Graph gave, the ones left out too, comes along.
  */
-async function searchPage(box: Mailbox, link: string): Promise<{ value: Record<string, unknown>[]; next?: string; given: number }> {
-  const page = pageOf(await box.get(link, []));
+async function searchPage(box: Mailbox, link: string, marked?: Beside): Promise<{ value: Record<string, unknown>[]; next?: string; given: number }> {
+  const page = pageOf(await (marked ? markedFirst(box, marked, link, (asked) => box.get(asked, [])) : box.get(link, [])));
   return { value: await immutable(box, page.value), next: page.next, given: page.value.length };
+}
+
+/**
+ * The first page of a folder's emails, listed or searched, with Outlook's last-verb mark, or, where
+ * Graph refuses that beside it, without: asked once more, which the mailbox remembers while it
+ * remembers its folders, so later uses ask without it, and says once in the log, with Graph's code.
+ * The pages after it follow Graph's own link, which asks as the first did.
+ */
+async function markedFirst(box: Mailbox, beside: Beside, link: string, ask: (link: string) => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  if (box.unmarked.beside.has(beside)) return ask(link);
+  try {
+    return await ask(`${link}${lastVerb}`);
+  } catch (error) {
+    if (!(error instanceof MicrosoftRefused) || error.code !== 'graph_refused') throw error;
+    const page = await ask(link);
+    box.unmarked.beside.add(beside);
+    box.unmarked.say(beside, error.detail ?? 'without a code');
+    return page;
+  }
 }
 
 /**
@@ -746,42 +815,109 @@ export const searchGives = 1_000;
  * before Graph gave all it found, or Graph gave as many as it gives, it says so, since more may
  * match. Within moments, KQL's received takes whole days, which Exchange may read in the mailbox's
  * own time zone, so it asks for the days those moments are on in any time zone, 12 hours behind UTC
- * to 14 ahead, and keeps only what arrived within the moments asked for.
+ * to 14 ahead, and keeps only what arrived within the moments asked for, or before the one moment
+ * given. With where, only that folder's own emails, as a list by where finds it, each with its marks.
  */
-export async function searchInOrder(box: Mailbox, words: string, { asking, from, until }: { asking: number; from?: Date; until?: Date }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }> {
+export async function searchInOrder(
+  box: Mailbox,
+  words: string,
+  { asking, from, until, where }: { asking: number; from?: Date; until?: Date; where?: string },
+): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean; where?: string } | Nowhere> {
+  const folder = where === undefined ? undefined : await folderAt(box, where);
+  if (folder && 'nowhere' in folder) return folder;
+  const named = folder && { where: folder.name };
   const day = (at: Date, hours: number) => new Date(at.getTime() + hours * 60 * 60_000).toISOString().slice(0, 10);
   const search = searchOf(words, from && until && { first: day(from, -12), last: day(until, 14) });
-  if (!search) return { listed: [] };
-  let link: string | undefined = `/v1.0/me/messages?$search=${search}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
+  if (!search) return { listed: [], ...named };
+  let link: string | undefined = `${messagesIn(folder)}?$search=${search}&$top=${pageSize}&$select=${lineFields},bodyPreview${folder ? markFields : ''}`;
   const listed: Listed[] = [];
   const started = Date.now();
   let given = 0;
-  const within = (found: Listed[]) => (from && until ? found.filter((email) => email.at! >= from && email.at! < until) : found);
+  const within = (found: Listed[]) => found.filter((email) => (!from || email.at! >= from) && (!until || email.at! < until));
   for (let pages = 1; link; pages++) {
     let page: Awaited<ReturnType<typeof searchPage>>;
     try {
-      page = await searchPage(box, link);
+      page = await searchPage(box, link, folder && pages === 1 ? 'search' : undefined);
     } catch (error) {
-      if (error instanceof AskedEnough) return { listed, stopped: true };
+      if (error instanceof AskedEnough) return { listed, stopped: true, ...named };
       throw error;
     }
     if (page.value.map(summaryOf).some((summary) => !summary.at)) throw new MicrosoftUnreachable('Graph');
     given += page.given;
-    const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-    listed.push(...within(kept.map(listedOf)));
-    if (stoppedAt) return { listed, stopped: true };
+    // In a folder, only its own emails: Graph doesn't document that a search there leaves out the folders in it.
+    const { kept, stoppedAt } = await keptOf(box, folder ? page.value.filter((message) => message.parentFolderId === folder.id) : page.value, { names: true, stop: true });
+    listed.push(...within(kept.map((one) => listedOf(one, Boolean(folder)))));
+    if (stoppedAt) return { listed, stopped: true, ...named };
     link = page.next;
-    if (link && (pages >= pagesAtMost || Date.now() - started > asking)) return { listed, stopped: true };
+    if (link && (pages >= pagesAtMost || Date.now() - started > asking)) return { listed, stopped: true, ...named };
   }
-  return given >= searchGives ? { listed, capped: searchGives } : { listed };
+  return given >= searchGives ? { listed, capped: searchGives, ...named } : { listed, ...named };
 }
 
 /**
  * An email as the mailbox in order lists it: its envelope, with its To and Cc, its first words, its
- * folder by name, and whether it's in the folder of what its owner sent.
+ * folder by name, whether it's in the folder of what its owner sent, and, listed by where, its marks.
  */
-function listedOf({ message, folder, sent }: { message: Record<string, unknown>; folder: string | null; sent: boolean }): Listed {
-  return { ...emailFound(summaryOf(message)), audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 }, where: folder, ...(sent && { sent }) };
+function listedOf({ message, folder, sent }: { message: Record<string, unknown>; folder: string | null; sent: boolean }, marked = false): Listed {
+  return {
+    ...emailFound(summaryOf(message)),
+    audience: { people: [...addressesOf(message.toRecipients), ...addressesOf(message.ccRecipients)], more: 0 },
+    where: folder,
+    ...(sent && { sent }),
+    ...(marked && { marks: marksOf(message) }),
+  };
+}
+
+/**
+ * How Outlook marks an email for its owner, as Graph gives it on a list, in Homing's fixed words for
+ * Outlook's, as mail.mark says them: unread, flagged or marked done, and replied to or forwarded,
+ * whichever its owner did last. Whatever Graph doesn't give, or gives otherwise, is no mark.
+ */
+function marksOf(message: Record<string, unknown>): string[] {
+  const flag = (message.flag as { flagStatus?: unknown } | null | undefined)?.flagStatus;
+  const extended = Array.isArray(message.singleValueExtendedProperties) ? (message.singleValueExtendedProperties as ({ id?: unknown; value?: unknown } | null)[]) : [];
+  const verb = extended.find((property) => typeof property?.id === 'string' && property.id.toLowerCase() === 'integer 0x1081')?.value;
+  return [
+    ...(message.isRead === false ? ['unread'] : []),
+    ...(flag === 'flagged' ? ['flagged'] : flag === 'complete' ? ['marked done'] : []),
+    ...(typeof verb === 'string' && Object.hasOwn(lastVerbs, verb) ? [lastVerbs[verb]] : []),
+  ];
+}
+
+/** Where Graph lists a mailbox's emails: every folder's, or one folder's alone, not the folders in it. */
+const messagesIn = (folder?: { id: string }) => (folder ? `/v1.0/me/mailFolders/${encodeURIComponent(folder.id)}/messages` : '/v1.0/me/messages');
+
+/**
+ * The folder a list by where lists, with its name there, or the names on its path: one of the parts
+ * every mailbox has, by its well-known name, or one of the owner's own by its path, from the top of
+ * the mailbox by name, as mail.move walks it, or, when no folder at the top has the name it starts
+ * with and that's a part's, from that part, so inbox/Offers is found in a mailbox whose inbox is
+ * Innboks. Or that it isn't there, or is never read: each folder on the way is placed as an email in
+ * it would be, and at the first that's never read, Homing says so and asks nothing within it, so
+ * whether a folder is there inside one never shows.
+ */
+async function folderAt(box: Mailbox, where: string): Promise<{ id: string; name: string } | Nowhere> {
+  const path = where.split('/').map((name) => name.trim()).filter(Boolean);
+  const named = path[0]?.toLowerCase();
+  const part = named !== undefined && Object.hasOwn(parts, named) ? parts[named as keyof typeof parts] : undefined;
+  const neverRead = async (folder: { id: string }) => withheld({ parties: [], where: (await box.where({ parentFolderId: folder.id })) ?? null }, box.never);
+  const wellKnown = async (name: string) => {
+    const folder = await box.get(`/v1.0/me/mailFolders/${name}?$select=id,displayName,parentFolderId`).catch(gone);
+    if (!folder) return undefined;
+    const { name: shown } = folderIn(folder);
+    return { id: folder.id as string, name: shown };
+  };
+  // A part alone is that part; a path starts at the top by name, or at a part where no folder at the top has its first name.
+  let start: { id: string; name: string } | undefined;
+  if (part && path.length === 1) start = await wellKnown(part);
+  else if (path.length) start = (await childNamed(box, 'msgfolderroot', path[0])) ?? (part && (await wellKnown(part)));
+  if (!start) return { nowhere: 'missing' };
+  if (await neverRead(start)) return { nowhere: 'never read' };
+  const { on, missing, stopped } = await walk(box, path.slice(1), { within: start.id, stop: neverRead });
+  if (stopped) return { nowhere: 'never read' };
+  if (missing) return { nowhere: 'missing' };
+  const all = [start, ...on];
+  return { id: all.at(-1)!.id, name: all.map((folder) => folder.name).join('/') };
 }
 
 /**
@@ -930,11 +1066,19 @@ const graphTime = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
  * second. When that's the second it began at and that second alone filled the pages it asks for, it
  * got through that second, partly. When time or requests ran out there, it's no answer: nothing
  * moves, and the next use tries again. Newest first, it gets back to the second after the last it
- * looked at, the same way.
+ * looked at, the same way. With where, only the emails in that folder itself, as Graph lists one
+ * folder's, each with its marks, and the folder's name.
  */
-export async function listMail(box: Mailbox, { from, until, most, asking, newest = false }: { from: Date; until: Date; most: number; asking: number; newest?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }> {
+export async function listMail(
+  box: Mailbox,
+  { from, until, most, asking, newest = false, where }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string },
+): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere> {
+  const folder = where === undefined ? undefined : await folderAt(box, where);
+  if (folder && 'nowhere' in folder) return folder;
+  const named = folder && { where: folder.name };
   const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
-  let link: string | undefined = `/v1.0/me/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${pageSize}&$select=${lineFields},bodyPreview`;
+  let link: string | undefined =
+    `${messagesIn(folder)}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${pageSize}&$select=${lineFields},bodyPreview${folder ? markFields : ''}`;
   const listed: Listed[] = [];
   const started = Date.now();
   let last: Date | undefined;
@@ -944,14 +1088,14 @@ export async function listMail(box: Mailbox, { from, until, most, asking, newest
     if (!at) throw new MicrosoftUnreachable('Graph');
     // Every email but those of the second of the last one looked at, which may go on.
     const through = newest ? after(at) : second(at);
-    if (newest ? through < until : through > from) return { listed: listed.filter((line) => (newest ? line.at! >= through : line.at! < through)), through };
+    if (newest ? through < until : through > from) return { listed: listed.filter((line) => (newest ? line.at! >= through : line.at! < through)), through, ...named };
     if (!crowded) throw new MicrosoftUnreachable('in time');
-    return { listed, through: newest ? second(at) : after(at), partly: true };
+    return { listed, through: newest ? second(at) : after(at), partly: true, ...named };
   };
   for (let pages = 1; link; pages++) {
     let page: ReturnType<typeof pageOf>;
     try {
-      page = pageOf(await box.get(link));
+      page = pageOf(await (folder && pages === 1 ? markedFirst(box, 'list', link, (asked) => box.get(asked)) : box.get(link)));
     } catch (error) {
       if (error instanceof AskedEnough) return stop(last);
       throw error;
@@ -959,8 +1103,11 @@ export async function listMail(box: Mailbox, { from, until, most, asking, newest
     // Every one an email, with its id and when it arrived, or it's no answer.
     const summaries = page.value.map(summaryOf);
     if (summaries.some((summary) => !summary.id || !summary.at)) throw new MicrosoftUnreachable('Graph');
-    const { kept, stoppedAt } = await keptOf(box, page.value, { names: true, stop: true });
-    for (const one of kept) listed.push(listedOf(one));
+    // In a folder, only its own emails, as Graph lists them: one that says it's in another, Homing can't place.
+    const own = folder ? page.value.filter((message) => message.parentFolderId === folder.id) : page.value;
+    if (own.length < page.value.length) box.unplaced();
+    const { kept, stoppedAt } = await keptOf(box, own, { names: true, stop: true });
+    for (const one of kept) listed.push(listedOf(one, Boolean(folder)));
     if (stoppedAt) return stop(summaryOf(stoppedAt).at!);
     // What's left out still counts for where the list got to.
     last = summaries.at(-1)?.at ?? last;
@@ -969,7 +1116,7 @@ export async function listMail(box: Mailbox, { from, until, most, asking, newest
     if (link && pages >= pagesAtMost) return stop(last, true);
     if (link && Date.now() - started > asking) return stop(last);
   }
-  return { listed, through: newest ? from : until };
+  return { listed, through: newest ? from : until, ...named };
 }
 
 /**
@@ -1169,17 +1316,37 @@ async function folderTo(box: Mailbox, to: Destination): Promise<{ id: string; na
   }
   const shut = await Promise.all(neverInto.map((name) => box.get(`/v1.0/me/mailFolders/${name}?$select=id`).catch(gone)));
   const closed = new Set(shut.flatMap((folder) => (typeof folder?.id === 'string' ? [folder.id] : [])));
-  let at = 'msgfolderroot';
-  let found = { id: '', name: '' };
-  for (const name of to.path) {
-    const filter = encodeURIComponent(`displayName eq '${name.replace(/'/g, "''")}'`);
-    const [folder] = pageOf(await box.get(`/v1.0/me/mailFolders/${encodeURIComponent(at)}/childFolders?$filter=${filter}&$select=id,displayName,parentFolderId`)).value;
-    if (!folder || typeof folder.id !== 'string') return { refused: `there's no folder ${quoted(to.path.join('/'))} in the mailbox, and Homing doesn't make folders` };
-    if (closed.has(folder.id)) return { refused: 'Homing never moves an email into Drafts, Outbox or Junk Email, or a folder in them' };
-    found = { id: folder.id, name: folderIn(folder).name };
-    at = folder.id;
+  const { on, missing } = await walk(box, to.path);
+  if (on.some((folder) => closed.has(folder.id))) return { refused: 'Homing never moves an email into Drafts, Outbox or Junk Email, or a folder in them' };
+  if (missing || !on.length) return { refused: `there's no folder ${quoted(to.path.join('/'))} in the mailbox, and Homing doesn't make folders` };
+  return on.at(-1)!;
+}
+
+/**
+ * The folders on a path from the top of the mailbox, or from within a folder, in turn: all of them,
+ * or those before the first that isn't there, saying so, or those up to the first that stops it,
+ * saying so, without asking for anything within that one.
+ */
+async function walk(
+  box: Mailbox,
+  path: string[],
+  { within = 'msgfolderroot', stop }: { within?: string; stop?: (folder: { id: string }) => Promise<boolean> } = {},
+): Promise<{ on: { id: string; name: string }[]; missing: boolean; stopped?: boolean }> {
+  const on: { id: string; name: string }[] = [];
+  for (const name of path) {
+    const folder = await childNamed(box, on.at(-1)?.id ?? within, name);
+    if (!folder) return { on, missing: true };
+    on.push(folder);
+    if (await stop?.(folder)) return { on, missing: false, stopped: true };
   }
-  return found;
+  return { on, missing: false };
+}
+
+/** The folder of a name in another, by its name whatever its case, as Exchange matches it, or undefined when there's none. */
+async function childNamed(box: Mailbox, within: string, name: string): Promise<{ id: string; name: string } | undefined> {
+  const filter = encodeURIComponent(`displayName eq '${name.replace(/'/g, "''")}'`);
+  const [folder] = pageOf(await box.get(`/v1.0/me/mailFolders/${encodeURIComponent(within)}/childFolders?$filter=${filter}&$select=id,displayName,parentFolderId`)).value;
+  return folder && typeof folder.id === 'string' ? { id: folder.id, name: folderIn(folder).name } : undefined;
 }
 
 /**

@@ -9,9 +9,8 @@ import { readdir } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import postgres from 'postgres';
 import { connect, withPrincipal, type Principal, type Session } from '../src/db.ts';
-import { migrate } from '../src/migrate.ts';
 import { createPerson, createSpace } from '../src/spaces.ts';
-import { freshDatabase } from './reset.ts';
+import { freshDatabase, migrateAlone } from './reset.ts';
 
 let plain: Awaited<ReturnType<typeof freshDatabase>>;
 let learned: Awaited<ReturnType<typeof freshDatabase>>;
@@ -98,7 +97,7 @@ before(async () => {
     }
   });
 
-  await migrate(learned.admin, learned.app, learned.auth, { before: through });
+  await migrateAlone(learned.admin, learned.app, learned.auth, { before: through });
 });
 
 after(() => admin.end());

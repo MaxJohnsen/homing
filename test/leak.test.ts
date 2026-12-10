@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor } from '../src/places.ts';
+import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchWhere } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -62,6 +62,7 @@ import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.t
 import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
+import { MicrosoftStandIn } from './microsoft.ts';
 import { SlackStandIn, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
 import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
@@ -2072,5 +2073,90 @@ describe('through a chat', () => {
       `), refused);
     }
     assert.equal((await admin`select private_to from sources where id = ${anas.source}`)[0].privateTo, ana.id);
+  });
+});
+
+describe('through a list by where', () => {
+  // Ana connected her work mailbox in Acme, only for her. Cara, her colleague, opens Acme; Ben works
+  // for Beta. Neither has a mailbox. Each asks for "the inbox", and for Ana's by its place, a folder
+  // of hers, words and days, through Homing, with row-level security off too, and through their
+  // assistants: neither learns anything of Ana's inbox, and Microsoft is asked nothing for them.
+  let microsoft: MicrosoftStandIn;
+  let homing: Homing;
+  let ana: Member, ben: Member, cara: Member;
+  let acmeSpace: string;
+  let anas: { address: string; mailbox: string; offer: string };
+
+  before(async () => {
+    microsoft = await new MicrosoftStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), ...testAssistants });
+    [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
+    acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+      const space = await createSpace(s, { name: 'Acme' });
+      await addMember(s, space, cara.id);
+      return space;
+    });
+    await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@acme.test`, name: 'Ana Berg' };
+    const started = await ana.browser.json(`/api/spaces/${acmeSpace}/connections/microsoft`, {});
+    const callback = new URL(microsoft.signIn(started.body.url as string, account));
+    assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acmeSpace}/connections?connection=connected`);
+    const [{ mailbox }] = await admin<{ mailbox: string }[]>`select p.id as mailbox from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and p.kind = 'mailbox'`;
+    const offer = microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [{ name: account.name, address: account.address }], subject: 'Acme offer for phase 2', html: '<p>Acme pays NOK 900.</p>', at: new Date(Date.now() - 60 * 60_000) });
+    microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, subject: 'Acme kickoff', html: '<p>Kickoff.</p>', at: new Date(Date.now() - 2 * 60 * 60_000), folder: 'Clients/Acme' });
+    anas = { address: account.address, mailbox, offer };
+  });
+
+  after(async () => {
+    await homing.close();
+    await microsoft.close();
+  });
+
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ microsoft: microsoft.settings() }) });
+
+  test('nobody lists someone else’s inbox by where, through Homing, with or without row-level security', async () => {
+    // Ana's mailbox as she has it, which only she may list.
+    const [hers] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, undefined, anas.mailbox));
+    assert.equal(hers?.place, anas.mailbox);
+    for (const intruder of [cara, ben]) {
+      for (const sql of [db, admin]) {
+        const principal = { person: intruder.id, agent: 'Claude', clientId: 'claude' };
+        const asked = microsoft.asked.graph;
+        // Only the person's own places answer a list by where: everywhere, in Acme, and by the place's own id.
+        const places = await as(principal, async (s) => [...(await placesFor(s)), ...(await placesFor(s, acmeSpace)), ...(await placesFor(s, undefined, anas.mailbox))], sql);
+        assert.deepEqual(places, []);
+        assert.deepEqual(await searchWhere(broker(sql), principal, places, 'inbox', { until: new Date() }, { most: 100 }), []);
+        // Even handed Ana's own place, Homing lists nothing of it for them, by a part, a folder, words or days.
+        for (const [where, window, words] of [['inbox', { until: new Date() }], ['Clients/Acme', { until: new Date() }, 'kickoff'], ['inbox', { from: new Date(Date.now() - 86_400_000), until: new Date() }]] as const) {
+          assert.deepEqual(await searchWhere(broker(sql), principal, [hers], where, window, { words, most: 100 }), [], where);
+        }
+        assert.equal(microsoft.asked.graph, asked);
+        assert.equal((await admin`select from connection_uses where place_id = ${anas.mailbox} and private_to = ${intruder.id}`).length, 0);
+      }
+    }
+  });
+
+  test('nor through their assistants, which learn nothing of Ana’s inbox, and Microsoft is asked nothing for them', async () => {
+    // Ana's own assistant lists it.
+    const own = new Assistant(homing.url);
+    await own.connect(ana.browser);
+    const hers = await own.open();
+    assert.ok((await hers.call('search', { in: 'inbox' })).text.includes(anas.offer));
+    await hers.close();
+    for (const intruder of [cara, ben]) {
+      const assistant = new Assistant(homing.url);
+      await assistant.connect(intruder.browser);
+      const theirs = await assistant.open();
+      const asked = microsoft.asked.graph;
+      const none = 'The user has no mailbox connected to Homing that this search reaches.';
+      for (const input of [{ in: 'inbox' }, { in: 'inbox', space: `space:${acmeSpace}` }, { in: 'Clients/Acme', query: 'kickoff' }, { in: 'inbox', from: new Date().toISOString().slice(0, 10) }]) {
+        const found = await theirs.call('search', input);
+        assert.equal(found.text.split('\n\n').at(-1), none, JSON.stringify(input));
+        for (const hers of [anas.address, anas.mailbox, anas.offer, 'Acme offer', 'Acme kickoff', 'Gunnar']) assert.ok(!found.text.includes(hers), `${hers}\n${found.text}`);
+      }
+      assert.deepEqual(await theirs.call('search', { in: 'inbox', place: `place:${anas.mailbox}` }), await theirs.call('search', { in: 'inbox', place: `place:${crypto.randomUUID()}` }));
+      assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+      await theirs.close();
+    }
   });
 });

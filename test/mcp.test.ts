@@ -289,11 +289,11 @@ test('act’s description names every action it has, and each action’s input s
   await claude.close();
 });
 
-test('the instructions say to list the days the user says something is found, and not to copy into Homing what has a home of its own', async () => {
+test('the instructions say to list where or when the user says something is found, and not to copy into Homing what has a home of its own', async () => {
   const ana = await member(homing.url, 'Ana');
   const claude = await session(await connected(ana));
   const instructions = claude.client.getInstructions() ?? '';
-  assert.match(instructions, /When the user says when something is found, such as in yesterday's mail, list that with `search` and `from` instead of guessing words\./);
+  assert.match(instructions, /When the user says where or when something is found, such as in yesterday's mail or in the inbox, list that with `search` and `from` or `in` instead of guessing words\./);
   assert.match(instructions, /When it holds from now on, such as that meeting minutes come by email, propose it as a rule with `act` and guidance\.propose/);
   assert.match(
     instructions,
