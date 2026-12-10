@@ -257,6 +257,30 @@ describe('what others get waits for Ana', () => {
     await close(w);
   });
 
+  test('an invitation Graph makes with an id that isn’t one of its own is recorded as sent, by no reference, and never sent again', async () => {
+    const w = await world();
+    const { account, claude, place } = w;
+    const someone = ben();
+    const id = proposalIn((await claude.act('calendar.create', { subject: 'Board dinner', start: '2027-02-02T17:00:00Z', end: '2027-02-02T19:00:00Z', attendees: [someone] })).text)!;
+    microsoft.giveOddIds();
+    const sent = await sendOnCard(w, id);
+    microsoft.giveOddIds(false);
+    assert.ok(!sent.failed, sent.text);
+    const [made] = microsoft.events(account);
+    assert.ok(made.id.includes('#'));
+    assert.deepEqual(await stateOf(id), { state: 'approved', outcome: 'sent', result: null });
+    const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
+    assert.ok(read.includes('and the event was made and the invitations sent.'), read);
+    assert.ok(!read.includes(made.id) && !read.includes('microsoft:'), read);
+    // Nothing more goes, however often it's read or Send is pressed again, and no item names it.
+    assert.ok((await claude.card('decide', { proposal: id, approve: true, shown: sent.proposal!.send.shown })).failed);
+    await claude.call('read', { ref: `proposal:${id}` });
+    assert.equal(microsoft.events(account).length, 1);
+    assert.equal(microsoft.deliveredTo(someone).length, 1);
+    assert.deepEqual((await doneIn(place)).map((use) => use.item), []);
+    await close(w);
+  });
+
   test('cancelling a meeting sends the cancellation only once approved', async () => {
     const w = await world();
     const { account, me, claude, ref } = w;

@@ -386,6 +386,8 @@ export class MicrosoftStandIn {
   readonly deletedEvents: CalendarEntry[] = [];
   /** Accounts whose sends Graph refuses, with its code for why. */
   private readonly sendRefusals = new Map<string, string>();
+  /** Whether what's delivered, scheduled or made gets an id holding #, which none of Graph's does. */
+  private oddIds = false;
   private server?: Server;
   url!: string;
 
@@ -486,7 +488,7 @@ export class MicrosoftStandIn {
 
   /** Someone puts an event in the account's calendar. Returns its immutable id; a series' occurrences have their own. */
   schedule(account: Account, entry: CalendarEntry & { meeting?: string }): string {
-    const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`;
+    const id = this.idFor(`AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`);
     this.addresses.set(account.address.toLowerCase(), account);
     this.calendarOf(account).push({ ...entry, id });
     return id;
@@ -531,7 +533,7 @@ export class MicrosoftStandIn {
 
   /** Someone sends the account an email, or it's in the account's mailbox already, such as one it sent. Returns its immutable id, as long as Graph's. */
   deliver(account: Account, email: Email): string {
-    const id = `AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A${randomBytes(24).toString('base64url')}=`;
+    const id = this.idFor(`AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A${randomBytes(24).toString('base64url')}=`);
     const mailbox = this.mailboxOf(account);
     mailbox.emails.push({ ...email, id, folder: this.folderOf(mailbox, email.folder ?? 'inbox').id, conversation: email.conversation ?? `AAQk${randomBytes(12).toString('base64url')}=`, changeKey: changeKey() });
     return id;
@@ -713,6 +715,16 @@ export class MicrosoftStandIn {
   answerBadly(account: Account, how?: Badly, only = /./) {
     if (how) this.badly.set(account.oid, { how, only });
     else this.badly.delete(account.oid);
+  }
+
+  /** Graph gives what's delivered, scheduled or made from now on an id holding #, which none of its own ever does, or ids as it should again. */
+  giveOddIds(odd = true) {
+    this.oddIds = odd;
+  }
+
+  /** An id as Graph gives it, or one holding # when it gives odd ones. */
+  private idFor(id: string): string {
+    return this.oddIds ? `${id}#7` : id;
   }
 
   /** Graph doesn't translate this email's ordinary id from now on, as for one deleted since a search found it, or translates it into something that isn't an id. */
@@ -1303,7 +1315,7 @@ export class MicrosoftStandIn {
       const made = typeof asked.transactionId === 'string' && calendar.find((event) => event.transactionId === asked.transactionId);
       if (made) return done({ status: 201, body: fields(made) });
       if (typeof asked.subject !== 'string' || !asked.start || !asked.end) return bad();
-      const event: KeptEvent = { id: `AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`, subject: '', start: new Date(), end: new Date(), organizer: me, ...(typeof asked.transactionId === 'string' && { transactionId: asked.transactionId }) };
+      const event: KeptEvent = { id: this.idFor(`AAkALgAAAAAAHYQDEapmEc2byACqAC-EvE0A${randomBytes(24).toString('base64url')}`), subject: '', start: new Date(), end: new Date(), organizer: me, ...(typeof asked.transactionId === 'string' && { transactionId: asked.transactionId }) };
       const refused = apply(event);
       if (refused) return bad(refused);
       calendar.push(event);

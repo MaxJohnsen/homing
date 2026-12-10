@@ -60,6 +60,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
   const noItem = { message: 'There’s nothing here that you can change.' };
   const noRule = { message: 'There’s no rule here that you can change.' };
   const microsoft = app.connectors.get('microsoft')?.ready ?? false;
+  const slack = app.connectors.get('slack')?.ready ?? false;
   const looksAfter = async () =>
     (await read((s) => s.tx<{ instanceAdmin: boolean }[]>`select instance_admin from people where id = ${person}::uuid`))[0]?.instanceAdmin ?? false;
 
@@ -1070,8 +1071,9 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
         json(res, 200, {
           microsoft,
+          slack,
           // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
-          looksAfter: !microsoft && (await looksAfter()),
+          looksAfter: !microsoft && !slack && (await looksAfter()),
           places: found.map((place) => ({
             id: place.id,
             kind: place.kind,
@@ -1139,6 +1141,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const spaces = new Map(found.spaces.map((space) => [space.id, space]));
         json(res, 200, {
           microsoft,
+          slack,
           connections: found.connections.map((connection) => ({
             ...connectionData(app.connectors, connection),
             // Where it's used, in the spaces the person can open.
@@ -1266,7 +1269,7 @@ function connectionData(connectors: Connectors, connection: Connection) {
   const service = connector?.name ?? provider;
   // Whether Homing may act with it, or null where there's nothing more to allow.
   const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
-  return { id, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
+  return { id, provider, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
 }
 
 /** One of the person's documents as the app lists it. */

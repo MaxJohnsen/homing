@@ -242,7 +242,7 @@ const quoteLength = { least: 12, most: 600 };
 export function eventExcerpt(event: ShownEvent, words?: string): string {
   const flat = (value: string) => oneLine(value.normalize('NFC'));
   if (event.shown !== 'whole') {
-    if (words?.trim()) throw new SourceRefused(`Nothing was saved: ${withheldSaid[event.shown]} Leave out the excerpt to keep when it is.`);
+    if (words?.trim()) throw new SourceRefused(`Nothing was saved: ${withheldSaid[event.shown]} Leave out the excerpt to keep when it is.`, event.shown === 'private' ? 'not allowed' : 'never read');
     return [`When: ${whenOf(event, { kept: true })}`, event.shown === 'private' ? 'Private' : 'Busy'].join('\n');
   }
   const lines = [`Subject: ${oneLine(event.subject ?? '')}`, `When: ${whenOf(event, { kept: true })}`, ...(event.where ? [`Where: ${oneLine(event.where)}`] : []), `Organizer: ${partyLine(event.organizer)}`];

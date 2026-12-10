@@ -113,6 +113,19 @@ export const sampleConnections: SpaceConnectionsData = {
   }],
 };
 
+// Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
+export const sampleSlack: SpaceConnectionsData = {
+  ...sampleConnections,
+  slack: true,
+  places: [
+    sampleConnections.places[0],
+    {
+      id: 'chat-acme', kind: 'chat', addedAt: '2026-12-04T10:15:00+01:00', elsewhere: [], allowed: true, reading: null, neverRead: null,
+      connection: { ...sampleConnection, id: 'slack-ana', provider: 'slack', service: 'Slack', address: 'acme.slack.com', can: ['read messages'], acting: null, connectedAt: '2026-12-04T10:15:00+01:00' },
+    },
+  ],
+};
+
 // The same mailbox once Ana let Homing act for her, which brought her calendar.
 export const sampleActing: SpaceConnectionsData = {
   ...sampleConnections,
@@ -594,6 +607,21 @@ export const samplePassage: SourceData = {
   pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-7', text: 'The launch may slip a week: Gunnar wants more time for content.', shared: false }] }],
   passage: { id: 'document-1', name: '2026-11-03 Steering group.vtt', at: 29_480, removed: false },
   passageOf: '7d1c2a40-0000-4000-8000-0000000000d1',
+};
+
+/** What Ana's assistant kept from Cara's message in the launch channel, which Homing read in Ana's chat. */
+export const sampleMessage: SourceData = {
+  id: 'message-1',
+  reference: 'slack:7d1c2a40-0000-4000-8000-0000000000c1:C07A1B2C3/1796389320.000100',
+  excerpt: 'From: "Cara Lund"\nDate: 2026-12-04 14:02 UTC\nIn the private channel: "acme-launch"\n\nReview moved to 19 December. @Ben Moe can’t make the 12th, and the test plan isn’t done.',
+  shared: false,
+  keptAt: daysAgo(0, 1),
+  by: { name: 'Ana Berg', you: true },
+  agent: 'Claude',
+  readIn: 'acme.slack.com',
+  readFrom: 'chat',
+  space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
+  pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-8', text: 'The review moved to 19 December, since Ben can’t make the 12th.', shared: false }] }],
 };
 
 /** The pages the sample collection gathers. */

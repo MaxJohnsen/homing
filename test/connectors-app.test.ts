@@ -118,7 +118,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   const claude = await assistantOf(ana);
   // Context says what Homing reaches, and that it reads it by reference, since Ledger isn't searched live.
   const context = (await claude.call('context', { request: 'What does Northwind owe?', space: `space:${acme}` })).text;
-  assert.ok(context.includes('The user\'s company "Acme AS" is connected to Homing: `read` opens an invoice by its ledger:… reference.'), context);
+  assert.ok(context.includes('The user\'s company "Acme AS" is connected to Homing: `read` opens an invoice by its ledger:… reference, and `remember` keeps what one says, cited by that reference.'), context);
   assert.doesNotMatch(context, /searches it live/);
   const reads = ledger.asked.reads;
   assert.equal((await claude.call('search', { query: 'Northwind' })).text, 'No matches.');
@@ -167,6 +167,20 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
 
   // No token in anything the assistant got.
   for (const token of ledger.issued) for (const text of [context, read.text, saved.text]) assert.ok(!text.includes(token));
+  await claude.close();
+});
+
+test('an invoice of fields reads the same from its start, and has no text to read from a later place', async () => {
+  const { acme, place, invoice, claude, carasClaude } = await world();
+  const reference = `ledger:${place}:${invoice}`;
+  const read = await claude.call('read', { ref: reference });
+  assert.ok(!read.failed, read.text);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#0` }), read);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#5` }), { failed: true, text: `That invoice has no text. Read it with ${reference}.` });
+  // Cited from its start, the source is the invoice itself.
+  assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 240 000.', sources: [{ reference: `${reference}#0` }] })).failed);
+  assert.deepEqual((await admin`select reference from sources where reference like ${`ledger:${place}:%`}`).map((source) => source.reference), [reference]);
+  await carasClaude.close();
   await claude.close();
 });
 

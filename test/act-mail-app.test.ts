@@ -166,6 +166,21 @@ describe('organizing mail at once', () => {
     await close(w);
   });
 
+  test('an email named by a place in its text is the email itself, done once however often it’s named', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, place } = w;
+    const flagged = await claude.act('mail.mark', { emails: [ref(budget), `${ref(budget)}#5`, `${ref(budget)}#40`], flag: 'flagged' });
+    assert.ok(!flagged.failed, flagged.text);
+    assert.deepEqual(flagged.text.split('\n').filter((line) => line.startsWith('- ')), [`- ${ref(budget)}: flagged.`]);
+    assert.equal(microsoft.email(account, budget)?.flag, 'flagged');
+    const archived = await claude.act('mail.move', { emails: [`${ref(budget)}#40`], to: 'archive' });
+    assert.ok(archived.text.includes(`- ${ref(budget)}: moved to "Archive".`), archived.text);
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'archive');
+    const uses = await admin<{ operation: string; item: string }[]>`select operation, item from connection_uses where place_id = ${place} and item is not null order by used_at`;
+    assert.deepEqual(uses.map((use) => [use.operation, use.item]), [['mail.mark', budget], ['mail.move', budget]]);
+    await close(w);
+  });
+
   test('an email on the never-read list can’t be replied to, forwarded, moved or marked', async () => {
     const w = await world();
     const { account, ref, claude } = w;

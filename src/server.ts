@@ -6,6 +6,7 @@ import { toNodeHandler as authHandler } from 'better-auth/node';
 import { Pool } from 'pg';
 import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
+import { callRecorder, callRecordsFromEnvironment, type CallRecords } from './calls.ts';
 import { finishConnecting } from './connections.ts';
 import { connectorsFor, type Connector } from './connectors.ts';
 import { uploads } from './documents.ts';
@@ -13,9 +14,10 @@ import { authDatabaseUrl, connect, type Sql } from './db.ts';
 import { smtpMailer, type Mailer } from './email.ts';
 import { keepTidy } from './import.ts';
 import { setupLink } from './invites.ts';
-import { approvalCard, mcpServer } from './mcp.ts';
+import { approvalCard, askedOf, mcpServer } from './mcp.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
+import { slackFromEnvironment, type SlackSettings } from './slack.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
 
@@ -44,8 +46,16 @@ export interface ServerOptions {
   passwords?: boolean;
   /** Whether to log what assistants ask for. On by default. */
   logRequests?: boolean;
+  /** What Homing keeps of each call an assistant makes: its shape, everything, or nothing. By default ASSISTANT_CALLS, or shape. */
+  assistantCalls?: CallRecords;
+  /** Where those records are written: the database Homing uses, unless a test points them at one that fails or hangs. */
+  recordsTo?: Sql;
+  /** How a record shapes what was asked: askedOf, unless a test gives one that goes wrong. */
+  shapeCalls?: typeof askedOf;
   /** How people connect Microsoft 365. By default from MICROSOFT_CLIENT_ID and the settings beside it; null for none. */
   microsoft?: MicrosoftSettings | null;
+  /** How people connect Slack. By default from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET; null for none. */
+  slack?: SlackSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
@@ -61,11 +71,13 @@ export interface Homing {
 
 /** Serves the web app, sign-in, and MCP at /mcp for signed-in assistants. */
 export async function startServer(sql: Sql, options: ServerOptions): Promise<Homing> {
+  const records = options.assistantCalls ?? callRecordsFromEnvironment();
   const configured = options.url ?? configuredUrl;
   const secret = options.secret ?? secretFor(configured, options.host);
   const proxies = trustedProxies(options.trustedProxies ?? process.env.HOMING_TRUSTED_PROXIES);
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
-  const connectors = connectorsFor({ microsoft }, options.connectors);
+  const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
+  const connectors = connectorsFor({ microsoft, slack }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   const modelSettings = options.model === undefined ? modelFromEnvironment() : (options.model ?? undefined);
@@ -135,6 +147,11 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   verifyToken = tokenVerifier(homingAuth, pool, url);
 
   const cards = new Set(options.cardClients ?? cardClients);
+  const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? askedOf });
+  if (records === 'full') {
+    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 90 days.');
+  }
+  const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
   const broker = { sql, vault: vault(secret), connectors };
   // Links to send a document's file to, kept in sign-in's own store.
@@ -145,10 +162,20 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   });
   mcp = toNodeHandler({
     fetch: async (request, context) => {
-      const asked = (options.logRequests ?? true) ? askedFor(await request.clone().text(), (context?.authInfo?.extra?.principal as AgentPrincipal).agent) : undefined;
-      if (!asked) return handler.fetch(request, context);
+      if (!logging && !calls) return handler.fetch(request, context);
+      const principal = context?.authInfo?.extra?.principal as AgentPrincipal;
+      const sent = parsed(await request.clone().text());
+      const asked = logging ? askedFor(sent, principal.agent) : undefined;
+      // A tool call is answered within its record, which is kept once the answer is sent, never in its way.
+      const call = calls && recording(() => calls.begin(principal, sent, cards.has(principal.clientId)));
+      if (!asked && !call) return handler.fetch(request, context);
       const began = performance.now();
-      return measured(await handler.fetch(request, context), (bytes) => console.log(`${asked}, ${Math.round(performance.now() - began)} ms, ${bytes} bytes`));
+      const response = call ? await call.run(() => handler.fetch(request, context)) : await handler.fetch(request, context);
+      return measured(response, request.signal, (bytes, cancelled) => {
+        const ms = Math.round(performance.now() - began);
+        if (asked) console.log(`${asked}, ${ms} ms, ${bytes} bytes`);
+        if (call) recording(() => call.end(ms, bytes, cancelled));
+      });
     },
   });
   auth = authHandler(homingAuth);
@@ -170,6 +197,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
       stopTidying();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
+      await calls?.settle();
       await pool.end();
     },
   };
@@ -185,6 +213,15 @@ const assistantSites = (process.env.HOMING_ASSISTANT_SITES || 'claude.ai,chatgpt
  */
 const cardClients = ['https://claude.ai/oauth/mcp-oauth-client-metadata'];
 
+/** A request's body as JSON, or undefined when it isn't. */
+function parsed(body: string): unknown {
+  try {
+    return JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * What an assistant asked for, as the log says it, such as `mcp: Claude
  * tools/call act`: the method, and the tool when it's a plain name, never the
@@ -193,13 +230,8 @@ const cardClients = ['https://claude.ai/oauth/mcp-oauth-client-metadata'];
  * Homing's own approval card, and what's asked of skills is only `skill`.
  * Undefined for what isn't logged.
  */
-function askedFor(body: string, assistant: string): string | undefined {
-  let message: { method?: unknown; params?: { name?: unknown; uri?: unknown } } | undefined;
-  try {
-    message = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
+function askedFor(sent: unknown, assistant: string): string | undefined {
+  const message = sent as { method?: unknown; params?: { name?: unknown; uri?: unknown } } | null | undefined;
   const plain = (value: unknown): value is string => typeof value === 'string' && /^[\w:/.-]{1,200}$/.test(value);
   if (!plain(message?.method) || message.method.startsWith('notifications/')) return undefined;
   const { name, uri } = message.params ?? {};
@@ -216,17 +248,18 @@ function askedFor(body: string, assistant: string): string | undefined {
  * A response as it was, which tells, once, how many bytes its answer held when
  * Homing has handed all of it over, or its reader stopped: how long Homing
  * took over a request and how large its answer was, without looking at any of
- * it.
+ * it. Cancelled says the answer never reached the client: its reader stopped,
+ * or the request's signal says the client went away.
  */
-function measured(response: Response, tell: (bytes: number) => void): Response {
+function measured(response: Response, signal: AbortSignal, tell: (bytes: number, cancelled: boolean) => void): Response {
   if (!response.body) {
-    tell(0);
+    tell(0, signal.aborted);
     return response;
   }
   let bytes = 0;
   let told = false;
-  const done = () => {
-    if (!told) tell(bytes);
+  const done = (stopped: boolean) => {
+    if (!told) tell(bytes, stopped || signal.aborted);
     told = true;
   };
   const reader = response.body.getReader();
@@ -234,18 +267,32 @@ function measured(response: Response, tell: (bytes: number) => void): Response {
     async pull(controller) {
       const { done: ended, value } = await reader.read();
       if (ended) {
-        done();
+        done(false);
         return controller.close();
       }
       bytes += value.byteLength;
       controller.enqueue(value);
     },
     cancel(reason) {
-      done();
+      done(true);
       return reader.cancel(reason);
     },
   });
   return new Response(counted, response);
+}
+
+/**
+ * Runs a step in keeping a call's record, so that nothing going wrong there
+ * ever fails or changes the call: it says so in one line, by the error's kind
+ * alone, and the record is dropped.
+ */
+function recording<T>(step: () => T): T | undefined {
+  try {
+    return step();
+  } catch (error) {
+    console.error(`Keeping the record of an assistant’s call went wrong, so it was dropped: ${error instanceof Error ? error.name : typeof error}`);
+    return undefined;
+  }
 }
 
 /** Where Homing is reached, which decides the host names it answers to. */

@@ -851,3 +851,41 @@ test('the instructions name the five tools, say to load act before saying someth
   assert.match(instructions, /for what's on some days or what arrived then, `search` with `from` and `until`/);
   await claude.close();
 });
+
+test('an email or event Graph gives an id that isn’t one of its own loses only its line, in a thread, a search and the agenda', async () => {
+  const { acme, account, me, mail, places, claude, carasClaude } = await world();
+  // A board meeting's thread on Tuesday: two emails, and a third Graph gives an id holding #, as none of its own does, and the same for a meeting.
+  const conversation = `AAQk${crypto.randomUUID()}=`;
+  const board = (subject: string, hour: string) => ({ from: gunnar, to: [me], subject, html: `<p>${subject}.</p>`, at: at(`2027-01-05T${hour}:00:00`), conversation });
+  const first = microsoft.deliver(account, board('Styremøte, agenda', '12'));
+  const second = microsoft.deliver(account, board('Styremøte, papers', '13'));
+  const meeting = microsoft.schedule(account, { subject: 'Styremøte', start: at('2027-01-07T09:00:00'), end: at('2027-01-07T10:00:00'), organizer: me });
+  microsoft.giveOddIds();
+  const odd = { email: microsoft.deliver(account, board('Styremøte, minutes', '14')), event: microsoft.schedule(account, { subject: 'Styremøte, dinner', start: at('2027-01-05T17:00:00'), end: at('2027-01-05T19:00:00'), organizer: me }) };
+  microsoft.giveOddIds(false);
+  assert.ok(odd.email.includes('#') && odd.event.includes('#'));
+  const ref = (place: string, id: string) => `microsoft:${place}:${id}`;
+  const leftOut = (text: string) => !text.includes(odd.email.slice(-12)) && !/minutes|dinner/.test(text);
+
+  // Its thread lists the other two.
+  const read = await claude.call('read', { ref: ref(places.mailbox, second) });
+  assert.ok(!read.failed, read.text);
+  assert.deepEqual(read.text.split('\n').filter((line) => line.startsWith('- ')).map((line) => /\((microsoft:\S+)\)/.exec(line)![1]), [ref(places.mailbox, first), ref(places.mailbox, second)]);
+  assert.ok(leftOut(read.text), read.text);
+
+  // A search finds the other emails and the other meeting, beside what Homing knows.
+  assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'The Styremøte papers go out on Tuesday.' })).failed);
+  const found = await claude.call('search', { query: 'Styremøte' });
+  assert.ok(!found.failed, found.text);
+  for (const one of ['The Styremøte papers go out on Tuesday.', ref(places.mailbox, first), ref(places.mailbox, second), ref(places.calendar, meeting)]) assert.ok(found.text.includes(one), `${one} in ${found.text}`);
+  assert.ok(leftOut(found.text), found.text);
+
+  // Tuesday's agenda is as it was, and its mail has the thread's other two emails.
+  const tuesday = await claude.call('search', { from: '2027-01-05' });
+  assert.ok(!tuesday.failed, tuesday.text);
+  const agenda = agendaOf(tuesday.text);
+  assert.deepEqual([agenda.length, agenda[0].includes('"Northwind budget review"'), agenda[1].includes('"Lunch with Ben"')], [2, true, true], tuesday.text);
+  assert.ok(idsOf(mailOf(tuesday.text)).includes(second) && idsOf(mailOf(tuesday.text)).includes(mail.late), tuesday.text);
+  assert.ok(tuesday.text.includes('- 2 emails, 2027-01-05 12:00 to 2027-01-05 13:00, ') && leftOut(tuesday.text), tuesday.text);
+  await Promise.all([claude.close(), carasClaude.close()]);
+});

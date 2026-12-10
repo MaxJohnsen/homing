@@ -13,6 +13,7 @@ import {
   keptWords,
   nameIn,
   nameOf,
+  placeOf,
   quotesEarlier,
   sizeOf,
   sourceName,
@@ -261,7 +262,7 @@ export function Source({ source, actions }: { source: SourceData; actions?: Docu
   if (source.document) return <DocumentView source={source} document={source.document} actions={actions} />;
   const where = source.space.personal ? 'your personal space' : source.space.name;
   const kept = source.readIn
-    ? `Homing read it in your mailbox ${source.readIn}${source.agent ? ` when ${source.agent} saved it` : ''}`
+    ? `Homing read it in your ${placeOf(source.readFrom)} ${source.readIn}${source.agent ? ` when ${source.agent} saved it` : ''}`
     : source.agent
       ? `${source.agent} kept it${nameIn(source.by) ? ` for ${nameIn(source.by)}` : ''}`
       : source.by ? `${nameOf(source.by)} kept it` : 'Homing kept it';

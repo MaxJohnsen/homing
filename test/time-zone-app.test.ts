@@ -2,9 +2,9 @@
 // opens Homing in Oslo, so her assistant gets every day and time in Europe/Oslo, named once at the
 // top of each answer that has any, and an event's own time zone only where it differs. A
 // conversation that touches every tool, from reading her week and keeping what Gunnar wrote to
-// moving a meeting, finding free time and reading her mailbox in order, never shows her a time in
-// UTC. Cara is her colleague in Acme; Gunnar works for Northwind, outside it. Microsoft is a
-// stand-in that keeps Microsoft's side of the rules.
+// moving a meeting, finding free time, reading a message in her chat and reading her mailbox in
+// order, never shows her a time in UTC. Cara is her colleague in Acme; Gunnar works for Northwind,
+// outside it. Microsoft and Slack are stand-ins that keep their side of the rules.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -15,20 +15,24 @@ import { telling, when } from '../src/times.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
+import { SlackStandIn } from './slack.ts';
 import { inTestDatabase } from './reset.ts';
 
 let microsoft: MicrosoftStandIn;
+let slack: SlackStandIn;
 let homing: Homing;
 let n = 0;
 
 before(async () => {
   microsoft = await new MicrosoftStandIn().start();
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), ...testAssistants });
+  slack = await new SlackStandIn().start();
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), slack: slack.settings(), ...testAssistants });
 });
 
 after(async () => {
   await homing.close();
   await microsoft.close();
+  await slack.close();
 });
 
 /** A work account in Acme's directory, a new one each time so tests don't share connections. */
@@ -127,6 +131,19 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   assert.ok(free.includes('# When they\'re busy, on 2027-01-12') && free.includes(`- <${colleague.address}>: busy 2027-01-12 09:00 to 10:00.`), free);
   await ask('read', { ref: `proposal:${idIn(invitation, 'proposal')}` });
   assert.ok((await act('calendar.cancel', { event: focus })).includes('Deleted "Focus", 2027-01-11 14:00 to 16:00 at once'));
+
+  // Her chat: Cara's message in the launch channel at 08:30 UTC, 09:30 in Oslo, and Ana's reply an hour later.
+  const workspace = slack.workspace(`acme${n}`);
+  const [inSlack, caraInSlack] = [slack.person(workspace, 'Ana Berg'), slack.person(workspace, 'Cara Lund')];
+  const launch = slack.channel(workspace, 'acme-launch', [inSlack, caraInSlack], { private: true });
+  const said = slack.post(launch, { user: caraInSlack, text: 'The review is at eleven.', at: at('2027-01-04T08:30:00') });
+  slack.post(launch, { user: inSlack, text: 'See you there.', thread: said, at: at('2027-01-04T09:30:00') });
+  const started = await ana.browser.json(`/api/spaces/${acme}/connections/slack`, {});
+  const callback = new URL(slack.signIn(started.body.url as string, inSlack));
+  assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+  const [{ id: chat }] = await admin<{ id: string }[]>`select p.id from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and c.provider = 'slack' and p.removed_at is null`;
+  const message = await ask('read', { ref: `slack:${chat}:${launch}/${said}` });
+  assert.ok(message.includes('Date: 2027-01-04 09:30\n') && message.includes('- 2027-01-04 10:30, from "Ana Berg": "See you there."'), message);
 
   // Her mail: a reply that waits, withdrawn; marking; reading in order from a Monday, as her day has it; a look at one subject; a transcript kept.
   const reply = idIn(await act('mail.reply', { email: ref('mailbox', late), text: 'Thanks, see you at eleven.' }), 'proposal');

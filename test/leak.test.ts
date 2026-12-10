@@ -6,8 +6,9 @@
 // notes in their personal space, moved out and back, a
 // shared and a private rule for their client, a skill, a rule their assistant proposed and
 // they haven't decided yet, their work mailbox connected in their client's
-// space, only for them, and a call to Homing's model about their client. Each tries to read and
-// change the other's, in three ways: through Homing, through Homing with
+// space, only for them, a call to Homing's model about their client, and the
+// record of a call their assistant made. Each tries to read and change the
+// other's, in three ways: through Homing, through Homing with
 // row-level security off, and straight against the database with Homing's
 // filters bypassed. So each layer is shown to refuse on its own. Then two
 // people signed in to the app try the same through its endpoints, and a
@@ -20,7 +21,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { fileFor, placesFor, placeToAct, readFor } from '../src/places.ts';
+import { fileFor, keepSource, placesFor, placeToAct, readFor } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -39,6 +40,7 @@ import {
   publishItem,
   readItem,
   readPage,
+  readSource,
   search,
   sourcesIn,
   sourceView,
@@ -53,12 +55,13 @@ import {
 import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, type PlanStep, type Proposal } from '../src/proposals.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks } from '../src/tasks.ts';
-import { startServer, type Homing } from '../src/server.ts';
+import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { makeCollaborative } from '../src/share-space.ts';
 import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.ts';
 import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
+import { SlackStandIn, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
 import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
 
@@ -80,6 +83,8 @@ interface Client {
   connection: { id: string; place: string; calendar: string; address: string; account: string; send: string; use: string };
   /** A call to Homing's model for them, carrying the client's space. */
   modelCall: string;
+  /** The session of the record of a call their assistant made, about the client. */
+  assistantCall: string;
 }
 
 let acme: Client;
@@ -277,7 +282,7 @@ for (const [layer, sql] of [
           assert.deepEqual(await placesFor(s, target.space), []);
           // Nor lists the other's calendar by its address, which answers as one that doesn't exist.
           for (const named of [target.connection.address, 'nobody@nowhere.test']) {
-            assert.deepEqual(await placeToAct(s, connectorsFor({}), 'calendar', 'list', named), { refused: 'There is no calendar with that address that you can see. Name it by its address, as `context` gives it.' });
+            assert.deepEqual(await placeToAct(s, connectorsFor({}), 'calendar', 'list', named), { refused: 'There is no calendar with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' });
           }
         }, sql);
         const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({}) };
@@ -291,6 +296,7 @@ for (const [layer, sql] of [
           assert.deepEqual(await listStretch(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, input, () => ''), {
             outcome: 'refused',
             text: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.',
+            refusal: 'not found',
           });
         }
       }
@@ -363,7 +369,7 @@ for (const [layer, sql] of [
 
 describe('straight against the database', () => {
   test('each person reads only their own client’s rows', async () => {
-    for (const { name, person, space, pages: ownPages, items, folded, rules: ownRules, skill, source, proposal, connection, modelCall } of [acme, beta]) {
+    for (const { name, person, space, pages: ownPages, items, folded, rules: ownRules, skill, source, proposal, connection, modelCall, assistantCall } of [acme, beta]) {
       await as(person, async (s) => {
         const texts = await s.tx`select body from content where kind = 'text' order by created_at`;
         const removals = await s.tx`select supersedes, folded_into from content where kind = 'removed' and folded_into is not null`;
@@ -390,6 +396,7 @@ describe('straight against the database', () => {
         const readings = await s.tx`select account, never_read from readings`;
         const modelCalls = await s.tx`select id, spaces from model_calls`;
         const moves = await s.tx`select page_id, moved_from from page_moves order by at`;
+        const assistantCalls = await s.tx`select session, space_id from assistant_calls`;
 
         assert.deepEqual(texts.map((row) => row.body), bodies([...items, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())));
         assert.deepEqual(removals.map((row) => [row.supersedes, row.foldedInto]), [[folded[1].id, items.at(-1)!.id]]);
@@ -417,6 +424,7 @@ describe('straight against the database', () => {
         assert.deepEqual(readings.map((row) => [row.account, row.neverRead.map((entry: { sender?: string }) => entry.sender)]), [[connection.account, [undefined, `news@${connection.address.split('@')[1]}`]]]);
         assert.deepEqual(modelCalls.map((row) => [row.id, row.spaces]), [[modelCall, [space]]]);
         assert.deepEqual(moves.map((row) => [row.pageId, row.movedFrom]), [[ownPages[1], person.personalSpaceId], [ownPages[1], space]]);
+        assert.deepEqual(assistantCalls.map((row) => [row.session, row.spaceId]), [[assistantCall, space]]);
       });
       // Nobody reads credentials at all, not even their own: only the functions that use them do.
       await assert.rejects(as(person, (s) => s.tx`select * from credentials`), refused);
@@ -807,6 +815,27 @@ describe('straight against the database', () => {
     assert.deepEqual(usable.map((row) => row.proname), []);
   });
 
+  test('nobody keeps a record of a call for someone else, and nobody changes or deletes one, not even their own', async () => {
+    const call = (who: Person) => ({ private_to: who.id, at: new Date(), session: 'Way in', nth: 1, tool: 'search', ms: 1, bytes: 1, outcome: 'answered', asked: '{}', held: '{}' });
+    for (const { intruder, target } of attempts()) {
+      const me = intruder.person;
+      // Not for the other client's person, as themselves or through their assistant, nor for themselves through an assistant.
+      for (const who of [me, { ...me, direct: true as const }, { ...me, agent: 'Claude' }] as Principal[]) {
+        await assert.rejects(as(who, (s) => s.tx`insert into assistant_calls ${s.tx(call(target.person))}`), refused);
+      }
+      await assert.rejects(as({ ...me, agent: 'Claude' }, (s) => s.tx`insert into assistant_calls ${s.tx(call(me))}`), refused);
+      // Nor changes or deletes one, the other's or their own: Homing's role can't.
+      for (const who of [me, { ...me, direct: true as const }] as Principal[]) {
+        for (const owner of [target.person, me]) {
+          await assert.rejects(as(who, (s) => s.tx`update assistant_calls set tool = 'act' where private_to = ${owner.id}`), refused);
+          await assert.rejects(as(who, (s) => s.tx`delete from assistant_calls where private_to = ${owner.id}`), refused);
+        }
+      }
+    }
+    assert.equal((await admin`select from assistant_calls where session = 'Way in'`).length, 0);
+    assert.deepEqual((await admin`select session from assistant_calls where private_to in ${admin([acme.person.id, beta.person.id])} order by session`).map((row) => row.session).sort(), [acme.assistantCall, beta.assistantCall].sort());
+  });
+
   test('Homing’s role is restricted, and every table it can read is protected', async () => {
     const [role] = await db`select rolsuper, rolbypassrls from pg_roles where rolname = current_user`;
     assert.deepEqual(role, { rolsuper: false, rolbypassrls: false });
@@ -891,7 +920,13 @@ async function client(
     await s.tx`select settle_model_call(${call}::uuid, 'done', 0.0002, 'provider', 900, 40)`;
     return call;
   });
-  return { ...client, items: [...client.items, joined], folded, proposal, connection, modelCall };
+  // The record of a call their assistant made in the client's space, kept as Homing keeps it, as the person.
+  const assistantCall = crypto.randomUUID();
+  await as(p, (s) => s.tx`
+    insert into assistant_calls (private_to, at, session, nth, client, tool, space_id, ms, bytes, outcome, asked, held)
+    values (${p.id}, now(), ${assistantCall}, 1, 'Claude', 'context', ${client.space}, 40, 900, 'answered', ${s.tx.json({ request: { chars: 20, words: 4 } })}, ${s.tx.json({ knowledge: 2 })})
+  `);
+  return { ...client, items: [...client.items, joined], folded, proposal, connection, modelCall, assistantCall };
 }
 
 /** Someone's work mailbox, connected in a space only for them, as signing in to Microsoft leaves it. */
@@ -1805,5 +1840,173 @@ describe('through a document', () => {
     for (const who of [ana, ben]) await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`update sources set passage_of = ${document} where id = ${mine}`), refused);
     assert.equal((await admin`select passage_of from sources where id = ${mine}`)[0].passageOf, hers);
     assert.equal((await admin`select count(*)::int as n from sources where passage_of = ${hers}`)[0].n, 1);
+  });
+});
+
+describe('through a chat', () => {
+  // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own, and
+  // each one's assistant kept a fact citing a message there. Each tries to find, read, use and remove
+  // the other's chat, and what was kept from it, through Homing, with row-level security off too,
+  // through his assistant and the app, and straight against the database. Cara, Ana's colleague in
+  // Acme, opens the space where Ana's chat is, so only that it's Ana's keeps her out.
+  let slack: SlackStandIn;
+  let homing: Homing;
+  let ana: Member, ben: Member, cara: Member;
+  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson; source: string };
+  let bens: typeof anas;
+
+  const connectSlack = async (who: Member, name: string) => {
+    const space = await as({ ...who, direct: true }, (s) => createSpace(s, { name }));
+    const workspace = slack.workspace(name.toLowerCase());
+    const person = slack.person(workspace, `${who.name} at ${name}`);
+    const channel = slack.channel(workspace, `${name.toLowerCase()}-launch`, [person], { private: true });
+    const ts = slack.post(channel, { user: person, text: `${name} launches on 1 March.` });
+    const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
+    const callback = new URL(slack.signIn(started.body.url as string, person));
+    assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
+      select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack'
+    `;
+    // Their assistant keeps when it launches, citing the message, which Homing reads itself. It's ChatGPT, so each can still connect Claude below.
+    const assistant = new Assistant(homing.url, assistants.chatgpt);
+    await assistant.connect(who.browser);
+    const claude = await assistant.open();
+    const saved = await claude.call('remember', { space: `space:${space}`, page: `${name} launch`, text: `The ${name} launch date is set.`, sources: [{ reference: `slack:${place}:${channel}/${ts}`, excerpt: `${name} launches on 1 March` }] });
+    assert.ok(!saved.failed, saved.text);
+    await claude.close();
+    const [{ source }] = await admin<{ source: string }[]>`select id as source from sources where read_through = ${connection}`;
+    return { space, connection, place, message: `${channel}/${ts}`, person, source };
+  };
+
+  before(async () => {
+    slack = await new SlackStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slack: slack.settings(), ...testAssistants });
+    [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
+    anas = await connectSlack(ana, 'Acme');
+    bens = await connectSlack(ben, 'Beta');
+    await as({ ...ana, direct: true }, (s) => addMember(s, anas.space, cara.id));
+  });
+
+  after(async () => {
+    await homing.close();
+    await slack.close();
+  });
+
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ slack: slack.settings() }) });
+
+  test('nobody finds, reads or uses someone else’s, through Homing, with or without row-level security', async () => {
+    for (const [intruder, target, own] of [[ben, anas, bens], [ana, bens, anas]] as const) {
+      for (const sql of [db, admin]) {
+        await as(intruder, async (s) => {
+          assert.deepEqual(await placesIn(s, target.space), []);
+          assert.deepEqual((await connectionsOf(s)).map((connection) => connection.id), [own.connection]);
+        }, sql);
+        await as({ person: intruder.id, agent: 'Claude' }, async (s) => {
+          assert.deepEqual((await placesFor(s)).map((place) => place.place), [own.place]);
+          assert.deepEqual(await placesFor(s, target.space), []);
+        }, sql);
+        const asked = { ...slack.asked };
+        assert.equal(await readFor(broker(sql), { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'slack', place: target.place, id: target.message }), undefined);
+        assert.deepEqual(slack.asked, asked);
+        await assert.rejects(accessToken(broker(sql), intruder.id, target.connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
+        // Nor what was kept from a message there: not the source, its passage, or a count of it.
+        await as(intruder, async (s) => {
+          assert.equal(await sourceView(s, target.source), undefined);
+          assert.equal(await readSource(s, target.source), undefined);
+          assert.deepEqual(await sourcesIn(s, target.space), { sources: [], total: 0, all: 0, documents: 0 });
+          const hits = await search(s, 'launches on 1 March');
+          assert.ok(hits.some((hit) => hit.id === own.source));
+          assert.deepEqual(hits.filter((hit) => hit.spaceId !== own.space), []);
+        }, sql);
+      }
+    }
+  });
+
+  test('Cara, in the space where Ana’s chat is, neither reads it nor keeps a source from it, nor finds what Ana kept, with or without row-level security', async () => {
+    const reference = `slack:${anas.place}:${anas.message}`;
+    const principal = { person: cara.id, agent: 'Claude', clientId: 'claude' };
+    for (const sql of [db, admin]) {
+      const asked = { ...slack.asked };
+      // Reading and citing find only a place of her own: Slack isn't asked, and she gets what a reference to nothing gets.
+      assert.equal(await readFor(broker(sql), principal, { connector: 'slack', place: anas.place, id: anas.message }), undefined);
+      await assert.rejects(keepSource(broker(sql), principal, reference, 'Acme launches on 1 March'), { name: 'SourceRefused', message: 'There is no message with that reference that you can see.' });
+      assert.deepEqual(slack.asked, asked);
+      await as(cara, async (s) => {
+        assert.deepEqual(await placesIn(s, anas.space), []);
+        assert.equal(await sourceView(s, anas.source), undefined);
+        assert.equal(await readSource(s, anas.source), undefined);
+        assert.deepEqual(await sourcesIn(s, anas.space), { sources: [], total: 0, all: 0, documents: 0 });
+        assert.deepEqual(await search(s, 'launches on 1 March'), []);
+      }, sql);
+    }
+    // Through her assistant, the same.
+    const claude = new Assistant(homing.url);
+    await claude.connect(cara.browser);
+    const hers = await claude.open();
+    const nothing = { failed: true, text: 'There is no message with that reference that you can see.' };
+    assert.deepEqual(await hers.call('read', { ref: reference }), nothing);
+    assert.deepEqual(await hers.call('remember', { space: `space:${anas.space}`, text: 'Acme launches on 1 March.', sources: [{ reference, excerpt: 'Acme launches on 1 March' }] }), nothing);
+    assert.equal((await admin`select count(*)::int as count from sources where private_to = ${cara.id}`)[0].count, 0);
+    await hers.close();
+  });
+
+  test('nor through his assistant or the app', async () => {
+    const claude = new Assistant(homing.url);
+    await claude.connect(ben.browser);
+    const his = await claude.open();
+    const asked = { ...slack.asked };
+    const theirs = await his.call('read', { ref: `slack:${anas.place}:${anas.message}` });
+    assert.deepEqual(theirs, { failed: true, text: 'There is no message with that reference that you can see.' });
+    assert.deepEqual(await his.call('read', { ref: `slack:${crypto.randomUUID()}:${anas.message}` }), theirs);
+    assert.doesNotMatch((await his.call('context', { request: 'When does Acme launch?' })).text, /acme\.slack\.com|Acme launches/);
+    // Nor what Ana kept from her message: his search finds only his own, and her source opens, and is cited, as one that doesn't exist.
+    const found = (await his.call('search', { query: 'launches on 1 March' })).text;
+    assert.ok(found.includes(`source:${bens.source}`), found);
+    assert.doesNotMatch(found, new RegExp(`Acme|acme-launch|${anas.source}|${anas.place}`));
+    assert.deepEqual(await his.call('read', { ref: `source:${anas.source}` }), await his.call('read', { ref: `source:${crypto.randomUUID()}` }));
+    assert.deepEqual(await his.call('remember', { space: `space:${bens.space}`, text: 'Acme launches on 1 March.', sources: [{ reference: `source:${anas.source}` }] }), {
+      failed: true,
+      text: 'Nothing was saved: there is no source with that reference that you can see.',
+    });
+    assert.deepEqual(slack.asked, asked);
+    await his.close();
+    for (const path of [`/api/sources/${anas.source}`, `/api/spaces/${anas.space}/sources`]) assert.equal((await ben.browser.json(path)).status, 404, path);
+    assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
+    assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
+    assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
+    // Signing in again for her connection is a sign-in of his own: it isn't tied to hers, so his account comes back connected.
+    const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: anas.connection });
+    const back = new URL(slack.signIn(again.body.url as string, bens.person));
+    assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${bens.space}/connections?connection=connected`);
+    assert.deepEqual((await ben.browser.json('/api/connections')).body.connections.map((connection: { id: string }) => connection.id), [bens.connection]);
+    const [stored] = await admin`select c.status, c.revoked_at, p.removed_at from connections c join places p on p.connection_id = c.id where c.id = ${anas.connection}`;
+    assert.deepEqual(stored, { status: 'connected', revokedAt: null, removedAt: null });
+  });
+
+  test('straight against the database: nobody reads, adds to, uses or takes someone else’s', async () => {
+    assert.equal((await as(ben, (s) => s.tx`select id from connections where id = ${anas.connection}`)).length, 0);
+    assert.equal((await as(ben, (s) => s.tx`select id from places where id = ${anas.place}`)).length, 0);
+    await assert.rejects(as(ben, (s) => s.tx`select * from credentials where connection_id = ${anas.connection}`), refused);
+    assert.equal((await as({ ...ben, direct: true }, (s) => s.tx`select * from credentials_of(${anas.connection}::uuid)`)).length, 0);
+    // Nor adds a place of her account to his space, or his to hers, nor records a use of hers.
+    await assert.rejects(as({ ...ben, direct: true }, (s) => s.tx`select add_place(${bens.space}::uuid, ${anas.connection}::uuid, 'chat', ${anas.person.id})`), refused);
+    await assert.rejects(as({ ...ben, direct: true }, (s) => s.tx`select add_place(${anas.space}::uuid, ${bens.connection}::uuid, 'chat', ${bens.person.id})`), refused);
+    await assert.rejects(
+      as(ben, (s) => s.tx`insert into connection_uses (connection_id, place_id, space_id, private_to, operation) values (${anas.connection}, ${anas.place}, ${anas.space}, ${ben.id}, 'read')`),
+      refused,
+    );
+    await assert.rejects(as(ben, (s) => s.tx`update places set private_to = ${ben.id} where id = ${anas.place}`), refused);
+    assert.equal((await admin`select private_to from places where id = ${anas.place}`)[0].privateTo, ana.id);
+    // Nor sees, takes or cites what she kept from her message, nor keeps one as read through her chat, in either space.
+    assert.equal((await as(ben, (s) => s.tx`select id from sources where id = ${anas.source} or read_through = ${anas.connection}`)).length, 0);
+    await assert.rejects(as(ben, (s) => s.tx`update sources set private_to = ${ben.id} where id = ${anas.source}`), refused);
+    const [{ his }] = await admin<{ his: string }[]>`select id as his from content where private_to = ${ben.id} and kind = 'text'`;
+    await assert.rejects(as(ben, (s) => s.tx`insert into citations (content_id, source_id) values (${his}, ${anas.source})`), refused);
+    for (const space of [anas.space, bens.space]) {
+      await assert.rejects(as(ben, (s) => s.tx`
+        insert into sources (space_id, private_to, reference, excerpt, read_through) values (${space}, ${ben.id}, ${`slack:${anas.place}:${anas.message}`}, 'Acme launches on 1 March', ${anas.connection})
+      `), refused);
+    }
+    assert.equal((await admin`select private_to from sources where id = ${anas.source}`)[0].privateTo, ana.id);
   });
 });
