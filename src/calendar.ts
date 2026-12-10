@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
 import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
-import { answerZone, isZone, offsetIn, wallTime, when } from './times.ts';
+import { answerZone, isZone, offsetIn, stamped, wallTime, when } from './times.ts';
 
 /** How Homing words a calendar and the events in it. */
 export const calendar: Words = {
@@ -161,25 +161,31 @@ type Timed = Pick<CalendarEvent, 'start' | 'end' | 'allDay' | 'zone'> & { days?:
  */
 export function ownZoneDiffers(event: Timed): boolean {
   if (!event.zone || !event.start) return false;
-  const own = event.iana ?? (/^(UTC|Etc\/UTC|tzone:\/\/Microsoft\/Utc)$/i.test(event.zone) ? 'UTC' : isZone(event.zone) ? event.zone : null);
+  const own = event.iana ?? (utcNamed(event.zone) ? 'UTC' : isZone(event.zone) ? event.zone : null);
   const { zone } = answerZone();
   return own === null || [event.start, event.end ?? event.start].some((at) => offsetIn(own, at) !== offsetIn(zone, at));
 }
+
+/** Whether a calendar's name for a time zone is UTC's. */
+const utcNamed = (zone: string) => /^(UTC|Etc\/UTC|tzone:\/\/Microsoft\/Utc)$/i.test(zone);
 
 /**
  * When an event is, as Homing says it: in the time zone of the answer it's in, to the minute, with
  * its own time zone only where that differs, or all day on its own days: "2026-12-08 09:00 to 10:00",
  * "2026-12-08 08:00 to 09:00 (its own time zone: "GMT Standard Time")", "all day on 2026-12-08".
- * Kept, in text kept beyond the answer, it names the answer's zone after its times.
+ * Kept, in text kept beyond the answer, it's in UTC, named, with its own time zone unless that's
+ * UTC, the same whoever keeps it (`stamped`): "2026-12-08 08:00 to 09:00 UTC (its own time zone: …)".
  */
 export function whenOf(event: Timed, { kept = false } = {}): string {
   if (!event.start) return unknownTime;
   if (event.allDay) return `all day ${daysOf(event).includes(' to ') ? 'from' : 'on'} ${daysOf(event)}`;
-  const start = when(event.start, 'minute', { kept });
-  const end = event.end ? when(event.end, 'minute', { kept }) : undefined;
+  const moment = (at: Date) => (kept ? stamped(at).slice(0, -' UTC'.length) : when(at));
+  const start = moment(event.start);
+  const end = event.end ? moment(event.end) : undefined;
   const to = end === undefined ? '' : end.slice(0, 10) === start.slice(0, 10) ? ` to ${end.slice(11)}` : ` to ${end}`;
+  const own = kept ? Boolean(event.zone) && !utcNamed(event.zone!) : ownZoneDiffers(event);
   // Its time zone is the calendar's word for it, quoted like everything else from the calendar.
-  return `${start}${to}${kept ? ` ${answerZone().zone}` : ''}${ownZoneDiffers(event) ? ` (its own time zone: ${quoted(event.zone!, 60)})` : ''}`;
+  return `${start}${to}${kept ? ' UTC' : ''}${own ? ` (its own time zone: ${quoted(event.zone!, 60)})` : ''}`;
 }
 
 /** How the user's own answer reads: "accepted", "they organize it". */

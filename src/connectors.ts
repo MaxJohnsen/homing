@@ -177,10 +177,17 @@ export interface Sends<Held = never> {
   /**
    * For what waits as a draft, such as an email: once it won't be sent, moves the draft where its
    * owner can get it back, such as Deleted Items, if it's still a draft as Homing wrote it, waiting
-   * where drafts wait: discarded, or kept, since it isn't any more.
+   * where drafts wait, and says what it found.
    */
-  discard?(access: Access, held: Held): Promise<'discarded' | 'kept'>;
+  discard?(access: Access, held: Held): Promise<Unsent>;
 }
+
+/**
+ * What became of the draft of a send that won't go: moved where its owner can get it back, kept
+ * as it is since it was changed or moved in the system's own app, sent from there, or gone, as
+ * when it was deleted there.
+ */
+export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
 
 /** What Homing sent or changed in a place, by its id there, and a link to it in the system's own app, if there is one. */
 export interface Sent {

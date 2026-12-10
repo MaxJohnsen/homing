@@ -11,6 +11,7 @@ import { after, before, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
+import { telling, when } from '../src/times.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
@@ -105,10 +106,10 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   assert.doesNotMatch(meeting, /Its own time zone/);
   assert.match(await ask('read', { ref: ref('mailbox', late) }), /^Date: 2026-12-01 10:12$/m);
 
-  // What Gunnar wrote is kept with its source, which names Oslo beside its time, since it outlives the answer.
+  // What Gunnar wrote is kept with its source, which outlives the answer, so it keeps its time in UTC, named beside it.
   const kept = await ask('remember', { space: `space:${acme}`, page: 'Northwind budget', text: 'The 2027 budget is NOK 2 million.', sources: [{ reference: ref('mailbox', late), excerpt: 'the budget is NOK 2 million' }] });
   const item = await ask('read', { ref: `item:${idIn(kept, 'item')}` });
-  assert.ok(item.includes('Date: 2026-12-01 10:12 Europe/Oslo'), item);
+  assert.ok(item.includes('Date: 2026-12-01 09:12 UTC'), item);
   await ask('read', { ref: `page:${idIn(item, 'page')}` });
   const task = idIn(await ask('remember', { space: `space:${acme}`, task: { title: 'Send Gunnar the signed budget', due: '2027-01-08' } }), 'task');
   await ask('remember', { task: { ref: `task:${task}`, done: true } });
@@ -139,14 +140,41 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   const context = await ask('context', { request: 'Where does the Northwind budget stand?', space: `space:${acme}` });
   assert.ok(context.includes('in order began from 2026-11-30 and has reached'), context);
 
-  // Not one answer shows a time in UTC, and each that tells a time names Oslo once, at its top, but
-  // for what a source kept, which names it beside its time.
+  // Not one answer shows a time in UTC, but for what a source kept, which names it beside its time,
+  // and each that tells a time names Oslo once, at its top.
   assert.ok(answers.length > 25, `${answers.length} answers`);
   for (const { asked, text } of answers) {
-    assert.doesNotMatch(text, /UTC/, `${asked}\n${text}`);
-    const told = text.replace(/\d{4}-\d\d-\d\d \d\d:\d\d(?: to (?:\d{4}-\d\d-\d\d )?\d\d:\d\d)? Europe\/Oslo/g, '');
+    const told = text.replace(/Date: \d{4}-\d\d-\d\d \d\d:\d\d UTC/g, '');
+    assert.doesNotMatch(told, /UTC/, `${asked}\n${text}`);
     if (/\d{4}-\d\d-\d\d \d\d:\d\d/.test(told)) assert.ok(text.startsWith(`${oslo}\n\n`), `${asked}\n${text}`);
     assert.ok(text.split(oslo).length <= 2, `${asked}\n${text}`);
   }
   await claude.close();
+});
+
+test('what a source keeps doesn’t change with the time zone it’s kept in, so the same email kept again is one source', async () => {
+  const ana = await member(homing.url, 'Ana');
+  const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
+  const account = work('Ana');
+  const connection = await connect(ana, acme, account);
+  const [{ id: mailbox }] = await admin<{ id: string }[]>`select id from places where connection_id = ${connection} and kind = 'mailbox' and removed_at is null`;
+  const email = microsoft.deliver(account, { from: gunnar, to: [{ name: account.name, address: account.address }], subject: 'Northwind budget', html: '<p>The budget is NOK 2 million.</p>', at: at('2026-12-01T09:12:00') });
+  const assistant = new Assistant(homing.url);
+  await assistant.connect(ana.browser);
+  const claude = await assistant.open();
+  const keep = (text: string) => claude.answer('remember', { space: `space:${acme}`, page: 'Northwind budget', text, sources: [{ reference: `microsoft:${mailbox}:${email}`, excerpt: 'The budget is NOK 2 million' }] });
+  // Kept before Homing knew her time zone, and again from Oslo.
+  assert.ok(!(await keep('The 2027 budget is NOK 2 million.')).failed);
+  assert.equal((await ana.browser.json('/api/me/time-zone', { timeZone: 'Europe/Oslo' })).status, 200);
+  assert.ok(!(await keep('Northwind agreed the budget.')).failed);
+  const sources = await admin<{ excerpt: string }[]>`select excerpt from sources where reference = ${`microsoft:${mailbox}:${email}`}`;
+  assert.deepEqual(sources.map((source) => source.excerpt.split('\n')[1]), ['Date: 2026-12-01 09:12 UTC']);
+  await claude.close();
+});
+
+test('outside an answer, a time names UTC, and inside one it’s in the answer’s time zone, named once at its top', async () => {
+  const moment = at('2026-12-08T09:00:30');
+  assert.deepEqual([when(moment), when(moment, 'second'), when(moment, 'day'), when(moment, 'iso')], ['2026-12-08 09:00 UTC', '2026-12-08 09:00:30 UTC', '2026-12-08 UTC', '2026-12-08T09:00:30Z']);
+  const { answer, told } = await telling({ zone: 'Europe/Oslo', zoneFrom: 'stored' }, async () => [when(moment), when(moment, 'second'), when(moment, 'day'), when(moment, 'iso')]);
+  assert.deepEqual([answer, told], [['2026-12-08 10:00', '2026-12-08 10:00:30', '2026-12-08', '2026-12-08T10:00:30+01:00'], true]);
 });

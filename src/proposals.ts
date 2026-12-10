@@ -5,7 +5,7 @@ import { archivePage, archivesSeen, current, itemColumns, publicationOf, publish
 import { readSkill } from './skills.ts';
 import { outside, type OutgoingMail } from './mail.ts';
 import type { OutgoingEvent } from './calendar.ts';
-import type { Party } from './connectors.ts';
+import type { Party, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
@@ -75,10 +75,10 @@ export interface Proposal {
   result: string | null;
   /**
    * For an email whose send ended without going, what became of its draft: discarded to Deleted
-   * Items, kept, since it isn't as Homing wrote it any more, or null while it's still in Drafts as far
-   * as Homing knows.
+   * Items, kept as it is since it was changed or moved in Outlook, sent from Outlook, or gone from
+   * it, or null while it's still in Drafts as far as Homing knows.
    */
-  draft: 'discarded' | 'kept' | null;
+  draft: Unsent | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */

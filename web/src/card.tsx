@@ -8,7 +8,7 @@ import './card.css';
 
 // Inside Claude, the card shows the proposal the assistant just made and lets the person decide
 // it. It reaches Homing only through the assistant, with tools the model can't see. Outside an
-// assistant, card-demo.html previews it on sample data.
+// assistant, the dev server's /card-preview shows it as built, on sample data.
 
 type Shown = { proposal?: ProposalData };
 

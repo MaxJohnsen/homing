@@ -2,12 +2,12 @@
 -- email that waits for the person ends without being sent, withdrawn,
 -- declined or expired, Homing moves its draft to Deleted Items, where the
 -- person can get it back, if it's still as Homing wrote it, and records
--- what became of it: discarded, or kept, since it isn't as Homing wrote it
--- any more. A draft left for the person to finish has no proposal, so this
--- never touches one.
+-- what became of it: discarded; kept, since it was changed or moved in
+-- Outlook; sent from Outlook; or gone, as when it was deleted there. A draft
+-- left for the person to finish has no proposal, so this never touches one.
 
 alter table proposals
-  add column draft text check (draft in ('discarded', 'kept'));
+  add column draft text check (draft in ('discarded', 'kept', 'sent', 'gone'));
 
 -- Recorded once, for an email whose send ended without going, by Homing for
 -- its own person, never through an assistant.

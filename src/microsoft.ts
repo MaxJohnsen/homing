@@ -273,11 +273,21 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           },
           refusal: sendRefusal,
           // Once it won't be sent: to Deleted Items, while it's a draft in Drafts as Homing wrote it, never one its owner changed, sent or is sending.
+          // Graph can't make a move depend on that, so it's read once more after: one sent or changed meanwhile goes back where it was.
           discard: async (access, mail) => {
             const use = await asking(set(), access);
-            const now = await checkDraft(use, mail.draft, mail.from);
-            if (!now?.draft || !now.inDrafts || now.shown !== mail.shown) return 'kept';
-            const moved = await use.change('POST', `/v1.0/me/messages/${encodeURIComponent(mail.draft)}/move`, { destinationId: 'deleteditems' });
+            const before = await checkDraft(use, mail.draft, mail.from);
+            if (!before) return 'gone';
+            if (!before.draft) return 'sent';
+            if (!before.inDrafts || before.shown !== mail.shown) return 'kept';
+            const move = (to: string) => use.change('POST', `/v1.0/me/messages/${encodeURIComponent(mail.draft)}/move`, { destinationId: to }).catch(gone);
+            const moved = await move('deleteditems');
+            const after = moved && (await checkDraft(use, mail.draft, mail.from));
+            if (!moved || !after) return 'gone';
+            if (!after.draft || after.shown !== mail.shown) {
+              await move(after.draft ? 'drafts' : 'sentitems');
+              return after.draft ? 'kept' : 'sent';
+            }
             await access.acted(typeof moved.id === 'string' && graphIds.test(moved.id) ? moved.id : mail.draft, outlookLink(moved.webLink));
             return 'discarded';
           },

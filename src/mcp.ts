@@ -95,7 +95,7 @@ import {
   type Problem,
   type Read,
 } from './places.ts';
-import { approveSend, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, discardWait, settleSend } from './sending.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
   addDocument,
@@ -563,7 +563,7 @@ export function mcpServer(
     },
     inZone(async ({ ref }) => {
       if (connectorOf(broker.connectors, ref)) return readConnected(broker, principal, links, ref);
-      // A send is settled first, as it ended: one left unsettled by checking, never by sending, and one that won't go leaves no draft.
+      // An email the user approved sending, left unsettled, is settled first by checking, never by sending. Reading changes nothing in the mailbox.
       const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1];
       if (proposal) await settleSend(broker, principal.person, proposal.toLowerCase()).catch((error: unknown) => console.error(error));
       return answer((s) => read(s, links, ref));
@@ -778,7 +778,9 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       async ({ proposal }) => {
+        // The person opening it: a send left unsettled is settled by checking, and one that ended without going leaves no draft.
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+        await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         return cardAnswer(sql, principal, proposal, findAccount);
       },
     );
@@ -818,7 +820,7 @@ export function mcpServer(
                 );
           if (decided && notifier) await afterDecision(notifier, principal.person, decided);
           // An email the person decided not to send leaves no draft behind.
-          await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+          await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
           // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
           return cardAnswer(sql, principal, proposal, findAccount, decided);
         } catch (error) {
@@ -2123,20 +2125,23 @@ async function suggestArchiving(s: Session, links: Links, input: z.infer<typeof 
   return card ? { text, structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: text } } : text;
 }
 
-/** Withdraws a proposal or request of the user's that still waits. It ends, and nothing changes. */
 /**
  * Withdraws a proposal or request of the user's that still waits, which decides nothing (spec §6),
- * then settles it as it ended, outside the transaction that withdrew it: an email that waited leaves
- * no draft behind, and when Homing can't move its draft now, it says why in one line.
+ * then, outside the transaction that withdrew it, an email that waited leaves no draft behind: when
+ * Homing can't move its draft now, or within a few seconds, it says so in one line.
  */
 async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
   try {
     const proposalId = parseRef(inputFor('proposal.withdraw', withdrawInput, input).proposal, 'proposal');
     const withdrawn = await withPrincipal(broker.sql, principal, (s) => withdraw(s, proposalId));
     if (!withdrawn) throw new Refused('There is no proposal of the user\'s with that reference.');
-    const left = await settleSend(broker, principal.person, proposalId).catch((error: unknown) => void console.error(error));
+    const left = await discardUnsent(broker, principal.person, proposalId).catch((error: unknown) => void console.error(error));
     const now = (await withPrincipal(broker.sql, principal, (s) => readProposal(s, proposalId))) ?? withdrawn;
-    const unmoved = left ? ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connections(left.place.space))}` : '';
+    const unmoved = !left
+      ? ''
+      : left.problem === 'slow'
+        ? ` Homing couldn't move its draft to Deleted Items within ${discardWait / 1000} seconds, so it's still in their Drafts for now.`
+        : ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connections(left.place.space))}`;
     const text = `Withdrawn: ${describeProposal(now)} (${ref('proposal', proposalId)}). ${outcome(now, links)}${unmoved}`;
     const done = { heading: 'Withdrawn', detail: 'It ended, and nothing changed.' };
     return { content: [{ type: 'text', text }], ...(card && { structuredContent: { done, note: text } }) };
@@ -2548,12 +2553,25 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
 }
 
-/** That nothing was sent, and for an email, what became of its draft once its send ended: in Deleted Items, left as it was, or still in Drafts. */
+/**
+ * That Homing sent nothing, and for an email, what became of its draft once its send ended: in
+ * Deleted Items, left as it was changed or moved, sent from Outlook all the same, so it's never
+ * written again, deleted there, or still in Drafts as far as Homing knows.
+ */
 function unsentSaid(proposal: Proposal): string {
   if (!proposal.change.mail) return ' Nothing was sent.';
-  if (proposal.draft === 'discarded') return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
-  if (proposal.draft === 'kept') return " Nothing was sent. Homing left its draft as it is, since it isn't as Homing wrote it any more.";
-  return ' Nothing was sent, and the draft is still in their Drafts.';
+  switch (proposal.draft) {
+    case 'discarded':
+      return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
+    case 'kept':
+      return ' Nothing was sent. Homing left its draft as it is, since it was changed or moved in Outlook.';
+    case 'sent':
+      return " It was sent from Outlook already, though not by Homing: don't write it again.";
+    case 'gone':
+      return ' Nothing was sent, and its draft was deleted in Outlook.';
+    default:
+      return ' Nothing was sent, and the draft is still in their Drafts.';
+  }
 }
 
 /** What went once it was sent, for an agent: the sent email, or the event it made, changed, cancelled or answered. */
@@ -3530,7 +3548,7 @@ function timingOf(asked: { start?: string; end?: string; day?: string; days?: nu
     if (!zone) throw new Refused("An all-day event needs its time zone, since a day starts at another moment in each: give the user's as timeZone, such as Europe/Oslo. Nothing changed.");
     const first = dayOf(asked.day);
     if (!first) throw new Refused(`"${plainLine(asked.day)}" isn't a day. Give it as YYYY-MM-DD. Nothing changed.`);
-    const after = day(new Date(first.getTime() + (asked.days ?? 1) * dayLength));
+    const after = utcDay(new Date(first.getTime() + (asked.days ?? 1) * dayLength));
     return { start: midnightIn(asked.day, zone).toISOString(), end: midnightIn(after, zone).toISOString(), allDay: true, zone };
   }
   if (asked.start === undefined && asked.end === undefined) {
@@ -3814,7 +3832,7 @@ function spanOf(from: string | undefined, until: string | undefined, { zone, zon
 }
 
 /** The day after a day, YYYY-MM-DD. */
-const dayAfter = (value: string) => day(new Date(Date.parse(value) + dayLength));
+const dayAfter = (value: string) => utcDay(new Date(Date.parse(value) + dayLength));
 
 /** The day a moment is on in a time zone, YYYY-MM-DD. */
 const dayIn = (at: Date, zone: string) => wallTime(at, zone).slice(0, 10);
@@ -3877,7 +3895,7 @@ function agendaPart(place: Place, spaces: Space[], span: Span, agenda: Agenda, w
   const onDays = (event: ShownEvent, { first, from }: Pick<Span, 'first' | 'from'> = span) =>
     !event.allDay ||
     !event.days ||
-    (event.days.first <= span.last && (day(new Date(Date.parse(event.days.first) + (event.days.count - 1) * dayLength)) >= first || (event.start !== null && event.start >= from)));
+    (event.days.first <= span.last && (utcDay(new Date(Date.parse(event.days.first) + (event.days.count - 1) * dayLength)) >= first || (event.start !== null && event.start >= from)));
   const matching = agenda.events.filter((event) => onDays(event) && (words === undefined || eventHas(event, words)));
   const all = matching.map(eventLine);
   const said = spanSaid(span);
@@ -4305,8 +4323,8 @@ function describeSource(
 const oneLine = (value: string) => value.replace(/\s+/g, ' ').trim();
 const capitalize = (value: string) => value[0].toUpperCase() + value.slice(1);
 const quote = (value: string) => JSON.stringify(oneLine(value));
-/** The day of a moment at midnight in UTC, YYYY-MM-DD, for counting days. A moment is told with `when`. */
-const day = (date: Date) => date.toISOString().slice(0, 10);
+/** The day of a moment in UTC, YYYY-MM-DD, for counting days, never for telling one: a moment is told with `when`. */
+const utcDay = (date: Date) => date.toISOString().slice(0, 10);
 const side = (privateTo: string | null) => (privateTo ? 'private' : 'shared');
 
 /** Text as written, Markdown unless said, between fences longer than any run of backticks in it, so nothing in it can end them. */

@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { unnamedIn } from './card-sources.ts';
 
 const root = import.meta.dirname;
 
@@ -20,7 +21,7 @@ function singleFile(): Plugin {
       let source = String(html.source);
       for (const file of Object.values(bundle)) {
         if (file.type === 'chunk') {
-          const unnamed = file.moduleIds.map((id) => relative(resolve(root, 'src'), id)).filter((path) => /^[\w-]+(\/[\w-]+)*\.tsx?$/.test(path) && !named.includes(`@source "./${path}"`));
+          const unnamed = unnamedIn(file.moduleIds, resolve(root, 'src'), named);
           if (unnamed.length) this.error(`The card uses ${unnamed.join(', ')}: name each in card.css with @source, so its styles are in the card.`);
           const tag = new RegExp(`<script[^>]*src="[^"]*${file.fileName}"[^>]*></script>`);
           source = source.replace(tag, () => `<script type="module">${file.code}</script>`);
@@ -36,11 +37,33 @@ function singleFile(): Plugin {
   };
 }
 
+// The dev server's /card-preview shows the card as Homing serves it, built, so what's looked at is
+// what ships: it serves dist/card/card.html as it is at /card/card.html.
+function builtCard(): Plugin {
+  return {
+    name: 'homing-built-card',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use('/card/card.html', (_, res) => {
+        try {
+          const html = readFileSync(resolve(root, 'dist/card/card.html'));
+          res.setHeader('content-type', 'text/html; charset=utf-8');
+          res.end(html);
+        } catch {
+          res.statusCode = 404;
+          res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.end('The card isn’t built yet. Run npm run build:web.');
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const card = mode === 'card';
   return {
     root,
-    plugins: [react(), tailwindcss(), ...(card ? [singleFile()] : [])],
+    plugins: [react(), tailwindcss(), ...(card ? [singleFile()] : [builtCard()])],
     // The card renders with Preact, which takes React's components as they are, at a tenth of the size.
     resolve: {
       alias: [

@@ -2,8 +2,8 @@
 // answer is in one time zone: the user's own, as the app last saw it (§4), one a search was given,
 // or UTC when Homing knows neither, and an answer that has any names that zone once at its top. The
 // zone is set as an answer begins, so whatever writes a moment in it, however deep, writes it the
-// same way. Text kept beyond the answer, such as what a source keeps of an email, names its zone
-// beside its time instead.
+// same way. Text kept beyond the answer, such as what a source keeps of an email, is in UTC, named
+// beside its time, the same whoever keeps it.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -81,23 +81,28 @@ export function tellIn(zone: Zone): void {
  * once at its top: to the minute, "2026-12-08 10:00"; to the second where it isn't on a minute, for
  * a moment to go on from, "2026-12-08 10:13:02"; the day it's on there, "2026-12-08"; or as the
  * assistant gives it back, an ISO time with the zone's offset, "2026-12-08T10:13:02+01:00", or Z in
- * UTC. Kept is for text kept beyond the answer, which names the zone beside it instead (`stamped`).
+ * UTC. Outside an answer, nothing names the zone at a top, so it's in UTC, named: "2026-12-08 09:00 UTC".
  */
-export function when(at: Date, to: 'minute' | 'second' | 'day' | 'iso' = 'minute', { kept = false } = {}): string {
+export function when(at: Date, to: 'minute' | 'second' | 'day' | 'iso' = 'minute'): string {
   const answer = answers.getStore();
-  if (answer && !kept) answer.told = true;
+  if (answer) answer.told = true;
   const { zone } = answer ?? utc;
   const wall = wallTime(at, zone);
-  if (to === 'day') return wall.slice(0, 10);
-  if (to === 'minute') return wall.slice(0, 16).replace('T', ' ');
-  if (to === 'second') return (wall.endsWith(':00') ? wall.slice(0, 16) : wall).replace('T', ' ');
+  const named = answer ? '' : ' UTC';
+  if (to === 'day') return `${wall.slice(0, 10)}${named}`;
+  if (to === 'minute') return `${wall.slice(0, 16).replace('T', ' ')}${named}`;
+  if (to === 'second') return `${(wall.endsWith(':00') ? wall.slice(0, 16) : wall).replace('T', ' ')}${named}`;
   const minutes = offsetIn(zone, at);
   const offset = minutes === 0 ? 'Z' : `${minutes < 0 ? '-' : '+'}${String(Math.floor(Math.abs(minutes) / 60)).padStart(2, '0')}:${String(Math.abs(minutes) % 60).padStart(2, '0')}`;
   return `${wall}${offset}`;
 }
 
-/** A moment in text kept beyond the answer, such as what a source keeps of an email: to the minute, with its time zone beside it, "2026-12-08 10:00 Europe/Oslo". */
-export const stamped = (at: Date) => `${when(at, 'minute', { kept: true })} ${answerZone().zone}`;
+/**
+ * A moment in text kept beyond the answer, such as what a source keeps of an email: in UTC to the
+ * minute, named, "2026-12-08 09:00 UTC", in whatever time zone it's kept, so what a source keeps
+ * never changes and the same source is kept once.
+ */
+export const stamped = (at: Date) => `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 /** The time zone an answer's days and times are in, said once at its top, and why it's that one. */
 export function timesSaid({ zone, zoneFrom }: Zone): string {
