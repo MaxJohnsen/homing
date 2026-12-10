@@ -363,7 +363,8 @@ const doneSaid: Record<string, string> = {
 
 /**
  * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
- * it opens in the service's own app. What you approved sending says it was sent.
+ * it opens in the service's own app. What you approved sending says it was sent, and a draft that
+ * wasn't sent, that Homing moved it to Deleted Items.
  */
 function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
   const id = `done-${place.id}`;
@@ -378,7 +379,9 @@ function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
                 ? place.kind === 'calendar'
                   ? `Sent what ${one.agent ?? 'your assistant'} prepared, once you approved it`
                   : `Sent an email ${one.agent ?? 'your assistant'} wrote, once you approved it`
-                : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
+                : one.operation === 'discard'
+                  ? `Moved a draft ${one.agent ?? 'your assistant'} wrote to Deleted Items, as it wasn’t sent`
+                  : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
               <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
             </span>
             {one.link && (

@@ -140,7 +140,7 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
       '',
       'Path: "status/B2.md"',
       `Commit, the newest on the default branch: "${newest.slice(0, 10)}"`,
-      'Committed: 2026-12-04 13:02 UTC',
+      'Committed: 2026-12-04 13:02',
       '',
       '```file',
       b2,

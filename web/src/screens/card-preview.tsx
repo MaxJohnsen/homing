@@ -1,8 +1,38 @@
+import { useEffect, useRef, useState } from 'react';
 import { Wordmark } from '@/components/wordmark';
 import { demoHosts, hostBackground } from '@/demo-hosts';
+import type { ProposalData } from '@/lib/proposals';
+import { archiveProposal, blockedPlanProposal, changedSendProposal, convertProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, requestProposal, sendProposal, suggestedSpace, taskProposal, updateProposal } from '@/sample';
 
-/** The real card build, shown in frames styled like the assistants it runs in. */
-export function CardPreview({ sample }: { sample?: 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'done' | 'refused' }) {
+type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'done' | 'refused';
+
+/** What each sample decides on. Done and refused decide nothing. */
+const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
+  long: longProposal,
+  request: requestProposal,
+  space: suggestedSpace,
+  members: memberProposal,
+  publish: publishProposal,
+  task: taskProposal,
+  archive: archiveProposal,
+  convert: convertProposal,
+  'page-archive': pageArchiveProposal,
+  include: includeProposal,
+  plan: planProposal,
+  'plan-blocked': blockedPlanProposal,
+  send: sendProposal,
+  'send-changed': sendProposal,
+  invitation: invitationProposal,
+  decline: declineProposal,
+  update: updateProposal,
+};
+
+/**
+ * The card as Homing serves it, deciding on sample data, in frames styled like the assistants it
+ * runs in. Only the dev server has it, which serves the card `npm run build:web` built, so what's
+ * looked at here is what ships: its script, with Preact, and its trimmed styles.
+ */
+export function CardPreview({ sample }: { sample?: Sample }) {
   return (
     <main className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-10">
       <div className="flex flex-col gap-1">
@@ -12,16 +42,85 @@ export function CardPreview({ sample }: { sample?: 'long' | 'request' | 'space' 
           The card takes the host’s colors, font and corners. These frames use approximate host styles; a real conversation sends its own.
         </p>
       </div>
-      <div className="grid gap-5 md:grid-cols-3">
+      <div className="grid items-start gap-5 md:grid-cols-3">
         {Object.entries(demoHosts).map(([key, host]) => (
           <figure key={key} className="flex min-w-0 flex-col gap-2">
             <figcaption className="text-sm text-muted-foreground">{host.label}</figcaption>
             <div className="overflow-hidden rounded-xl border" style={{ background: hostBackground[key] }}>
-              <iframe title={`Approval card in ${host.label}`} src={`/card.html?host=${key}${sample ? `&sample=${sample}` : ''}`} className={`block w-full border-0 ${sample === 'done' || sample === 'refused' ? 'h-[20rem]' : sample === 'convert' || sample === 'plan' || sample === 'plan-blocked' ? 'h-[92rem]' : sample === 'space' ? 'h-[60rem]' : sample ? 'h-[46rem]' : 'h-[34rem]'}`} />
+              <Framed host={key} sample={sample} />
             </div>
           </figure>
         ))}
       </div>
     </main>
   );
+}
+
+interface Message {
+  jsonrpc: '2.0';
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+}
+
+/**
+ * One frame of the built card, with this page as its host: it speaks the host's side of MCP Apps
+ * as an assistant does, gives the card a host's approximate styles, and answers the card's tools
+ * from sample data, as Homing would.
+ */
+function Framed({ host, sample }: { host: string; sample?: Sample }) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState<number>();
+  const { label, theme, variables } = demoHosts[host];
+
+  useEffect(() => {
+    if (!frame.current) return;
+    let shown = sample && sample !== 'done' && sample !== 'refused' ? samples[sample] : proposal;
+    const post = (message: Omit<Message, 'jsonrpc'>) => frame.current?.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*');
+    const asked = (name: unknown, args: Record<string, unknown>) => {
+      if (name === 'approval') return { content: [], structuredContent: { proposal: shown } };
+      // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile.
+      if (args.approve && sample === 'send-changed' && !shown.send?.problem) {
+        shown = changedSendProposal;
+        return { isError: true, content: [{ type: 'text', text: changedSendProposal.send?.problem ?? '' }], structuredContent: { proposal: shown } };
+      }
+      // Not sending an email moves its draft to Deleted Items, as Homing does.
+      const sending = Boolean(shown.request && !shown.request.sent);
+      const send = !args.approve && shown.send?.what === 'email' ? { send: { ...shown.send, draft: 'discarded' as const } } : {};
+      shown = sending && args.approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: args.approve ? 'approved' : 'rejected', ...send };
+      return { content: [], structuredContent: { proposal: shown } };
+    };
+    const receive = (event: MessageEvent) => {
+      const message = event.data as Message | null;
+      if (event.source !== frame.current?.contentWindow || message?.jsonrpc !== '2.0') return;
+      const params = message.params ?? {};
+      if (message.method === 'ui/initialize') {
+        post({ id: message.id, result: { protocolVersion: params.protocolVersion, hostInfo: { name: label, version: '1' }, hostCapabilities: {}, hostContext: { theme, styles: { variables } } } });
+      } else if (message.method === 'ui/notifications/initialized') {
+        // What the assistant's call gave: a proposal to decide, a change made without one, or a refusal.
+        const result = sample === 'done'
+          ? { content: [], structuredContent: { done: { heading: 'Space created', name: 'Globex', detail: 'A space of its own. Only you have it so far.', link: '/' } } }
+          : sample === 'refused'
+            ? { isError: true, content: [{ type: 'text', text: 'Nothing changed in Homing.' }] }
+            : { content: [], structuredContent: { proposal: shown.id } };
+        post({ method: 'ui/notifications/tool-result', params: result });
+      } else if (message.method === 'ui/notifications/size-changed') {
+        if (typeof params.height === 'number') setHeight(params.height);
+      } else if (message.id !== undefined) {
+        if (message.method === 'tools/call') post({ id: message.id, result: asked(params.name, (params.arguments ?? {}) as Record<string, unknown>) });
+        else {
+          if (message.method === 'ui/open-link' && typeof params.url === 'string') window.open(params.url, '_blank', 'noopener');
+          post({ id: message.id, result: {} });
+        }
+      }
+    };
+    window.addEventListener('message', receive);
+    // Loaded only once the page listens, so it hears the card's first word.
+    frame.current.src = '/card/card.html';
+    return () => window.removeEventListener('message', receive);
+  }, [label, theme, variables, sample]);
+
+  // The host draws the conversation behind the card, in its own light or dark.
+  return <iframe ref={frame} title={`Approval card in ${label}`} className="block min-h-40 w-full border-0" style={{ height, colorScheme: theme }} />;
 }

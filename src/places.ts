@@ -15,6 +15,7 @@ import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder,
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
+import { stamped } from './times.ts';
 
 /** One of the person's places, and the connection that reaches it. */
 export interface Place {
@@ -687,7 +688,7 @@ function fieldsExcerpt(item: Item, words: Words, quoted?: string): string {
 function plainValue(value: Value): string {
   if ('text' in value) return value.text === null ? 'unknown' : oneLine(value.text);
   if ('texts' in value) return value.texts.map(oneLine).join(', ');
-  if ('at' in value) return value.at ? when(value.at) : 'unknown';
+  if ('at' in value) return value.at ? stamped(value.at) : 'unknown';
   const party = ({ name, address }: { name: string | null; address: string | null }) => [name && oneLine(name), address && `<${oneLine(address)}>`].filter(Boolean).join(' ') || 'unknown';
   if ('party' in value) return value.party ? party(value.party) : 'unknown';
   return value.parties.map(party).join(', ');
@@ -695,6 +696,3 @@ function plainValue(value: Value): string {
 
 // How text from outside Homing is shown, which documents use too.
 export { hides, oneLine, quoted, withoutHidden };
-
-/** A time as Homing shows what it read, in UTC to the minute. */
-export const when = (at: Date) => `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
