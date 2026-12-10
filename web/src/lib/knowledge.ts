@@ -181,7 +181,8 @@ export function sourceName(source: { reference: string | null; excerpt: string; 
     } catch {
       // Not a name as Homing quotes one, so none.
     }
-    return said ? `${app ? `The app ${said}` : said}’s message` : 'A message';
+    if (!said) return 'A message';
+    return app ? `A message from the app ${said}` : `${said}’s message`;
   }
   if (source.readFrom !== 'mailbox') return source.reference ?? unnamed;
   const from = /^From: (.+?)(?: <[^>]*>)?$/m.exec(source.excerpt)?.[1];

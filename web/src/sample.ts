@@ -609,6 +609,21 @@ export const samplePassage: SourceData = {
   passageOf: '7d1c2a40-0000-4000-8000-0000000000d1',
 };
 
+/** What Ana's assistant kept from Cara's message in the launch channel, which Homing read in Ana's chat. */
+export const sampleMessage: SourceData = {
+  id: 'message-1',
+  reference: 'slack:7d1c2a40-0000-4000-8000-0000000000c1:C07A1B2C3/1796389320.000100',
+  excerpt: 'From: "Cara Lund"\nDate: 2026-12-04 14:02 UTC\nIn the private channel: "acme-launch"\n\nReview moved to 19 December. @Ben Moe can’t make the 12th, and the test plan isn’t done.',
+  shared: false,
+  keptAt: daysAgo(0, 1),
+  by: { name: 'Ana Berg', you: true },
+  agent: 'Claude',
+  readIn: 'acme.slack.com',
+  readFrom: 'chat',
+  space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
+  pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-8', text: 'The review moved to 19 December, since Ben can’t make the 12th.', shared: false }] }],
+};
+
 /** The pages the sample collection gathers. */
 export const sampleGathered: PagesData = {
   total: 3,

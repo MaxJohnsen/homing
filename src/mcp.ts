@@ -3098,7 +3098,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
           : byDays ? [`\`search\` ${byDays}`] : []),
         `\`read\` opens ${words.anItem}${words.related ? ` with its ${words.related}` : ''} by its ${connector.id}:… reference`,
         // How to keep what one says, for a kind whose items Homing keeps as sources.
-        ...(words.keeps ? [`\`remember\` keeps what one says, cited by that reference as a source`] : []),
+        ...(words.keeps ? [`\`remember\` keeps what one says, cited by that reference`] : []),
         ...actions,
       ];
       said.push(

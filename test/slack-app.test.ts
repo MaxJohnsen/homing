@@ -126,7 +126,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
 
   // Context says what Homing reaches there, and only that: reading by reference.
   const context = (await claude.call('context', { request: 'What happened to the review?', space: `space:${acme}` })).text;
-  assert.ok(context.includes(`The user's chat ${address} is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, and \`remember\` keeps what one says, cited by that reference as a source.`), context);
+  assert.ok(context.includes(`The user's chat ${address} is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, and \`remember\` keeps what one says, cited by that reference.`), context);
 
   const reference = `slack:${place}:${channel}/${review}`;
   const read = await claude.call('read', { ref: reference });
