@@ -170,6 +170,20 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   await claude.close();
 });
 
+test('an invoice of fields reads the same from its start, and has no text to read from a later place', async () => {
+  const { acme, place, invoice, claude, carasClaude } = await world();
+  const reference = `ledger:${place}:${invoice}`;
+  const read = await claude.call('read', { ref: reference });
+  assert.ok(!read.failed, read.text);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#0` }), read);
+  assert.deepEqual(await claude.call('read', { ref: `${reference}#5` }), { failed: true, text: `That invoice has no text. Read it with ${reference}.` });
+  // Cited from its start, the source is the invoice itself.
+  assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 240 000.', sources: [{ reference: `${reference}#0` }] })).failed);
+  assert.deepEqual((await admin`select reference from sources where reference like ${`ledger:${place}:%`}`).map((source) => source.reference), [reference]);
+  await carasClaude.close();
+  await claude.close();
+});
+
 test('Cara, in Acme with Ana, can’t choose Ana’s companies, read her invoices, or tell they’re there', async () => {
   const { ana, cara, acme, account, connection, place, invoice, claude, carasClaude } = await world();
   // Not through her own use of Ana's connection.

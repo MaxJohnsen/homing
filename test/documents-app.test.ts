@@ -115,6 +115,10 @@ describe('a transcript kept whole', () => {
     }
     assert.ok(stretches.length >= 4);
     assert.equal(stretches.join(''), text.replace(/\r\n/g, '\n'));
+    // A place at its end or past it is refused, saying how long it is and how to read it from its start.
+    for (const at of [text.length, 999_999_999]) {
+      assert.deepEqual(await claude.call('read', { ref: `source:${document}#${at}` }), { failed: true, text: `That document has ${text.length.toLocaleString('en-US')} characters. Read it from its start with source:${document}.` });
+    }
 
     // Knowledge cites the words it rests on, kept with what's around them, by where they are.
     const saved = await claude.call('remember', {
