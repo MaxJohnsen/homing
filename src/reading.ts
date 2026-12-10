@@ -18,6 +18,7 @@ import type { Connectors, Listed } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
 import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, type Between, type Place, type Problem } from './places.ts';
+import { answerZone, midnightIn, when } from './times.ts';
 
 /** How many emails a stretch has unless the assistant asks for fewer or more, and the most it may ask for. */
 export const linesUsually = 100;
@@ -193,11 +194,11 @@ function fitted(
   return { cut, shown, text, short, unlisted };
 }
 
-/** A day the assistant gives to begin from, or to look from, as YYYY-MM-DD, as the start of that day in UTC. */
+/** A day the assistant gives to begin from, or to look from, as YYYY-MM-DD, as the start of that day in the answer's time zone, the user's own. */
 function dayOf(value: string): Date | undefined {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
   const at = new Date(`${value}T00:00:00Z`);
-  return Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== value ? undefined : at;
+  return Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== value ? undefined : midnightIn(value, answerZone().zone);
 }
 
 /**
@@ -233,7 +234,7 @@ export async function listStretch(
   const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
   if ('refused' in place) return { outcome: 'refused', text: place.refused, refusal: place.refusal };
   const { began, reached, token: handed, stretchEnds, lapsesAt } = place;
-  const at = (moment: Date) => `${moment.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+  const at = (moment: Date) => when(moment, 'second');
   const until = second(new Date(Date.now() - settling));
 
   let from: Date;
@@ -358,7 +359,7 @@ async function lookAbout(
   // Too long to read in one answer: fewer, the newest left out first.
   while (text.length > charactersAtMost && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
   const next = matched[shown.length]?.at;
-  const dayOfAt = (at: Date) => at.toISOString().slice(0, 10);
+  const dayOfAt = (at: Date) => when(at, 'day');
   return {
     outcome: 'look',
     place,

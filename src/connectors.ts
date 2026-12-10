@@ -179,7 +179,20 @@ export interface Sends<Held = never> {
   went(access: Access, held: Held): Promise<Sent | { waiting: string | null } | undefined>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
   refusal(error: unknown): string | undefined;
+  /**
+   * For what waits as a draft, such as an email: once it won't be sent, moves the draft where its
+   * owner can get it back, such as Deleted Items, if it's still a draft as Homing wrote it, waiting
+   * where drafts wait, and says what it found.
+   */
+  discard?(access: Access, held: Held): Promise<Unsent>;
 }
+
+/**
+ * What became of the draft of a send that won't go: moved where its owner can get it back, kept
+ * as it is since it was changed or moved in the system's own app, sent from there, or gone, as
+ * when it was deleted there.
+ */
+export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't

@@ -1,21 +1,18 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables, type McpUiHostContext } from '@modelcontextprotocol/ext-apps';
+import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import { ApprovalCard, type Done } from '@/approval-card';
-import { demoHosts, hostBackground } from '@/demo-hosts';
+import { applyDocumentTheme, applyHostFonts, applyHostStyleVariables, Host } from '@/host';
 import type { ProposalData } from '@/lib/proposals';
-import { longProposal, memberProposal, proposal as sample, publishProposal, requestProposal, suggestedSpace, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, includeProposal, planProposal, blockedPlanProposal, sendProposal, changedSendProposal, invitationProposal, declineProposal, updateProposal } from '@/sample';
 import './card.css';
 
 // Inside Claude, the card shows the proposal the assistant just made and lets the person decide
 // it. It reaches Homing only through the assistant, with tools the model can't see. Outside an
-// assistant, ?host= previews it with a host's approximate styles, ?sample=long a longer rule, and ?sample=request a request to a space's admins.
-const params = new URLSearchParams(location.search);
-const demo = demoHosts[params.get('host') ?? ''];
+// assistant, the dev server's /card-preview shows it as built, on sample data.
 
 type Shown = { proposal?: ProposalData };
 
-const app = new App({ name: 'Homing', version: '1' });
+const app = new Host();
 let connecting: Promise<void> | undefined;
 
 function Card() {
@@ -37,7 +34,7 @@ function Card() {
       else setMessage('Homing couldn’t show this change. Ask for the link to it instead.');
     };
     app.onhostcontextchanged = applyHost;
-    connecting ??= app.connect().then(() => applyHost(app.getHostContext() ?? {}));
+    connecting ??= app.connect().then(() => applyHost(app.getHostContext()));
   }, []);
 
   return (
@@ -80,40 +77,10 @@ function applyHost(context: McpUiHostContext) {
   if (context.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts);
 }
 
-/** The card outside an assistant, deciding on sample data, or showing a change made without a decision. */
-function Preview() {
-  const [shown, setShown] = useState(
-    params.get('sample') === 'long' ? longProposal : params.get('sample') === 'request' ? requestProposal : params.get('sample') === 'space' ? suggestedSpace : params.get('sample') === 'members' ? memberProposal : params.get('sample') === 'publish' ? publishProposal : params.get('sample') === 'task' ? taskProposal : params.get('sample') === 'archive' ? archiveProposal : params.get('sample') === 'convert' ? convertProposal : params.get('sample') === 'page-archive' ? pageArchiveProposal : params.get('sample') === 'include' ? includeProposal : params.get('sample') === 'plan' ? planProposal : params.get('sample') === 'plan-blocked' ? blockedPlanProposal : params.get('sample') === 'send' || params.get('sample') === 'send-changed' ? sendProposal : params.get('sample') === 'invitation' ? invitationProposal : params.get('sample') === 'decline' ? declineProposal : params.get('sample') === 'update' ? updateProposal : sample,
-  );
-  const sending = Boolean(shown.request && !shown.request.sent);
-  if (params.get('sample') === 'done') {
-    return <ApprovalCard done={{ heading: 'Space created', name: 'Globex', detail: 'A space of its own. Only you have it so far.', link: '/' }} onOpen={() => {}} />;
-  }
-  if (params.get('sample') === 'refused') return <ApprovalCard message="Nothing changed in Homing." />;
-  return (
-    <ApprovalCard
-      proposal={shown}
-      decide={async (approve) => {
-        // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile.
-        if (approve && params.get('sample') === 'send-changed' && !shown.send?.problem) {
-          setShown(changedSendProposal);
-          return changedSendProposal.send?.problem ?? undefined;
-        }
-        setShown(sending && approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: approve ? 'approved' : 'rejected' });
-      }}
-    />
-  );
-}
-
-if (demo) {
-  const root = document.documentElement;
-  for (const [name, value] of Object.entries(demo.variables)) root.style.setProperty(name, value);
-  root.dataset.theme = demo.theme;
-  document.body.style.background = hostBackground[params.get('host')!];
-}
-
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <div className="p-3">{demo ? <Preview /> : <Card />}</div>
+    <div className="p-3">
+      <Card />
+    </div>
   </StrictMode>,
 );

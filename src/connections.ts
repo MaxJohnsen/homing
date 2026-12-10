@@ -222,9 +222,10 @@ export interface Use {
   space: string;
   /**
    * What Homing did there: searched it, read something in it, listed it in order, did an action of
-   * its kind's, by the action's name, such as mail.move, or sent a draft its owner approved.
+   * its kind's, by the action's name, such as mail.move, sent a draft its owner approved, or
+   * discarded one whose send won't go.
    */
-  operation: 'search' | 'read' | 'list' | 'send' | `${string}.${string}`;
+  operation: 'search' | 'read' | 'list' | 'send' | 'discard' | `${string}.${string}`;
   /** The assistant it's for, such as Claude. */
   agent?: string;
 }

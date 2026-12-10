@@ -101,13 +101,18 @@ export class Assistant {
   async open(options?: ClientOptions) {
     const client = new Client({ name: this.metadata.client_name, version: '1.0.0' }, options);
     await client.connect(new StreamableHTTPClientTransport(this.mcpUrl, { authProvider: this.provider }));
-    const call = async (name: string, args: Record<string, unknown>) => {
+    // An answer as Homing wrote it, and as tests mostly read it: after the line that names the time
+    // zone of its days and times, when it has any.
+    const answer = async (name: string, args: Record<string, unknown>) => {
       const result = await client.callTool({ name, arguments: args });
-      const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
-      return { text, failed: Boolean(result.isError) };
+      return { text: result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'), failed: Boolean(result.isError) };
+    };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const { text, failed } = await answer(name, args);
+      return { text: text.replace(/^Days and times here are in [^\n]+\n\n/, ''), failed };
     };
     const tools = async () => (await client.listTools()).tools.map((tool) => tool.name).sort();
-    return { call, tools, client, skills: new SkillsClient(client), close: () => client.close() };
+    return { call, answer, tools, client, skills: new SkillsClient(client), close: () => client.close() };
   }
 }
 

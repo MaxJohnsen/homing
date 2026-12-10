@@ -1,5 +1,29 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @import "./theme.css";
+
+/* Only the classes the card's own files use. The build names any file the card uses that isn't here. */
+@source "./approval-card.tsx";
+@source "./card.tsx";
+@source "./components/already-applies.tsx";
+@source "./components/only-you.tsx";
+@source "./components/proposal.tsx";
+@source "./components/proposed-change.tsx";
+@source "./components/radio-cards.tsx";
+@source "./components/rule-reach.tsx";
+@source "./components/screen.tsx";
+@source "./components/share-space-fields.tsx";
+@source "./components/space-fields.tsx";
+@source "./components/ui/button.tsx";
+@source "./components/ui/checkbox.tsx";
+@source "./components/ui/field.tsx";
+@source "./components/ui/input.tsx";
+@source "./components/ui/label.tsx";
+@source "./components/ui/separator.tsx";
+@source "./components/wordmark.tsx";
+@source "./host.ts";
+@source "./lib/knowledge.ts";
+@source "./lib/load.ts";
+@source "./lib/proposals.ts";
 
 /* The card lives inside Claude or ChatGPT, so it takes the host's colors, font and corners
    when the host provides them, and falls back to Homing's own. The host sets --font-sans itself.

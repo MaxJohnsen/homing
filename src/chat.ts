@@ -7,7 +7,8 @@
 
 import type { Found, Item, Party, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
-import { oneLine, quoted, SourceRefused, when } from './places.ts';
+import { oneLine, quoted, SourceRefused } from './places.ts';
+import { stamped } from './times.ts';
 
 /** How Homing words a chat and the messages in it. A message has no title. */
 export const chat: Words = {
@@ -168,8 +169,8 @@ export function messageExcerpt(message: Message, where: Conversation, words?: st
     : 'text' in value && value.text !== null ? quoted(value.text) : 'unknown';
   return [
     `From: ${nameOf(writerOf(message.by))}`,
-    `Date: ${message.at ? when(message.at) : 'unknown'}`,
-    ...(message.edited ? [`Edited: ${when(message.edited)}`] : []),
+    `Date: ${message.at ? stamped(message.at) : 'unknown'}`,
+    ...(message.edited ? [`Edited: ${stamped(message.edited)}`] : []),
     `${label}: ${named}`,
     '',
     kept || '(no text)',

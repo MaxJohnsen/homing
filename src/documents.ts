@@ -12,6 +12,7 @@ import { personOf, type Session } from './db.ts';
 import { aroundAt, checkSpace, markedFor, snippetIn, termsOf, visible, type Imported } from './knowledge.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces } from './spaces.ts';
+import { when } from './times.ts';
 import type { App } from './web.ts';
 
 /** The most a document holds, in bytes of UTF-8, and the most a person keeps in one space. */
@@ -99,7 +100,7 @@ export function problemSaid(problem: Problem, space: string, to: 'assistant' | '
       return assistant ? 'The user can’t open that space any more.' : 'You can’t open that space any more.';
     case 'named':
       return assistant
-        ? `${space} already has a document of the user’s called ${quoted(problem.name)} (source:${problem.id}, added ${day(problem.at)}). For a newer version of it, give replaces with that reference; to keep both, give this one another name.`
+        ? `${space} already has a document of the user’s called ${quoted(problem.name)} (source:${problem.id}, added ${when(problem.at, 'day')}). For a newer version of it, give replaces with that reference; to keep both, give this one another name.`
         : `You already have a document called ${quoted(problem.name)} in ${space}. To add a newer version, open it and choose Add a newer version. To keep both, rename this file first.`;
     case 'missing':
       return assistant ? 'There is no document with that reference that you can see.' : 'There’s no document here that you can open.';
@@ -128,7 +129,7 @@ export function alreadySaid(document: Document, where: string, to: 'assistant' |
   const assistant = to === 'assistant';
   if (document.removedAt) {
     return assistant
-      ? `The user removed this document on ${day(document.removedAt)}. Only they put it back, in Homing. Nothing was added.`
+      ? `The user removed this document on ${when(document.removedAt, 'day')}. Only they put it back, in Homing. Nothing was added.`
       : `You removed this file from ${where} on ${document.removedAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' })}. Put it back from Removed, in its sources.`;
   }
   return assistant
@@ -551,8 +552,6 @@ export function parseSourceReference(value: string): { id: string; at: number | 
   const match = /^source:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:#(\d{1,9}))?$/i.exec(value.trim());
   return match ? { id: match[1].toLowerCase(), at: match[2] === undefined ? undefined : Number(match[2]) } : undefined;
 }
-
-const day = (date: Date) => date.toISOString().slice(0, 10);
 
 /** What a link to send a file to is for: the person, the space, its name, what it replaces, and the assistant that asked, if one did. */
 export interface UploadLink {

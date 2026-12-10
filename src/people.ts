@@ -5,7 +5,7 @@
 // time zone, as the app last saw it, which only they and their assistant read.
 
 import type { Pool } from 'pg';
-import { canonicalZone } from './calendar.ts';
+import { canonicalZone } from './times.ts';
 import type { Session } from './db.ts';
 
 /** Someone with an account, found by their email. */
