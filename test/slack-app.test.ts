@@ -636,6 +636,8 @@ describe('citing a message: Homing reads it itself and keeps only the passage, w
     const uses = await admin`select operation from connection_uses where connection_id = ${connection} order by used_at`;
     assert.deepEqual(uses.map((use) => use.operation), ['read', 'read', 'read']);
     for (const secret of slack.issued) for (const text of [saved.text, read, cited, ...logged]) assert.ok(!text.includes(secret));
+    // Nor is anything of the message, or a name, in a log.
+    for (const text of logged) assert.doesNotMatch(text, /Review moved|Cara Lund|Ben Moe|acme-launch/);
     await closeAll(w);
   });
 
