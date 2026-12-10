@@ -13,6 +13,7 @@ import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
 import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
+import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
 import { stamped } from './times.ts';
@@ -209,7 +210,7 @@ export function wordsOf(connector: Connector | undefined, kind?: string): Words 
   return { ...plainWords, place: either('place'), places: either('places'), item: either('item'), items: either('items'), anItem: `${kinds[0].anItem} or ${kinds.slice(1).map((words) => words.item).join(' or ')}` };
 }
 
-const plainWords: Words = { place: 'place', places: 'places', item: 'item', items: 'items', anItem: 'an item', title: 'title', keeps: 'its fields' };
+const plainWords: Words = { place: 'place', places: 'places', item: 'item', items: 'items', anItem: 'an item', title: 'title', keeps: 'its fields, and of one with text, the sentences with the words you quote' };
 
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
@@ -572,9 +573,18 @@ export function noItem(words: Words): string {
 
 /**
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
- * they sign in again when that's what it needs. Only ever said about the person's own place.
+ * they sign in again when that's what it needs. Only ever said about the person's own place. An item
+ * that isn't there, read by an id pinned to a version of it, such as a file's to a commit, may be
+ * there as it is now, which says how to read it.
  */
-export function problemText(connectors: Connectors, place: Place, problem: Problem | 'removed' | 'not there' | 'never read', doing: 'searching' | 'reading' | 'listing' | 'acting', signIn?: string): string {
+export function problemText(
+  connectors: Connectors,
+  place: Place,
+  problem: Problem | 'removed' | 'not there' | 'never read',
+  doing: 'searching' | 'reading' | 'listing' | 'acting',
+  signIn?: string,
+  id?: string,
+): string {
   const connector = connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   const words = wordsOf(connector, place.kind);
@@ -600,8 +610,15 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
       return kind?.inOrder || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
-    case 'not there':
+    case 'not there': {
+      // Asked for at a version the system may no longer keep, such as a commit a rewritten history left out, which it answers as a missing item.
+      const pin = id === undefined ? undefined : kind?.pinned?.(id);
+      if (pin) {
+        return `that ${words.item} isn't in ${box} at that ${pin.to}, or the ${words.place} no longer keeps that ${pin.to}. ` +
+          `\`read\` by its ${words.title ?? 'reference'} alone shows the ${words.item} as it is now: ${referenceTo(place, pin.now)}.`;
+      }
       return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
+    }
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
     case 'slow':
@@ -644,7 +661,8 @@ export class SourceRefused extends Error {
 /**
  * Reads an item for the person and makes the source that keeps it: its reference, what its kind
  * keeps of it with the words given, and who could see it there. So what's kept is what Homing read,
- * never what an assistant said it says.
+ * never what an assistant said it says. A passage of an item's text, such as a file's, is cited by
+ * the id Homing read it at, such as a file's pinned to its commit, ending at the line the words begin on.
  */
 export async function keepSource(broker: Broker, principal: AgentPrincipal, reference: string, words?: string): Promise<KeptSource> {
   const connector = connectorOf(broker.connectors, reference);
@@ -659,15 +677,22 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   if (!its.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${its.anItem} as a source. Save what the user wants kept without it.`);
   const read = await readFor(broker, principal, ref, { related: false });
   if (!read) throw new SourceRefused(noItem(named), 'not found');
-  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`, problemRefusal(read.problem));
+  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading', undefined, ref.id)}`, problemRefusal(read.problem));
   const { item, place } = read;
   // A name Homing didn't look up this time would be kept as nobody's, so nothing is kept until it has them all.
   const unnamed = item.namesNotLookedUp ?? 0;
   if (unnamed) throw new SourceRefused(`Nothing was saved: Homing didn't look up ${unnamed} ${unnamed === 1 ? 'name' : 'names'} in the ${its.item} this time. Try again in a moment.`, 'unreachable');
+  // As this item is worded, for a kind with more than one sort, such as a folder beside files, which isn't kept.
+  const itself = { ...its, ...item.envelope.words };
+  const nothing = nothingKept(item, itself);
+  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`);
+  const kept: { excerpt: string; at?: number } = item.excerpt
+    ? { excerpt: item.excerpt(words) }
+    : item.text === null ? { excerpt: fieldsExcerpt(item, itself, words) } : passageKept(item, item.text, itself, ref.at ?? 0, words);
   return {
     spaceId: place.space,
-    reference: referenceTo(place, item.envelope.id || ref.id),
-    excerpt: item.excerpt ? item.excerpt(words) : fieldsExcerpt(item, wordsOf(connector, place.kind), words),
+    reference: `${referenceTo(place, item.envelope.id || ref.id)}${kept.at === undefined ? '' : `#${kept.at}`}`,
+    excerpt: kept.excerpt,
     connection: place.connection,
     audience: item.envelope.audience === 'unknown' ? null : item.envelope.audience,
     conversation: item.envelope.conversation ?? null,
@@ -675,13 +700,45 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   };
 }
 
-/** What a source keeps of an item of fields, all of them, one on each line, once the words given are found among them. */
+/**
+ * Why a source keeps nothing of an item, whatever words are given, or undefined when the right words
+ * keep something: an item whose text Homing doesn't read, saying why, a sort of item that isn't kept,
+ * such as a folder, or one whose text has too few words to quote, such as an empty file. `read`
+ * offers `remember` only where this is undefined, so it never offers what `remember` refuses.
+ */
+export function nothingKept(item: Item, words: Words): string | undefined {
+  if (item.unread) return `Homing doesn’t read that ${words.item}’s text, so it keeps nothing of it. ${item.unread}`;
+  if (!words.keeps) return `Homing doesn't keep ${words.anItem} as a source. Save what the user wants kept without it.`;
+  if (!item.excerpt && item.text !== null && !quotable(item.text)) return `that ${words.item} has too few words to quote, so Homing keeps nothing of it.`;
+  return undefined;
+}
+
+/** An item's fields as a source keeps them, one on each line. */
+const fieldLines = (item: Item) => item.fields.map(([label, value]) => `${oneLine(label)}: ${plainValue(value)}`).join('\n');
+
+/** What a source keeps of an item of fields, all of them, once the words given are found among them. */
 function fieldsExcerpt(item: Item, words: Words, quoted?: string): string {
-  const kept = item.fields.map(([label, value]) => `${oneLine(label)}: ${plainValue(value)}`).join('\n');
+  const kept = fieldLines(item);
   if (quoted?.trim() && !oneLine(kept.normalize('NFC')).includes(oneLine(quoted.normalize('NFC')))) {
     throw new SourceRefused(`Nothing was saved: those words aren’t in the ${words.item} as Homing reads it. Quote them exactly as \`read\` shows them, or leave out the excerpt to keep all of it.`);
   }
   return kept;
+}
+
+/**
+ * What a source keeps of an item with text, whose kind keeps nothing its own way, such as a file: its
+ * fields, then the words given, found by Homing in its text as `read` shows it, from the line holding
+ * the point given or else from its start, with what's around them, as a passage of a document is
+ * (`passageIn`), and where the line they begin on starts, so the citation opens at its line. Without
+ * words it keeps nothing, since its fields say nothing of what it says.
+ */
+function passageKept(item: Item, text: string, words: Words, point: number, quoted?: string): { excerpt: string; at: number } {
+  const found = quoted?.trim() ? passageIn(text, point, quoted) : 'length';
+  if (found === 'length') {
+    throw new SourceRefused(`Nothing was saved: citing ${words.anItem} needs the words the knowledge rests on as its excerpt, 12 to 600 characters quoted exactly as \`read\` shows them.`);
+  }
+  if (found === 'missing') throw new SourceRefused(`Nothing was saved: those words aren’t in the ${words.item} as Homing reads it. Quote them exactly as \`read\` shows them, with the reference it gave.`);
+  return { excerpt: `${fieldLines(item)}\n\n${found.words}`, at: found.at };
 }
 
 /** A field's value as a source keeps it, on one line. */

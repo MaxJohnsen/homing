@@ -184,6 +184,23 @@ test('an invoice of fields reads the same from its start, and has no text to rea
   await claude.close();
 });
 
+test('an invoice of fields that leaves something out is still kept by its fields, as `read` offers', async () => {
+  const { acme, company, place, claude, carasClaude } = await world();
+  const withheld = 'Its lines are hidden: Ledger shows them only to the accountant.';
+  const invoice = ledger.keep(company.id, { number: '2026-119', customer: 'Northwind', amount: 'NOK 80 000', due: new Date('2026-12-15T00:00:00Z'), status: 'Draft', withheld });
+  const reference = `ledger:${place}:${invoice}`;
+  const read = (await claude.call('read', { ref: reference })).text;
+  assert.ok(read.includes(withheld), read);
+  assert.ok(read.endsWith("To keep something it says, `remember` it with this invoice's reference as a source: Homing keeps its number, customer, amount, due date and status."), read);
+  const saved = await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 80 000 more.', sources: [{ reference, excerpt: 'NOK 80 000' }] });
+  assert.ok(!saved.failed, saved.text);
+  assert.deepEqual((await admin`select excerpt from sources where reference = ${reference}`).map((source) => source.excerpt), [
+    'Number: 2026-119\nCustomer: Northwind\nAmount: NOK 80 000\nDue: 2026-12-15 00:00 UTC\nStatus: Draft',
+  ]);
+  await carasClaude.close();
+  await claude.close();
+});
+
 test('Cara, in Acme with Ana, can’t choose Ana’s companies, read her invoices, or tell they’re there', async () => {
   const { ana, cara, acme, account, connection, place, invoice, claude, carasClaude } = await world();
   // Not through her own use of Ana's connection.

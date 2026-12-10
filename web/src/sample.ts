@@ -671,6 +671,21 @@ export const sampleMessage: SourceData = {
   pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-8', text: 'The review moved to 19 December, since Ben can’t make the 12th.', shared: false }] }],
 };
 
+/** What Ana's assistant kept from the B2 status card in the handbook, which Homing read in her repository. */
+export const sampleFile: SourceData = {
+  id: 'file-1',
+  reference: 'github:7d1c2a40-0000-4000-8000-0000000000e1:status/B2.md@4f2a9c1e07b3d8a6f5e4c3b2a1908f7e6d5c4b3a#18',
+  excerpt: 'Path: status/B2.md\nCommit: 4f2a9c1e07\n\nStatus: on track. Cara sends the test plan by 12 December, and the review moved to 19 December.',
+  shared: false,
+  keptAt: daysAgo(0, 1),
+  by: { name: 'Ana Berg', you: true },
+  agent: 'Claude',
+  readIn: 'acme/handbook',
+  readFrom: 'repository',
+  space: { id: 'northwind', name: 'Northwind', personal: false, private: false },
+  pages: [{ id: samplePage.id, title: 'Website relaunch', items: [{ id: 'item-10', text: 'Cara sends the B2 test plan by 12 December.', shared: false }] }],
+};
+
 /** The pages the sample collection gathers. */
 export const sampleGathered: PagesData = {
   total: 3,
