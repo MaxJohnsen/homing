@@ -15,6 +15,7 @@ import { addDocument } from '../src/documents.ts';
 import { authDatabaseUrl, connect } from '../src/db.ts';
 import { keepTidy } from '../src/import.ts';
 import { createPage, writeItem } from '../src/knowledge.ts';
+import { askedOf } from '../src/mcp.ts';
 import { startServer, type Homing, type ServerOptions } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
@@ -178,7 +179,9 @@ test('each call is recorded for the person the assistant acts for, and only them
 
 test('a refusal keeps its name, and so does a call the tool never saw', async () => {
   const { ana, acme } = await world();
-  const claude = await assistantOf(ana);
+  const assistant = new Assistant(homing.url);
+  await assistant.connect(ana.browser);
+  const claude = await assistant.open();
   const refused = async (tool: string, input: Record<string, unknown>) => assert.ok((await claude.call(tool, input)).failed, `${tool} ${JSON.stringify(input)}`);
   await refused('read', { ref: `page:${crypto.randomUUID()}` });
   await refused('search', { from: '2027-01-10', until: '2027-01-05' });
@@ -190,9 +193,11 @@ test('a refusal keeps its name, and so does a call the tool never saw', async ()
   // Neither of these reaches Homing's tool: the input doesn't fit it, and Claude here has no card.
   await assert.rejects(claude.client.callTool({ name: 'search', arguments: { known: 'yes', [canary()]: 'x' } }).then((answer) => (answer.isError ? Promise.reject(new Error('refused')) : answer)));
   await assert.rejects(claude.client.callTool({ name: 'approval', arguments: { proposal: crypto.randomUUID() } }));
+  // A call may leave out its arguments, or give them as null, which is asking with none.
+  for (const params of [{ name: 'search' }, { name: 'search', arguments: null }]) await (await post(homing, assistant, { jsonrpc: '2.0', id: 1, method: 'tools/call', params })).text();
   await claude.close();
 
-  const calls = await callsOf(ana, 9);
+  const calls = await callsOf(ana, 11);
   assert.deepEqual(calls.map((call) => [call.tool, call.action, call.outcome, call.refusal]), [
     ['read', null, 'refused', 'not found'],
     ['search', null, 'refused', 'bad input'],
@@ -203,10 +208,13 @@ test('a refusal keeps its name, and so does a call the tool never saw', async ()
     ['act', 'mail.send', 'refused', 'needs permission'],
     ['search', null, 'refused', 'bad input'],
     ['approval', null, 'refused', 'not found'],
+    ['search', null, 'refused', 'bad input'],
+    ['search', null, 'refused', 'bad input'],
   ]);
   // Of an input the tool doesn't have, only that there was one.
   assert.deepEqual(calls[7].asked, { known: { chars: 3, words: 1 }, other: 1 });
   assert.deepEqual(calls[8].asked, { proposal: 'id' });
+  assert.deepEqual([calls[9].asked, calls[10].asked], [{}, {}]);
 });
 
 test('the card’s own calls are recorded too, as the person decides on it', async () => {
@@ -366,6 +374,10 @@ test('nothing an assistant sends makes its record fail the call: inputs named li
     assert.deepEqual([nested.query, listed.query], [{ chars: 6, words: 1 }, { chars: 6, words: 1 }]);
     assert.match(JSON.stringify(nested.input), /^(\{"input":){9}"too deep"\}{9}$/);
     assert.match(JSON.stringify(listed.space), /^\[{9}"too deep"\]{9}$/);
+    // With everything kept, a request nested more than 100 levels deep is kept as its JSON, as text, so its row can be read back.
+    const written = await callsOf(all.ana, asked.length);
+    assert.deepEqual(written.map((call) => [typeof call.request, call.cutFrom]), [['object', null], ['string', null], ['string', null]]);
+    assert.deepEqual([written[1].request, written[2].request], [JSON.stringify(asked[1]), JSON.stringify(asked[2])]);
   } finally {
     errors.mock.restore();
     await off.close();
@@ -524,6 +536,49 @@ test('the record never fails or holds up a call, when the database refuses it or
     await refusing.end({ timeout: 0 });
     await hanging.end({ timeout: 0 });
   }
+});
+
+test('nothing going wrong in keeping the record fails a call or changes its answer: the record is dropped, which the log says by the error’s kind alone', async () => {
+  // Shaping what was asked goes wrong as the call begins, or gives what can't be measured once it's answered.
+  const endless: { [name: string]: Shape } = {};
+  endless.again = endless;
+  const homings = [
+    await startServer(db, serverOptions({ assistantCalls: 'off' })),
+    await startServer(db, serverOptions({ shapeCalls: () => { throw new Error(canary()); } })),
+    await startServer(db, serverOptions({ shapeCalls: (tool) => ({ tool, action: null, asked: endless }) })),
+  ];
+  const errors = mock.method(console, 'error', () => {});
+  const anas: string[] = [];
+  try {
+    const answers: unknown[] = [];
+    for (const at of homings) {
+      const ana = await someone(at, 'Ana');
+      anas.push(ana.id);
+      const claude = new Assistant(at.url);
+      await claude.connect(ana.browser);
+      const response = await post(at, claude, callOf(1, 'search', { query: 'launch' }));
+      answers.push([response.status, await response.text()]);
+    }
+    assert.deepEqual(answers[1], answers[0]);
+    assert.deepEqual(answers[2], answers[0]);
+    const logged = errors.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.startsWith('Keeping the record'));
+    assert.deepEqual(logged.map((line) => line.split(': ').at(-1)), ['Error', 'TypeError']);
+    assert.ok(logged.every((line) => !anyCanary.test(line)));
+  } finally {
+    errors.mock.restore();
+    for (const at of homings) await at.close();
+  }
+  assert.equal((await admin`select from assistant_calls where private_to = any(${anas}::uuid[])`).length, 0);
+});
+
+test('shaping a call with very many inputs takes no time to speak of: past an object’s first 200, they’re only counted', () => {
+  const many = Object.fromEntries(Array.from({ length: 150_000 }, (_, n) => [`input${n}`, 'x']));
+  const input = { action: 'mail.send', input: { subject: 'Hello', ...many }, ...many };
+  const began = performance.now();
+  const { asked } = askedOf('act', input);
+  const ms = performance.now() - began;
+  assert.ok(ms < 100, `${Math.round(ms)} ms`);
+  assert.deepEqual(asked, { action: 'mail.send', input: { subject: { chars: 5, words: 1 }, other: 150_000 }, other: 150_000 });
 });
 
 test('a record the database refuses loses only itself, not the rest of its person’s or anyone else’s', async () => {

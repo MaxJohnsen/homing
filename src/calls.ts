@@ -100,8 +100,11 @@ export function cutShort(): void {
   if (note) note.held.cut = true;
 }
 
-/** The space the call works in, as Homing resolved it; the last one resolved is the one it acted in. */
-export function inSpace(spaceId: string): void {
+/**
+ * Notes the space the call works in, as given or as Homing resolved it; the last one noted is the one
+ * it acted in. Its record keeps it only when it's a space the user can open, as it's written.
+ */
+export function noteSpace(spaceId: string): void {
   const note = notes.getStore();
   if (note) note.spaceId = spaceId;
 }
@@ -144,8 +147,8 @@ export async function answering<T extends { isError?: boolean; content: { type: 
  * characters and words it has, a reference by its kind only, such as item or microsoft, and an id
  * as id. A boolean stays as it is, and so does a number where the input takes one and it fits,
  * such as lines, and a value one of the input's choices names, such as add. Any other number is
- * number. An input under a name Homing's inputs don't have is only counted, as other, and what's
- * nested deeper than any of Homing's inputs is too deep.
+ * number. An input under a name Homing's inputs don't have, or past an object's first 200, is only
+ * counted, as other, and what's nested deeper than any of Homing's inputs is too deep.
  */
 export type Shape = null | boolean | number | string | { chars: number; words: number } | Shape[] | { [name: string]: Shape };
 
@@ -195,15 +198,21 @@ export function shapeOf(value: unknown, schema: unknown, fields: ReadonlySet<str
     const element = options.find((one) => one.def.type === 'array')?.def.element;
     return value.slice(0, 100).map((one) => shapeOf(one, element, fields, depth + 1));
   }
-  // A union of objects, such as act's inputs, is shaped by the option that names the most of its inputs.
+  // An object's first 200 inputs are shaped, and the rest only counted, as other.
   const names = Object.keys(value);
-  const named = (option: Described) => names.filter((name) => Object.hasOwn(option.def.shape!, name)).length;
-  const object = options.filter((one) => one.def.shape).toSorted((a, b) => named(b) - named(a))[0];
+  const walked = names.slice(0, 200);
+  // A union of objects, such as act's inputs, is shaped by the option that names the most of them.
+  let object: Described | undefined;
+  let most = -1;
+  for (const option of options) {
+    const named = option.def.shape ? walked.filter((name) => Object.hasOwn(option.def.shape!, name)).length : -1;
+    if (named > most) [object, most] = [option, named];
+  }
   const shape: { [name: string]: Shape } = {};
-  let other = 0;
-  for (const [name, one] of Object.entries(value)) {
+  let other = names.length - walked.length;
+  for (const name of walked) {
     const own = object && Object.hasOwn(object.def.shape!, name) ? object.def.shape![name] : undefined;
-    if (own || fields.has(name)) shape[name] = shapeOf(one, own ?? (at?.def.type === 'record' ? at.def.valueType : undefined), fields, depth + 1);
+    if (own || fields.has(name)) shape[name] = shapeOf((value as Record<string, unknown>)[name], own ?? (at?.def.type === 'record' ? at.def.valueType : undefined), fields, depth + 1);
     else other++;
   }
   if (other) shape.other = other;
@@ -348,8 +357,9 @@ export function recorder(write: (records: CallRecord[]) => Promise<void>, { most
 
 /**
  * Writes records as their people, each person's in one transaction, as Homing's role inserts them.
- * When the database refuses one, the rest of that person's are written each on its own, so it loses
- * only itself. Once all are tried, it throws if any was dropped, saying how many.
+ * A record keeps its space only when it's one its person can open, as row-level security shows them
+ * the spaces. When the database refuses one, the rest of that person's are written each on its own,
+ * so it loses only itself. Once all are tried, it throws if any was dropped, saying how many.
  */
 export async function writeCalls(sql: Sql, records: CallRecord[]): Promise<void> {
   let dropped = 0;
@@ -358,9 +368,11 @@ export async function writeCalls(sql: Sql, records: CallRecord[]): Promise<void>
     try {
       await withPrincipal(sql, { person }, (s) => s.tx`
         insert into assistant_calls ${s.tx(
-          rows.map(({ person: privateTo, held, asked, request, cutFrom, ...record }) => ({
+          rows.map(({ person: privateTo, spaceId, held, asked, request, cutFrom, ...record }) => ({
             ...record,
             privateTo,
+            // postgres.js takes a query as a value here, though its types don't say so.
+            spaceId: (spaceId && s.tx`(select id from spaces where id = ${spaceId}::uuid)`) as never,
             asked: s.tx.json(asked as never),
             held: s.tx.json(held as never),
             request: request === null ? null : s.tx.json(request as never),
@@ -425,6 +437,12 @@ function fitted(asked: Shape): Shape {
   return bytes > keptAtMost.asked ? { 'too large': bytes } : asked;
 }
 
+/** Whether a value is nested more than so many levels deep, which a record keeps as text, so it can always be read back. */
+function deeperThan(value: unknown, levels: number): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  return levels === 0 || Object.values(value).some((one) => deeperThan(one, levels - 1));
+}
+
 /** Homing's tools, which a call names. The card's own are among them, though only some assistants have them. */
 const tools = ['context', 'search', 'read', 'remember', 'act', 'approval', 'decide'];
 const cardTools = ['approval', 'decide'];
@@ -468,12 +486,13 @@ export function callRecorder(options: {
         if (method === 'initialize') known.began(key, client);
         if (method !== 'tools/call' || typeof params?.name !== 'string' || (typeof id !== 'string' && typeof id !== 'number')) continue;
         const { session, nth, client: said } = known.next(key, client);
-        const { tool, action, asked } = shape(params.name, params.arguments);
+        // A call that leaves out its arguments, or gives them as null, asks with none.
+        const { tool, action, asked } = shape(params.name, params.arguments ?? {});
         // Calls that share an id, which JSON-RPC doesn't allow, share a note too.
         const note = byId.get(id) ?? { held: {} };
         byId.set(id, note);
         const has = tools.includes(params.name) && (card || !cardTools.includes(params.name));
-        calls.push({ session, nth, client: said, tool, action, asked: fitted(asked), has, arguments: params.arguments, note });
+        calls.push({ session, nth, client: said, tool, action, asked, has, arguments: params.arguments, note });
       }
       if (!calls.length) return undefined;
       return {
@@ -500,10 +519,10 @@ export function callRecorder(options: {
               bytes,
               outcome,
               refusal,
-              asked,
+              asked: fitted(asked),
               held: { ...note.held },
-              // A request cut to fit is kept as the start of its JSON, as text.
-              request: !request ? null : request.size ? request.text : JSON.parse(request.text),
+              // A request cut to fit, or nested more than 100 levels deep, is kept as its JSON, as text.
+              request: !request ? null : request.size || deeperThan(given, 100) ? request.text : JSON.parse(request.text),
               answer: answer?.text ?? null,
               cutFrom: request?.size || answer?.size ? { request: request?.size, answer: answer?.size } : null,
             });

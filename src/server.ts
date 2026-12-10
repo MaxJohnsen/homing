@@ -49,6 +49,8 @@ export interface ServerOptions {
   assistantCalls?: CallRecords;
   /** Where those records are written: the database Homing uses, unless a test points them at one that fails or hangs. */
   recordsTo?: Sql;
+  /** How a record shapes what was asked: askedOf, unless a test gives one that goes wrong. */
+  shapeCalls?: typeof askedOf;
   /** How people connect Microsoft 365. By default from MICROSOFT_CLIENT_ID and the settings beside it; null for none. */
   microsoft?: MicrosoftSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
@@ -141,7 +143,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   verifyToken = tokenVerifier(homingAuth, pool, url);
 
   const cards = new Set(options.cardClients ?? cardClients);
-  const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: askedOf });
+  const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? askedOf });
   if (records === 'full') {
     console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 90 days.');
   }

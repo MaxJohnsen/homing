@@ -4,7 +4,7 @@ import { McpServer, type CallToolResult, type ServerContext } from '@modelcontex
 import { SkillsExtension, skillEntry, type SkillSource } from '@modelcontextprotocol/server/ext/skills';
 import postgres from 'postgres';
 import * as z from 'zod';
-import { answering, cutShort, fieldsOf, holds, inSpace, refusedAs, shapeOf, wentWrong, type Refusal, type Section, type Shape } from './calls.ts';
+import { answering, cutShort, fieldsOf, holds, noteSpace, refusedAs, shapeOf, wentWrong, type Refusal, type Section, type Shape } from './calls.ts';
 import { AccessDenied, personOf, withPrincipal, type Session, type Sql } from './db.ts';
 import { includesIn, IncludeRefused, rulesFor, type Rule, type RuleKind } from './guidance.ts';
 import {
@@ -615,8 +615,9 @@ export function mcpServer(
   const server = new McpServer({ name: 'homing', version: process.env.HOMING_VERSION ?? 'dev' }, { instructions });
   const answer = (fn: (s: Session) => Promise<string | Answer>) => respond(sql, principal, fn);
   // Each tool's handler runs within its own call's note, by the call's id, even in a batch, and ends it answered, refused or failed (calls.ts).
-  const recorded = <A>(handler: (input: A) => CallToolResult | Promise<CallToolResult>) => (input: A, context: ServerContext): Promise<CallToolResult> =>
-    answering(context.mcpReq.id, () => handler(input));
+  // It's the outermost wrapper: any other goes around the handler it's given, as recorded(other(handler)).
+  const recorded = <A>(handler: (input: A, context: ServerContext) => CallToolResult | Promise<CallToolResult>) => (input: A, context: ServerContext): Promise<CallToolResult> =>
+    answering(context.mcpReq.id, () => handler(input, context));
   // Whether an email has an account is looked up only for the card, where the person decides.
   const findAccount = notifier ? accountFinder(notifier.authPool) : undefined;
   const links: Links = {
@@ -1107,11 +1108,8 @@ function spacesNamed(spaces: Space[], value: string): Space[] {
 async function spaceIdOf(s: Session, value: string, options: { page?: string } = {}): Promise<string> {
   if (refShaped(value)) {
     const { kind, id } = parseAnyRef(value);
-    if (kind === 'space') {
-      // Noted for the record only once it's a space the user can open; each call says for itself when it isn't.
-      const [{ open }] = await s.tx<{ open: boolean }[]>`select ${id}::uuid in (${accessibleSpaces(s)}) as open`;
-      return open ? resolved(id) : id;
-    }
+    // Each call says for itself when it's not a space the user can open.
+    if (kind === 'space') return resolved(id);
     if (kind === 'page' && options.page) throw new Refused(`That's a page, not a space. ${options.page}`, 'bad input');
     if (kind !== 'page') throw new Refused(`Expected a space reference, such as space:…, but got "${value}".`, 'bad input');
     const spaceId = await spaceOfPage(s, id);
@@ -1131,9 +1129,9 @@ async function spaceIdOf(s: Session, value: string, options: { page?: string } =
   throw new Refused(`Several spaces the user can open are called ${named[0].name}: ${list.join(', ')}. Ask the user which one they mean, and use its reference.`, 'bad input');
 }
 
-/** A space a call resolved to, which its record keeps. */
+/** A space a call resolved to, which its record keeps when the user can open it. */
 function resolved(spaceId: string): string {
-  inSpace(spaceId);
+  noteSpace(spaceId);
   return spaceId;
 }
 
