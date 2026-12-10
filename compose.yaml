@@ -60,6 +60,8 @@ services:
       MODEL_DEFAULT: ${MODEL_DEFAULT:-}
       MODEL_CHEAPER: ${MODEL_CHEAPER:-}
       MODEL_PRICES: ${MODEL_PRICES:-}
+      # What Homing keeps of each call an assistant makes: shape, full or off. See docs/deployment.md.
+      ASSISTANT_CALLS: ${ASSISTANT_CALLS:-}
     ports:
       - "127.0.0.1:${HOMING_PORT:-4100}:4100"
     depends_on:

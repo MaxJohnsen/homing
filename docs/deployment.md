@@ -37,6 +37,7 @@ Put them in `.env`, next to `compose.yaml`.
 | `HOMING_TRUSTED_PROXIES` | The reverse proxies in front of Homing, as addresses or ranges. Only they can say who a client is, with `X-Forwarded-For` |
 | `HOMING_ASSISTANT_SITES` | The sites whose assistants may connect, by the host of their client metadata document. Defaults to `claude.ai,chatgpt.com`; `*` allows any |
 | `HOMING_PASSWORDS` | `off` turns off signing in with a password. Passkeys always work |
+| `ASSISTANT_CALLS` | What Homing keeps of each call an assistant makes: `shape`, the default, without a word of what was asked or answered; `full`, with them; or `off`, nothing. See [The record of assistants' calls](#the-record-of-assistants-calls) |
 | `SMTP_URL` | For sending invites and sign-in links by email, such as `smtps://user:password@smtp.example.com`. Without it, Homing sends no email |
 | `HOMING_EMAIL_FROM` | Who Homing's email comes from, such as `Homing <homing@example.com>` |
 | `MICROSOFT_CLIENT_ID` | Lets people connect their Microsoft 365 or Outlook.com mailbox: the application (client) ID of this Homing's app registration. See [Microsoft 365](#microsoft-365) |
@@ -53,6 +54,20 @@ Put them in `.env`, next to `compose.yaml`.
 | `MODEL_DEFAULT` | The model for understanding and upkeep. On OpenRouter it defaults to `anthropic/claude-sonnet-5.5`; elsewhere it's required |
 | `MODEL_CHEAPER` | The model for simple sorting. On OpenRouter it defaults to `anthropic/claude-haiku-5.5`; elsewhere to `MODEL_DEFAULT` |
 | `MODEL_PRICES` | Prices for models Homing doesn't know, in dollars per million tokens in and out, each with any dearer prices from so many tokens on, such as `gpt-6.1-sol=2/10,4/15@272000,gpt-6-luna=0.1/0.5` |
+
+## The record of assistants' calls
+
+Homing keeps a record of each call an assistant makes, so you can see how assistants use it: which tool and action, how long it took and how large the answer was, how it ended, which inputs were given and how long each was, and how much the answer held, such as how many emails a search found. By default it keeps none of the words asked or answered. Each record is its person's own, and goes after 90 days. They're in the `assistant_calls` table, which the admin role reads, such as with `docker compose exec db psql -U homing`.
+
+`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
+
+Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 90 days old. To clear them now:
+
+```sh
+docker compose exec db psql -U homing -c "update assistant_calls set request = null, answer = null, cut_from = null where request is not null or answer is not null"
+```
+
+A record keeps at most 16 KB of the shape of what was asked; a larger one is kept as how large it was. With `full`, the request and the answer are each cut at 200 KB, and `cut_from` says the full size of each one that was cut. Records not yet written when Homing stops, as in a restart or an update, are lost.
 
 ## Microsoft 365
 

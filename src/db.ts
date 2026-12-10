@@ -1,4 +1,5 @@
 import postgres from 'postgres';
+import type { Refusal } from './calls.ts';
 
 export type Sql = postgres.Sql;
 
@@ -63,9 +64,15 @@ export async function withPrincipal<T>(
   })) as T;
 }
 
-/** Homing refused an operation the principal isn't allowed to perform. */
+/** Homing refused an operation the principal isn't allowed to perform, and which refusal it is, for the record of an assistant's call. */
 export class AccessDenied extends Error {
   override name = 'AccessDenied';
+  readonly refusal: Refusal;
+
+  constructor(message: string, refusal: Refusal = 'not allowed') {
+    super(message);
+    this.refusal = refusal;
+  }
 }
 
 export function personOf(principal: Principal): string | undefined {

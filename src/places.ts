@@ -8,6 +8,7 @@
 // even that it's there.
 
 import type { AgentPrincipal } from './assistants.ts';
+import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
 import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
@@ -214,6 +215,22 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
  * when its owner withdrew a permission.
  */
 export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'refused' | 'failed';
+
+/** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
+export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
+  ({
+    'needs attention': 'needs attention',
+    'not set up': 'unreachable',
+    'not allowed': 'needs permission',
+    withdrawn: 'needs permission',
+    slow: 'unreachable',
+    unreachable: 'unreachable',
+    refused: 'refused there',
+    failed: 'refused there',
+    removed: 'not found',
+    'not there': 'not found',
+    'never read': 'never read',
+  } as const)[problem];
 
 /** Whether the system granted a connection every permission something needs. */
 export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined) => (needs ?? []).every((scope) => place.scopes.includes(scope));
@@ -494,19 +511,19 @@ async function inOrder<T>(
  * its address, or their only one. Without any, the space of a place of theirs where they'd allow it,
  * through a connection to a system that has the kind, such as their mailbox's, if there is one.
  */
-export async function placeToAct(s: Session, connectors: Connectors, kind: string, action: string, named: string | undefined): Promise<Place | { refused: string; allowIn?: Place }> {
+export async function placeToAct(s: Session, connectors: Connectors, kind: string, action: string, named: string | undefined): Promise<Place | { refused: string; refusal: Refusal; allowIn?: Place }> {
   const all = await placesFor(s);
   const places = all.filter((place) => place.kind === kind && Object.hasOwn(kindOf(connectors.get(place.connector), kind)?.actions ?? {}, action));
   const words = wordsOf([...connectors.values()].find((connector) => kindOf(connector, kind)), kind);
   if (named !== undefined) {
     const wanted = named.trim().toLowerCase();
     const found = places.find((place) => place.address.toLowerCase() === wanted);
-    return found ?? { refused: `There is no ${words.place} with that address that you can see. Name it by its address, as \`context\` gives it.` };
+    return found ?? { refused: `There is no ${words.place} with that address that you can see. Name it by its address, as \`context\` gives it.`, refusal: 'not found' };
   }
   if (places.length === 1) return places[0];
-  if (places.length > 1) return { refused: `The user has ${places.length} ${words.places} connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.` };
+  if (places.length > 1) return { refused: `The user has ${places.length} ${words.places} connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.`, refusal: 'bad input' };
   const allowIn = all.find((place) => kindOf(connectors.get(place.connector), kind) && connectors.get(place.connector)?.acting?.some((scope) => !place.scopes.includes(scope)));
-  return { refused: `The user has no ${words.place} connected to Homing.`, allowIn };
+  return { refused: `The user has no ${words.place} connected to Homing.`, refusal: allowIn ? 'needs permission' : 'not found', allowIn };
 }
 
 /** What an action gave, or why Homing couldn't do it, with how long the system asked Homing to wait. */
@@ -613,6 +630,13 @@ export interface KeptSource {
 /** Why Homing can't keep an item as a source, for the assistant to tell the person. */
 export class SourceRefused extends Error {
   override name = 'SourceRefused';
+  /** Which refusal it is, for the record of an assistant's call. */
+  readonly refusal: Refusal;
+
+  constructor(message: string, refusal: Refusal = 'bad input') {
+    super(message);
+    this.refusal = refusal;
+  }
 }
 
 /**
@@ -623,21 +647,21 @@ export class SourceRefused extends Error {
 export async function keepSource(broker: Broker, principal: AgentPrincipal, reference: string, words?: string): Promise<KeptSource> {
   const connector = connectorOf(broker.connectors, reference);
   const named = wordsOf(connector);
-  if (!connector) throw new SourceRefused(noItem(named));
+  if (!connector) throw new SourceRefused(noItem(named), 'not found');
   const ref = parseReference(broker.connectors, reference);
   if (!ref) throw new SourceRefused(`"${reference.trim()}" isn't ${named.anItem}'s reference. They look like ${connector.id}:…:…, as \`search\` and \`read\` give them.`);
   // Nothing is kept of a kind whose items aren't sources, by the place's own kind, and the system isn't asked.
   const cited = await placeNamed(broker, principal, ref);
-  if (!cited) throw new SourceRefused(noItem(named));
+  if (!cited) throw new SourceRefused(noItem(named), 'not found');
   const its = wordsOf(connector, cited.kind);
   if (!its.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${its.anItem} as a source. Save what the user wants kept without it.`);
   const read = await readFor(broker, principal, ref, { related: false });
-  if (!read) throw new SourceRefused(noItem(named));
-  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`);
+  if (!read) throw new SourceRefused(noItem(named), 'not found');
+  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`, problemRefusal(read.problem));
   const { item, place } = read;
   // A name Homing didn't look up this time would be kept as nobody's, so nothing is kept until it has them all.
   const unnamed = item.namesNotLookedUp ?? 0;
-  if (unnamed) throw new SourceRefused(`Nothing was saved: Homing didn't look up ${unnamed} ${unnamed === 1 ? 'name' : 'names'} in the ${its.item} this time. Try again in a moment.`);
+  if (unnamed) throw new SourceRefused(`Nothing was saved: Homing didn't look up ${unnamed} ${unnamed === 1 ? 'name' : 'names'} in the ${its.item} this time. Try again in a moment.`, 'unreachable');
   return {
     spaceId: place.space,
     reference: referenceTo(place, item.envelope.id || ref.id),

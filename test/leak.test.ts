@@ -6,9 +6,10 @@
 // notes in their personal space, moved out and back, a
 // shared and a private rule for their client, a skill, a rule their assistant proposed and
 // they haven't decided yet, their work mailbox connected in their client's
-// space, only for them, and a call to Homing's model about their client. A repository one adds
-// through their GitHub account is theirs alone, even beside a colleague. Each tries to read and
-// change the other's, in three ways: through Homing, through Homing with
+// space, only for them, a call to Homing's model about their client, and the
+// record of a call their assistant made. A repository one adds through their
+// GitHub account is theirs alone, even beside a colleague. Each tries to read and change the
+// other's, in three ways: through Homing, through Homing with
 // row-level security off, and straight against the database with Homing's
 // filters bypassed. So each layer is shown to refuse on its own. Then two
 // people signed in to the app try the same through its endpoints, and a
@@ -83,6 +84,8 @@ interface Client {
   connection: { id: string; place: string; calendar: string; address: string; account: string; send: string; use: string };
   /** A call to Homing's model for them, carrying the client's space. */
   modelCall: string;
+  /** The session of the record of a call their assistant made, about the client. */
+  assistantCall: string;
 }
 
 let acme: Client;
@@ -280,7 +283,7 @@ for (const [layer, sql] of [
           assert.deepEqual(await placesFor(s, target.space), []);
           // Nor lists the other's calendar by its address, which answers as one that doesn't exist.
           for (const named of [target.connection.address, 'nobody@nowhere.test']) {
-            assert.deepEqual(await placeToAct(s, connectorsFor({}), 'calendar', 'list', named), { refused: 'There is no calendar with that address that you can see. Name it by its address, as `context` gives it.' });
+            assert.deepEqual(await placeToAct(s, connectorsFor({}), 'calendar', 'list', named), { refused: 'There is no calendar with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' });
           }
         }, sql);
         const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({}) };
@@ -294,6 +297,7 @@ for (const [layer, sql] of [
           assert.deepEqual(await listStretch(broker, { person: me.id, agent: 'Claude', clientId: 'claude' }, input, () => ''), {
             outcome: 'refused',
             text: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.',
+            refusal: 'not found',
           });
         }
       }
@@ -407,7 +411,7 @@ for (const [layer, sql] of [
 
 describe('straight against the database', () => {
   test('each person reads only their own client’s rows', async () => {
-    for (const { name, person, space, pages: ownPages, items, folded, rules: ownRules, skill, source, proposal, connection, modelCall } of [acme, beta]) {
+    for (const { name, person, space, pages: ownPages, items, folded, rules: ownRules, skill, source, proposal, connection, modelCall, assistantCall } of [acme, beta]) {
       await as(person, async (s) => {
         const texts = await s.tx`select body from content where kind = 'text' order by created_at`;
         const removals = await s.tx`select supersedes, folded_into from content where kind = 'removed' and folded_into is not null`;
@@ -434,6 +438,7 @@ describe('straight against the database', () => {
         const readings = await s.tx`select account, never_read from readings`;
         const modelCalls = await s.tx`select id, spaces from model_calls`;
         const moves = await s.tx`select page_id, moved_from from page_moves order by at`;
+        const assistantCalls = await s.tx`select session, space_id from assistant_calls`;
 
         assert.deepEqual(texts.map((row) => row.body), bodies([...items, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())));
         assert.deepEqual(removals.map((row) => [row.supersedes, row.foldedInto]), [[folded[1].id, items.at(-1)!.id]]);
@@ -461,6 +466,7 @@ describe('straight against the database', () => {
         assert.deepEqual(readings.map((row) => [row.account, row.neverRead.map((entry: { sender?: string }) => entry.sender)]), [[connection.account, [undefined, `news@${connection.address.split('@')[1]}`]]]);
         assert.deepEqual(modelCalls.map((row) => [row.id, row.spaces]), [[modelCall, [space]]]);
         assert.deepEqual(moves.map((row) => [row.pageId, row.movedFrom]), [[ownPages[1], person.personalSpaceId], [ownPages[1], space]]);
+        assert.deepEqual(assistantCalls.map((row) => [row.session, row.spaceId]), [[assistantCall, space]]);
       });
       // Nobody reads credentials at all, not even their own: only the functions that use them do.
       await assert.rejects(as(person, (s) => s.tx`select * from credentials`), refused);
@@ -851,6 +857,27 @@ describe('straight against the database', () => {
     assert.deepEqual(usable.map((row) => row.proname), []);
   });
 
+  test('nobody keeps a record of a call for someone else, and nobody changes or deletes one, not even their own', async () => {
+    const call = (who: Person) => ({ private_to: who.id, at: new Date(), session: 'Way in', nth: 1, tool: 'search', ms: 1, bytes: 1, outcome: 'answered', asked: '{}', held: '{}' });
+    for (const { intruder, target } of attempts()) {
+      const me = intruder.person;
+      // Not for the other client's person, as themselves or through their assistant, nor for themselves through an assistant.
+      for (const who of [me, { ...me, direct: true as const }, { ...me, agent: 'Claude' }] as Principal[]) {
+        await assert.rejects(as(who, (s) => s.tx`insert into assistant_calls ${s.tx(call(target.person))}`), refused);
+      }
+      await assert.rejects(as({ ...me, agent: 'Claude' }, (s) => s.tx`insert into assistant_calls ${s.tx(call(me))}`), refused);
+      // Nor changes or deletes one, the other's or their own: Homing's role can't.
+      for (const who of [me, { ...me, direct: true as const }] as Principal[]) {
+        for (const owner of [target.person, me]) {
+          await assert.rejects(as(who, (s) => s.tx`update assistant_calls set tool = 'act' where private_to = ${owner.id}`), refused);
+          await assert.rejects(as(who, (s) => s.tx`delete from assistant_calls where private_to = ${owner.id}`), refused);
+        }
+      }
+    }
+    assert.equal((await admin`select from assistant_calls where session = 'Way in'`).length, 0);
+    assert.deepEqual((await admin`select session from assistant_calls where private_to in ${admin([acme.person.id, beta.person.id])} order by session`).map((row) => row.session).sort(), [acme.assistantCall, beta.assistantCall].sort());
+  });
+
   test('Homing’s role is restricted, and every table it can read is protected', async () => {
     const [role] = await db`select rolsuper, rolbypassrls from pg_roles where rolname = current_user`;
     assert.deepEqual(role, { rolsuper: false, rolbypassrls: false });
@@ -935,7 +962,13 @@ async function client(
     await s.tx`select settle_model_call(${call}::uuid, 'done', 0.0002, 'provider', 900, 40)`;
     return call;
   });
-  return { ...client, items: [...client.items, joined], folded, proposal, connection, modelCall };
+  // The record of a call their assistant made in the client's space, kept as Homing keeps it, as the person.
+  const assistantCall = crypto.randomUUID();
+  await as(p, (s) => s.tx`
+    insert into assistant_calls (private_to, at, session, nth, client, tool, space_id, ms, bytes, outcome, asked, held)
+    values (${p.id}, now(), ${assistantCall}, 1, 'Claude', 'context', ${client.space}, 40, 900, 'answered', ${s.tx.json({ request: { chars: 20, words: 4 } })}, ${s.tx.json({ knowledge: 2 })})
+  `);
+  return { ...client, items: [...client.items, joined], folded, proposal, connection, modelCall, assistantCall };
 }
 
 /** Someone's work mailbox, connected in a space only for them, as signing in to Microsoft leaves it. */
