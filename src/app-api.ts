@@ -1070,12 +1070,13 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const accounts = [...new Set(found.map((place) => place.connection.id))];
         const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
         found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
+        const connectors = connectorsData(app.connectors);
         json(res, 200, {
           microsoft,
           slack,
-          connectors: connectorsData(app.connectors),
+          connectors,
           // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
-          looksAfter: !microsoft && !slack && (await looksAfter()),
+          looksAfter: !connectors.length && (await looksAfter()),
           places: found.map((place) => ({
             id: place.id,
             kind: place.kind,
@@ -1120,9 +1121,10 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (route.name === 'choose place' && typeof body.resource !== 'string') return answer(res, 400, { field: 'resource', message: `Choose one of the ${connector.kinds[route.kind].words.places}.` });
         try {
           if (route.name === 'places to choose') {
-            // What the account reaches now, as the system lists it, each saying whether it's in this space already.
+            // What the account reaches now, as the system lists it, by name, each saying whether it's in this space already.
             const places = await placesToChoose(app, { person }, route.connection, route.kind);
             if (!places) return answer(res, 404, nothing);
+            places.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
             json(res, 200, { places: places.map((place) => ({ ...place, added: added.includes(place.resource) })) });
           } else {
             // Only one the account reaches now, as the system lists it, added on the person's private side of the space.
@@ -1311,20 +1313,22 @@ function connectionData(connectors: Connectors, connection: Connection) {
   const { id, provider, address, name, status, connectedAt, refreshedAt } = connection;
   const connector = connectors.get(provider);
   const service = connector?.name ?? provider;
+  // Whose page signing in again is on, such as Microsoft's.
+  const vendor = connector?.vendor ?? service;
   // Whether Homing may act with it, or null where there's nothing more to allow.
   const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
-  return { id, provider, service, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
+  return { id, provider, service, vendor, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
 }
 
 /**
- * The systems this Homing is set up to reach, for the app to offer connecting: each by its id and
- * name, with the kinds of place a person chooses there, as Homing words them, and where they let
- * Homing reach more of them on the system's own page.
+ * The systems this Homing is set up to reach, for the app to offer connecting: each by its id, its
+ * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
+ * words them, and where they let Homing reach more of them on the system's own page.
  */
 function connectorsData(connectors: Connectors) {
   return [...connectors.values()]
     .filter((connector) => connector.ready)
-    .map((connector) => ({ id: connector.id, name: connector.name, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: more ?? null })) }));
+    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: more ?? null })) }));
 }
 
 /** The kinds of place a person chooses among those their account reaches, in a system this Homing is set up to reach. */

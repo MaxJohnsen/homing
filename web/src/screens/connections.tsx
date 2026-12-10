@@ -1,13 +1,13 @@
-import { Fragment, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
 import { Check, Copy, Hash, Lock, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
-import { MicrosoftLogo } from '@/components/provider-logos';
+import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
 import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import { vendorOf, type AccountConnectionData, type ConnectedAccountsData, type ConnectionNotice, type DoneData, type NeverReadData, type NeverReadEntry, type PlaceData, type SpaceConnectionsData } from '@/lib/connections';
+import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, PlaceData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -19,17 +19,23 @@ export interface ConnectionActions {
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
+  /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, or why the service couldn't list them. */
+  toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[] } | { problem: string }>;
+  /** Adds one of them to this space, only for you. */
+  choose: (connectionId: string, kind: string, resource: string) => Promise<string | undefined>;
 }
 
 const deploymentGuide = 'https://github.com/MaxJohnsen/homing/blob/main/docs/deployment.md#microsoft-365';
 
-/** Said once, after coming back from the service's page, such as Microsoft's. */
-const notices = (vendor: string): Record<ConnectionNotice, { text: string; problem: boolean }> => ({
-  connected: { text: 'Connected. Only you see it.', problem: false },
+/** Said once, after coming back from the service's page, such as Microsoft's, which may be one whose places you choose next, such as repositories. */
+const notices = (vendor: string, chosen?: string): Record<ConnectionNotice, { text: string; problem: boolean }> => ({
+  connected: { text: chosen ? `Connected. Only you see it. Now choose the ${chosen} Homing may read here.` : 'Connected. Only you see it.', problem: false },
   declined: {
     text: vendor === 'Slack'
       ? 'Nothing was connected, because Slack didn’t let Homing in. If your workspace approves apps first, ask its owners to approve Homing.'
-      : 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.',
+      : vendor === 'Microsoft'
+        ? 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.'
+        : `Nothing was connected, because ${vendor} didn’t let Homing in.`,
     problem: true,
   },
   'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
@@ -47,7 +53,9 @@ const notices = (vendor: string): Record<ConnectionNotice, { text: string; probl
  * sees it here, or that it's there.
  */
 export function Connections({ space, data, notice, from, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; from?: string; actions?: ConnectionActions }) {
-  const shown = notice && notices(vendorOf(from))[notice];
+  // Said in the words of the service the person went to, or Microsoft's when the browser didn't keep which.
+  const went = data.connectors.find((connector) => connector.id === from);
+  const shown = notice && notices(went?.vendor ?? 'Microsoft', went?.chosen.length ? placesOf(went) : undefined)[notice];
   return (
     <div className="flex max-w-2xl flex-col gap-10">
       <Section
@@ -69,9 +77,21 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
           </ul>
         )}
       </Section>
-      {data.microsoft && <Connect space={space} first={!data.places.some((place) => place.kind === 'mailbox')} connect={actions?.connect} />}
-      {data.slack && <ConnectSlack space={space} connect={actions?.connect} />}
-      {!data.microsoft && !data.slack && <NotSetUp looksAfter={data.looksAfter} />}
+      {data.connectors.map((connector) =>
+        connector.id === 'microsoft' ? <Connect key={connector.id} space={space} first={!data.places.some((place) => place.kind === 'mailbox')} connect={actions?.connect} />
+        : connector.id === 'slack' ? <ConnectSlack key={connector.id} space={space} connect={actions?.connect} />
+        : connector.chosen.length > 0 && (
+          <ChoosePlaces
+            key={connector.id}
+            space={space}
+            connector={connector}
+            accounts={data.choosing.filter((account) => account.connection.provider === connector.id)}
+            open={notice === 'connected' && from === connector.id}
+            actions={actions}
+          />
+        ),
+      )}
+      {data.connectors.length === 0 && <NotSetUp looksAfter={data.looksAfter} />}
     </div>
   );
 }
@@ -105,11 +125,13 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
         <span className="pt-1"><ServiceMark provider={connection.provider} /></span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{connection.address}</span>
+            <span className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{place.name ?? connection.address}</span>
             <OnlyYou />
           </div>
           <span className="text-sm text-pretty text-muted-foreground">
-            {first ? `${whatItIs(place)} Connected on ${dateOf(connection.connectedAt)}.` : `${connection.service} ${place.kind}. Added on ${dateOf(place.addedAt)}.`}
+            {place.name
+              ? `${connection.service} ${place.kind}, through your account ${connection.address}.${first ? mayDo(connection) : ''} Added on ${dateOf(place.addedAt)}.`
+              : first ? `${whatItIs(place)} Connected on ${dateOf(connection.connectedAt)}.` : `${connection.service} ${place.kind}. Added on ${dateOf(place.addedAt)}.`}
             {place.reading && ` Your assistant has read it in order from ${dateOf(place.reading.began)} up to ${dateOf(place.reading.reached)}.`}
           </span>
         </div>
@@ -126,7 +148,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
       {place.done && place.done.length > 0 && <DoneLately place={place} done={place.done} />}
       {connection.status === 'needs attention' && (
-        <p className="text-sm text-destructive">{vendorOf(connection.provider)} stopped letting Homing in, so it isn’t used until you sign in again.</p>
+        <p className="text-sm text-destructive">{connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again.</p>
       )}
       {notAllowed(place) && (
         <p className="text-sm text-destructive">Microsoft no longer lets Homing act for you, so it isn’t used until you allow it again.</p>
@@ -145,7 +167,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {actions && removing && (
         <div role="group" aria-label={`Remove from ${here}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
           <p className="text-sm">
-            Homing stops using the {place.kind} of {connection.address} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you revoke it in{' '}
+            Homing stops using the {place.kind} {place.name ?? `of ${connection.address}`} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you revoke it in{' '}
             <Link href="/account" className={cn('rounded-sm underline underline-offset-[3px]', focusRing)}>your account</Link>.
           </p>
           <div className="flex flex-wrap gap-2">
@@ -373,10 +395,14 @@ function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
 
 /** "Microsoft 365 mailbox. Homing may read mail.", with everything Homing may do with the account. */
 function whatItIs(place: PlaceData): string {
-  const { service, can } = place.connection;
+  return `${place.connection.service} ${place.kind}.${mayDo(place.connection)}`;
+}
+
+/** " Homing may read mail.", with everything Homing may do with the account, or nothing when there's nothing to say. */
+function mayDo({ can }: ConnectionData): string {
   // What Homing may do has "and" in it, so the last joins with a comma too.
   const may = can.length > 2 ? `${can.slice(0, -1).join(', ')}, and ${can.at(-1)}` : listed(can);
-  return `${service} ${place.kind}.${can.length ? ` Homing may ${may}.` : ''}`;
+  return can.length ? ` Homing may ${may}.` : '';
 }
 
 /** "Acme", "Acme and Beta", "Acme, Beta and your personal space". */
@@ -465,9 +491,210 @@ function ConnectSlack({ space, connect }: { space: SpaceData; connect?: Connecti
   );
 }
 
-/** The service's mark beside what's connected: Microsoft's own, and for Slack a plain sign of a channel. */
+/** What you choose at a service, as Homing words it: "repositories". */
+const placesOf = (connector: ConnectorData) => listed(connector.chosen.map((kind) => kind.places));
+
+/**
+ * A service whose places you choose among those your account reaches, such as GitHub's repositories:
+ * connecting your account there, only for you, on the service's own page, then adding them to this
+ * space from each of your accounts there, now or any time later.
+ */
+function ChoosePlaces({ space, connector, accounts, open, actions }: { space: SpaceData; connector: ConnectorData; accounts: ChoosingData[]; open: boolean; actions?: ConnectionActions }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const places = placesOf(connector);
+  const go = async () => {
+    if (!actions) return;
+    setBusy(true);
+    setProblem(undefined);
+    const answer = await actions.connect(undefined, false, connector.id);
+    // On its way to the service, the page stays busy until it's gone.
+    if (answer) {
+      setProblem(answer);
+      setBusy(false);
+    }
+  };
+  const nobody = space.private
+    ? 'Nobody else can see them.'
+    : `Nobody else in ${space.name} can see the ${places} you add, what Homing reads from them, or that they’re there.`;
+  return (
+    <Section
+      title={accounts.length ? `Add ${places} from ${connector.name}` : `Connect ${connector.name}`}
+      tone="raised"
+      description={accounts.length
+        ? `Homing reads the ones you add as they are on ${connector.vendor}, when your assistant asks.`
+        : `Sign in on ${connector.vendor}’s own page, then add the ${places} Homing may read here, from those your account reaches. Homing reads them when your assistant asks.`}
+    >
+      <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
+        <span className="flex items-center gap-2 text-base font-semibold">
+          <Lock aria-hidden="true" className="size-4 text-private-foreground" />
+          Only for me
+        </span>
+        <span className="pl-6 text-sm text-muted-foreground">{nobody}</span>
+      </div>
+      {accounts.flatMap(({ connection, kinds }) =>
+        connector.chosen
+          .filter((kind) => kinds.includes(kind.kind))
+          .map((kind) => <ChooseFrom key={`${connection.id} ${kind.kind}`} space={space} account={connection} kind={kind} open={open} actions={actions} />),
+      )}
+      <div>
+        {accounts.length ? (
+          <Button variant="outline" size="sm" disabled={busy} onClick={go}>Connect another {connector.name} account</Button>
+        ) : (
+          <Button variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy} onClick={go}>
+            <ServiceMark provider={connector.id} />Connect {connector.name}
+          </Button>
+        )}
+      </div>
+      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening {connector.vendor}’s sign-in…</p>}
+      {problem && <FieldError>{problem}</FieldError>}
+    </Section>
+  );
+}
+
+/** How many places to choose from show at once, and from how many on a filter is offered. */
+const choicesShown = 50;
+const filterFrom = 10;
+
+/**
+ * Adding places of one kind from one of your accounts, such as its repositories: what it reaches now,
+ * by name, on request, with those already here marked, a filter when the list is long, and where on
+ * the service's own page you let Homing reach more. One the service stopped letting Homing into asks
+ * you to sign in again first.
+ */
+function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData; account: ConnectionData; kind: ConnectorData['chosen'][number]; open: boolean; actions?: ConnectionActions }) {
+  const here = space.personal ? 'your personal space' : space.name;
+  const [list, setList] = useState<PlaceToChooseData[]>();
+  const [asking, setAsking] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const [filter, setFilter] = useState('');
+  const [shown, setShown] = useState(choicesShown);
+  const [adding, setAdding] = useState<string>();
+  const [added, setAdded] = useState<string>();
+  const [refused, setRefused] = useState<{ resource: string; text: string }>();
+  const [busy, setBusy] = useState(false);
+  const [signInProblem, setSignInProblem] = useState<string>();
+  const opened = useRef<HTMLDivElement>(null);
+  const usable = account.status === 'connected';
+  const look = async (focus: boolean) => {
+    if (!actions) return;
+    setAsking(true);
+    setProblem(undefined);
+    const answer = await actions.toChoose(account.id, kind.kind);
+    setAsking(false);
+    if ('problem' in answer) return setProblem(answer.problem);
+    setList(answer.places);
+    // Whoever asked for the list lands on it; just back from connecting, it's brought into view.
+    requestAnimationFrame(() => (focus ? opened.current?.focus() : opened.current?.scrollIntoView({ block: 'center' })));
+  };
+  // Just back from connecting, the list is what comes next.
+  useEffect(() => {
+    if (open && usable) void look(false);
+  }, []);
+  const add = async (place: PlaceToChooseData) => {
+    if (!actions) return;
+    setAdding(place.resource);
+    setRefused(undefined);
+    const answer = await actions.choose(account.id, kind.kind, place.resource);
+    setAdding(undefined);
+    if (answer) return setRefused({ resource: place.resource, text: answer });
+    setList((now) => now?.map((one) => (one.resource === place.resource ? { ...one, added: true } : one)));
+    setAdded(place.name);
+  };
+  const signIn = async () => {
+    if (!actions) return;
+    setBusy(true);
+    const answer = await actions.connect(account.id, false, account.provider);
+    if (answer) {
+      setSignInProblem(answer);
+      setBusy(false);
+    }
+  };
+  const words = filter.trim().toLowerCase();
+  const matching = list?.filter((place) => place.name.toLowerCase().includes(words)) ?? [];
+  const id = `choose-${account.id}-${kind.kind}`;
+  const more = kind.more && (
+    <a href={kind.more} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+      {list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
+    </a>
+  );
+  return (
+    <div role="group" aria-labelledby={`${id}-account`} className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <ServiceMark provider={account.provider} />
+        <span id={`${id}-account`} className="min-w-0 flex-1 text-base font-semibold [overflow-wrap:anywhere]">{account.address}</span>
+        {usable && !list && !problem && actions && (
+          <Button variant="outline" size="sm" disabled={asking} onClick={() => look(true)}>Choose {kind.places}</Button>
+        )}
+      </div>
+      {!usable && (
+        <div className="flex flex-col items-start gap-2">
+          <p className="text-sm text-destructive">{account.vendor} stopped letting Homing in, so you can’t add {kind.places} from it until you sign in again.</p>
+          {actions && <Button variant="outline" size="sm" disabled={busy} onClick={signIn}>Sign in again</Button>}
+          {signInProblem && <FieldError>{signInProblem}</FieldError>}
+        </div>
+      )}
+      {asking && <p role="status" className="text-sm text-muted-foreground">Asking {account.vendor} for the {kind.places} {account.address} reaches…</p>}
+      {problem && !asking && usable && (
+        <div className="flex flex-col items-start gap-2">
+          <FieldError>{problem}</FieldError>
+          <Button variant="outline" size="sm" onClick={() => look(true)}>Try again</Button>
+        </div>
+      )}
+      {usable && list && list.length === 0 && !asking && (
+        <div ref={opened} tabIndex={-1} className="flex flex-col items-start gap-2 rounded-sm outline-none">
+          <p className="text-sm text-pretty">There are no {kind.places} to add yet: on {account.vendor}, Homing isn’t let into any that {account.address} can read.</p>
+          {more && <p className="text-sm text-pretty text-muted-foreground">{more}, then look again. In an organization, its owners may need to approve it first.</p>}
+          <Button variant="outline" size="sm" onClick={() => look(true)}>Look again</Button>
+        </div>
+      )}
+      {usable && list && list.length > 0 && (
+        <div ref={opened} tabIndex={-1} aria-label={`The ${kind.places} ${account.address} reaches`} className="flex flex-col gap-2 rounded-sm outline-none">
+          {list.length > filterFrom && (
+            <>
+              <label htmlFor={`${id}-filter`} className="sr-only">Filter the {kind.places} by name</label>
+              <Input id={`${id}-filter`} type="search" value={filter} onChange={(event) => { setFilter(event.target.value); setShown(choicesShown); }} placeholder="Filter by name" />
+            </>
+          )}
+          {matching.length === 0 ? (
+            <p className="text-sm">None of them has “{filter.trim()}” in its name.</p>
+          ) : (
+            <ul className="flex flex-col gap-1.5">
+              {matching.slice(0, shown).map((place) => (
+                <li key={place.resource} className="flex flex-col gap-1 rounded-lg bg-card py-1 pr-1 pl-3">
+                  <div className="flex min-h-8 items-center gap-3">
+                    <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{place.name}</span>
+                    {place.added ? (
+                      <span className="flex items-center gap-1 pr-2 text-sm text-muted-foreground">
+                        <Check aria-hidden="true" className="size-4" />Added
+                      </span>
+                    ) : (
+                      <Button variant="outline" size="sm" aria-label={`Add ${place.name} to ${here}`} disabled={adding !== undefined} onClick={() => add(place)}>Add</Button>
+                    )}
+                  </div>
+                  {refused?.resource === place.resource && <FieldError className="pb-1">{refused.text}</FieldError>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {matching.length > shown && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <p className="text-sm text-muted-foreground">Showing 1–{shown} of {matching.length.toLocaleString('en-US')} {kind.places}.</p>
+              <Button variant="outline" size="sm" onClick={() => setShown(shown + choicesShown)}>Show {Math.min(choicesShown, matching.length - shown)} more</Button>
+            </div>
+          )}
+          {more && <p className="text-sm text-pretty text-muted-foreground">Not in the list? {more}.</p>}
+          <p role="status" className="sr-only">{added && `${added} is added to ${here}, only for you.`}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The service's mark beside what's connected: Microsoft's and GitHub's own, and for Slack a plain sign of a channel. */
 function ServiceMark({ provider }: { provider?: string }) {
-  return provider === 'slack' ? <Hash aria-hidden="true" className="size-4 text-muted-foreground" /> : <MicrosoftLogo />;
+  if (provider === 'slack') return <Hash aria-hidden="true" className="size-4 text-muted-foreground" />;
+  return provider === 'github' ? <GitHubLogo /> : <MicrosoftLogo />;
 }
 
 /** Without Microsoft set up, whoever looks after Homing learns how, and nobody is offered what can't work. */
@@ -557,7 +784,7 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
       {connection.status === 'needs attention' && (
         <div className="flex flex-col items-start gap-2">
           <p className="text-sm text-destructive">
-            {vendorOf(connection.provider)} stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
+            {connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
           </p>
           {actions && spaces.length > 0 && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.signInAgain(spaces[0].id, connection.id, connection.provider))}>Sign in again</Button>

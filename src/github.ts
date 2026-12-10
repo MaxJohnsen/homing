@@ -162,7 +162,7 @@ function asking(settings: GitHubSettings, token: string, signal: AbortSignal): A
 
 /**
  * The repositories the person can choose: those of every installation of the app they can see, as
- * GitHub lists them, which are the ones the app was installed on that they can read, by name.
+ * GitHub lists them, which are the ones the app was installed on that they can read.
  */
 async function repositoriesOf(get: Asking): Promise<{ resource: string; name: string }[]> {
   const found = new Map<string, string>();
@@ -173,7 +173,7 @@ async function repositoriesOf(get: Asking): Promise<{ resource: string; name: st
       found.set(String(one.id), one.full_name);
     }
   }
-  return [...found].map(([resource, name]) => ({ resource, name })).sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+  return [...found].map(([resource, name]) => ({ resource, name }));
 }
 
 /** Every page of one of GitHub's lists, until it has as many as GitHub says there are, or a page with fewer than asked for. */

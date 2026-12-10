@@ -89,7 +89,8 @@ async function world() {
   const newest = github.commit(handbook, { 'status/B2.md': b2 }, { message: 'B2: move the review', at: new Date('2026-12-04T13:02:00Z') });
   github.commit(site, { 'index.html': '<h1>Acme</h1>' });
   github.commit(budget, { 'budget.md': 'Beta budget 2027' });
-  const installation = github.install(org, [handbook, site, payroll]);
+  // GitHub lists them in the order they were given to the app, which isn't by name.
+  const installation = github.install(org, [site, handbook, payroll]);
   github.install(`beta-${org}`, [budget]);
   const connection = await connect(ana, acme, accounts.ana);
   const chosen = await ana.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`, { resource: String(handbook.id) });
@@ -111,12 +112,15 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
 
   // The space's Connections shows the repository by its name, through her GitHub account.
   const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
-  assert.deepEqual(listed.connectors.map((connector: { id: string }) => connector.id), ['github']);
+  assert.deepEqual(listed.connectors.map((connector: { id: string; vendor: string }) => [connector.id, connector.vendor]), [['github', 'GitHub']]);
   assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: `${github.url}/apps/homing-test/installations/new` }]);
-  assert.deepEqual(listed.places.map((shown: { kind: string; name: string; connection: { service: string; can: string[] } }) => [shown.kind, shown.name, shown.connection.service, shown.connection.can]), [
-    ['repository', `${org}/handbook`, 'GitHub', ['read the repositories you add']],
+  assert.deepEqual(listed.places.map((shown: { kind: string; name: string; connection: { service: string; vendor: string; can: string[] } }) => [shown.kind, shown.name, shown.connection.service, shown.connection.vendor, shown.connection.can]), [
+    ['repository', `${org}/handbook`, 'GitHub', 'GitHub', ['read the repositories you add']],
   ]);
   assert.deepEqual(listed.choosing.map((one: { connection: { id: string }; kinds: string[] }) => [one.connection.id, one.kinds]), [[connection, ['repository']]]);
+  // With GitHub to connect, whoever looks after this Homing isn't told how to set up something first.
+  await admin`update people set instance_admin = true where id = ${ana.id}`;
+  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.looksAfter, false);
 
   const claude = await assistantOf(ana);
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
@@ -171,7 +175,7 @@ test('only repositories the app was installed on and Ana can read are offered, a
   const { ana, acme, org, site, payroll, plans, budget, installation, connection, handbook } = await world();
   const choose = (resource?: string) => ana.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`, resource === undefined ? undefined : { resource });
 
-  // The handbook, already in Acme, and the site; not payroll, which she can't read, nor plans, which the app wasn't installed on, nor Beta's budget.
+  // The handbook, already in Acme, and the site, by name; not payroll, which she can't read, nor plans, which the app wasn't installed on, nor Beta's budget.
   const offered = await choose();
   assert.equal(offered.status, 200, JSON.stringify(offered.body));
   assert.deepEqual(offered.body.places, [
