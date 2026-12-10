@@ -257,8 +257,9 @@ type Remembered = { sort: 'channel'; name: string | null; private: boolean; shar
  * so it asks Slack for each once in that time, not for each message or use: a name changed meanwhile
  * shows once it's forgotten. Of a hundred connections at most, the oldest forgotten first, 2,000 of
  * each. Someone Slack refuses to show is remembered too, as someone unknown. A conversation a message
- * mentions that Slack says isn't there is remembered apart, for mentions only: the conversation being
- * read is always asked, since it may be there for the person a moment later, once they joined it.
+ * mentions that Slack refuses to show, or says isn't there, is remembered apart as not there, for
+ * mentions only: the conversation being read is always asked, since it may be there for the person a
+ * moment later, once they joined it.
  */
 interface Known {
   until: number;
@@ -358,15 +359,19 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
       const name = typeof channel.name === 'string' ? oneLine(channel.name) : '';
       return { sort: 'channel' as const, name: name || null, private: channel.is_private === true || channel.is_group === true, shared: channel.is_ext_shared === true || channel.is_pending_ext_shared === true };
     });
-  // A conversation a message mentions, which anyone posting through Slack's API may make up: one Slack said isn't there is
-  // remembered as that, and at most so many others are asked for, so mentions can't use up what a use may ask.
+  // A conversation a message mentions, which anyone posting through Slack's API may make up: one Slack refuses to show, for
+  // whatever reason, as people are, is remembered as not there, and at most so many others are asked for, so mentions can't
+  // use up what a use may ask. A token it refuses is everyone's problem.
   let mentionsAsked = 0;
   const mention = async (id: string): Promise<Remembered | null> => {
     const found = known.conversations.get(id);
     if (found) return found;
     if (known.absent.has(id)) return null;
     if (++mentionsAsked > mentionsLookedUp) throw new AskedEnough();
-    const answer = await conversation(id);
+    const answer = await conversation(id).catch((error: unknown) => {
+      if (error instanceof SlackRefused && !tokenRefused.has(error.code)) return null;
+      throw error;
+    });
     if (answer === null && known.absent.size < namesKnown) known.absent.add(id);
     return answer;
   };
@@ -421,9 +426,9 @@ const threadLength = 100;
 const before = 10;
 
 /**
- * A name Homing didn't look up this time, since Slack didn't answer for it, the use had asked as much
- * as it may, or, for a channel mentioned, had asked about as many mentioned as it may, or Slack refused
- * it for another reason than that it isn't there: never someone Slack won't show.
+ * A name Homing didn't look up this time, since Slack didn't answer for it or asked Homing to wait, or
+ * the use had asked as much as it may, or, for a channel mentioned, had asked about as many mentioned
+ * as it may: never someone or a channel Slack won't show.
  */
 const notLookedUp = Symbol('not looked up');
 
@@ -452,9 +457,9 @@ export async function readMessage(use: Using, id: string, { related }: { related
   // named: who the conversation is named by, who wrote what it shows, and then who's mentioned there.
   const people = [...new Set([...('people' in where ? where.people : []), ...shown.flatMap(writers), ...shown.flatMap((raw) => mentioned(raw).people)])];
   const channels = [...new Set(shown.flatMap((raw) => mentioned(raw).channels))].filter((channel) => channel !== conversation);
-  // What Homing didn't look up this time: the use had asked as much as it may, or about as many channels mentioned, Slack didn't
-  // answer, or it refused a channel mentioned for another reason than that it isn't there. A token it refuses is everyone's problem.
-  const unanswered = (error: unknown) => error instanceof AskedEnough || error instanceof SlackUnreachable || (error instanceof SlackRefused && !tokenRefused.has(error.code));
+  // What Homing didn't look up this time: the use had asked as much as it may, or about as many channels mentioned, or Slack
+  // didn't answer, or asked Homing to wait. What Slack refuses to show is no one it names, and a token it refuses everyone's problem.
+  const unanswered = (error: unknown) => error instanceof AskedEnough || error instanceof SlackUnreachable;
   const lookUp = async <T>(ids: string[], one: (id: string) => Promise<T | null>): Promise<Map<string, T | null | typeof notLookedUp>> => {
     const all = await Promise.all(ids.map((id) => one(id).catch((error: unknown) => (unanswered(error) ? notLookedUp : Promise.reject(error)))));
     return new Map(ids.map((id, at) => [id, all[at]] as const));
@@ -578,9 +583,19 @@ function mentioned(raw: Raw): { people: string[]; channels: string[] } {
   };
 }
 
-/** A message's text as Slack keeps it: its text, or, for one without, as an app's may be, its attachments' text. */
+/** A message's own text as Slack keeps it, or nothing for one without. */
+const ownText = (raw: Raw) => (typeof raw.text === 'string' && raw.text.trim() ? raw.text : '');
+
+/**
+ * A message's text as Slack keeps it: its own, or, for one without, its attachments' text, as an
+ * app's may be, or a message shared into the conversation without a comment.
+ */
 function textIn(raw: Raw): string {
-  if (typeof raw.text === 'string' && raw.text.trim()) return raw.text;
+  return ownText(raw) || attachedText(raw);
+}
+
+/** The text of what a message attaches, such as an app's, or a message shared into the conversation. */
+function attachedText(raw: Raw): string {
   if (!Array.isArray(raw.attachments)) return '';
   return raw.attachments
     .flatMap((attachment: unknown) => {
@@ -622,12 +637,16 @@ function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: 
         return mode !== 'tombstone' && typeof named === 'string' ? [oneLine(named)] : [];
       })
     : [];
+  const own = ownText(raw);
+  const text = own || attachedText(raw);
   return {
     id: thread !== undefined && thread !== raw.ts ? `${conversation}/${thread}/${raw.ts}` : `${conversation}/${raw.ts}`,
     thread: began ? `${conversation}/${raw.ts}` : thread !== undefined ? `${conversation}/${thread}` : null,
     at: timeOf(raw.ts),
     by,
-    text: readable(textIn(raw), names),
+    text: readable(text, names),
+    // Without text of its own, what it says is what it attaches, which chat.ts says.
+    ...(!own && text !== '' && { attached: true }),
     edited: typeof edited === 'string' && tsShape.test(edited) ? timeOf(edited) : null,
     files,
     ...(kind === 'deleted' && { deleted: true }),

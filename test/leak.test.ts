@@ -20,7 +20,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { fileFor, placesFor, placeToAct, readFor } from '../src/places.ts';
+import { fileFor, keepSource, placesFor, placeToAct, readFor } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -1814,10 +1814,11 @@ describe('through a chat', () => {
   // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own, and
   // each one's assistant kept a fact citing a message there. Each tries to find, read, use and remove
   // the other's chat, and what was kept from it, through Homing, with row-level security off too,
-  // through his assistant and the app, and straight against the database.
+  // through his assistant and the app, and straight against the database. Cara, Ana's colleague in
+  // Acme, opens the space where Ana's chat is, so only that it's Ana's keeps her out.
   let slack: SlackStandIn;
   let homing: Homing;
-  let ana: Member, ben: Member;
+  let ana: Member, ben: Member, cara: Member;
   let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson; source: string };
   let bens: typeof anas;
 
@@ -1847,9 +1848,10 @@ describe('through a chat', () => {
   before(async () => {
     slack = await new SlackStandIn().start();
     homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slack: slack.settings(), ...testAssistants });
-    [ana, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben')];
+    [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
     anas = await connectSlack(ana, 'Acme');
     bens = await connectSlack(ben, 'Beta');
+    await as({ ...ana, direct: true }, (s) => addMember(s, anas.space, cara.id));
   });
 
   after(async () => {
@@ -1885,6 +1887,34 @@ describe('through a chat', () => {
         }, sql);
       }
     }
+  });
+
+  test('Cara, in the space where Ana’s chat is, neither reads it nor keeps a source from it, nor finds what Ana kept, with or without row-level security', async () => {
+    const reference = `slack:${anas.place}:${anas.message}`;
+    const principal = { person: cara.id, agent: 'Claude', clientId: 'claude' };
+    for (const sql of [db, admin]) {
+      const asked = { ...slack.asked };
+      // Reading and citing find only a place of her own: Slack isn't asked, and she gets what a reference to nothing gets.
+      assert.equal(await readFor(broker(sql), principal, { connector: 'slack', place: anas.place, id: anas.message }), undefined);
+      await assert.rejects(keepSource(broker(sql), principal, reference, 'Acme launches on 1 March'), { name: 'SourceRefused', message: 'There is no message with that reference that you can see.' });
+      assert.deepEqual(slack.asked, asked);
+      await as(cara, async (s) => {
+        assert.deepEqual(await placesIn(s, anas.space), []);
+        assert.equal(await sourceView(s, anas.source), undefined);
+        assert.equal(await readSource(s, anas.source), undefined);
+        assert.deepEqual(await sourcesIn(s, anas.space), { sources: [], total: 0, all: 0, documents: 0 });
+        assert.deepEqual(await search(s, 'launches on 1 March'), []);
+      }, sql);
+    }
+    // Through her assistant, the same.
+    const claude = new Assistant(homing.url);
+    await claude.connect(cara.browser);
+    const hers = await claude.open();
+    const nothing = { failed: true, text: 'There is no message with that reference that you can see.' };
+    assert.deepEqual(await hers.call('read', { ref: reference }), nothing);
+    assert.deepEqual(await hers.call('remember', { space: `space:${anas.space}`, text: 'Acme launches on 1 March.', sources: [{ reference, excerpt: 'Acme launches on 1 March' }] }), nothing);
+    assert.equal((await admin`select count(*)::int as count from sources where private_to = ${cara.id}`)[0].count, 0);
+    await hers.close();
   });
 
   test('nor through his assistant or the app', async () => {

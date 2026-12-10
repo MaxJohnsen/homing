@@ -18,7 +18,7 @@ export const chat: Words = {
   anItem: 'a message',
   author: 'author',
   related: 'thread',
-  keeps: 'who wrote it, when, where and the sentences with the words you quote',
+  keeps: 'who wrote it, when, where and the sentences with the words you quote, or its opening',
 };
 
 /**
@@ -47,6 +47,8 @@ export interface Message {
   by: Writer;
   /** Its text, readable, with people and conversations by name; empty when it has none. */
   text: string;
+  /** Its text is what it attaches, as it has none of its own, such as a message shared into the conversation without a comment. */
+  attached?: boolean;
   /** When it was last edited, or null for one that wasn't. */
   edited: Date | null;
   /** The names of its files, which Homing never fetches. */
@@ -84,7 +86,8 @@ function writerOf(by: Writer): Party | null {
  * A message as Homing reads it: who wrote it, when, where, when it was edited, its files by name, its
  * text, and what it's read with, its thread or the messages just before it. Who could see it is
  * unknown to Homing. A placeholder for a deleted message says so, and shows only its thread; a line
- * the system wrote says so too. Either way a source keeps nothing of it.
+ * the system wrote says so too, as does a message whose text may be someone else's words. A source
+ * keeps nothing of any of them.
  */
 export function messageItem(message: Message, where: Conversation, related: Message[], more: Item['moreRelated']): Item {
   const fields: Item['fields'] = [];
@@ -101,9 +104,19 @@ export function messageItem(message: Message, where: Conversation, related: Mess
     moreRelated: more,
     ...(message.deleted
       ? { withheld: 'The message was deleted, so only its thread is left.' }
-      : by === 'system' && { withheld: 'The system wrote it itself, such as a line saying who joined, so it isn’t anyone’s message.' }),
+      : by === 'system'
+        ? { withheld: 'The system wrote it itself, such as a line saying who joined, so it isn’t anyone’s message.' }
+        : othersWords(message) && { withheld: 'The message has no text of its own, only what it attaches, such as another message shared into it: the text below is that, not what its author wrote.' }),
     excerpt: (words) => messageExcerpt(message, where, words),
   };
+}
+
+/**
+ * Whether a message's text may be someone else's words: what it attaches, as it has none of its own,
+ * from anyone but an app, whose attachments are its own.
+ */
+function othersWords(message: Message): boolean {
+  return message.attached === true && !(typeof message.by === 'object' && message.by !== null && 'app' in message.by);
 }
 
 /** Where a message is, as a field: a channel by its name, or a conversation by the people in it. */
@@ -124,12 +137,14 @@ const peopleKept = 20;
  * around them in their paragraph, or else its opening. The words are looked for in its text as
  * Homing shows it, its markup made readable. Every name is quoted on one line, without characters
  * that hide or turn text around, as `read` shows it, and nothing else of the message is kept: not
- * its files, its thread or what came before it. A placeholder for a deleted message, and a line the
- * system wrote, keep nothing. So what's kept is what Homing read, never what an assistant said it says.
+ * its files, its thread or what came before it. A placeholder for a deleted message, a line the
+ * system wrote, and a message whose text is only what it attaches, from anyone but an app, keep
+ * nothing. So what's kept is what Homing read, never what an assistant said it says.
  */
 export function messageExcerpt(message: Message, where: Conversation, words?: string): string {
   if (message.deleted) throw new SourceRefused('Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.');
   if (message.by === 'system') throw new SourceRefused('Nothing was saved: the system wrote that line itself, such as one saying who joined, so it isn’t anyone’s message to cite.');
+  if (othersWords(message)) throw new SourceRefused('Nothing was saved: the message has no text of its own, only what it attaches, such as another message shared into it. Cite the original instead, where Homing can read it.');
   const text = paragraphs(message.text);
   let kept: string;
   if (words?.trim()) {

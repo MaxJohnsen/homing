@@ -158,9 +158,9 @@ export function restsOn(readFrom: string | null | undefined): string | null {
   return `Rests on ${what} Homing read: what was taken from it, not ${whose} own words.`;
 }
 
-/** The kind of your own place Homing read a source in, as people say it, such as your mailbox or your chat. */
+/** The kind of your own place Homing read a source in, as people say it, such as your mailbox or your chat, or else just your account. */
 export function placeOf(readFrom: string | null | undefined): string {
-  return readFrom === 'chat' || readFrom === 'calendar' ? readFrom : 'mailbox';
+  return readFrom === 'mailbox' || readFrom === 'chat' || readFrom === 'calendar' ? readFrom : 'account';
 }
 
 /**
@@ -174,7 +174,8 @@ export function sourceName(source: { reference: string | null; excerpt: string; 
   if (document) return `A passage of ${document}`;
   if (source.readFrom === 'chat') {
     // Its first line names who wrote it, quoted, and an app says it's one, since the name it chose says nothing of who wrote it.
-    const [, name, app] = /^From: ("(?:[^"\\]|\\.)*")(, an app)?$/m.exec(source.excerpt) ?? [];
+    // Only that line: the message's own words, further down, can say anything.
+    const [, name, app] = /^From: ("(?:[^"\\]|\\.)*")(, an app)?$/.exec(source.excerpt.split('\n', 1)[0]) ?? [];
     let said = '';
     try {
       said = name ? String(JSON.parse(name)) : '';

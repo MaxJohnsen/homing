@@ -322,7 +322,10 @@ export interface Item {
   files?: string[];
   /** Whether there's more of what it belongs with than Homing read, before what it read and after. Nothing goes on from those just before it. */
   moreRelated: { earlier: boolean; later: boolean };
-  /** What Homing leaves out of it and why, in Homing's own words, such as that it's private, so only when it is shows. */
+  /**
+   * What Homing says of it before anything from it, in Homing's own words: what it leaves out and why,
+   * such as that it's private, so only when it is shows, or that what it says isn't its author's own.
+   */
   withheld?: string;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
