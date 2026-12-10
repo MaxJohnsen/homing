@@ -502,7 +502,7 @@ export function mcpServer(
       inputSchema: z.object({
         query: text().optional().describe('Words to look for; leave out with from to see everything then'),
         space: text().optional().describe('A space reference, such as space:…'),
-        known: z.boolean().optional().describe('True for only what is known in Homing, without sources, documents and the mailbox'),
+        known: z.boolean().optional().describe('True for only what is known in Homing, without sources, documents, and the mailbox, calendar or chat'),
         from: z.string().max(40).optional().describe('A day, YYYY-MM-DD, or an ISO moment with its offset'),
         until: z.string().max(40).optional().describe(`The last day, or a moment to end before; ${daysAtMost} days at most`),
         timeZone: z.string().max(64).optional().describe("IANA name, such as Europe/Oslo; the user's own if left out"),

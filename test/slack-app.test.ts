@@ -59,10 +59,10 @@ type Session = Awaited<ReturnType<Assistant['open']>>;
  * Someone connects their Slack account in a space, all the way through Slack's page, where Slack may
  * grant less than Homing asked for. Returns the connection's id.
  */
-async function connect(who: Member, space: string, person: Person, without: string[] = []): Promise<string> {
+async function connect(who: Member, space: string, person: Person, less: string[] = []): Promise<string> {
   const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
   assert.equal(started.status, 200, JSON.stringify(started.body));
-  const callback = new URL(slack.signIn(started.body.url as string, person, { without }));
+  const callback = new URL(slack.signIn(started.body.url as string, person, { without: less }));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
   assert.equal(answer.headers.get('location'), `/spaces/${space}/connections?connection=connected`);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${person.id} and revoked_at is null`;
