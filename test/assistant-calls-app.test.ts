@@ -96,9 +96,9 @@ async function assistantOf(who: Member, at = homing, options?: Parameters<Assist
   return assistant.open(options);
 }
 
-/** Someone's records, oldest first, once there are so many. */
+/** Someone's records, oldest first, once there are so many. They're written after the answer, so it waits up to ten seconds for them. */
 async function callsOf(who: { id: string }, count: number) {
-  await until(async () => (await admin<{ n: number }[]>`select count(*)::int as n from assistant_calls where private_to = ${who.id}`)[0].n >= count);
+  await until(async () => (await admin<{ n: number }[]>`select count(*)::int as n from assistant_calls where private_to = ${who.id}`)[0].n >= count, 500);
   return admin<(CallRecord & { privateTo: string })[]>`select * from assistant_calls where private_to = ${who.id} order by at, nth`;
 }
 
