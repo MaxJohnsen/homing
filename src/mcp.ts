@@ -3051,10 +3051,10 @@ function fairShares(needs: number[], total: number): number[] {
 /**
  * A search with days as its assistant reads it: first which days, in the answer's time zone, and
  * whether knowledge was searched; then the tasks due; then each place, its agenda, its mail or what
- * else it gives by days, such as a repository's commits, each
- * within its fair share of one answer and saying how to go on for itself, or in one line why it gave
- * nothing; then each account whose places by days Homing can't reach until the user lets it act, or
- * that nothing of theirs gives events or mail; and last what Homing knows that matches the words.
+ * else it gives by days, such as a repository's commits, each within its fair share of one answer
+ * and saying how to go on for itself, or in one line why it gave nothing; then each account whose
+ * places by days Homing can't reach until the user lets it act, or that nothing of theirs gives
+ * events or mail; and last what Homing knows that matches the words.
  */
 async function withDays(broker: Broker, principal: AgentPrincipal, own: { due: string; known: string }, span: Span, words: string | undefined, dated: Awaited<ReturnType<typeof betweenIn>>, links: Links, only?: Place): Promise<string> {
   const first =
@@ -3205,7 +3205,9 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
     const reference = referenceTo(place, item.envelope.id);
     return refusedWith(item.text === null ? `That ${what} has no text. Read it with ${reference}.` : pastEnd(what, item.text.length, reference), 'bad input');
   }
-  const section = sectionOf(place);
+  // What it counts as: a sort of item a list by days gives, such as a commit, or the kind's own.
+  const listedByDays = wordsOf(connector, place.kind).between;
+  const section = listedByDays && item.envelope.words?.item === listedByDays.item ? datedSectionOf(place) : sectionOf(place);
   if (section) holds(section, 1);
   if (stretch.to < (item.text?.length ?? 0)) cutShort();
   return { content: [{ type: 'text', text: describeItem(links, place, item, stretch) }] };
