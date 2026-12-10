@@ -155,10 +155,11 @@ test('a conversation leaves one record per call, in order, with its tool, action
     { space: 'space', page: { chars: 6, words: 1 }, text: { chars: 27, words: 5 } },
     { action: 'guidance.propose', input: { space: 'space', change: 'add', kind: 'preference', text: { chars: 31, words: 5 }, shared: false } },
   ]);
-  // What each answer held: context the space's task and what's relevant, the page and its item, search everything
-  // that matched, with the email in her mailbox and the document, and read the page's item.
-  assert.deepEqual(calls.map((call) => call.held), [
-    { knowledge: 2, sources: 0, tasks: 1, proposals: 0 },
+  // What each answer held: context the space's task, what's relevant and the email waiting in her inbox, with her
+  // mailbox asked live, in time, search everything that matched, with the email in her mailbox and the document, and
+  // read the page's item.
+  assert.deepEqual(calls.map((call) => (call.held.live ? { ...call.held, live: { ...call.held.live, ms: 0 } } : call.held)), [
+    { knowledge: 2, sources: 0, tasks: 1, proposals: 0, emails: 1, live: { places: 1, late: 0, ms: 0 } },
     { knowledge: 2, sources: 0, tasks: 1, proposals: 0, documents: 1, emails: 1 },
     { knowledge: 1 },
     {},

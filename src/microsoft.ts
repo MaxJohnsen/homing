@@ -7,15 +7,15 @@
 // Connect, Homing proving it is its app registration with a certificate, or a
 // client secret where a self-hoster has no certificate. Then two calls to
 // Microsoft Graph confirm what was connected. Later, Graph searches and reads
-// the person's mail and calendar, and fetches an attachment for Homing to
-// keep, when they ask for it. What's about email in general is in mail.ts, and
-// about calendars in calendar.ts.
+// the person's mail and calendar, says what waits in their inbox and calendar,
+// and fetches an attachment for Homing to keep, when they ask for it. What's
+// about email in general is in mail.ts, and about calendars in calendar.ts.
 
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import {
-  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed,
+  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed, waitingDays, waitsOf,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Tokens } from './connectors.ts';
@@ -244,6 +244,13 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),
         },
+        // What waits in it: its inbox, listed by where, newest first, a page of one more than it lists, which says whether there's more.
+        waiting: async (access, { now, most, asking }) => {
+          const from = new Date(0);
+          const inbox = await listMail(await boxOf(access), { from, until: new Date(Math.ceil(now.getTime() / 1000) * 1000), most, asking, newest: true, where: 'inbox', page: most + 1 });
+          if ('nowhere' in inbox) return [];
+          return [{ what: { one: 'email in its inbox', many: 'emails in its inbox' }, listed: inbox.listed.slice(0, most), more: inbox.through > from || inbox.listed.length > most, rest: { in: 'inbox' } }];
+        },
         // Writing drafts and organizing mail, at once, and sending what its owner approves.
         actions: {
           send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
@@ -314,6 +321,9 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         },
         // Personal accounts too, since the calendar view isn't the Search API.
         agenda: async (access, window) => listEvents(await calendarOf(access), window),
+        // What waits in it, from its agenda from now until 14 days on, as for any calendar.
+        waiting: async (access, { now, today, dayEnds, most, asking }) =>
+          waitsOf(await listEvents(await calendarOf(access), { from: now, until: new Date(now.getTime() + waitingDays * dayLength) }, asking), { now, today, dayEnds, most }),
         actions: {
           free: { needs: ['Calendars.ReadWrite'], run: async (access, asked) => freeBusy(await calendarOf(access), asked) } satisfies Action<{ people: string[] } & Window, Schedule[]>,
           // The event an action is about, as Homing shows it, and what it checks a change against.
@@ -1067,18 +1077,19 @@ const graphTime = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
  * got through that second, partly. When time or requests ran out there, it's no answer: nothing
  * moves, and the next use tries again. Newest first, it gets back to the second after the last it
  * looked at, the same way. With where, only the emails in that folder itself, as Graph lists one
- * folder's, each with its marks, and the folder's name.
+ * folder's, each with its marks, and the folder's name. A page holds 250 emails, or as many as asked
+ * for, such as one more than most, where a few are all that's needed.
  */
 export async function listMail(
   box: Mailbox,
-  { from, until, most, asking, newest = false, where }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string },
+  { from, until, most, asking, newest = false, where, page: size = pageSize }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string; page?: number },
 ): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere> {
   const folder = where === undefined ? undefined : await folderAt(box, where);
   if (folder && 'nowhere' in folder) return folder;
   const named = folder && { where: folder.name };
   const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
   let link: string | undefined =
-    `${messagesIn(folder)}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${pageSize}&$select=${lineFields},bodyPreview${folder ? markFields : ''}`;
+    `${messagesIn(folder)}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${size}&$select=${lineFields},bodyPreview${folder ? markFields : ''}`;
   const listed: Listed[] = [];
   const started = Date.now();
   let last: Date | undefined;
@@ -1522,14 +1533,20 @@ export async function readEvent(use: Calendar, id: string): Promise<ShownEvent |
  * Each event once, at most so many, within the requests one use makes; when there are more than
  * that, it says so. What's withheld shows only when it is, and one whose time Homing can't read
  * comes last. An all-day event comes for the hours it reaches into those moments, whatever its
- * days, which Homing compares with the days asked about in their own time zone.
+ * days, which Homing compares with the days asked about in their own time zone. Asking for less time
+ * than one use has, in milliseconds, it asks for no page after that, and says there's more.
  */
-export async function listEvents(use: Calendar, { from, until }: Window): Promise<Agenda> {
+export async function listEvents(use: Calendar, { from, until }: Window, asking = Infinity): Promise<Agenda> {
   const query = `startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$orderby=${encodeURIComponent('start/dateTime')}&$top=${eventPage}&$select=${eventFields}`;
   let link: string | undefined = `/v1.0/me/calendarView?${query}`;
   const events = new Map<string, ShownEvent>();
   let more = false;
+  const started = Date.now();
   while (link) {
+    if (events.size && Date.now() - started > asking) {
+      more = true;
+      break;
+    }
     let page: ReturnType<typeof pageOf>;
     try {
       page = pageOf(await use.get(link, [immutableIds, inUtc]));

@@ -411,7 +411,7 @@ test('context without a space says so when nothing of the user’s matches, and 
   const { relaunch, golive, claude } = await world();
   for (const request of ['Why is the sky blue?', "What's 15% of 2,400?"]) {
     const text = (await claude.call('context', { request })).text;
-    assert.match(text, /^You are Ana\. Nothing in Homing matches this request\. If it isn't about the user's work, answer it without Homing\./);
+    assert.match(text, /^You are Ana\. Nothing Homing knows matches this request's words\. If it isn't about the user's work, answer it without Homing\./);
     assert.doesNotMatch(text, /Spaces that fit|Relevant to the request/);
   }
   // Of "website" and "live", only "live" is in the relaunch's knowledge: too little to pick it. With "relaunch" as well, it's picked.
@@ -471,7 +471,7 @@ test('context without a space leaves out what’s in an archived space, unless t
     return old;
   });
   const text = (await claude.call('context', { request: 'What about the zeppelin budget?' })).text;
-  assert.match(text, /^You are Ana\. Nothing in Homing matches this request\./);
+  assert.match(text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
   assert.doesNotMatch(text, /zeppelin/i);
   assert.match((await claude.call('context', { request: 'What about the zeppelin budget in Old client?' })).text, new RegExp(`^Picked Old client, because the request names it\\.[\\s\\S]*\\(space:${old}\\)[\\s\\S]*40,000 NOK`));
   await claude.close();
@@ -500,13 +500,13 @@ test('the telling words of a request leave out common English and Norwegian word
     await writeItem(s, { pageId: page, body: 'Invoice 20231 was paid on 3 October.', shared: true });
   });
   // "Hva", "er" and "det" are common Norwegian words, which would match Kari's item.
-  assert.match((await claude.call('context', { request: 'Hva er det beste været i Bergen?' })).text, /^You are Ana\. Nothing in Homing matches this request\./);
+  assert.match((await claude.call('context', { request: 'Hva er det beste været i Bergen?' })).text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
   assert.match((await claude.call('context', { request: 'Når fornyes kontrakten?' })).text, /^Picked Fjord Bank, because it is the only space with matching knowledge or skills\./);
   // Common words are left out before the request is cut at 32 words, so a long one still finds what it's about.
   const long = `Is it true that ${'it is the one that '.repeat(8)}kontrakten fornyes?`;
   assert.match((await claude.call('context', { request: long })).text, /^Picked Fjord Bank, because it is the only space with matching knowledge or skills\./);
   // An invoice number counts; numbers of up to three digits, such as 3 in "3 October", don't.
   assert.match((await claude.call('context', { request: 'What about 20231?' })).text, /Invoice 20231 was paid on 3 October/);
-  assert.match((await claude.call('context', { request: 'What about 3 or 202?' })).text, /^You are Ana\. Nothing in Homing matches this request\./);
+  assert.match((await claude.call('context', { request: 'What about 3 or 202?' })).text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
   await claude.close();
 });

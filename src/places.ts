@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Value, Words } from './connectors.ts';
+import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -345,6 +345,32 @@ export async function searchWhere(broker: Broker, principal: AgentPrincipal, pla
       if ('nowhere' in listed.done) return { place, nowhere: listed.done.nowhere };
       const { where: named, ...between } = listed.done;
       return { place, between, where: named };
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
+/** What a place said waits there for its owner, or why it couldn't. */
+export type WaitingIn = { place: Place; waits: Waits[] } | { place: Place; problem: Problem };
+
+/** How many of each list a place gives of what waits there, and how long it asks for more, within the time a search gives it. */
+const waitingMost = 25;
+const waitingAsking = 1_500;
+
+/**
+ * What waits for the person in each of their own places whose kind says, wherever each is connected:
+ * asked live, as the person, all at once, each within the time a search gives a place, the token
+ * included, and recorded as a search, so a slow one gives that it was slow and never holds up the
+ * rest. Someone with no such places causes no outside request. Never throws.
+ */
+export async function waitingIn(broker: Broker, principal: AgentPrincipal, asked: { now: Date; today: string; dayEnds: Date }): Promise<WaitingIn[]> {
+  const places = await withPrincipal(broker.sql, principal, (s) => placesFor(s)).catch((error: unknown) => (console.error(error), [] as Place[]));
+  const found = await Promise.all(
+    places.map(async (place): Promise<WaitingIn | undefined> => {
+      const waiting = kindOf(broker.connectors.get(place.connector), place.kind)?.waiting;
+      if (!waiting) return undefined;
+      const got = await inTime(broker, principal, place, (access) => waiting(access, { ...asked, most: waitingMost, asking: waitingAsking }));
+      return got && ('problem' in got ? { place, problem: got.problem } : { place, waits: got.done });
     }),
   );
   return found.filter((one) => one !== undefined);

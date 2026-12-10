@@ -8,13 +8,14 @@
 // own words. A kind may also be read in order, oldest first, by its owner's
 // assistant, or newest first between two moments for a search by days, as a
 // calendar gives its agenda then, or in one part of a place, such as a
-// mailbox's inbox, with how the system marks each item, and has actions, each
-// with the permissions it needs, which Homing checks before it asks the
-// system anything. A kind
-// where Homing does what others would get, such as a mailbox's drafts or a
-// calendar's invitations, says how to send what its owner approved.
+// mailbox's inbox, with how the system marks each item, may say what waits for
+// its owner there, as the system has it, and has actions, each with the
+// permissions it needs, which Homing checks before it asks the system
+// anything. A kind where Homing does what others would get, such as a
+// mailbox's drafts or a calendar's invitations, says how to send what its
+// owner approved.
 
-import type { Agenda } from './calendar.ts';
+import type { Agenda, ShownEvent } from './calendar.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 import { slackConnector, type SlackSettings } from './slack.ts';
@@ -155,6 +156,14 @@ export interface PlaceKind {
    * kind read in order gives what's in it by days through that instead, newest first.
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
+  /**
+   * What waits for its owner in the place, as the system itself has it, never judged: each list named
+   * in the connector's own words, newest or soonest first, at most most, without what's never read,
+   * with whether there's more and how `search` lists them all. Asked live for `context`, within the
+   * time a search gives a place, so it stops asking for more after asking, in milliseconds. Now, the
+   * owner's day, as YYYY-MM-DD, and the moment it ends, as Homing tells them.
+   */
+  waiting?(access: Access, asked: { now: Date; today: string; dayEnds: Date; most: number; asking: number }): Promise<Waits[]>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
@@ -266,6 +275,19 @@ export interface InOrder {
 
 /** Why a list by where lists nothing: the part isn't there, or it's on the place's never-read list. */
 export type Nowhere = { nowhere: 'missing' | 'never read' };
+
+/**
+ * One list of what waits for a place's owner, in one of the two shapes Homing already frames: the
+ * entries of a list in order, newest first, or a calendar's events, soonest first. What it is, after
+ * how many, one and several, in the connector's own words: "email in its inbox", "event left today",
+ * "invitation the user hasn't answered". Whether there's more than it lists, and how `search` lists
+ * them all: by the part of the place they're in, as `in` names it, or from now until a moment.
+ */
+export type Waits = {
+  what: { one: string; many: string };
+  more: boolean;
+  rest: { in?: string; until?: Date };
+} & ({ listed: Listed[] } | { events: ShownEvent[] });
 
 /**
  * An item as a list in order gives it: its envelope, its first words, and where it is there, such

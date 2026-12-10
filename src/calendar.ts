@@ -6,7 +6,7 @@
 // microsoft.ts, and how an agenda reads to an assistant is in mcp.ts.
 
 import { createHash } from 'node:crypto';
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, Waits, Words } from './connectors.ts';
 import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
 import { answerZone, isZone, offsetIn, stamped, wallTime, when } from './times.ts';
@@ -96,6 +96,33 @@ export interface Window {
 export interface Agenda {
   events: ShownEvent[];
   more: boolean;
+}
+
+/** How many days on from now what waits in a calendar looks for invitations. */
+export const waitingDays = 14;
+
+/**
+ * What waits for a calendar's owner, from its agenda from now until 14 days on, the same for any
+ * calendar, never judged: the events left today, on between now and the end of the owner's day, all
+ * day ones by their own days, as Homing shows them, so a private one only as private and one with
+ * someone never read only as busy; and the invitations its owner hasn't answered, among those shown
+ * whole, so neither of those is ever one. Each soonest first, at most most, saying whether there's
+ * more. When the agenda had more than Homing read, the invitations reach as far as it read, and events
+ * left today may go on past it only when it read nothing after today.
+ */
+export function waitsOf(agenda: Agenda, { now, today, dayEnds, most }: { now: Date; today: string; dayEnds: Date; most: number }): Waits[] {
+  const timed = agenda.events.filter((event) => event.start !== null);
+  const lastDay = (days: Days) => new Date(Date.parse(days.first) + (days.count - 1) * dayLength).toISOString().slice(0, 10);
+  const leftToday = timed.filter((event) =>
+    event.allDay && event.days ? event.days.first <= today && lastDay(event.days) >= today : (event.end ?? event.start!) > now && event.start! < dayEnds,
+  );
+  const unanswered = timed.filter((event) => event.shown === 'whole' && event.answer === 'none');
+  const read = agenda.more ? timed.at(-1)?.start : undefined;
+  const until = read ?? new Date(now.getTime() + waitingDays * dayLength);
+  return [
+    { what: { one: 'event left today', many: 'events left today' }, events: leftToday.slice(0, most), more: leftToday.length > most || (agenda.more && (!read || read < dayEnds)), rest: { until: dayEnds } },
+    { what: { one: "invitation the user hasn't answered", many: "invitations the user hasn't answered" }, events: unanswered.slice(0, most), more: unanswered.length > most, rest: { until } },
+  ];
 }
 
 /**

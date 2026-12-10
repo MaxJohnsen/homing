@@ -67,8 +67,12 @@ export type Outcome = 'answered' | 'refused' | 'failed' | 'unanswered';
 /** What an answer can hold, counted by kind. */
 export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'tasks' | 'proposals';
 
-/** How much an answer held of each kind it looked in, and whether it was cut short, saying how to go on. */
-export type Held = Partial<Record<Section, number>> & { cut?: true };
+/**
+ * How much an answer held of each kind it looked in, whether it was cut short, saying how to go on,
+ * and, for what waits in the person's places, asked live: how many places, how many of them didn't
+ * answer in time, and how long that took, in milliseconds.
+ */
+export type Held = Partial<Record<Section, number>> & { cut?: true; live?: { places: number; late: number; ms: number } };
 
 /** What a call's handlers note as they answer it, for its record. */
 interface Note {
@@ -98,6 +102,12 @@ export function holds(section: Section, count: number): void {
 export function cutShort(): void {
   const note = notes.getStore();
   if (note) note.held.cut = true;
+}
+
+/** What waits in the person's places was asked live: of so many places, so many didn't answer in time, in so many milliseconds. */
+export function askedLive(places: number, late: number, ms: number): void {
+  const note = notes.getStore();
+  if (note) note.held.live = { places, late, ms };
 }
 
 /**
