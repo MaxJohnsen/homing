@@ -75,7 +75,7 @@ export function Account({ account, notice, actions, connections, connectionActio
   notConnected?: boolean;
 }) {
   const shown = notice && notices[notice](account);
-  const accounts = connections && (connections.connections.length > 0 || connections.microsoft || notConnected) && (
+  const accounts = connections && (connections.connections.length > 0 || connections.microsoft || connections.slack || notConnected) && (
     <ConnectedAccounts data={connections} expired={notConnected} actions={connectionActions} />
   );
   return (

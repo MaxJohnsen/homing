@@ -297,12 +297,20 @@ function memberActions(spaceId: string): MemberActions {
   };
 }
 
+/** Which service's page the person went to, so what happened there is said in its words when they're back. */
+const connectingKey = 'homing-connecting';
+
 /** Connecting something in a space on its own page, such as Microsoft's, and removing it, then showing the space's connections as they are now. */
 function connectionActions(spaceId: string): ConnectionActions {
   return {
-    connect: async (again, act) => {
+    connect: async (again, act, service = 'microsoft') => {
       try {
-        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/microsoft`, { ...(again && { again }), ...(act && { act }) });
+        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, { ...(again && { again }), ...(act && { act }) });
+        try {
+          sessionStorage.setItem(connectingKey, service);
+        } catch {
+          // Without it, what happened is said in Microsoft's words.
+        }
         location.assign(url);
       } catch (error) {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
@@ -380,10 +388,22 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
   const collections = useList<PagesData>(view === 'collections' ? `/api/spaces/${id}/pages` : undefined, { collections: '1' });
   const sources = useList<SourcesData>(view === 'sources' ? `/api/spaces/${id}/sources` : undefined);
   const connections = useLoad<SpaceConnectionsData>(view === 'connections' ? `/api/spaces/${id}/connections` : '');
-  // What happened on Microsoft's page, said once, and not again after a reload.
+  // What happened on the service's page, said once, and not again after a reload.
   const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
+  const [from] = useState(() => {
+    try {
+      return sessionStorage.getItem(connectingKey) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  });
   useEffect(() => {
     if (notice) history.replaceState(null, '', location.pathname);
+    try {
+      sessionStorage.removeItem(connectingKey);
+    } catch {
+      // Nothing to forget.
+    }
   }, [notice]);
   return (
     <Titled title={space?.name ?? 'Space'}>
@@ -404,7 +424,7 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
           {view === 'tasks' && failed(tasks.error) && <LoadFailed paths={[`/api/spaces/${id}/tasks`]} />}
           {view === 'tasks' && tasks.data && <Tasks space={space} data={tasks.data} actions={taskActions(id)} />}
           {view === 'connections' && failed(connections.error) && <LoadFailed paths={[`/api/spaces/${id}/connections`]} />}
-          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} actions={connectionActions(id)} />}
+          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} from={from} actions={connectionActions(id)} />}
           {view === 'settings' && <SpaceSettings space={space} rename={renameSpace(id)} share={shareSpace(id)} archive={archiveSpace(id)} modelProcessing={modelProcessing(id)} />}
         </Space>
       )}

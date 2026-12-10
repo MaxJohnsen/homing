@@ -539,15 +539,15 @@ test('an export holds nothing of a connection', async () => {
 });
 
 test('without Microsoft set up, whoever looks after Homing is told, and nobody is offered what can’t work', async () => {
-  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, logRequests: false });
+  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, slack: null, logRequests: false });
   try {
     const dan = await member(plain.url, 'Dan');
     const eve = await member(plain.url, 'Eve');
     await admin`update people set instance_admin = true where id = ${dan.id}`;
     const forDan = await dan.browser.json(`/api/spaces/${dan.personalSpaceId}/connections`);
     const forEve = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections`);
-    assert.deepEqual(forDan.body, { microsoft: false, looksAfter: true, places: [] });
-    assert.deepEqual(forEve.body, { microsoft: false, looksAfter: false, places: [] });
+    assert.deepEqual(forDan.body, { microsoft: false, slack: false, looksAfter: true, places: [] });
+    assert.deepEqual(forEve.body, { microsoft: false, slack: false, looksAfter: false, places: [] });
     const started = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections/microsoft`, {});
     assert.equal(started.status, 409);
     assert.equal((await eve.browser.fetch('/connections/microsoft/callback?code=x&state=y')).status, 404);
