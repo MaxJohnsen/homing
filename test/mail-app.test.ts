@@ -561,6 +561,10 @@ test('Ana’s assistant reads a long email a stretch at a time, each saying wher
   // From the start, each where the one before ended, by the reference the one before gave, to the end.
   assert.equal(stretches.length, 4);
   assert.deepEqual(stretches.map((one) => one.read), [reference, ...stretches.slice(1).map((one) => `${reference}#${one.from}`)]);
+  // The record of each read holds the email, cut while it goes on.
+  const held = async () => (await admin<{ held: object }[]>`select held from assistant_calls where private_to = ${ana.id} and tool = 'read' order by at, nth`).map((call) => call.held);
+  await until(async () => (await held()).length === 4);
+  assert.deepEqual(await held(), [...Array(3).fill({ emails: 1, cut: true }), { emails: 1 }]);
   assert.equal(stretches[0].from, 0);
   // Its places count Graph's text as it came, carriage returns too.
   for (const [i, one] of stretches.entries()) {

@@ -16,7 +16,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { slackConnector } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, member, db, type Member } from './helpers.ts';
+import { admin, as, member, db, until, type Member } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { SlackStandIn, type Person } from './slack.ts';
 
@@ -310,10 +310,12 @@ test('a thread of 250 replies goes on, a hundred at a time, with none skipped or
   const replies = Array.from({ length: 250 }, (_, n) => slack.post(channel, { user: n % 2 ? people.ana : people.ben, text: `Reply ${n + 1}.`, thread, sameSecond: n % 3 !== 0 }));
   const seen: string[] = [];
   let next = `${thread}`;
+  let reads = 0;
   for (let answers = 0; ; answers++) {
     assert.ok(answers < 5, 'it ends');
     const asked = slack.asked['conversations.replies'] ?? 0;
     const read = (await claude.call('read', { ref: `slack:${place}:${channel}/${next}` })).text;
+    reads++;
     assert.ok((slack.asked['conversations.replies'] ?? 0) - asked <= 2, 'two requests at most');
     const listed = [...read.matchAll(new RegExp(`\\(slack:${place}:${channel}/${thread}/(\\d+\\.\\d+)\\)`, 'g'))].map((match) => match[1]);
     assert.ok(listed.length <= 100);
@@ -330,6 +332,10 @@ test('a thread of 250 replies goes on, a hundred at a time, with none skipped or
   const missing = `${replies[150].split('.')[0]}.999999`;
   assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${thread}/${missing}` }), { failed: true, text: `That message isn't in the user's chat ${w.address} any more.` });
   await closeAll(w);
+  // The record of each read keeps the reference by its kind and holds one message, cut while the thread goes on past what it shows.
+  const calls = async () => (await admin<{ asked: object; held: object; refusal: string | null }[]>`select asked, held, refusal from assistant_calls where private_to = ${w.ana.id} order by at, nth`).map((call) => [call.asked, call.held, call.refusal]);
+  await until(async () => (await calls()).length === reads + 1);
+  assert.deepEqual(await calls(), [...Array(reads).fill([{ ref: 'slack' }, { messages: 1, cut: true }, null]), [{ ref: 'slack' }, {}, 'not found']]);
 });
 
 test('a thread of a hundred long replies goes on over several answers of about 20,000 characters, with none skipped or twice', async () => {

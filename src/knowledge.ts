@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { Refusal } from './calls.ts';
 import type { Audience } from './connectors.ts';
 import { AccessDenied, personOf, type Session } from './db.ts';
 import { accessibleSpaces, listSpaces, type Space } from './spaces.ts';
@@ -284,7 +285,7 @@ export async function writeItem(
     where page_id = ${input.pageId}::uuid and ${visible(s, 'content')}
     limit 1
   `;
-  if (!page) throw new AccessDenied('There is no page with that reference that you can see.');
+  if (!page) throw new AccessDenied('There is no page with that reference that you can see.', 'not found');
   await checkSpace(s, page.spaceId, input.shared);
   const [same] = await s.tx<Item[]>`
     select ${itemColumns(s)} from content
@@ -436,19 +437,19 @@ export async function foldItems(s: Session, itemIds: string[], input: { body: st
   const notPerson = s.principal.agent !== undefined || me === null;
   for (const id of ids) {
     const it = `item:${id}`;
-    const refuse = (why: string) => new AccessDenied(`${why} Nothing was changed.`);
+    const refuse = (why: string, refusal: Refusal = 'not allowed') => new AccessDenied(`${why} Nothing was changed.`, refusal);
     const item = held.find((one) => one.id === id);
-    if (!item) throw refuse(`There is no item with the reference ${it} that you can see.`);
-    if (item.kind !== 'text' || item.pageType === 'guidance' || item.pageType === 'skill') throw refuse(`${it} isn't knowledge, so it isn't replaced with others.`);
-    if (item.pageType === 'overview') throw refuse(`${it} is an overview of the space, which stays one short summary.`);
+    if (!item) throw refuse(`There is no item with the reference ${it} that you can see.`, 'not found');
+    if (item.kind !== 'text' || item.pageType === 'guidance' || item.pageType === 'skill') throw refuse(`${it} isn't knowledge, so it isn't replaced with others.`, 'bad input');
+    if (item.pageType === 'overview') throw refuse(`${it} is an overview of the space, which stays one short summary.`, 'bad input');
     const replacement = await replacementOf(s, id);
-    if (replacement) throw refuse(`${it} is no longer current. It was replaced by item:${replacement.id}.`);
+    if (replacement) throw refuse(`${it} is no longer current. It was replaced by item:${replacement.id}.`, 'changed');
     if (item.privateTo === null) throw refuse(`${it} is shared, and only what's wholly on the user's private side is replaced with others.`);
     const copy = await copyOf(s, id);
     if (copy) throw refuse(`The user shared ${it} as item:${copy}, which stands for it, and only what's wholly on the user's private side is replaced with others.`);
     if (!item.wholly) throw refuse(`${it} is the user's own update of something shared, and only what's wholly on the user's private side is replaced with others.`);
     const proposal = waiting.find((one) => one.item === id);
-    if (proposal) throw refuse(`Sharing ${it} waits for the user (proposal:${proposal.id}), so it stays as it is until they decide.`);
+    if (proposal) throw refuse(`Sharing ${it} waits for the user (proposal:${proposal.id}), so it stays as it is until they decide.`, 'waiting for the user');
     if (notPerson && byPerson(item)) {
       throw refuse(
         ownText(s, item)
@@ -458,7 +459,7 @@ export async function foldItems(s: Session, itemIds: string[], input: { body: st
             : `A person wrote ${it}, so agents never change it.`,
       );
     }
-    if (item.pageId !== held.find((one) => one.id === ids[0])!.pageId) throw refuse(`${it} is on another page than item:${ids[0]}, and only items on one page are replaced with one.`);
+    if (item.pageId !== held.find((one) => one.id === ids[0])!.pageId) throw refuse(`${it} is on another page than item:${ids[0]}, and only items on one page are replaced with one.`, 'bad input');
   }
   // The new item stands where the first of them stood on the page, and replaces it.
   const [first, ...others] = [...held].sort((a, b) => a.firstAt.getTime() - b.firstAt.getTime() || a.createdAt.getTime() - b.createdAt.getTime());
@@ -496,9 +497,9 @@ async function textFor(s: Session, item: Item, text: NewText): Promise<string> {
     const [now] = await s.tx<{ body: string }[]>`
       select body from content where id = ${item.id}::uuid and ${visible(s, 'content')} for update
     `;
-    if (!now) throw new AccessDenied('There is no item with that reference that you can see.');
+    if (!now) throw new AccessDenied('There is no item with that reference that you can see.', 'not found');
     const replacement = await replacementOf(s, item.id);
-    if (replacement) throw new AccessDenied(`That item is no longer current. It was replaced by item:${replacement.id}.`);
+    if (replacement) throw new AccessDenied(`That item is no longer current. It was replaced by item:${replacement.id}.`, 'changed');
     body = body(now.body);
   }
   // An overview stays a short summary, however it's written.
@@ -927,9 +928,9 @@ export async function gather(s: Session, input: { collectionId: string; pageId: 
     group by p.id
   `;
   if (pages.length < 2 || input.collectionId === input.pageId || pages.some((page) => ['guidance', 'skill'].includes(page.type ?? ''))) {
-    throw new AccessDenied('There is no page with that reference that you can see.');
+    throw new AccessDenied('There is no page with that reference that you can see.', 'not found');
   }
-  if (pages[0].spaceId !== pages[1].spaceId) throw new AccessDenied('A collection gathers pages from its own space.');
+  if (pages[0].spaceId !== pages[1].spaceId) throw new AccessDenied('A collection gathers pages from its own space.', 'bad input');
   await checkSpace(s, pages[0].spaceId, input.shared);
   if (input.shared && !pages.every((page) => page.shared)) {
     throw new AccessDenied('Only you see one of those pages, so only you can put it in a collection.');
@@ -1630,7 +1631,7 @@ async function changeableItem(s: Session, itemId: string, how: 'update' | 'repla
   if (!item) return undefined;
   const replacement = await replacementOf(s, itemId);
   if (replacement) {
-    throw new AccessDenied(`That item is no longer current. It was replaced by item:${replacement.id}.`);
+    throw new AccessDenied(`That item is no longer current. It was replaced by item:${replacement.id}.`, 'changed');
   }
   const notPerson = s.principal.agent !== undefined || personOf(s.principal) === undefined;
   // Shared, any change of theirs is their own update of it.
@@ -1712,7 +1713,7 @@ async function cite(s: Session, itemId: string, sourceIds: string[] = []) {
   if (sourceIds.length === 0) return;
   const found = await s.tx`select id from sources where id in ${s.tx(sourceIds)} and ${visible(s, 'sources')} and name is null`;
   if (found.length !== new Set(sourceIds).size) {
-    throw new AccessDenied('One of the sources has no reference that you can see.');
+    throw new AccessDenied('One of the sources has no reference that you can see.', 'not found');
   }
   const rows = sourceIds.map((sourceId) => ({ content_id: itemId, source_id: sourceId }));
   await s.tx`insert into citations ${s.tx(rows)} on conflict do nothing`;
@@ -1732,7 +1733,7 @@ export async function checkSpace(s: Session, spaceId: string, shared = false) {
     from spaces
     where id = ${spaceId}::uuid and id in (${accessibleSpaces(s)})
   `;
-  if (!space) throw new AccessDenied('There is no space with that reference that you can see.');
+  if (!space) throw new AccessDenied('There is no space with that reference that you can see.', 'not found');
   if (space.personal && shared) throw new AccessDenied('Spaces in a personal tree have no shared side.');
 }
 

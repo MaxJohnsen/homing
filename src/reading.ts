@@ -12,6 +12,7 @@
 
 import postgres from 'postgres';
 import type { AgentPrincipal } from './assistants.ts';
+import type { Refusal } from './calls.ts';
 import { kindOf, type Broker } from './connections.ts';
 import type { Connectors, Listed } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
@@ -67,7 +68,7 @@ export type Unlisted = { at: Date; count: number | null };
 export type Listing =
   | { outcome: 'stretch'; place: Place; began: Date; from: Date; until: Date; token: string; lapses: Date; how: How; today: boolean; short: boolean; unlisted?: Unlisted; emails: number; conversations: number; text: string }
   | { outcome: 'nothing'; place: Place; began: Date; reached: Date; how: Exclude<How, 'again'>; today: boolean; unlisted?: Unlisted }
-  | { outcome: 'refused'; text: string }
+  | { outcome: 'refused'; text: string; refusal: Refusal }
   | { outcome: 'problem'; place: Place; problem: Problem; retryAfter?: number; reached: Date | null }
   | Look;
 
@@ -116,15 +117,15 @@ const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new 
  * The user's place that the assistant names, of a kind read in order, such as their mailbox by its
  * address, or their only one. Only their own, as everywhere places are found.
  */
-async function placeNamed(s: Session, broker: Broker, named: string | undefined): Promise<Place | string> {
+async function placeNamed(s: Session, broker: Broker, named: string | undefined): Promise<Place | { refused: string; refusal: Refusal }> {
   const places = (await placesFor(s)).filter((place) => kindOf(broker.connectors.get(place.connector), place.kind)?.inOrder);
   if (named !== undefined) {
     const wanted = named.trim().toLowerCase();
-    return places.find((place) => place.address.toLowerCase() === wanted) ?? 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.';
+    return places.find((place) => place.address.toLowerCase() === wanted) ?? { refused: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' };
   }
   if (places.length === 1) return places[0];
-  if (places.length === 0) return 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.';
-  return `The user has ${places.length} mailboxes connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.`;
+  if (places.length === 0) return { refused: 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.', refusal: 'not found' };
+  return { refused: `The user has ${places.length} mailboxes connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.`, refusal: 'bad input' };
 }
 
 /**
@@ -218,18 +219,19 @@ export async function listStretch(
   frame: Framing,
 ): Promise<Listing> {
   if (input.about !== undefined && input.begin !== undefined) {
-    return { outcome: 'refused', text: 'A look with about never begins reading, so it takes no begin: give about, and from, the day to look from, or begin alone to begin reading. Nothing changed.' };
+    return { outcome: 'refused', text: 'A look with about never begins reading, so it takes no begin: give about, and from, the day to look from, or begin alone to begin reading. Nothing changed.', refusal: 'bad input' };
   }
   if (input.about !== undefined) return lookAbout(broker, principal, { ...input, about: input.about }, frame);
   if (input.from !== undefined) {
     return {
       outcome: 'refused',
       text: 'from is the day a look at one subject starts, so it goes with about: give about too to look at mail about a subject from that day, or give begin instead to begin reading again from it. Nothing changed.',
+      refusal: 'bad input',
     };
   }
-  if (input.begin !== undefined && input.token !== undefined) return { outcome: 'refused', text: 'Give either a token or a day to begin, not both. Nothing changed.' };
+  if (input.begin !== undefined && input.token !== undefined) return { outcome: 'refused', text: 'Give either a token or a day to begin, not both. Nothing changed.', refusal: 'bad input' };
   const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
-  if (typeof place === 'string') return { outcome: 'refused', text: place };
+  if ('refused' in place) return { outcome: 'refused', text: place.refused, refusal: place.refusal };
   const { began, reached, token: handed, stretchEnds, lapsesAt } = place;
   const at = (moment: Date) => `${moment.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
   const until = second(new Date(Date.now() - settling));
@@ -238,14 +240,15 @@ export async function listStretch(
   let how: How;
   if (input.begin !== undefined) {
     const day = dayOf(input.begin);
-    if (!day) return { outcome: 'refused', text: `"${oneLine(input.begin)}" isn't a day. Give the day to begin from as YYYY-MM-DD, such as 2025-01-01. Nothing changed.` };
-    if (day >= until) return { outcome: 'refused', text: 'That day hasn’t come yet, so there’s nothing to read from it. Nothing changed.' };
+    if (!day) return { outcome: 'refused', text: `"${oneLine(input.begin)}" isn't a day. Give the day to begin from as YYYY-MM-DD, such as 2025-01-01. Nothing changed.`, refusal: 'bad input' };
+    if (day >= until) return { outcome: 'refused', text: 'That day hasn’t come yet, so there’s nothing to read from it. Nothing changed.', refusal: 'bad input' };
     from = day;
     how = began ? 'began again' : 'began';
   } else if (!began || !reached) {
     return {
       outcome: 'refused',
       text: `Reading the user's mailbox ${oneLine(place.address)} in order hasn't begun. Ask the user how far back to read, then ask again with begin, the day to begin from, as YYYY-MM-DD.`,
+      refusal: 'waiting for the user',
     };
   } else if (input.token !== undefined) {
     if (!handed || handed !== input.token.trim().toLowerCase()) {
@@ -254,6 +257,7 @@ export async function listStretch(
         text:
           `That token isn't the current one, so nothing changed: reading the user's mailbox ${oneLine(place.address)} has reached ${at(reached)}. ` +
           'The stretch it was for was confirmed already, or handed out again once it lapsed, or reading began again since. Ask again without a token for the stretch handed out now.',
+        refusal: 'changed',
       };
     }
     from = stretchEnds!;
@@ -274,6 +278,7 @@ export async function listStretch(
     return {
       outcome: 'refused',
       text: `The stretch handed out now, from ${at(from)} to ${at(end)}, couldn't be listed again in full at once. Ask again without a token after it lapses at ${at(lapsesAt!)}, when it's handed out afresh.`,
+      refusal: 'too much',
     };
   }
   const first = how === 'again' ? end : from >= end ? from : cutOf(listed, through, most);
@@ -296,6 +301,7 @@ export async function listStretch(
       return {
         outcome: 'refused',
         text: 'Another session moved reading on at the same moment, so nothing changed here. Ask again without a token for the stretch handed out now.',
+        refusal: 'changed',
       };
     }
     lapses = moved[0].lapsesAt;
@@ -321,14 +327,14 @@ async function lookAbout(
   input: { mailbox?: string; from?: string; token?: string; lines?: number; about: string },
   frame: Framing,
 ): Promise<Listing> {
-  const refused = (text: string): Listing => ({ outcome: 'refused', text: `${text} Nothing changed.` });
+  const refused = (text: string, refusal: Refusal = 'bad input'): Listing => ({ outcome: 'refused', text: `${text} Nothing changed.`, refusal });
   if (input.token !== undefined) return refused('A look with about moves nothing, so it takes no token. Ask with about alone, or with from, the day to look from.');
   const about = oneLine(input.about);
   if (!about) return refused('Give about as a few plain words for the subject, such as a name or a project.');
   const place = await withPrincipal(broker.sql, principal, (s) => placeNamed(s, broker, input.mailbox));
-  if (typeof place === 'string') return { outcome: 'refused', text: place };
+  if ('refused' in place) return { outcome: 'refused', text: place.refused, refusal: place.refusal };
   const kind = kindOf(broker.connectors.get(place.connector), place.kind);
-  if (!kind?.inOrder?.search) return refused(`Homing can't search the user's ${kind?.words.place ?? place.kind} ${oneLine(place.address)} to look at one subject.`);
+  if (!kind?.inOrder?.search) return refused(`Homing can't search the user's ${kind?.words.place ?? place.kind} ${oneLine(place.address)} to look at one subject.`, 'not allowed');
   const now = new Date();
   let from = place.began;
   if (input.from !== undefined) {
@@ -465,12 +471,12 @@ export type Entry = { sender: string } | { folder: string } | { standard: string
  * the database checks it, or a folder on one line, without wildcards. A folder by Homing's name for
  * one the kind starts the list with is that one.
  */
-function entryOf(entry: { sender?: string; folder?: string }, standard: Record<string, string>): Entry | { refused: string } {
-  if ((entry.sender === undefined) === (entry.folder === undefined)) return { refused: 'Give a sender or a folder, one at a time.' };
+function entryOf(entry: { sender?: string; folder?: string }, standard: Record<string, string>): Entry | { refused: string; refusal: Refusal } {
+  if ((entry.sender === undefined) === (entry.folder === undefined)) return { refused: 'Give a sender or a folder, one at a time.', refusal: 'bad input' };
   if (entry.sender !== undefined) return { sender: entry.sender.trim().toLowerCase() };
   const folder = entry.folder!.trim();
   if (!folder || Array.from(folder).length > 200 || /[\p{Cc}\p{Cf}*?]/u.test(folder)) {
-    return { refused: 'A folder is its name as the user sees it in their mailbox, such as Newsletters, on one line, without wildcards.' };
+    return { refused: 'A folder is its name as the user sees it in their mailbox, such as Newsletters, on one line, without wildcards.', refusal: 'bad input' };
   }
   const made = Object.keys(standard).find((name) => standard[name].toLowerCase() === folder.toLowerCase());
   return made ? { standard: made } : { folder };
@@ -487,7 +493,7 @@ export async function changeNeverRead(
   place: Place,
   adding: boolean,
   input: { sender?: string; folder?: string },
-): Promise<{ refused: string } | { entry: Entry; changed: boolean }> {
+): Promise<{ refused: string; refusal: Refusal } | { entry: Entry; changed: boolean }> {
   const entry = entryOf(input, kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard ?? {});
   if ('refused' in entry) return entry;
   try {
@@ -498,12 +504,9 @@ export async function changeNeverRead(
     return { entry, changed };
   } catch (error) {
     if (!(error instanceof postgres.PostgresError) || error.code !== '23514') throw error;
-    return {
-      refused:
-        'sender' in entry
-          ? 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.'
-          : 'The never-read list holds 500 entries at most.',
-    };
+    return 'sender' in entry
+      ? { refused: 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.', refusal: 'bad input' }
+      : { refused: 'The never-read list holds 500 entries at most.', refusal: 'too much' };
   }
 }
 
@@ -516,11 +519,11 @@ export async function neverReadFor(
   broker: Broker,
   principal: AgentPrincipal,
   input: { mailbox?: string; sender?: string; folder?: string },
-): Promise<{ refused: string } | { place: Place; entry: Entry; changed: boolean }> {
+): Promise<{ refused: string; refusal: Refusal } | { place: Place; entry: Entry; changed: boolean }> {
   return withPrincipal(broker.sql, principal, async (s) => {
     const place = await placeNamed(s, broker, input.mailbox);
-    if (typeof place === 'string') return { refused: place };
+    if ('refused' in place) return place;
     const done = await changeNeverRead(s, broker.connectors, place, true, input);
-    return 'refused' in done ? { refused: `${done.refused} Nothing changed.` } : { place, ...done };
+    return 'refused' in done ? { refused: `${done.refused} Nothing changed.`, refusal: done.refusal } : { place, ...done };
   });
 }
