@@ -352,6 +352,13 @@ test('Ana’s assistant finds an event in her work calendar and reads it, with w
   await Promise.all([claude.close(), carasClaude.close()]);
 });
 
+test('an event gone from the calendar says so, and not to search for it again, since an event that’s there keeps its reference', async () => {
+  const { account, events, calendar, claude, carasClaude } = await world();
+  microsoft.deleteEventInOutlook(account, events.review);
+  assert.deepEqual(await claude.call('read', { ref: `microsoft:${calendar}:${events.review}` }), { failed: true, text: `That event isn't in the user's calendar ${account.address} any more.` });
+  await Promise.all([claude.close(), carasClaude.close()]);
+});
+
 test('a personal account’s calendar is read and listed by days, not searched by words', async () => {
   const account = personal('Ana');
   const { acme, events, calendar, claude, carasClaude } = await world({ account });

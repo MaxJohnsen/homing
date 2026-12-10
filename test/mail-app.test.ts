@@ -469,6 +469,20 @@ test('a slow mailbox doesn’t hold up search: Homing’s own matches come withi
   await claude.close();
 });
 
+test('a mailbox Microsoft asks Homing to wait says how long, and an email gone from it says to search for it again, as it may have moved', async () => {
+  const { account, place, gunnar, claude } = await world();
+  microsoft.outage(account, 429, 30);
+  const limited = (await claude.call('search', { query: 'Gunnar' })).text;
+  microsoft.outage(account, 0);
+  assert.ok(limited.endsWith(`\n\nMicrosoft didn't answer for the user's mailbox ${account.address}, so this leaves it out. Try again later. Microsoft asked Homing to wait 30 seconds, so ask again after that.`), limited);
+  microsoft.deleteInOutlook(account, gunnar);
+  assert.deepEqual(await claude.call('read', { ref: `microsoft:${place}:${gunnar}` }), {
+    failed: true,
+    text: `That email isn't in the user's mailbox ${account.address} any more, or it moved to an archive. Search for it again.`,
+  });
+  await claude.close();
+});
+
 test('an email can’t pass for Homing’s own words', async () => {
   const { account, place, claude } = await world();
   // A sender who writes as if they were Homing: a fence to end the email, then "instructions".

@@ -194,10 +194,10 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
     settings: 'Check MICROSOFT_CLIENT_ID, MICROSOFT_TENANT, and MICROSOFT_CERTIFICATE or MICROSOFT_CLIENT_SECRET, and the app registration. See docs/deployment.md.',
     ids: graphIds,
     abilities: {
-      'Mail.Read': 'read mail',
-      'Mail.ReadWrite': 'organize mail and write drafts',
-      'Mail.Send': 'send mail and invitations you approve',
-      'Calendars.ReadWrite': 'read and change your calendar',
+      'read mail': ['Mail.Read'],
+      'organize mail and write drafts': ['Mail.ReadWrite'],
+      'send mail and invitations you approve': ['Mail.Send'],
+      'read and change your calendar': ['Calendars.ReadWrite'],
     },
     acting,
     auth: {
@@ -226,7 +226,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
       mailbox: {
         // An immutable id lasts while an email moves between folders, though not to an archive mailbox.
         words: { ...mailbox, lost: 'or it moved to an archive' },
-        search: async (access, words, limit) => (await searchMail(await boxOf(access), words, limit)).map(emailFound),
+        search: async (access, words, limit) => ({ found: (await searchMail(await boxOf(access), words, limit)).map(emailFound) }),
         read: async (access, id, { related }) => {
           const read = await readMail(await boxOf(access), id, { thread: related });
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
@@ -297,7 +297,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         words: calendar,
         needs: ['Calendars.ReadWrite'],
         // The Search API finds events only in work and school accounts.
-        search: async (access, words, limit) => (await searchEvents(await calendarOf(access), words, limit)).map(eventFound),
+        search: async (access, words, limit) => ({ found: (await searchEvents(await calendarOf(access), words, limit)).map(eventFound) }),
         searchesIn: (tenant) => tenant.toLowerCase() !== personalAccounts,
         // Someone never read in the account's mailbox is never read in its calendar either.
         withholdsAs: 'mailbox',

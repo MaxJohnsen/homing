@@ -40,6 +40,16 @@
 // nobody knows. Names can be empty, hold characters that hide or turn text
 // around, belong to someone in another organization, or be someone Slack won't
 // show. It counts what it's asked, by method, and the most it answered at once.
+//
+// Its search for assistants takes a user token without an action token, and
+// searches as the token's owner, by keyword, in the sorts of conversation asked
+// for, public channels unless others are, each needing its own scope: the
+// public channels of the workspace and the conversations the person is in,
+// replies too, apps' messages only when asked. A hit has the fields Slack's pages
+// show, and some of them only sometimes: a direct message's name is the other
+// person's id, as Slack's older search gives it, and a reply's hit carries its
+// thread. At most 20 a page, and after a few pages it stops, saying so. Its
+// limit is ten a minute for one person.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -99,9 +109,13 @@ export interface Post {
 
 /**
  * How Slack answers a request badly, with a 200 all the same: not as JSON, without what the method
- * documents, or, for history and a thread, with no message on a page that goes on.
+ * documents, or, for history and a thread, with no message on a page that goes on, or, for a
+ * search, saying it couldn't search messages, which are then missing, not none.
  */
-export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a cursor';
+export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a cursor' | 'messages failed';
+
+/** The method of Slack's search, the one Homing uses, by which tests count and refuse it, whichever it is. */
+export const searchMethod = 'assistant.search.context';
 
 /** Each method's scopes, and whether it takes JSON as well as a form. */
 const methods: Record<string, { json?: boolean }> = {
@@ -113,9 +127,10 @@ const methods: Record<string, { json?: boolean }> = {
   'conversations.members': {},
   'conversations.history': { json: true },
   'conversations.replies': {},
+  [searchMethod]: { json: true },
 };
 
-/** How many requests a minute each method takes for one workspace, as Slack's tiers have it. */
+/** How many requests a minute each method takes for one workspace, as Slack's tiers have it, or, for a search, for one person. */
 const tiers: Record<string, number> = {
   'oauth.v2.access': 600,
   'auth.test': 300,
@@ -125,11 +140,23 @@ const tiers: Record<string, number> = {
   'conversations.members': 100,
   'conversations.history': 50,
   'conversations.replies': 50,
+  [searchMethod]: 10,
 };
 
-/** The scope each sort of conversation takes to read, and to look up. */
+/** The methods whose limit is for each person rather than each workspace. */
+const perPerson = new Set([searchMethod]);
+
+/** The scope each sort of conversation takes to read, to look up, and to search. */
 const historyScope = { public: 'channels:history', private: 'groups:history', im: 'im:history', mpim: 'mpim:history' } as const;
 const readScope = { public: 'channels:read', private: 'groups:read', im: 'im:read', mpim: 'mpim:read' } as const;
+const searchScope = { public: 'search:read.public', private: 'search:read.private', im: 'search:read.im', mpim: 'search:read.mpim' } as const;
+
+/** What a search may look for, how many hits a page holds at most, and how many pages it gives before it stops. */
+const contentTypes = ['messages', 'files', 'channels', 'users'];
+const hitsAtMost = 20;
+const searchPages = 5;
+/** Subtypes of a message a person or an app wrote, which a search finds. */
+const searchedSubtypes = new Set(['thread_broadcast', 'me_message', 'file_share', 'bot_message']);
 const typeOf = { public_channel: 'public', private_channel: 'private', im: 'im', mpim: 'mpim' } as const;
 
 /** Which of two ts comes first, as Slack orders them. */
@@ -174,6 +201,10 @@ export class SlackStandIn {
   private readonly refusals = new Map<string, string>();
   /** Whether a GET with a body is refused, as it is from 17 February 2027. */
   refusesGetBodies = true;
+  /** Who each search was made as, by their id, in order. */
+  readonly searchedAs: string[] = [];
+  /** How a test has Slack shape the hits of a search otherwise, such as without a field it doesn't always give. */
+  reshapeHits?: (hit: Record<string, unknown>) => Record<string, unknown>;
   /** How long each answer takes, in milliseconds, so requests at the same time overlap. */
   delay = 0;
   /** The most requests it was answering at once, since a test last set it to 0. */
@@ -439,21 +470,26 @@ export class SlackStandIn {
     const headers = { 'x-oauth-scopes': held.scopes.join(',') };
     const outage = this.outages.get(workspace.id);
     if (outage) return { status: outage, body: '<html><body><h1>Service Unavailable</h1></body></html>' };
-    // Each method's limit a minute for the workspace, lower for history and replies outside the app's own workspace.
+    // Each method's limit a minute for the workspace, or for a search the person, lower for history and replies outside the app's own workspace.
     const key = `${workspace.id} ${method}`;
+    const counted = perPerson.has(method) ? `${held.person.id} ${method}` : key;
     const now = Date.now();
-    const recent = (this.recent.get(key) ?? []).filter((at) => at > now - 60_000);
+    const recent = (this.recent.get(counted) ?? []).filter((at) => at > now - 60_000);
     const most = this.limits[method] ?? (this.unlisted && /^conversations\.(history|replies)$/.test(method) ? 1 : tiers[method]);
     if (recent.length >= most) return { status: 429, body: { ok: false, error: 'ratelimited' }, headers: { ...headers, 'retry-after': String(Math.max(1, Math.ceil(((recent[0] ?? now) + 60_000 - now) / 1000))) } };
-    this.recent.set(key, [...recent, now]);
+    this.recent.set(counted, [...recent, now]);
     const refused = this.refusals.get(key);
-    if (refused) return { status: 200, body: { ok: false, error: refused }, headers };
+    // Rate limited with a 200, Slack says how long to wait as a 429 does.
+    if (refused) return { status: 200, body: { ok: false, error: refused }, headers: /^rate_?limited$/.test(refused) ? { ...headers, 'retry-after': '30' } : headers };
     const answer = this.answer(method, held, args);
     const bad = this.badly.get(workspace.id);
     if (answer.ok === true && bad?.only.test(method)) {
       if (bad.how === 'not JSON') return { status: 200, body: '<html><body>Something went wrong</body></html>', headers };
       if (bad.how === 'empty with a cursor') return { status: 200, body: { ...answer, messages: [], has_more: true, response_metadata: { next_cursor: cursorTo(`${this.second}.000000`) } }, headers };
-      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels' }[method];
+      if (bad.how === 'messages failed') {
+        return { status: 200, body: { ...answer, results: { messages: [] }, warning: 'content_type_search_failed', failed_content_types: ['messages'], response_metadata: { next_cursor: '', warnings: ['content_type_search_failed'] } }, headers };
+      }
+      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels', [searchMethod]: 'results' }[method];
       if (documented) delete answer[documented];
     }
     return { status: 200, body: answer, headers };
@@ -527,8 +563,112 @@ export class SlackStandIn {
         for (const bound of ['latest', 'oldest'] as const) if (args[bound] !== undefined && !/^\d+(\.\d{1,6})?$/.test(args[bound])) return { ok: false, error: `invalid_ts_${bound}` };
         return method === 'conversations.history' ? this.history(kept, args) : this.replies(kept, args);
       }
+      case searchMethod: {
+        // A user token needs no action token, and one from anywhere else isn't this app's.
+        if (args.action_token !== undefined) return { ok: false, error: 'invalid_action_token' };
+        if (!has('search:read.public')) return missing('search:read.public');
+        if (args.query === undefined) return { ok: false, error: 'missing_argument', arg: 'query' };
+        if (!args.query.trim()) return { ok: false, error: 'missing_query' };
+        const listed = (value: string | undefined, fallback: string) => (value ?? fallback).split(',').map((one) => one.trim()).filter(Boolean);
+        const sorts = new Set<Kept['sort']>();
+        for (const type of listed(args.channel_types, 'public_channel')) {
+          const sort = typeOf[type as keyof typeof typeOf];
+          if (!sort) return { ok: false, error: 'invalid_array_arg' };
+          if (!has(searchScope[sort])) return missing(searchScope[sort]);
+          sorts.add(sort);
+        }
+        const contents = listed(args.content_types, 'messages');
+        if (contents.some((one) => !contentTypes.includes(one))) return { ok: false, error: 'invalid_array_arg' };
+        const limit = args.limit === undefined ? hitsAtMost : Number(args.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > hitsAtMost) return { ok: false, error: 'invalid_arguments' };
+        this.searchedAs.push(me.id);
+        return this.search(me, sorts, contents, limit, args);
+      }
     }
     return { ok: false, error: 'unknown_method' };
+  }
+
+  /**
+   * A search for assistants, as the person: by keyword, each word of the query in a message's text, as
+   * Slack keeps it, at the start of one of its words, in every conversation of the sorts asked for that
+   * the person can open, replies too, and apps' messages when asked for them. By how often the words
+   * come, newest first among equals, or by time; a page at a time from where a cursor names, until it
+   * stops after a few, saying more are left.
+   */
+  private search(me: Person, sorts: Set<Kept['sort']>, contents: string[], limit: number, args: Record<string, string>): Record<string, unknown> {
+    const words = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const terms = words(args.query);
+    const yes = (value: string | undefined) => value === 'true' || value === '1';
+    const found: { kept: Kept; message: Raw; score: number }[] = [];
+    for (const kept of this.conversations.values()) {
+      if (kept.workspace.id !== me.workspace.id || !sorts.has(kept.sort) || (kept.sort !== 'public' && !kept.members.has(me.id))) continue;
+      if (kept.archived && !yes(args.include_archived_channels)) continue;
+      for (const message of kept.messages) {
+        if (typeof message.subtype === 'string' && !searchedSubtypes.has(message.subtype)) continue;
+        if (this.byApp(message) && !yes(args.include_bots)) continue;
+        const said = words(String(message.text ?? ''));
+        if (!terms.every((term) => said.some((word) => word.startsWith(term)))) continue;
+        found.push({ kept, message, score: said.filter((word) => terms.some((term) => word.startsWith(term))).length });
+      }
+    }
+    const newest = (a: { message: Raw }, b: { message: Raw }) => order(b.message.ts, a.message.ts);
+    found.sort(args.sort === 'timestamp' ? (args.sort_dir === 'asc' ? (a, b) => -newest(a, b) : newest) : (a, b) => b.score - a.score || newest(a, b));
+    const page = args.cursor ? Number(/^page:(\d+)$/.exec(Buffer.from(args.cursor, 'base64').toString('latin1'))?.[1]) : 0;
+    if (!Number.isInteger(page)) return { ok: false, error: 'invalid_cursor' };
+    const shown = found.slice(page * limit, (page + 1) * limit).map(({ kept, message }) => this.hitOf(me, kept, message, yes(args.include_context_messages)));
+    const more = found.length > (page + 1) * limit;
+    const stops = more && page + 1 >= searchPages;
+    return {
+      ok: true,
+      results: {
+        messages: this.reshapeHits ? shown.map(this.reshapeHits) : shown,
+        ...(contents.includes('files') && { files: [] }),
+        ...(contents.includes('channels') && { channels: [] }),
+      },
+      ...(stops && { page_limit_reached: true, warning: 'search_page_limit_reached' }),
+      response_metadata: { next_cursor: more && !stops ? Buffer.from(`page:${page + 1}`).toString('base64') : '', ...(stops && { warnings: ['search_page_limit_reached'] }) },
+    };
+  }
+
+  /** Whether an app wrote a message: one of an app's own, or by a person's user that's an app's. */
+  private byApp(message: Raw): boolean {
+    const author = typeof message.user === 'string' ? this.people.get(message.user) : undefined;
+    return message.subtype === 'bot_message' || author?.bot === true || (typeof message.bot_id === 'string' && author === undefined);
+  }
+
+  /**
+   * A message as a search gives it to the person: who wrote it, by their name when they show one,
+   * where, by the conversation's name, which for a direct message is the other person's id, its thread
+   * when it's a reply or began one, its text as Slack keeps it, and a link to it. With the messages
+   * around it, in its thread or its conversation, when asked.
+   */
+  private hitOf(me: Person, kept: Kept, message: Raw, context: boolean): Record<string, unknown> {
+    const author = typeof message.user === 'string' ? this.people.get(message.user) : undefined;
+    const app = this.byApp(message);
+    const profile = message.bot_profile as { name?: unknown; user_id?: unknown } | undefined;
+    const appName = [message.username, profile?.name, author?.displayName, author?.realName].find((value) => typeof value === 'string' && value);
+    const personName = author && !author.hidden ? [author.displayName, author.realName].find((value) => typeof value === 'string' && value) : undefined;
+    const name = app ? appName : personName;
+    const replies = kept.messages.some((one) => one.thread_ts === message.ts && one.ts !== message.ts);
+    const thread = typeof message.thread_ts === 'string' ? message.thread_ts : replies ? message.ts : undefined;
+    const channelName = kept.sort === 'im' ? ([...kept.members].find((id) => id !== me.id) ?? me.id) : kept.name;
+    const link = `https://${kept.workspace.domain}.slack.com/archives/${kept.id}/p${message.ts.replace('.', '')}`;
+    const around = (messages: Raw[]) => messages.map((one) => ({ text: String(one.text ?? ''), user_id: one.user ?? '', ts: one.ts }));
+    const near = kept.messages.filter((one) => (thread ? one.thread_ts === thread || one.ts === thread : one.thread_ts === undefined || one.thread_ts === one.ts));
+    const at = near.indexOf(message);
+    return {
+      author_user_id: typeof message.user === 'string' ? message.user : typeof profile?.user_id === 'string' ? profile.user_id : '',
+      ...(typeof name === 'string' && { author_name: name }),
+      team_id: kept.workspace.id,
+      channel_id: kept.id,
+      ...(typeof channelName === 'string' && { channel_name: channelName }),
+      message_ts: message.ts,
+      ...(thread && { thread_ts: thread }),
+      content: String(message.text ?? ''),
+      is_author_bot: app,
+      permalink: thread && thread !== message.ts ? `${link}?thread_ts=${thread}&cid=${kept.id}` : link,
+      ...(context && { context_messages: { before: around(near.slice(Math.max(0, at - 2), at)), after: around(near.slice(at + 1, at + 3)) } }),
+    };
   }
 
   /**

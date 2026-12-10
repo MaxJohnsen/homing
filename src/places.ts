@@ -214,9 +214,10 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
- * when its owner withdrew a permission.
+ * when its owner withdrew a permission; that the sign-in lacks what this use needs besides, which
+ * connecting the account again adds; or that the words were too long for the system's search.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'too long' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
 export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
@@ -225,8 +226,10 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'nev
     'not set up': 'unreachable',
     'not allowed': 'needs permission',
     withdrawn: 'needs permission',
+    'connect again': 'needs permission',
     slow: 'unreachable',
     unreachable: 'unreachable',
+    'too long': 'too much',
     refused: 'refused there',
     failed: 'refused there',
     removed: 'not found',
@@ -240,14 +243,18 @@ export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined
 /** Whether a place's kind is searched live, for the account it's in. */
 export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
-/** What searching one place found, or why it couldn't. */
-export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem: Problem };
+/**
+ * What searching one place found, and how many more the system found without what a reference needs,
+ * or why it couldn't search, with how long the system asked Homing to wait.
+ */
+export type FoundIn = { place: Place; found: Found[]; leftOut?: number } | { place: Place; problem: Problem; retryAfter?: number };
 
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
- * instead, and one revoked meanwhile gives nothing. Never throws, so it never breaks the rest of an
- * answer.
+ * instead, as does one whose sign-in lacks what searching needs, which its owner adds by connecting
+ * the account again, and one revoked meanwhile gives nothing. Never throws, so it never breaks the
+ * rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
@@ -255,8 +262,11 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
       const kind = kindOf(broker.connectors.get(place.connector), place.kind);
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
-      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
-      return searched && ('problem' in searched ? { place, problem: searched.problem } : { place, found: searched.done });
+      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown), searchTimeLimit, kind.searchNeeds);
+      if (!searched) return undefined;
+      if ('problem' in searched) return { place, ...searched };
+      const { found, leftOut } = searched.done;
+      return { place, found, ...(leftOut ? { leftOut } : {}) };
     }),
   );
   return found.filter((one) => one !== undefined);
@@ -303,15 +313,25 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
 
 /**
  * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
- * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
- * again, or undefined when it was revoked meanwhile. Never throws.
+ * or why it gave nothing, such as that it was slow, unreachable, with how long the system asked
+ * Homing to wait, waiting for its owner to sign in again, or that the sign-in lacks what this use
+ * also needs, or undefined when it was revoked meanwhile. Never throws.
  */
-async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem } | undefined> {
+async function inTime<T>(
+  broker: Broker,
+  principal: AgentPrincipal,
+  place: Place,
+  fn: (access: Access) => Promise<T>,
+  limit = searchTimeLimit,
+  alsoNeeds?: string[],
+): Promise<{ done: T } | { problem: Problem; retryAfter?: number } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector.ready) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
+  // Connecting again asks for everything Homing uses there, and the account's connection keeps what comes back.
+  if (!grants(place, alsoNeeds)) return { problem: 'connect again' };
   const deadline = AbortSignal.timeout(limit);
   const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
   const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
@@ -325,7 +345,8 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
     return { done: result };
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    return problem === 'gone' ? undefined : { problem };
+    const retryAfter = (error as { retryAfter?: number } | undefined)?.retryAfter;
+    return problem === 'gone' ? undefined : { problem, ...(retryAfter ? { retryAfter } : {}) };
   }
 }
 
@@ -557,6 +578,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
   if (meaning === 'not allowed') return 'withdrawn';
+  if (meaning === 'too long') return 'too long';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
     return 'refused';
@@ -572,7 +594,8 @@ export function noItem(words: Words): string {
 
 /**
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
- * they sign in again when that's what it needs. Only ever said about the person's own place.
+ * they sign in or connect again when that's what it needs. Only ever said about the person's own
+ * place.
  */
 export function problemText(connectors: Connectors, place: Place, problem: Problem | 'removed' | 'not there' | 'never read', doing: 'searching' | 'reading' | 'listing' | 'acting', signIn?: string): string {
   const connector = connectors.get(place.connector);
@@ -591,6 +614,9 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
   switch (problem) {
     case 'needs attention':
       return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${verb} it.`;
+    case 'connect again':
+      // The page offers no Sign in again for a connection that works, and connecting again is what adds what's missing.
+      return `Homing can't ${verb} ${box} until the user connects ${connector?.name ?? vendor} again in Homing${signIn ? `, at ${signIn}` : ''}: connecting again signs in to the same account and adds what's missing.`;
     case 'not allowed':
       return `${vendor} hasn't allowed Homing to ${verb} ${box}${outcome}. The user allows it ${allow}.`;
     case 'withdrawn':
@@ -601,13 +627,16 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':
-      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
+      // Searching again finds only what moved, and so has a new id.
+      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}.${searchable(kind, place) ? ' Search for it again.' : ''}` : '.'}`;
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
     case 'slow':
       return `${box} didn't answer within ${searchTimeLimit / 1000} seconds${left}. Try again in a moment.`;
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
+    case 'too long':
+      return `the words were too long for ${vendor} to ${verb} ${box}${left}. Ask again with fewer words.`;
     case 'refused':
       return `${vendor} refused ${doing === 'acting' ? 'what Homing asked of' : doing} ${box}${left}. Tell the user if it keeps happening.`;
     case 'failed':

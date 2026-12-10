@@ -80,7 +80,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
     ready: true,
     settings: 'Check GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_APP, and the GitHub App. See docs/deployment.md.',
     ids,
-    abilities: { 'contents:read': 'read the repositories you add' },
+    abilities: { 'read the repositories you add': ['contents:read'] },
     auth: {
       callback: callbackPath,
       scopes: reading,
