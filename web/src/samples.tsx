@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { cancelProposal, changedSendProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { cancelProposal, changedSendProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -32,7 +32,7 @@ import { Tasks } from '@/screens/tasks';
 import { ImportSpace, type ImportActions, type ImportPreviewData } from '@/screens/import-space';
 import { Members, Space, SpaceSettings, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type AccountConnectionActions, type ConnectionActions } from '@/screens/connections';
-import type { SpaceConnectionsData } from '@/lib/connections';
+import type { PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
 import { Waiting } from '@/screens/waiting';
 
 // Every screen with sample data, for `npm run dev:web`. Each state has its own address for review.
@@ -118,8 +118,16 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/spaces/connections/declined': { label: 'Back from Microsoft, not allowed', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [] }} notice="declined" actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/slack': { label: 'A space’s connections: your mailbox and your Slack', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleSlack} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/slack-declined': { label: 'Back from Slack, not allowed', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleSlack, places: [] }} notice="declined" from="slack" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/not-set-up': { label: 'Connections without Microsoft set up, for whoever looks after Homing', render: () => <InApp spaceId="acme" looksAfterHoming><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, looksAfter: true, places: [] }} /></Space></InApp> },
-  '/spaces/connections/not-set-up/member': { label: 'Connections without Microsoft set up, for everyone else', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, looksAfter: false, places: [] }} /></Space></InApp> },
+  '/spaces/connections/github': { label: 'GitHub set up, before you connect it', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHub} actions={sampleConnectionActions} /></Space></InApp> },
+  '/spaces/connections/github/connected': { label: 'Back from GitHub, choosing among a few repositories', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} notice="connected" from="github" actions={choosingFrom({ places: sampleRepositories })} /></Space></InApp> },
+  '/spaces/connections/github/none': { label: 'A GitHub account that reaches no repositories Homing may read', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ places: [] })} /></Space></InApp> },
+  '/spaces/connections/github/many': { label: 'Choosing among many repositories, with a filter', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories })} /></Space></InApp> },
+  '/spaces/connections/github/cut': { label: 'Choosing among more repositories than Homing lists at once', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories, cut: true })} /></Space></InApp> },
+  '/spaces/connections/github/added': { label: 'A repository added to the space', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: sampleRepositoriesAdded })} /></Space></InApp> },
+  '/spaces/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubNeedsYou} actions={sampleConnectionActions} /></Space></InApp> },
+  '/spaces/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /></Space></InApp> },
+  '/spaces/connections/not-set-up': { label: 'Connections with nothing set up, for whoever looks after Homing', render: () => <InApp spaceId="acme" looksAfterHoming><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, connectors: [], looksAfter: true, places: [], choosing: [] }} /></Space></InApp> },
+  '/spaces/connections/not-set-up/member': { label: 'Connections with nothing set up, for everyone else', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, connectors: [], looksAfter: false, places: [], choosing: [] }} /></Space></InApp> },
   '/spaces/closed': { label: 'A closed space’s members', render: () => <InApp spaceId="northwind"><Space space={sampleSpace.closed} view="members"><Members space={sampleSpace.closed} /></Space></InApp> },
   '/spaces/open': { label: 'Members of a space open to everyone above it', render: () => <InApp spaceId="website"><Space space={sampleSpace.open} view="members"><Members space={sampleSpace.open} /></Space></InApp> },
   '/spaces/root': { label: 'Members of a space at the top, as its admin', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="members"><Members space={sampleSpace.root} actions={sampleMemberActions} /></Space></InApp> },
@@ -152,8 +160,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/account': { label: 'Your account', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={sampleConnectedAccounts} connectionActions={sampleAccountConnections} model={sampleModelUse} /></InApp> },
   '/account/model-paused': { label: 'Your account, with learning paused at the limit', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={sampleConnectedAccounts} model={{ ...sampleModelUse, pausedAt: '2026-10-23T16:40:00Z' }} /></InApp> },
   '/account/model-unused': { label: 'Your account, before Homing’s model did anything for you', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={sampleConnectedAccounts} model={{ ...sampleModelUse, uses: [] }} /></InApp> },
-  '/account/no-accounts': { label: 'Your account, with no connected accounts yet', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={{ microsoft: true, connections: [] }} connectionActions={sampleAccountConnections} /></InApp> },
-  '/account/not-connected': { label: 'Your account, after a Microsoft sign-in that didn’t finish', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={{ microsoft: true, connections: [] }} notConnected /></InApp> },
+  '/account/no-accounts': { label: 'Your account, with no connected accounts yet', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={{ ...sampleConnectedAccounts, connections: [] }} connectionActions={sampleAccountConnections} /></InApp> },
+  '/account/not-connected': { label: 'Your account, after a Microsoft sign-in that didn’t finish', render: () => <InApp route={{ name: 'account' }}><Account account={sampleAccount} connections={{ ...sampleConnectedAccounts, connections: [] }} notConnected /></InApp> },
   '/account/admin': { label: 'Your account, looking after Homing', render: () => <InApp route={{ name: 'account' }} looksAfterHoming><Account account={{ ...sampleAccount, instanceAdmin: true }} /></InApp> },
   '/admin': { label: 'Looking after Homing', render: () => <InApp route={{ name: 'admin' }} looksAfterHoming><Admin data={sampleAdmin} invite={sampleInvite} setModelLimit={async () => 'Samples don’t save anything.'} /></InApp> },
   '/admin/model-paused': { label: 'Looking after Homing, with learning paused at the limit', render: () => <InApp route={{ name: 'admin' }} looksAfterHoming><Admin data={{ ...sampleAdmin, model: { ...sampleModelSpending, spent: 19.9874, underWay: 0, pausedAt: '2026-10-23T16:40:00Z', people: [{ name: 'Ana Berg', calls: 3104, cost: 11.2043, you: true }, { name: 'Cara Lund', calls: 2210, cost: 8.2953, you: false }, { name: 'Jon Dahl', calls: 61, cost: 0.4878, you: false }] } }} invite={sampleInvite} setModelLimit={async () => 'Samples don’t save anything.'} /></InApp> },
@@ -315,7 +323,15 @@ const sampleConnectionActions: ConnectionActions = {
   connect: async () => 'Samples don’t connect anything.',
   remove: async () => 'Samples don’t save anything.',
   neverRead: async () => 'Samples don’t save anything.',
+  toChoose: async () => ({ places: sampleRepositories }),
+  choose: async () => 'Samples don’t save anything.',
 };
+
+/** The same, with what a service answers when asked for the places an account reaches, a moment later, as it would. */
+const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | { problem: string }): ConnectionActions => ({
+  ...sampleConnectionActions,
+  toChoose: () => new Promise((resolve) => setTimeout(() => resolve(answer), 600)),
+});
 
 const sampleAccountConnections: AccountConnectionActions = {
   revoke: async () => 'Samples don’t save anything.',
