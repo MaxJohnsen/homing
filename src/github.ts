@@ -4,12 +4,15 @@
 // token GitHub gives the app for them, which can do only what both the app and the person may. This
 // is the sign-in, OAuth 2.0's authorization code flow with PKCE and the app's client secret, and the
 // calls to GitHub's REST API, which all read. A repository is reached by its numeric id, so renaming
-// or moving it changes nothing, and its default branch is GitHub's to say each time. What's about
-// repositories in general is in repository.ts.
+// or moving it changes nothing, and its default branch is GitHub's to say each time. Searching its
+// files asks GitHub for the newest commit every time, and downloads the archive of a new one from
+// GitHub's archive host, which Homing reads in memory. What's about repositories in general is in
+// repository.ts.
 
 import { createHash } from 'node:crypto';
-import type { Access, Connector, Grant, Tokens } from './connectors.ts';
-import { ids, itemOf, neverRead, pathId, pathOf, pinned, repository, type Contents } from './repository.ts';
+import type { Access, Connector, Found, Grant, Tokens, TooMuch } from './connectors.ts';
+import { archiveMost, filesMatching, ids, itemOf, Memory, neverRead, pathId, pathOf, pinned, repository, textsIn, type Contents, type Texts } from './repository.ts';
+import { ZipRefused } from './zip.ts';
 
 /** How this Homing reaches GitHub: its GitHub App. */
 export interface GitHubSettings {
@@ -18,9 +21,10 @@ export interface GitHubSettings {
   secret: string;
   /** The app's name, as in github.com/apps/<name>, for where people install it. */
   app: string;
-  /** Where GitHub signs people in, and its REST API. Tests point them at a stand-in. */
+  /** Where GitHub signs people in, its REST API, and where a link from it leads to a repository's archive. Tests point them at a stand-in. */
   login: string;
   api: string;
+  archives: string;
 }
 
 /**
@@ -35,7 +39,7 @@ export function githubFromEnvironment(env: Record<string, string | undefined> = 
   if (!clientId && !secret && !app) return undefined;
   if (!clientId || !secret || !app) throw new Error('GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET and GITHUB_APP go together: set all three, or none. See docs/deployment.md.');
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/i.test(app)) throw new Error('GITHUB_APP is the app’s name as in github.com/apps/<name>. See docs/deployment.md.');
-  return { clientId, secret, app, login: 'https://github.com', api: 'https://api.github.com' };
+  return { clientId, secret, app, login: 'https://github.com', api: 'https://api.github.com', archives: 'https://codeload.github.com' };
 }
 
 /** Where GitHub sends the person back to, the same on every Homing. */
@@ -73,6 +77,8 @@ export class GitHubUnreachable extends Error {
  * directory of GitHub's own host, and its address is their login.
  */
 export function githubConnector(settings: GitHubSettings): Connector {
+  // What Homing holds of each connection's repositories to search them, in this process only.
+  const memory = new Memory();
   return {
     id: 'github',
     name: 'GitHub',
@@ -122,6 +128,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
           const get = asking(settings, await access.token(), access.signal);
           return resource === undefined ? repositoriesOf(get) : { places: await oneOf(get, resource) };
         },
+        search: (access, words, most) => searchFiles(settings, memory, access, words, most),
         read: async (access, id) => readAt(asking(settings, await access.token(), access.signal), repositoryOf(access), id),
         pinned,
         more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
@@ -129,6 +136,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
     },
     refused: (error) => {
       if (error instanceof GitHubUnreachable) return 'try later';
+      if (error instanceof TooLarge) return 'too large';
       if (!(error instanceof GitHubRefused)) return undefined;
       // The person withdrew Homing's authorization, or six months went by.
       if (error.code === 'bad_refresh_token') return 'sign in again';
@@ -247,6 +255,158 @@ async function atOnce<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
   return given;
 }
 
+/**
+ * The files of a repository that match words, best first, at most so many, and how many more match,
+ * as the person reads it now: GitHub is asked for the newest commit every time, with the person's own
+ * token, and Homing searches the text it holds of the repository for this connection at that commit,
+ * or loads it first, once, from that commit's archive. A load the search stops waiting for goes on,
+ * so the next search finds it. Nothing is answered from memory when GitHub can't be asked, and once
+ * GitHub no longer lets the person read the repository, what's held of it goes.
+ */
+async function searchFiles(settings: GitHubSettings, memory: Memory, access: Access, words: string, most: number): Promise<{ found: Found[]; more?: number }> {
+  const repo = repositoryOf(access);
+  // The connection's own: two people who connect the same repository each load it.
+  const key = `${access.connection} ${repo}`;
+  const token = await access.token();
+  const held = memory.get(key);
+  let loaded: { texts: Texts; commit: string };
+  try {
+    const head = await headOf(settings, token, repo, access.signal, held?.etag ?? undefined);
+    if (head === 'empty') return { found: [] };
+    if (held && (head === 'unchanged' || head.sha === held.commit)) {
+      if (head !== 'unchanged') held.etag = head.etag;
+      loaded = held;
+    } else if (head !== 'unchanged') {
+      const { sha, etag } = head;
+      loaded = await waited(memory.load(key, sha, etag, (signal) => archiveTexts(settings, token, repo, sha, signal)), access.signal);
+    } else {
+      // Unchanged is only ever the answer to what Homing held.
+      throw new GitHubUnreachable('as it documents');
+    }
+  } catch (error) {
+    if (error instanceof GitHubRefused && (error.code === 'not_shown' || error.code === 'forbidden')) memory.forget(key);
+    throw error;
+  }
+  if ('tooMuch' in loaded.texts) throw new TooLarge(loaded.texts.tooMuch);
+  const { found, more } = filesMatching(loaded.texts, loaded.commit, words, most);
+  return more ? { found, more } : { found };
+}
+
+/** A repository Homing doesn't search by words, and what it holds too much of. */
+class TooLarge extends Error {
+  override name = 'TooLarge';
+  readonly tooMuch: TooMuch;
+  constructor(tooMuch: TooMuch) {
+    super(`GitHub: too much ${tooMuch} to search`);
+    this.tooMuch = tooMuch;
+  }
+}
+
+/**
+ * The newest commit on the default branch, as a search asks for it: with the ETag GitHub gave for it
+ * last time, when Homing holds the repository, so an unchanged one is a 304. Its id and ETag,
+ * unchanged, or empty for a repository without commits.
+ */
+async function headOf(settings: GitHubSettings, token: string, repo: string, signal: AbortSignal, etag?: string): Promise<{ sha: string; etag: string | null } | 'unchanged' | 'empty'> {
+  let answer: Awaited<ReturnType<typeof answerOf>>;
+  try {
+    answer = await answerOf(settings, token, `/repositories/${repo}/commits?per_page=1`, { signal, etag });
+  } catch (error) {
+    if (error instanceof GitHubRefused && error.code === 'empty') return 'empty';
+    if (error instanceof GitHubRefused && error.code === 'not_found') throw new GitHubRefused('not_shown');
+    throw error;
+  }
+  return answer === 'unchanged' ? answer : { sha: newestIn(answer.body).sha, etag: answer.etag };
+}
+
+/** A repository's text files at a commit, from its archive, or what it holds too much of when that's more than Homing searches. A damaged archive is no answer. */
+async function archiveTexts(settings: GitHubSettings, token: string, repo: string, commit: string, signal: AbortSignal): Promise<Texts> {
+  const zip = await archiveOf(settings, token, repo, commit, signal);
+  if (zip === 'too large') return { tooMuch: 'archive' };
+  try {
+    return await textsIn(zip, signal);
+  } catch (error) {
+    if (!(error instanceof ZipRefused)) throw error;
+    throw new GitHubUnreachable('as it documents');
+  }
+}
+
+/**
+ * A repository's archive at a commit, as a zip in the parts it arrived in, at most 32 MB, or too
+ * large: GitHub's zipball, a redirect to a link that works for five minutes, followed only to the
+ * archive host from settings, and without the person's token, since the link carries one of its own.
+ * Nor is the link logged, or anything it's in.
+ */
+async function archiveOf(settings: GitHubSettings, token: string, repo: string, commit: string, signal: AbortSignal): Promise<Uint8Array[] | 'too large'> {
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(new URL(`/repositories/${repo}/zipball/${commit}`, settings.api), {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': userAgent },
+      redirect: 'manual',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(requestTime)]),
+    });
+    text = await response.text();
+  } catch {
+    throw new GitHubUnreachable('in time');
+  }
+  if (response.status !== 302) throw response.status < 400 ? new GitHubUnreachable('as it documents') : refusalOf(response, jsonIn(text));
+  let link: URL;
+  try {
+    link = new URL(response.headers.get('location') ?? '');
+  } catch {
+    throw new GitHubUnreachable('as it documents');
+  }
+  if (link.origin !== new URL(settings.archives).origin) throw new GitHubRefused('foreign_redirect');
+  let archive: Response;
+  try {
+    archive = await fetch(link, { headers: { 'user-agent': userAgent }, redirect: 'error', signal });
+  } catch {
+    throw new GitHubUnreachable('in time');
+  }
+  if (!archive.ok || !archive.body) {
+    await archive.body?.cancel().catch(() => {});
+    throw new GitHubUnreachable('for now');
+  }
+  if (Number(archive.headers.get('content-length')) > archiveMost) {
+    await archive.body.cancel().catch(() => {});
+    return 'too large';
+  }
+  // Kept as they came, never copied into one, so the archive is in memory once.
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for await (const part of archive.body) {
+      size += part.length;
+      // Leaving the loop stops the download.
+      if (size > archiveMost) return 'too large';
+      parts.push(part);
+    }
+  } catch {
+    throw new GitHubUnreachable('in time');
+  }
+  return parts;
+}
+
+/** What a load gives, for as long as a use waits for it: one that stops waiting leaves it under way, and is told GitHub didn't answer in time. */
+function waited<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new GitHubUnreachable('in time'));
+    if (signal.aborted) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', stop);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', stop);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** The media type that gives a file's contents as an object, and a folder as one with its entries. */
 const objectType = 'application/vnd.github.object+json';
 
@@ -286,6 +446,11 @@ async function newestOf(get: Asking, repo: string): Promise<{ sha: string; at: D
     if (error instanceof GitHubRefused && error.code === 'not_found') throw new GitHubRefused('not_shown');
     throw error;
   }
+  return newestIn(body);
+}
+
+/** The newest commit, as GitHub lists the commits on the default branch, one a page. */
+function newestIn(body: unknown): { sha: string; at: Date } {
   const [commit] = Array.isArray(body) ? (body as Record<string, unknown>[]) : [];
   const sha = commit?.sha;
   const at = new Date(String(((commit?.commit as Record<string, unknown> | undefined)?.committer as Record<string, unknown> | undefined)?.date));
@@ -363,14 +528,29 @@ const userAgent = 'Homing';
  * often Homing may ask, it says until when, which Homing passes on; a 403 that isn't that is GitHub
  * keeping something from the person.
  */
-async function api(settings: GitHubSettings, token: string, path: string, { accept = 'application/vnd.github+json', signal }: { accept?: string; signal: AbortSignal }): Promise<unknown> {
+async function api(settings: GitHubSettings, token: string, path: string, options: { accept?: string; signal: AbortSignal }): Promise<unknown> {
+  const answer = await answerOf(settings, token, path, options);
+  if (answer === 'unchanged') throw new GitHubUnreachable('as it documents');
+  return answer.body;
+}
+
+/**
+ * GitHub's answer, as `api` takes it, with its ETag; or, asked with the ETag of an answer before, that
+ * nothing changed since: a 304, which GitHub doesn't count against the person's requests.
+ */
+async function answerOf(
+  settings: GitHubSettings,
+  token: string,
+  path: string,
+  { accept = 'application/vnd.github+json', signal, etag }: { accept?: string; signal: AbortSignal; etag?: string },
+): Promise<{ body: unknown; etag: string | null } | 'unchanged'> {
   let url = new URL(path, settings.api);
   for (let hops = 0; ; hops++) {
     let response: Response;
     let text: string;
     try {
       response = await fetch(url, {
-        headers: { authorization: `Bearer ${token}`, accept, 'x-github-api-version': '2022-11-28', 'user-agent': userAgent },
+        headers: { authorization: `Bearer ${token}`, accept, 'x-github-api-version': '2022-11-28', 'user-agent': userAgent, ...(etag && { 'if-none-match': etag }) },
         redirect: 'manual',
         signal: AbortSignal.any([signal, AbortSignal.timeout(requestTime)]),
       });
@@ -378,6 +558,7 @@ async function api(settings: GitHubSettings, token: string, path: string, { acce
     } catch {
       throw new GitHubUnreachable('in time');
     }
+    if (etag && response.status === 304) return 'unchanged';
     if ([301, 302, 307, 308].includes(response.status)) {
       const to = new URL(response.headers.get('location') ?? '', url);
       if (to.origin !== new URL(settings.api).origin || hops >= 2) throw new GitHubRefused('foreign_redirect');
@@ -387,20 +568,25 @@ async function api(settings: GitHubSettings, token: string, path: string, { acce
     const body = jsonIn(text);
     if (response.ok) {
       if (body === undefined) throw new GitHubUnreachable('as it documents');
-      return body;
+      return { body, etag: response.headers.get('etag') };
     }
-    const wait = waitOf(response.headers);
-    const limited = /rate limit/i.test(String((body as { message?: unknown } | undefined)?.message ?? ''));
-    if (response.status === 429 || response.status >= 500 || (response.status === 403 && (wait !== undefined || limited))) throw new GitHubUnreachable('for now', wait);
-    const refusal = body as { message?: unknown; documentation_url?: unknown } | undefined;
-    if (typeof refusal?.message !== 'string' || typeof refusal.documentation_url !== 'string') throw new GitHubUnreachable('as it documents');
-    if (response.status === 401) throw new GitHubRefused('http_401');
-    if (response.status === 404) throw new GitHubRefused('not_found');
-    // A repository without commits.
-    if (response.status === 409) throw new GitHubRefused('empty');
-    if (response.status === 403) throw new GitHubRefused('forbidden');
-    throw new GitHubRefused(`http_${response.status}`);
+    throw refusalOf(response, body);
   }
+}
+
+/** What GitHub's refusal means, by its status and its answer, as `api` says. */
+function refusalOf(response: Response, body: unknown): Error {
+  const wait = waitOf(response.headers);
+  const limited = /rate limit/i.test(String((body as { message?: unknown } | undefined)?.message ?? ''));
+  if (response.status === 429 || response.status >= 500 || (response.status === 403 && (wait !== undefined || limited))) return new GitHubUnreachable('for now', wait);
+  const refusal = body as { message?: unknown; documentation_url?: unknown } | undefined;
+  if (typeof refusal?.message !== 'string' || typeof refusal.documentation_url !== 'string') return new GitHubUnreachable('as it documents');
+  if (response.status === 401) return new GitHubRefused('http_401');
+  if (response.status === 404) return new GitHubRefused('not_found');
+  // A repository without commits.
+  if (response.status === 409) return new GitHubRefused('empty');
+  if (response.status === 403) return new GitHubRefused('forbidden');
+  return new GitHubRefused(`http_${response.status}`);
 }
 
 /** How many seconds GitHub asked Homing to wait, by retry-after, or until its limit resets once no requests are left, at most an hour. */

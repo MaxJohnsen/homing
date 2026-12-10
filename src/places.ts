@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Value, Words } from './connectors.ts';
+import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Value, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -215,9 +215,9 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
- * when its owner withdrew a permission.
+ * when its owner withdrew a permission, or that the place holds more than Homing searches by words.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
 export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
@@ -228,6 +228,7 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'nev
     withdrawn: 'needs permission',
     slow: 'unreachable',
     unreachable: 'unreachable',
+    'too large': 'too much',
     refused: 'refused there',
     failed: 'refused there',
     removed: 'not found',
@@ -241,8 +242,8 @@ export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined
 /** Whether a place's kind is searched live, for the account it's in. */
 export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
-/** What searching one place found, or why it couldn't. */
-export type FoundIn = { place: Place; found: Found[] } | { place: Place; problem: Problem };
+/** What searching one place found, and how many more match than it gives, or why it couldn't, with what it holds too much of when it's too large. */
+export type FoundIn = { place: Place; found: Found[]; more?: number } | { place: Place; problem: Problem; tooMuch?: TooMuch };
 
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
@@ -257,7 +258,7 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
       const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
-      return searched && ('problem' in searched ? { place, problem: searched.problem } : { place, found: searched.done });
+      return searched && ('problem' in searched ? { place, ...searched } : { place, ...searched.done });
     }),
   );
   return found.filter((one) => one !== undefined);
@@ -355,7 +356,7 @@ export async function searchWhere(broker: Broker, principal: AgentPrincipal, pla
  * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
  * again, or undefined when it was revoked meanwhile. Never throws.
  */
-async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem } | undefined> {
+async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
@@ -374,7 +375,8 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
     return { done: result };
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    return problem === 'gone' ? undefined : { problem };
+    const tooMuch = (error as { tooMuch?: TooMuch } | undefined)?.tooMuch;
+    return problem === 'gone' ? undefined : { problem, ...(problem === 'too large' && tooMuch && { tooMuch }) };
   }
 }
 
@@ -606,6 +608,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
   if (meaning === 'not allowed') return 'withdrawn';
+  if (meaning === 'too large') return 'too large';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
     return 'refused';
@@ -623,7 +626,8 @@ export function noItem(words: Words): string {
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
  * they sign in again when that's what it needs. Only ever said about the person's own place. An item
  * that isn't there, read by an id pinned to a version of it, such as a file's to a commit, may be
- * there as it is now, which says how to read it.
+ * there as it is now, which says how to read it. A place too large to search by words says what it
+ * holds too much of.
  */
 export function problemText(
   connectors: Connectors,
@@ -632,6 +636,7 @@ export function problemText(
   doing: 'searching' | 'reading' | 'listing' | 'acting',
   signIn?: string,
   id?: string,
+  tooMuch?: TooMuch,
 ): string {
   const connector = connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
@@ -673,6 +678,8 @@ export function problemText(
       return `${box} didn't answer within ${searchTimeLimit / 1000} seconds${left}. Try again in a moment.`;
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
+    case 'too large':
+      return `Homing doesn't ${verb} ${box} by words: ${(tooMuch && words.tooMuch?.[tooMuch]) ?? 'it holds more than Homing searches'}. \`read\` still opens ${words.anItem} by its ${words.title ?? 'reference'}.`;
     case 'refused':
       return `${vendor} refused ${doing === 'acting' ? 'what Homing asked of' : doing} ${box}${left}. Tell the user if it keeps happening.`;
     case 'failed':

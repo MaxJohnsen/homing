@@ -50,7 +50,8 @@ export interface Connector {
   kinds: Record<string, PlaceKind>;
   /**
    * What an error from any of the above means, when it's the system's refusal or silence; undefined
-   * when it isn't. An error may also carry retryAfter, how many seconds the system asked Homing to wait.
+   * when it isn't. An error may also carry retryAfter, how many seconds the system asked Homing to
+   * wait, and one that's too large, tooMuch, what the place holds too much of.
    */
   refused(error: unknown): Refusal | undefined;
 }
@@ -60,9 +61,17 @@ export interface Connector {
  * withdrawing consent; a token was refused before it expired, so one new sign-in finds out whether
  * it still works; Homing's own settings are wrong, which nobody's connection is to blame for; the
  * system didn't answer, or not in time; the account doesn't allow what was asked, such as a
- * permission its owner withdrew; or it simply refused.
+ * permission its owner withdrew; the place holds more than Homing searches by words, which reading
+ * by reference still opens; or it simply refused.
  */
-export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'refused';
+export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too large' | 'refused';
+
+/**
+ * What a place holds too much of for Homing to search it by words: text; bytes as a whole, as the
+ * system gives them, such as a repository's archive; bytes Homing would have to unpack to find its
+ * text; or files.
+ */
+export type TooMuch = 'text' | 'archive' | 'unpacked' | 'files';
 
 /** OAuth 2.0's authorization code flow with PKCE, on the system's own page. */
 export interface OAuth {
@@ -118,8 +127,12 @@ export interface PlaceKind {
   discover?(access: Access, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean }>;
   /** For a kind whose places are chosen: where on the system's own page the person lets Homing reach more of them, such as installing its app on another repository. */
   more?: string;
-  /** Live search, newest first, where it makes sense. A kind without it is still read by reference. */
-  search?(access: Access, words: string, limit: number): Promise<Found[]>;
+  /**
+   * Live search, newest first, or best first for a kind found by words in long texts, such as files,
+   * saying how many more match than it gives, where it makes sense. A kind without it is still read
+   * by reference.
+   */
+  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
   /**
@@ -319,6 +332,8 @@ export interface Words {
   related?: string;
   /** Why an item may not be there any more, besides being gone: or it moved to an archive. */
   lost?: string;
+  /** For a kind whose places may hold more than Homing searches by words, why a place isn't searched, by what it holds too much of: it holds more text than Homing searches, 8 MB. */
+  tooMuch?: Record<TooMuch, string>;
   /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources leaves it out. */
   keeps?: string;
 }
@@ -353,9 +368,11 @@ export interface Envelope {
 
 /**
  * An item a search found, with its first words, as the system gives them, or a placeholder the
- * system left where one was deleted, such as a message a thread began with.
+ * system left where one was deleted, such as a message a thread began with. Found by words in a long
+ * text, such as a file, the words around the match instead, and where in its text to read from to
+ * see it.
  */
-export type Found = Envelope & { preview?: string; deleted?: boolean };
+export type Found = Envelope & { preview?: string; deleted?: boolean; snippet?: string; from?: number };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {

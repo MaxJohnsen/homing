@@ -20,14 +20,25 @@
 // force-push does, after which GitHub doesn't keep the commits it left out. It refuses in GitHub's
 // own shape, with a message and where it's documented.
 //
+// The newest commit answers with an ETag, as GitHub's lists do, and a 304 when asked with it again
+// while nothing changed. A commit's archive, its zipball, is a redirect to a link on an archive host
+// of its own, which works for five minutes and refuses a request that carries a token, with a zip
+// as git archive makes one: every file in one folder named for the commit, a symbolic link with its
+// mode, a submodule as an empty folder, and every text file with CRLF line endings when the
+// repository's .gitattributes says eol=crlf, as for `* text eol=crlf`. A commit can be given a zip
+// no git archive makes, crafted to unpack to far more than it is.
+//
 // It counts what it's asked, and can limit how often it's asked, saying until when, go down, answer
 // slowly or badly: cut short, not JSON, not what GitHub documents, or a 404 that isn't GitHub's own.
-// Commits between two days, the archive of a commit and conditional requests come with what reads
-// them.
+// It can keep a repository from the app with a 403, as an organization can. Its archive host can
+// answer slowly, and counts the most downloads it answered at once, and its zipball can lead
+// somewhere else. Commits between two days come with what reads them.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { crc32, deflateRawSync } from 'node:zlib';
+import { zipSync, type Zippable } from 'fflate';
 import type { GitHubSettings } from '../src/github.ts';
 
 /** Someone's GitHub account. */
@@ -86,17 +97,27 @@ export class GitHubStandIn {
   readonly clientId = `Iv23${randomBytes(8).toString('hex')}`;
   readonly secret = randomBytes(20).toString('hex');
   readonly app = 'homing-test';
-  /** What it was asked: codes redeemed, refreshes, calls to the API, and of those, lists of installations and of their repositories, repositories, commits and contents. */
-  readonly asked = { codes: 0, refreshes: 0, api: 0, installations: 0, repositories: 0, repository: 0, commits: 0, contents: 0 };
+  /**
+   * What it was asked: codes redeemed, refreshes, calls to the API, and of those, lists of
+   * installations and of their repositories, repositories, commits, of those how many it answered
+   * unchanged, contents and archives; and downloads from its archive host, and of those how many
+   * carried a token, which it refused.
+   */
+  readonly asked = { codes: 0, refreshes: 0, api: 0, installations: 0, repositories: 0, repository: 0, commits: 0, unchanged: 0, contents: 0, archives: 0, downloads: 0, tokened: 0 };
+  /** Every link to an archive it gave, so tests can look for them where they mustn't be. */
+  readonly links: string[] = [];
   /** Every token it handed out, so tests can look for them where they mustn't be. */
   readonly issued: string[] = [];
   /** The last sign-in page Homing sent someone to, as GitHub got its parameters. */
   lastSignIn?: URLSearchParams;
   /** The media types Homing asked for contents with. */
   readonly accepted: string[] = [];
-  /** The most requests it was answering at once since this was last set to 0. */
+  /** The most requests it was answering at once since this was last set to 0, and the most downloads its archive host was. */
   mostAtOnce = 0;
+  mostDownloadsAtOnce = 0;
   private atOnce = 0;
+  private downloadsAtOnce = 0;
+  private forbidden?: number;
   private readonly accounts = new Map<number, GitHubAccount>();
   private readonly repositories = new Map<number, Repository>();
   private readonly installations: Installation[] = [];
@@ -108,8 +129,15 @@ export class GitHubStandIn {
   private delay = 0;
   private badly?: { how: Badly; only: RegExp };
   private onRefresh?: () => Promise<void>;
+  private archiveDelay = 0;
+  private archivesElsewhere?: string;
+  private readonly archiveLinks = new Map<string, { repository: Repository; commit: Commit; until: number }>();
+  private readonly zips = new Map<string, Buffer>();
   private server?: Server;
+  private archiveServer?: Server;
   url!: string;
+  /** Its archive host, where a zipball's link leads. */
+  archives!: string;
 
   async start(): Promise<this> {
     this.server = createServer((req, res) => {
@@ -117,6 +145,8 @@ export class GitHubStandIn {
       res.on('close', () => this.atOnce--);
       void this.handle(req).then(
         ({ status, body, headers = {}, badly }) => {
+          // A redirect, or nothing changed: no body.
+          if (status === 302 || status === 304) return res.writeHead(status, headers).end();
           const text = JSON.stringify(badly === 'not what GitHub documents' ? {} : body);
           if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
           if (badly === 'not GitHub’s 404') return res.writeHead(404, { 'content-type': 'text/html' }).end('<html><body>404 Not Found</body></html>');
@@ -131,17 +161,22 @@ export class GitHubStandIn {
     });
     await new Promise<void>((resolve) => this.server!.listen(0, '127.0.0.1', resolve));
     this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+    this.archiveServer = createServer((req, res) => void this.download(req, res).catch(() => res.destroy()));
+    await new Promise<void>((resolve) => this.archiveServer!.listen(0, '127.0.0.1', resolve));
+    this.archives = `http://127.0.0.1:${(this.archiveServer.address() as AddressInfo).port}`;
     return this;
   }
 
-  close() {
-    this.server?.closeAllConnections();
-    return new Promise((resolve) => this.server?.close(resolve));
+  async close() {
+    for (const server of [this.server, this.archiveServer]) {
+      server?.closeAllConnections();
+      await new Promise((resolve) => server?.close(resolve));
+    }
   }
 
   /** Homing's settings for this stand-in. */
   settings(): GitHubSettings {
-    return { clientId: this.clientId, secret: this.secret, app: this.app, login: this.url, api: this.url };
+    return { clientId: this.clientId, secret: this.secret, app: this.app, login: this.url, api: this.url, archives: this.archives };
   }
 
   /** A new GitHub account. */
@@ -244,6 +279,81 @@ export class GitHubStandIn {
     this.badly = how && { how, only };
   }
 
+  /** Its archive host answers after this many milliseconds, or at once again with 0. */
+  slowArchives(milliseconds: number) {
+    this.archiveDelay = milliseconds;
+  }
+
+  /** GitHub answers a 403 for this repository from now on, not a limit, as when its organization keeps it from apps for now; or for none again without one. */
+  forbid(repository?: Repository) {
+    this.forbidden = repository?.id;
+  }
+
+  /**
+   * Its archive host gives a zip no git archive makes for this commit: so many files, each holding the
+   * same bytes, compressed once and repeated, so a few megabytes of it unpack to far more.
+   */
+  craft(repository: Repository, sha: string, count: number, bytes: Uint8Array) {
+    const top = `${repository.owner}-${repository.name}-${sha.slice(0, 7)}/`;
+    const packed = deflateRawSync(bytes);
+    const crc = crc32(bytes);
+    const parts: Buffer[] = [];
+    const list: Buffer[] = [];
+    let offset = 0;
+    for (let n = 0; n < count; n++) {
+      const name = Buffer.from(`${top}${n}`);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(8, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(packed.length, 18);
+      local.writeUInt32LE(bytes.length, 22);
+      local.writeUInt16LE(name.length, 26);
+      parts.push(local, name, packed);
+      const entry = Buffer.alloc(46);
+      entry.writeUInt32LE(0x02014b50, 0);
+      entry.writeUInt16LE((3 << 8) | 20, 4);
+      entry.writeUInt16LE(20, 6);
+      entry.writeUInt16LE(8, 10);
+      entry.writeUInt32LE(crc, 16);
+      entry.writeUInt32LE(packed.length, 20);
+      entry.writeUInt32LE(bytes.length, 24);
+      entry.writeUInt16LE(name.length, 28);
+      entry.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+      entry.writeUInt32LE(offset, 42);
+      list.push(entry, name);
+      offset += 30 + name.length + packed.length;
+    }
+    const size = list.reduce((sum, part) => sum + part.length, 0);
+    // Past 65,535 files, the count is in ZIP64's end record, which its locator points to.
+    const end64 = Buffer.alloc(56);
+    end64.writeUInt32LE(0x06064b50, 0);
+    end64.writeBigUInt64LE(44n, 4);
+    end64.writeUInt16LE(45, 12);
+    end64.writeUInt16LE(45, 14);
+    end64.writeBigUInt64LE(BigInt(count), 24);
+    end64.writeBigUInt64LE(BigInt(count), 32);
+    end64.writeBigUInt64LE(BigInt(size), 40);
+    end64.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0);
+    locator.writeBigUInt64LE(BigInt(offset + size), 8);
+    locator.writeUInt32LE(1, 16);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(Math.min(count, 0xffff), 8);
+    end.writeUInt16LE(Math.min(count, 0xffff), 10);
+    end.writeUInt32LE(size, 12);
+    end.writeUInt32LE(offset, 16);
+    this.zips.set(sha, Buffer.concat([...parts, ...list, ...(count > 0xffff ? [end64, locator] : []), end]));
+  }
+
+  /** A zipball leads to a link at another address from now on, such as the API's own, or to its archive host again without one. */
+  archivesAt(address?: string) {
+    this.archivesElsewhere = address;
+  }
+
   /** Runs this once, the next time Homing refreshes a sign-in, before GitHub looks at the refresh token, as when another Homing process refreshes meanwhile. */
   whenRefreshing(what: () => Promise<void>) {
     this.onRefresh = what;
@@ -270,7 +380,7 @@ export class GitHubStandIn {
     if (this.limit?.status === 429) return { status: 429, body: { message: 'You have exceeded a secondary rate limit.' }, ...(this.limit.retryAfter !== undefined && { headers: { 'retry-after': String(this.limit.retryAfter) } }) };
     if (this.limit) return { status: 403, body: { message: `API rate limit exceeded for user ID ${held.account.id}.` }, headers: { 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(this.limit.reset) } };
     if (this.down) return { status: this.down, body: { message: 'Service unavailable' } };
-    const answer = this.api(held.account, url, String(req.headers.accept ?? ''));
+    const answer = this.api(held.account, url, String(req.headers.accept ?? ''), req.headers['if-none-match']);
     return answer.status === 200 && this.badly?.only.test(url.pathname + url.search) ? { ...answer, badly: this.badly.how } : answer;
   }
 
@@ -317,7 +427,7 @@ export class GitHubStandIn {
     return Boolean(repository?.public) || this.reaches(account, repository);
   }
 
-  private api(account: GitHubAccount, url: URL, accept: string): { status: number; body: unknown } {
+  private api(account: GitHubAccount, url: URL, accept: string, etag?: string): { status: number; body: unknown; headers?: Record<string, string> } {
     const notFound = { status: 404, body: { message: 'Not Found', documentation_url: documented } };
     const page = <T>(all: T[]) => {
       const size = Math.min(Number(url.searchParams.get('per_page') ?? 30), 100);
@@ -343,18 +453,37 @@ export class GitHubStandIn {
     const [, id, rest = ''] = /^\/repositories\/(\d+)(\/.*)?$/.exec(path) ?? [];
     const repository = id ? this.repositories.get(Number(id)) : undefined;
     const contents = /^\/contents(?:\/(.*))?$/.exec(rest);
+    const zipball = /^\/zipball\/([0-9a-f]{40})$/.exec(rest);
     // Counted whether or not the person reaches it, which they learn nothing of.
     if (id && rest === '') this.asked.repository++;
     if (id && rest === '/commits') this.asked.commits++;
+    if (id && zipball) this.asked.archives++;
     if (id && contents) {
       this.asked.contents++;
       this.accepted.push(accept);
     }
     if (!this.reads(account, repository)) return notFound;
+    if (repository.id === this.forbidden) return { status: 403, body: { message: 'Resource not accessible by integration', documentation_url: documented } };
     if (rest === '') return { status: 200, body: this.repositoryOf(repository) };
     if (rest === '/commits') {
       if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.', documentation_url: documented } };
-      return { status: 200, body: page(repository.commits).map((commit, index) => this.commitOf(repository, commit, index)) };
+      const body = page(repository.commits).map((commit, index) => this.commitOf(repository, commit, index));
+      // As GitHub does, of what it answers, so it's the same while nothing changed.
+      const tag = `W/"${createHash('sha256').update(JSON.stringify(body)).digest('hex')}"`;
+      if (etag === tag) {
+        this.asked.unchanged++;
+        return { status: 304, body: undefined, headers: { etag: tag } };
+      }
+      return { status: 200, body, headers: { etag: tag } };
+    }
+    if (zipball) {
+      const commit = repository.commits.find((one) => one.sha === zipball[1]);
+      if (!commit) return notFound;
+      const token = randomBytes(16).toString('hex');
+      this.archiveLinks.set(token, { repository, commit, until: Date.now() + 5 * 60_000 });
+      const location = `${this.archivesElsewhere ?? this.archives}/${repository.owner}/${repository.name}/legacy.zip/${commit.sha}?token=${token}`;
+      this.links.push(location);
+      return { status: 302, body: undefined, headers: { location } };
     }
     if (!contents || repository.commits.length === 0) return notFound;
     const ref = url.searchParams.get('ref');
@@ -362,6 +491,47 @@ export class GitHubStandIn {
     if (!commit) return { status: 404, body: { message: `No commit found for the ref ${ref}`, documentation_url: documented } };
     const wanted = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/').replace(/\/$/, '');
     return this.contentsAt(repository, commit, wanted, accept.includes('application/vnd.github.object')) ?? notFound;
+  }
+
+  /** Its archive host: a link it gave, for five minutes, to anyone without a token, which it refuses. */
+  private async download(req: IncomingMessage, res: ServerResponse) {
+    this.asked.downloads++;
+    this.mostDownloadsAtOnce = Math.max(this.mostDownloadsAtOnce, ++this.downloadsAtOnce);
+    res.on('close', () => this.downloadsAtOnce--);
+    if (req.headers.authorization) {
+      this.asked.tokened++;
+      return res.writeHead(400).end('Requests with a token are not accepted here.');
+    }
+    if (this.archiveDelay) await new Promise((resolve) => setTimeout(resolve, this.archiveDelay));
+    const link = this.archiveLinks.get(new URL(req.url ?? '/', this.archives).searchParams.get('token') ?? '');
+    if (!link || link.until < Date.now()) return res.writeHead(404).end();
+    res.writeHead(200, { 'content-type': 'application/zip' }).end(this.zipOf(link.repository, link.commit));
+  }
+
+  /**
+   * A commit as git archive makes it a zip: a folder named for the repository and the commit, every
+   * folder in it as an entry of its own, text deflated, bytes stored, a symbolic link with its mode,
+   * holding where it points, and a submodule as an empty folder. Text has CRLF line endings when the
+   * repository's .gitattributes says eol=crlf.
+   */
+  private zipOf(repository: Repository, commit: Commit): Buffer {
+    const made = this.zips.get(commit.sha);
+    if (made) return made;
+    const top = `${repository.owner}-${repository.name}-${commit.sha.slice(0, 7)}/`;
+    const crlf = /\beol=crlf\b/.test(String(commit.files.get('.gitattributes') ?? ''));
+    const folder = [new Uint8Array(0), { os: 3, attrs: 16 }] as const;
+    const entries: Zippable = { [top]: [...folder] };
+    for (const [path, file] of [...commit.files].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const parts = path.split('/');
+      for (let n = 1; n < parts.length; n++) entries[`${top}${parts.slice(0, n).join('/')}/`] ??= [...folder];
+      if (typeof file === 'string') entries[`${top}${path}`] = [Buffer.from(crlf ? file.replace(/\r?\n/g, '\r\n') : file), { level: 6 }];
+      else if (file instanceof Uint8Array) entries[`${top}${path}`] = [file, { level: 0 }];
+      else if ('link' in file) entries[`${top}${path}`] = [Buffer.from(file.link), { level: 0, os: 3, attrs: (0o120777 << 16) >>> 0 }];
+      else entries[`${top}${path}/`] = [...folder];
+    }
+    const zip = Buffer.from(zipSync(entries));
+    this.zips.set(commit.sha, zip);
+    return zip;
   }
 
   private repositoryOf(repository: Repository) {

@@ -136,7 +136,7 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(
     context.includes(
-      `The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}, ` +
+      `The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}, ` +
         'and `remember` keeps what one says, cited by that reference.',
     ),
     context,
@@ -315,7 +315,7 @@ test('words not in the file, or none, save nothing, and nor do a file Homing doe
   for (const id of ['status/', 'status', '/']) {
     assert.deepEqual(await cite(id, 'status/B2.md'), { failed: true, text: "Nothing was saved: Homing doesn't keep a folder as a source. Save what the user wants kept without it." }, id);
   }
-  assert.deepEqual(await cite('status/B3.md', 'Cara sends the test plan'), { failed: true, text: `Nothing was saved: that file isn't in the user's repository "${org}/handbook" any more, or it was renamed, moved or deleted.` });
+  assert.deepEqual(await cite('status/B3.md', 'Cara sends the test plan'), { failed: true, text: `Nothing was saved: that file isn't in the user's repository "${org}/handbook" any more, or it was renamed, moved or deleted. Search for it again.` });
 
   assert.deepEqual(await sourcesOf(ana), []);
   assert.equal((await admin`select count(*)::int as count from content where space_id = ${acme}`)[0].count, 0);
@@ -626,7 +626,7 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
   assert.ok(offers((await claude.call('read', { ref: ref(place, 'status/B2.md') })).text));
 
   // A file that isn't there, as it is now or at a commit, which may also be one GitHub no longer keeps.
-  const missing = `That file isn't in ${box} any more, or it was renamed, moved or deleted.`;
+  const missing = `That file isn't in ${box} any more, or it was renamed, moved or deleted. Search for it again.`;
   assert.deepEqual(await claude.call('read', { ref: ref(place, 'status/B3.md') }), { failed: true, text: missing });
   assert.deepEqual(await claude.call('read', { ref: ref(place, `status/B3.md@${pushed}`) }), {
     failed: true,
@@ -738,7 +738,7 @@ test('a refresh token used twice never marks the connection, a refused one does,
     assert.deepEqual(await reading(), { failed: true, text: needs });
     assert.equal(await status(), 'needs attention');
     const context = (await claude.call('context', { request: 'B2', space: `space:${acme}` })).text;
-    assert.ok(context.includes(needs), context);
+    assert.ok(context.includes(needs.replace('can read it', 'can search it')), context);
     answers.push(context, JSON.stringify((await ana.browser.json(`/api/spaces/${acme}/connections`)).body), JSON.stringify((await ana.browser.json('/api/connections')).body));
     assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`)).status, 409);
 
