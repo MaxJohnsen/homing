@@ -7,15 +7,15 @@
 // Connect, Homing proving it is its app registration with a certificate, or a
 // client secret where a self-hoster has no certificate. Then two calls to
 // Microsoft Graph confirm what was connected. Later, Graph searches and reads
-// the person's mail and calendar, and fetches an attachment for Homing to
-// keep, when they ask for it. What's about email in general is in mail.ts, and
-// about calendars in calendar.ts.
+// the person's mail and calendar, says what waits in their inbox and calendar,
+// and fetches an attachment for Homing to keep, when they ask for it. What's
+// about email in general is in mail.ts, and about calendars in calendar.ts.
 
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { decodeJwt, SignJWT } from 'jose';
 import {
-  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed,
+  calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed, waitingDays, waitsOf,
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Tokens } from './connectors.ts';
@@ -244,6 +244,14 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),
         },
+        // What waits in it: its inbox, listed by where, newest first, a page of one more than it lists, which says whether there's more.
+        waiting: async (access, { now, most, asking }) => {
+          const from = new Date(0);
+          const inbox = await listMail(await boxOf(access), { from, until: new Date(Math.ceil(now.getTime() / 1000) * 1000), most, asking, newest: true, where: 'inbox', page: most + 1, waiting: true });
+          if ('nowhere' in inbox) return [];
+          return [{ what: { one: 'email in its inbox', many: 'emails in its inbox' }, listed: inbox.listed.slice(0, most), more: inbox.through > from || inbox.listed.length > most, rest: { in: 'inbox' } }];
+        },
+        waitsIn: 'inbox',
         // Writing drafts and organizing mail, at once, and sending what its owner approves.
         actions: {
           send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
@@ -314,6 +322,9 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         },
         // Personal accounts too, since the calendar view isn't the Search API.
         agenda: async (access, window) => listEvents(await calendarOf(access), window),
+        // What waits in it, from its agenda from now until 14 days on, as for any calendar.
+        waiting: async (access, { now, today, dayEnds, most, asking }) =>
+          waitsOf(await listEvents(await calendarOf(access), { from: now, until: new Date(now.getTime() + waitingDays * dayLength) }, asking), { now, today, dayEnds, most }),
         actions: {
           free: { needs: ['Calendars.ReadWrite'], run: async (access, asked) => freeBusy(await calendarOf(access), asked) } satisfies Action<{ people: string[] } & Window, Schedule[]>,
           // The event an action is about, as Homing shows it, and what it checks a change against.
@@ -516,6 +527,12 @@ interface Mailbox extends Asking {
   where(message: Record<string, unknown>): Promise<Where | undefined>;
   /** The id of the folder Outlook keeps what its owner sent in, Sent Items in any language, or null when it has none. */
   sent(): Promise<string | null>;
+  /**
+   * A folder by its well-known name or its id, with its name, or undefined when Graph doesn't have
+   * it: read once, and remembered by its id while the mailbox's folders are, so placing an email in
+   * it asks nothing more.
+   */
+  folder(name: string): Promise<{ id: string; name: string } | undefined>;
   /** Says, once, that Graph didn't translate ids a search found, and how. */
   untranslated(how: string): void;
   /** Says, once, that an email's folder didn't match the mailbox's folders. */
@@ -613,6 +630,14 @@ async function mailboxOf(
     never,
     where: whereIn(get, known, namesFolders(never), unplaced),
     sent: () => sent().catch((error) => ((known.sent = undefined), Promise.reject(error))),
+    folder: async (name) => {
+      const body = await get(`/v1.0/me/mailFolders/${encodeURIComponent(name)}?$select=id,displayName,parentFolderId`).catch(gone);
+      if (!body) return undefined;
+      const found = folderIn(body);
+      // As the folders an email is placed by are remembered; one the never-read list starts with is remembered as such by the top of the mailbox.
+      if (!known.folders.has(body.id as string) && known.folders.size < foldersKnown) known.folders.set(body.id as string, Promise.resolve(found));
+      return { id: body.id as string, name: found.name };
+    },
     untranslated,
     unplaced,
     unmarked: { beside: known.unmarked, say: unmarked },
@@ -901,12 +926,7 @@ async function folderAt(box: Mailbox, where: string): Promise<{ id: string; name
   const named = path[0]?.toLowerCase();
   const part = named !== undefined && Object.hasOwn(parts, named) ? parts[named as keyof typeof parts] : undefined;
   const neverRead = async (folder: { id: string }) => withheld({ parties: [], where: (await box.where({ parentFolderId: folder.id })) ?? null }, box.never);
-  const wellKnown = async (name: string) => {
-    const folder = await box.get(`/v1.0/me/mailFolders/${name}?$select=id,displayName,parentFolderId`).catch(gone);
-    if (!folder) return undefined;
-    const { name: shown } = folderIn(folder);
-    return { id: folder.id as string, name: shown };
-  };
+  const wellKnown = (name: string) => box.folder(name);
   // A part alone is that part; a path starts at the top by name, or at a part where no folder at the top has its first name.
   let start: { id: string; name: string } | undefined;
   if (part && path.length === 1) start = await wellKnown(part);
@@ -1067,18 +1087,27 @@ const graphTime = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
  * got through that second, partly. When time or requests ran out there, it's no answer: nothing
  * moves, and the next use tries again. Newest first, it gets back to the second after the last it
  * looked at, the same way. With where, only the emails in that folder itself, as Graph lists one
- * folder's, each with its marks, and the folder's name.
+ * folder's, each with its marks, and the folder's name. A page holds 250 emails, or as many as asked
+ * for, such as one more than most, where a few are all that's needed. For what waits, a part alone
+ * is listed by its well-known name at once, beside the part itself, so a first use takes two rounds
+ * of requests, the second for the folders the never-read list starts with, and a later one takes
+ * one; nothing is asked for an email but what the never-read list goes by, and no first words.
  */
 export async function listMail(
   box: Mailbox,
-  { from, until, most, asking, newest = false, where }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string },
+  { from, until, most, asking, newest = false, where, page: size = pageSize, waiting = false }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string; page?: number; waiting?: boolean },
 ): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere> {
+  const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
+  const query = (marked: boolean) =>
+    `?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${size}&$select=${lineFields}${waiting ? '' : ',bodyPreview'}${marked ? markFields : ''}`;
+  const part = waiting && where !== undefined && Object.hasOwn(parts, where) ? parts[where as keyof typeof parts] : undefined;
+  // Its emails beside the part itself, which is placed as before: whatever came is left unread when the part is never read.
+  const early = part && markedFirst(box, 'list', `/v1.0/me/mailFolders/${part}/messages${query(true)}`, (asked) => box.get(asked));
+  early?.catch(() => {});
   const folder = where === undefined ? undefined : await folderAt(box, where);
   if (folder && 'nowhere' in folder) return folder;
   const named = folder && { where: folder.name };
-  const filter = `receivedDateTime ge ${graphTime(from)} and receivedDateTime lt ${graphTime(until)}`;
-  let link: string | undefined =
-    `${messagesIn(folder)}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(`receivedDateTime ${newest ? 'desc' : 'asc'}`)}&$top=${pageSize}&$select=${lineFields},bodyPreview${folder ? markFields : ''}`;
+  let link: string | undefined = early ? '' : `${messagesIn(folder)}${query(Boolean(folder))}`;
   const listed: Listed[] = [];
   const started = Date.now();
   let last: Date | undefined;
@@ -1092,10 +1121,10 @@ export async function listMail(
     if (!crowded) throw new MicrosoftUnreachable('in time');
     return { listed, through: newest ? second(at) : after(at), partly: true, ...named };
   };
-  for (let pages = 1; link; pages++) {
+  for (let pages = 1; link !== undefined; pages++) {
     let page: ReturnType<typeof pageOf>;
     try {
-      page = pageOf(await (folder && pages === 1 ? markedFirst(box, 'list', link, (asked) => box.get(asked)) : box.get(link)));
+      page = pageOf(await (early && pages === 1 ? early : folder && pages === 1 ? markedFirst(box, 'list', link, (asked) => box.get(asked)) : box.get(link)));
     } catch (error) {
       if (error instanceof AskedEnough) return stop(last);
       throw error;
@@ -1106,7 +1135,7 @@ export async function listMail(
     // In a folder, only its own emails, as Graph lists them: one that says it's in another, Homing can't place.
     const own = folder ? page.value.filter((message) => message.parentFolderId === folder.id) : page.value;
     if (own.length < page.value.length) box.unplaced();
-    const { kept, stoppedAt } = await keptOf(box, own, { names: true, stop: true });
+    const { kept, stoppedAt } = await keptOf(box, own, { names: !waiting, stop: true });
     for (const one of kept) listed.push(listedOf(one, Boolean(folder)));
     if (stoppedAt) return stop(summaryOf(stoppedAt).at!);
     // What's left out still counts for where the list got to.
@@ -1463,7 +1492,7 @@ function addressesOf(recipients: unknown): Party[] {
 }
 
 /** What Homing reads of an event, never its text but where it's read, and when it is as Graph gives it in UTC. */
-const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,location,organizer,attendees,responseStatus,sensitivity,onlineMeeting,onlineMeetingProvider,bodyPreview,type,webLink';
+const eventFields = 'id,subject,start,end,isAllDay,originalStartTimeZone,location,organizer,isOrganizer,attendees,responseStatus,sensitivity,onlineMeeting,onlineMeetingProvider,bodyPreview,type,seriesMasterId,isCancelled,webLink';
 /** What the never-read list and privacy go by: who organizes it and who's invited, whether it's private, and when it is. */
 const eventPlacing = 'id,start,end,isAllDay,originalStartTimeZone,organizer,attendees,sensitivity,type';
 /** Times in UTC, whatever the calendar's own time zone. */
@@ -1522,14 +1551,20 @@ export async function readEvent(use: Calendar, id: string): Promise<ShownEvent |
  * Each event once, at most so many, within the requests one use makes; when there are more than
  * that, it says so. What's withheld shows only when it is, and one whose time Homing can't read
  * comes last. An all-day event comes for the hours it reaches into those moments, whatever its
- * days, which Homing compares with the days asked about in their own time zone.
+ * days, which Homing compares with the days asked about in their own time zone. Asking for less time
+ * than one use has, in milliseconds, it asks for no page after that, and says there's more.
  */
-export async function listEvents(use: Calendar, { from, until }: Window): Promise<Agenda> {
+export async function listEvents(use: Calendar, { from, until }: Window, asking = Infinity): Promise<Agenda> {
   const query = `startDateTime=${graphTime(from)}&endDateTime=${graphTime(until)}&$orderby=${encodeURIComponent('start/dateTime')}&$top=${eventPage}&$select=${eventFields}`;
   let link: string | undefined = `/v1.0/me/calendarView?${query}`;
   const events = new Map<string, ShownEvent>();
   let more = false;
+  const started = Date.now();
   while (link) {
+    if (events.size && Date.now() - started > asking) {
+      more = true;
+      break;
+    }
     let page: ReturnType<typeof pageOf>;
     try {
       page = pageOf(await use.get(link, [immutableIds, inUtc]));
@@ -1881,7 +1916,8 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
       return addressesOf([attendee]).map((party) => ({ ...party, answer: answerOf((attendee as { status?: unknown }).status), ...(type === 'optional' && { optional: true }), ...(type === 'resource' && { room: true }) }));
     }),
     showAs,
-    answer: answerOf(body.responseStatus),
+    // Graph may say none of an event its owner made with nobody invited: whoever organizes it decides.
+    answer: body.isOrganizer === true ? 'organizer' : answerOf(body.responseStatus),
     join: typeof join === 'string' && /^https:\/\//.test(join) ? { link: join, teams: body.onlineMeetingProvider === 'teamsForBusiness' } : null,
     text: (() => {
       const { contentType, content } = (body.body ?? {}) as { contentType?: unknown; content?: unknown };
@@ -1891,6 +1927,8 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     // Outlook's private and confidential both keep an event from others who see the calendar.
     private: body.sensitivity === 'private' || body.sensitivity === 'confidential',
     series: body.type === 'seriesMaster',
+    occurrenceOf: body.type === 'occurrence' || body.type === 'exception' ? text(body.seriesMasterId) : null,
+    cancelled: body.isCancelled === true,
     link: outlookLink(body.webLink),
   };
 }

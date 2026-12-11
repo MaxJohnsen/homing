@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere } from '../src/places.ts';
+import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -53,9 +53,9 @@ import {
   type Item,
   type Source,
 } from '../src/knowledge.ts';
-import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, type PlanStep, type Proposal } from '../src/proposals.ts';
+import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal } from '../src/proposals.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
-import { addTask, readTask, searchTasks } from '../src/tasks.ts';
+import { addTask, readTask, searchTasks, tasksWaiting } from '../src/tasks.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { makeCollaborative } from '../src/share-space.ts';
 import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.ts';
@@ -2160,6 +2160,112 @@ describe('through a list by where', () => {
         for (const hers of [anas.address, anas.mailbox, anas.offer, 'Acme offer', 'Acme kickoff', 'Gunnar']) assert.ok(!found.text.includes(hers), `${hers}\n${found.text}`);
       }
       assert.deepEqual(await theirs.call('search', { in: 'inbox', place: `place:${anas.mailbox}` }), await theirs.call('search', { in: 'inbox', place: `place:${crypto.randomUUID()}` }));
+      assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+      await theirs.close();
+    }
+  });
+});
+
+describe('through what waits', () => {
+  // Ana connected her work mailbox and calendar in Acme, only for her. A task of her own is due
+  // yesterday there, a shared one there is given to her for today, and a rule her assistant proposed
+  // waits for her. Her inbox has an email and her calendar a meeting today and an invitation. Cara,
+  // her colleague, opens Acme and sees the shared task; Ben works for Beta. Neither has a place. What
+  // waits for each of them, through Homing, with row-level security off too, and through their
+  // assistants, holds nothing of Ana's, and Microsoft is asked nothing for them.
+  let microsoft: MicrosoftStandIn;
+  let homing: Homing;
+  let ana: Member, ben: Member, cara: Member;
+  let acmeSpace: string;
+  let anas: { address: string; places: string[]; tasks: string[]; proposal: string; said: string[] };
+  const now = new Date();
+  const day = { now, today: now.toISOString().slice(0, 10), dayEnds: new Date(Date.parse(now.toISOString().slice(0, 10)) + 86_400_000) };
+
+  before(async () => {
+    microsoft = await new MicrosoftStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), ...testAssistants });
+    [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
+    acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+      const space = await createSpace(s, { name: 'Acme' });
+      await addMember(s, space, cara.id);
+      return space;
+    });
+    await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@acme.test`, name: 'Ana Berg' };
+    for (const body of [{}, { act: true }]) {
+      const [connection] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and revoked_at is null`;
+      const started = await ana.browser.json(`/api/spaces/${acmeSpace}/connections/microsoft`, connection ? { ...body, again: connection.id } : body);
+      const callback = new URL(microsoft.signIn(started.body.url as string, account));
+      await ana.browser.fetch(callback.pathname + callback.search);
+    }
+    const places = (await admin<{ id: string }[]>`select p.id from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} order by p.kind`).map((place) => place.id);
+    assert.equal(places.length, 2);
+    const me = { name: account.name, address: account.address };
+    const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
+    microsoft.deliver(account, { from: gunnar, to: [me], subject: 'Acme offer for phase 2', html: '<p>Acme pays NOK 900.</p>', at: new Date(now.getTime() - 60 * 60_000) });
+    microsoft.schedule(account, { subject: 'Acme board meeting', start: new Date(now.getTime() - 10 * 60_000), end: new Date(now.getTime() + 20 * 60_000), organizer: me });
+    microsoft.schedule(account, { subject: 'Acme steering group', start: new Date(now.getTime() + 2 * 86_400_000), end: new Date(now.getTime() + 2 * 86_400_000 + 3_600_000), organizer: gunnar, attendees: [{ ...me, answer: 'none' }], answer: 'notResponded' });
+    const yesterday = new Date(Date.parse(day.today) - 86_400_000).toISOString().slice(0, 10);
+    const own = await as({ person: ana.id, agent: 'Claude' }, (s) => addTask(s, { spaceId: acmeSpace, title: 'Renew the Acme contract', due: yesterday }));
+    const given = await as({ person: ana.id, direct: true }, (s) => addTask(s, { spaceId: acmeSpace, title: 'Book the Acme kickoff room', due: day.today, assignee: ana.id, shared: true }));
+    const proposal = await as({ person: ana.id, agent: 'Claude' }, (s) => proposeRule(s, { action: 'add rule', spaceId: acmeSpace, kind: 'preference', text: 'Write Acme reports in Norwegian' }));
+    anas = {
+      address: account.address,
+      places,
+      tasks: [own.id, given.id],
+      proposal: proposal.id,
+      said: ['Renew the Acme contract', 'Book the Acme kickoff room', 'Acme offer', 'Gunnar', 'Acme board meeting', 'Acme steering group', account.address, 'Mailbox', 'Calendar', 'Tasks:', 'Decisions:', 'email', 'event', 'invitation', own.id, given.id, proposal.id, ...places],
+    };
+  });
+
+  after(async () => {
+    await homing.close();
+    await microsoft.close();
+  });
+
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ microsoft: microsoft.settings() }) });
+
+  test('nobody learns what waits for someone else, through Homing, with or without row-level security', async () => {
+    // What waits for Ana, as she has it: her places, her two tasks and her proposal.
+    const hers = { person: ana.id, agent: 'Claude', clientId: 'claude' };
+    assert.deepEqual((await waitingIn(broker(db), hers, day)).map((one) => one.place.place).sort(), [...anas.places].sort());
+    assert.deepEqual((await as(hers, (s) => tasksWaiting(s, day.today, 10))).tasks.map((task) => task.id).sort(), [...anas.tasks].sort());
+    assert.deepEqual((await as(hers, waitingFor)).map((one) => one.id), [anas.proposal]);
+    for (const intruder of [cara, ben]) {
+      for (const sql of [db, admin]) {
+        const principal = { person: intruder.id, agent: 'Claude', clientId: 'claude' };
+        const asked = microsoft.asked.graph;
+        // Only the person's own places are asked: none of Ana's is among theirs, everywhere or in Acme.
+        assert.deepEqual(await as(principal, async (s) => [...(await placesFor(s)), ...(await placesFor(s, acmeSpace))], sql), []);
+        assert.deepEqual(await waitingIn(broker(sql), principal, day), []);
+        assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+        assert.equal((await admin`select from connection_uses where private_to = ${intruder.id}`).length, 0);
+        // Not her tasks, not even the shared one Cara can see in Acme, since it's given to Ana, and not her proposal.
+        assert.deepEqual(await as(principal, (s) => tasksWaiting(s, day.today, 10), sql), { tasks: [], count: 0 });
+        assert.deepEqual(await as(principal, waitingFor, sql), []);
+      }
+    }
+  });
+
+  test('nor through their assistants: what waits for Cara in Acme, and for Ben, has none of Ana’s titles, subjects or counts', async () => {
+    const own = new Assistant(homing.url);
+    await own.connect(ana.browser);
+    const hers = await own.open();
+    const section = (text: string) => text.slice(text.indexOf('## Waiting for the user')).split('\n\n## ')[0];
+    const herSection = section((await hers.call('context', { request: 'What is waiting for me?', space: `space:${acmeSpace}` })).text);
+    for (const one of ['Renew the Acme contract', 'Book the Acme kickoff room', '"Acme offer for phase 2"', '"Acme board meeting"', '"Acme steering group"']) assert.ok(herSection.includes(one), `${one}\n${herSection}`);
+    await hers.close();
+    for (const intruder of [cara, ben]) {
+      const assistant = new Assistant(homing.url);
+      await assistant.connect(intruder.browser);
+      const theirs = await assistant.open();
+      const asked = microsoft.asked.graph;
+      for (const input of [{ request: 'What is waiting for me?' }, ...(intruder === cara ? [{ request: 'What is waiting for me?', space: `space:${acmeSpace}` }] : [])]) {
+        const answer = await theirs.call('context', input);
+        assert.equal(section(answer.text), '## Waiting for the user\nNothing waits for the user now.', JSON.stringify(input));
+        // Cara sees the shared task in Acme's own tasks, but it's Ana's to do, so it isn't among what waits for her.
+        for (const said of anas.said) assert.ok(!section(answer.text).includes(said), `${said}\n${answer.text}`);
+      }
       assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
       await theirs.close();
     }

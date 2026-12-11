@@ -525,7 +525,7 @@ describe('how a change ended is never claimed without knowing', () => {
   test('whether a change shows is only yes when every part can be compared', () => {
     const event: CalendarEvent = {
       id: 'e', subject: 'Budget', start: at('2027-01-12T09:00:00'), end: at('2027-01-12T10:00:00'), allDay: false, days: null, zone: null, where: null,
-      organizer: null, attendees: [], showAs: 'busy', answer: 'organizer', join: null, text: 'Agenda:\r\n- the budget', preview: '', private: false, series: false, link: null,
+      organizer: null, attendees: [], showAs: 'busy', answer: 'organizer', join: null, text: 'Agenda:\r\n- the budget', preview: '', private: false, series: false, occurrenceOf: null, cancelled: false, link: null,
     };
     assert.equal(hasChange(event, { text: 'Agenda:\n- the budget' }), true, 'the same words, spaced otherwise');
     assert.equal(hasChange(event, { text: 'Agenda: hiring' }), undefined, 'text that differs may be the calendar’s own form of it');

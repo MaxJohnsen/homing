@@ -6,7 +6,7 @@
 // microsoft.ts, and how an agenda reads to an assistant is in mcp.ts.
 
 import { createHash } from 'node:crypto';
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, Waits, Words } from './connectors.ts';
 import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
 import { answerZone, isZone, offsetIn, stamped, wallTime, when } from './times.ts';
@@ -64,6 +64,10 @@ export interface CalendarEvent {
   private: boolean;
   /** Whether it's a whole series rather than one event or one occurrence of one. */
   series: boolean;
+  /** For one occurrence of a series, the series, by its id, where the calendar says. */
+  occurrenceOf: string | null;
+  /** Whether its organizer cancelled it, while it's still in the calendar. */
+  cancelled: boolean;
   /** Where it opens in the calendar's own app, if it says. */
   link: string | null;
 }
@@ -82,8 +86,8 @@ export type ShownEvent = CalendarEvent & { shown: 'whole' | 'private' | 'busy' }
 export function shownOf(event: CalendarEvent, never: NeverRead): ShownEvent {
   const busy = neverReadSender([event.organizer, ...event.attendees].filter((party) => party !== null), never);
   if (!busy && !event.private) return { ...event, shown: 'whole' };
-  const { id, start, end, allDay, days, zone, iana, series } = event;
-  return { id, start, end, allDay, days, zone, iana, series, subject: null, where: null, organizer: null, attendees: [], showAs: null, answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
+  const { id, start, end, allDay, days, zone, iana, series, occurrenceOf, cancelled } = event;
+  return { id, start, end, allDay, days, zone, iana, series, occurrenceOf, cancelled, subject: null, where: null, organizer: null, attendees: [], showAs: null, answer: 'none', join: null, text: null, preview: '', private: !busy, link: null, shown: busy ? 'busy' : 'private' };
 }
 
 /** From one moment until another, such as the days of an agenda. */
@@ -96,6 +100,45 @@ export interface Window {
 export interface Agenda {
   events: ShownEvent[];
   more: boolean;
+}
+
+/** How many days on from now what waits in a calendar looks for invitations. */
+export const waitingDays = 14;
+
+/**
+ * What waits for a calendar's owner, from its agenda from now until 14 days on, the same for any
+ * calendar, never judged, leaving out what its organizer cancelled: the events left today, on
+ * between now and the end of the owner's day, all day ones by their own days, as Homing shows them,
+ * so a private one only as private and one with someone never read only as busy, those still to
+ * start first, soonest first, then those already on and all-day ones, so a long one never hides the
+ * next meeting; and the invitations its owner hasn't answered, among those shown whole that someone
+ * else organizes, so neither of those is ever one, and a series once, by its first occurrence. Each
+ * at most most, saying whether there's more. When the agenda had more than Homing read, the
+ * invitations reach as far as it read, and events left today may go on past it only when it read
+ * nothing after today.
+ */
+export function waitsOf(agenda: Agenda, { now, today, dayEnds, most }: { now: Date; today: string; dayEnds: Date; most: number }): Waits[] {
+  const timed = agenda.events.filter((event) => event.start !== null && !event.cancelled);
+  const lastDay = (days: Days) => new Date(Date.parse(days.first) + (days.count - 1) * dayLength).toISOString().slice(0, 10);
+  const on = timed.filter((event) =>
+    event.allDay && event.days ? event.days.first <= today && lastDay(event.days) >= today : (event.end ?? event.start!) > now && event.start! < dayEnds,
+  );
+  const coming = (event: ShownEvent) => !event.allDay && event.start! >= now;
+  const leftToday = [...on.filter(coming), ...on.filter((event) => !coming(event) && !event.allDay), ...on.filter((event) => event.allDay)];
+  const series = new Set<string>();
+  const unanswered = timed.filter((event) => {
+    if (event.shown !== 'whole' || event.answer !== 'none' || !event.organizer) return false;
+    if (!event.occurrenceOf) return true;
+    if (series.has(event.occurrenceOf)) return false;
+    series.add(event.occurrenceOf);
+    return true;
+  });
+  const read = agenda.more ? timed.at(-1)?.start : undefined;
+  const until = read ?? new Date(now.getTime() + waitingDays * dayLength);
+  return [
+    { what: { one: 'event left today', many: 'events left today' }, events: leftToday.slice(0, most), more: leftToday.length > most || (agenda.more && (!read || read < dayEnds)), rest: { until: dayEnds } },
+    { what: { one: "invitation the user hasn't answered", many: "invitations the user hasn't answered" }, events: unanswered.slice(0, most), more: unanswered.length > most, rest: { until } },
+  ];
 }
 
 /**

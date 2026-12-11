@@ -190,6 +190,30 @@ export async function tasksDue(s: Session, first: string, last: string, options:
   `;
 }
 
+/**
+ * The open tasks waiting for the person: due on or before a day, their own private ones and the
+ * shared ones given to them, never anyone else's, soonest due first and then the oldest, leaving out
+ * those in a space they see archived, which is decided once for each space, not for each task. The
+ * first so many, and how many there are.
+ */
+export async function tasksWaiting(s: Session, day: string, most: number): Promise<{ tasks: Task[]; count: number }> {
+  const me = personOf(s.principal) ?? null;
+  const rows = await s.tx<(Task & { count: number })[]>`
+    with waiting as (
+      select ${columns(s)} from tasks
+      where done_at is null and due <= ${day}::date and ${visible(s, 'tasks')}
+        and (private_to = ${me}::uuid or (private_to is null and assignee = ${me}::uuid))
+    ), open as materialized (
+      select space_id from (select distinct space_id from waiting) spaces where not exists (select from archived_since(space_id))
+    )
+    select waiting.*, count(*) over ()::int as count from waiting
+    where space_id in (select space_id from open)
+    order by due, created_at
+    limit ${most}
+  `;
+  return { tasks: rows.map(({ count, ...task }) => task), count: rows[0]?.count ?? 0 };
+}
+
 /** Shares one of your private tasks with everyone in its space. Only a person does, directly. */
 export async function shareTask(s: Session, taskId: string): Promise<boolean> {
   try {

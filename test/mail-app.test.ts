@@ -172,11 +172,12 @@ test('Ana’s assistant answers what Gunnar wrote last week from her mailbox, an
   assert.deepEqual([view.status, view.body.readIn, view.body.agent, view.body.shared], [200, account.address, 'Claude', false]);
   assert.equal((await cara.browser.json(`/api/sources/${sourceId}`)).status, 404);
 
-  // Each use recorded which connection, through which place, for which assistant.
+  // Each use recorded which connection, through which place, for which assistant: each context asked what waits in
+  // the mailbox, as a search, then the search, and the reads.
   const uses = await admin`select connection_id, place_id, space_id, private_to, operation, agent from connection_uses where connection_id = ${connection} order by used_at`;
   assert.deepEqual(
     uses.map((use) => use.operation),
-    ['search', 'read', 'read'],
+    ['search', 'search', 'search', 'read', 'read'],
   );
   for (const use of uses) assert.deepEqual({ ...use, operation: undefined }, { connectionId: connection, placeId: place, spaceId: acme, privateTo: ana.id, operation: undefined, agent: 'Claude' });
 
