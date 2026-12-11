@@ -110,7 +110,7 @@ test('a search for "B2 status" in Acme shows the status card with the words arou
 
   // Context says `search` looks in the repository's files, and the tool says where.
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
-  assert.ok(context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, \`read\` opens a file or a folder`), context);
+  assert.ok(context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, and with \`from\` and \`until\` lists its commits between two days, \`read\` opens a file, a folder or a commit`), context);
   const { tools } = await claude.client.listTools();
   assert.match(JSON.stringify(tools.find((tool) => tool.name === 'search')), /mailbox, calendar or repository to Homing, it also searches their email, events and files, live: `read` opens one by its microsoft:… or github:… reference/);
 
@@ -183,7 +183,7 @@ test('an unchanged repository costs one request, and a push two more and one dow
   // A list by where asks a repository nothing, since it has no parts, and says so of the repository itself.
   before = asked();
   assert.match((await claude.call('search', { in: 'inbox', space: `space:${acme}` })).text, /The user has no mailbox connected to Homing that this search reaches\./);
-  assert.match((await claude.call('search', { in: 'docs', place: `place:${place}` })).text, /Homing doesn't list the user's repository ".+\/handbook" by where\. `read` opens a file there by its github:… reference\./);
+  assert.match((await claude.call('search', { in: 'docs', place: `place:${place}` })).text, /Homing doesn't list the user's repository ".+\/handbook" by where\. Give from to list what's in it between two days\./);
   assert.deepEqual(since(before), { api: 0, unchanged: 0, archives: 0, downloads: 0 });
 
   // Nothing is answered from memory when GitHub can't be asked.
