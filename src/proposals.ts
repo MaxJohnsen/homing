@@ -75,12 +75,13 @@ export interface Proposal {
   result: string | null;
   /**
    * For an email whose send ended without going, what became of its draft: discarded to Deleted
-   * Items, kept as it is since it was changed or moved in Outlook, sent from Outlook, or gone from
-   * it, or null while it's still in Drafts as far as Homing knows. For one the person took over in
-   * Outlook, what Homing found: sent from there, changed and kept in Drafts, or gone, deleted or
-   * moved out of Drafts.
+   * Items, kept as it is since it was changed in Outlook, sent from Outlook or on its way, or gone,
+   * deleted or moved out of Drafts, or null while it's still in Drafts as far as Homing knows. For
+   * one the person took over in Outlook, what Homing found, the same way.
    */
   draft: Unsent | null;
+  /** For an email that waits, when Homing first found its draft missing in Outlook, until it finds it again or ends it. */
+  missingSince: Date | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -1993,15 +1994,20 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
   };
 }
 
+/** Why an email that waits can't be sent while Homing can't find its draft, which ends it once that lasts. */
+export const draftMissing = 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.';
+
 /**
  * Why what a send proposal holds can't be sent, while it waits, or null: for an email proposed before
  * Homing kept its draft's fingerprint, that there's nothing to check the draft against, whatever
- * Homing found before; otherwise what it found when the person pressed Send, such as that an event
- * changed in Outlook. An email they took over in Outlook ends instead.
+ * Homing found before; for one whose draft Homing couldn't find at its last look, that; otherwise
+ * what it found when the person pressed Send, such as that an event changed in Outlook. An email
+ * they took over in Outlook ends instead.
  */
-export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change'>): string | null {
+export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change' | 'missingSince'>): string | null {
   if (proposal.state !== 'open') return null;
   if (proposal.change.mail && !proposal.change.mail.shown) return 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
+  if (proposal.missingSince) return draftMissing;
   return proposal.result;
 }
 
@@ -2091,7 +2097,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.
     (
       select jsonb_strip_nulls(jsonb_build_object('space', x.space_included, 'skill', x.skill_included)) from (

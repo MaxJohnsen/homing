@@ -151,7 +151,8 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
-      {place.signature !== undefined && connection.status === 'connected' && <Signature place={place} actions={actions} />}
+      {/* Only once you let Homing act for you there, since before that it writes no mail there. */}
+      {place.signature !== undefined && connection.status === 'connected' && connection.acting === true && <Signature place={place} actions={actions} />}
       {place.done && place.done.length > 0 && <DoneLately place={place} done={place.done} />}
       {connection.status === 'needs attention' && (
         <p className="text-sm text-destructive">{connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again.</p>
@@ -402,7 +403,7 @@ function Signature({ place, actions }: { place: PlaceData; actions?: ConnectionA
       <div className="flex flex-col gap-0.5">
         <span id={`${id}-title`} className="text-sm font-semibold">Signature</span>
         <span className="text-sm text-pretty text-muted-foreground">
-          Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Your assistant never sees or changes it.
+          Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.
         </span>
       </div>
       {editing ? (

@@ -372,7 +372,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature"),
+  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature if they set one"),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -380,7 +380,7 @@ const mailSendInput = z.strictObject({
 const mailReplyInput = z.strictObject({
   email: emailRef(),
   all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
-  text: mailText().describe("Homing adds the user's signature"),
+  text: mailText().describe("Homing adds the user's signature if they set one"),
   cc: recipients().optional(),
   bcc: recipients().optional(),
   draft: z.boolean().optional(),
@@ -391,7 +391,7 @@ const mailForwardInput = z.strictObject({
   to: recipients().min(1),
   cc: recipients().optional(),
   bcc: recipients().optional(),
-  text: mailText().optional().describe("Homing adds the user's signature"),
+  text: mailText().optional().describe("Homing adds the user's signature if they set one"),
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
@@ -3134,8 +3134,8 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
 
 /**
  * That Homing sent nothing, and for an email, what became of its draft once its send ended: in
- * Deleted Items, left as it was changed or moved, sent from Outlook all the same, so it's never
- * written again, deleted there, or still in Drafts as far as Homing knows.
+ * Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written
+ * again, deleted or moved there, or still in Drafts as far as Homing knows.
  */
 function unsentSaid(proposal: Proposal): string {
   if (!proposal.change.mail) return ' Nothing was sent.';
@@ -3143,11 +3143,11 @@ function unsentSaid(proposal: Proposal): string {
     case 'discarded':
       return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
     case 'kept':
-      return ' Nothing was sent. Homing left its draft as it is, since it was changed or moved in Outlook.';
+      return ' Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
     case 'sent':
       return " It was sent from Outlook already, though not by Homing: don't write it again.";
     case 'gone':
-      return ' Nothing was sent, and its draft was deleted in Outlook.';
+      return ' Nothing was sent, and its draft was deleted or moved in Outlook.';
     default:
       return ' Nothing was sent, and the draft is still in their Drafts.';
   }

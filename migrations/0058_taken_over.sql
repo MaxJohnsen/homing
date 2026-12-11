@@ -90,3 +90,34 @@ begin
   return new;
 end
 $$;
+
+-- When Homing first found an email's draft missing while it waits, as Graph
+-- says of one being sent, before its copy is in Sent Items. Homing ends it as
+-- deleted or moved only once a look at least ten minutes later still doesn't
+-- find it, and forgets this once it does. Only Homing, for the person, never
+-- through an assistant, and only while it waits; the time is the database's.
+alter table proposals add column missing_since timestamptz;
+
+create function check_draft_missing() returns trigger
+language plpgsql set search_path = public, pg_temp
+as $$
+begin
+  if current_person_id() is null or current_agent() is not null or old.private_to is distinct from current_person_id() or old.action <> 'send' or not (old.change ? 'mail') then
+    raise exception 'only Homing, for the person it''s for, records that a draft is missing' using errcode = 'insufficient_privilege';
+  end if;
+  if old.state <> 'open' or old.outcome is not null then
+    raise exception 'a draft is missing only while its email waits' using errcode = 'check_violation';
+  end if;
+  if new.missing_since is not null then
+    new.missing_since := coalesce(old.missing_since, clock_timestamp());
+  end if;
+  return new;
+end
+$$;
+
+create trigger check_draft_missing
+before update of missing_since on proposals
+for each row when (old.missing_since is distinct from new.missing_since)
+execute function check_draft_missing();
+
+grant update (missing_since) on proposals to homing_app;

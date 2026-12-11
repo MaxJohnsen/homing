@@ -137,7 +137,7 @@ export interface EmailSendData extends Sending {
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
   /**
-   * Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed or moved in Outlook, sent from Outlook, or deleted there, or null while it's still in Drafts.
+   * Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed in Outlook, sent from Outlook or on its way, or deleted or moved out of Drafts, or null while it's still in Drafts.
    * Taken over in Outlook: sent from there, changed and left in Drafts, or deleted or moved out of Drafts.
    */
   draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
@@ -484,9 +484,9 @@ export function eitherOf(names: string[]): string {
 /** Where an email's draft is once Homing sent nothing, as Homing found it. */
 const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
   discarded: ' Its draft is in your Deleted Items, where you can get it back.',
-  kept: ' Homing left its draft as it is, since it was changed or moved in Outlook.',
+  kept: ' Homing left its draft as it is, since it was changed in Outlook.',
   sent: ' It was sent from Outlook already, not by Homing.',
-  gone: ' Its draft was deleted in Outlook.',
+  gone: ' Its draft was deleted or moved in Outlook.',
 };
 
 /**

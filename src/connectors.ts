@@ -244,10 +244,12 @@ export interface Sends<Held = never> {
   check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
   /**
    * For what waits as a draft, such as an email: whether its owner took it over in the system's own
-   * app, by looking, never changing anything: sent from there, changed there, or deleted or moved out
-   * of where drafts wait. Undefined while it's still a draft as Homing wrote it, where drafts wait.
+   * app, by looking, never changing anything: sent from there or on its way, changed there, or moved
+   * out of where drafts wait; missing when the system doesn't have it just now, as while it's being
+   * sent, or since it was deleted. Undefined while it's still a draft as Homing wrote it, where
+   * drafts wait.
    */
-  taken?(access: Access, held: Held): Promise<Taken | undefined>;
+  taken?(access: Access, held: Held): Promise<Taken | 'missing' | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
@@ -269,12 +271,12 @@ export interface Sends<Held = never> {
 
 /**
  * What became of the draft of a send that won't go: moved where its owner can get it back, kept
- * as it is since it was changed or moved in the system's own app, sent from there, or gone, as
- * when it was deleted there.
+ * as it is since it was changed in the system's own app, sent from there or on its way, or gone,
+ * deleted or moved out of where drafts wait.
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
 
-/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it. */
+/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it out of there. */
 export type Taken = Exclude<Unsent, 'discarded'>;
 
 /**

@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
-import { mailFont } from '../src/mail.ts';
+import { mailFont, signatureIn } from '../src/mail.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
@@ -125,8 +125,20 @@ const draftOf = async (id: string) => (await admin<{ draft: string }[]>`select c
 
 const close = (w: World) => Promise.all([w.claude.close(), w.carasClaude.close()]);
 
-/** How the text Homing writes in an email starts: in its one font. */
-const inFont = `<div style="${mailFont}">`;
+/** As if Homing first found a send's draft missing in Outlook eleven minutes ago, longer than it waits for one being sent. */
+const missingLong = (id: string) => admin.begin(async (tx) => {
+  await tx`set local session_replication_role = replica`;
+  await tx`update proposals set missing_since = now() - interval '11 minutes' where id = ${id}`;
+});
+
+/** What a send whose draft Homing can't find says, on its page and when Ana presses Send. */
+const draftMissing = 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.';
+
+/**
+ * How the text Homing writes in an email starts: in its one font, and for Outlook that shows mail
+ * with Word, which takes only the first font, the same without Aptos, which it may not have.
+ */
+const inFont = `<!--[if mso]><style>div.homing-text { font-family: Calibri, Arial, Helvetica, sans-serif !important; }</style><![endif]--><div class="homing-text" style="${mailFont}">`;
 
 describe('organizing mail at once', () => {
   test('archiving and flagging happen at once and are recorded with the assistant and the email', async () => {
@@ -661,6 +673,9 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     microsoft.deleteInOutlook(account, await draftOf(deleted));
     microsoft.sendFromOutlook(account, await draftOf(sentThere));
     const sends = microsoft.asked.sends;
+    // Graph doesn't have it, as while one is being sent, so at first that's all that's said.
+    assert.equal((await sendOnPage(ana, deleted)).body.message, `${draftMissing} Nothing was sent.`);
+    await missingLong(deleted);
     assert.equal((await sendOnPage(ana, deleted)).body.message, 'Its draft was deleted or moved in Outlook, so there’s nothing to send.');
     assert.equal((await sendOnPage(ana, sentThere)).body.message, 'It was sent from Outlook, not by Homing, so Homing won’t send it again.');
     assert.equal(microsoft.asked.sends, sends);
@@ -807,18 +822,19 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     microsoft.sendFromOutlook(account, await draftOf(sent));
     microsoft.deleteInOutlook(account, await draftOf(deleted));
     const changes = microsoft.asked.changes;
-    assert.match((await claude.act('proposal.withdraw', { proposal: `proposal:${changed}` })).text, /Nothing was sent\. Homing left its draft as it is, since it was changed or moved in Outlook\.$/);
-    assert.equal((await ana.browser.json(`/api/proposals/${moved}/decide`, { approve: false })).body.proposal.send.draft, 'kept');
+    assert.match((await claude.act('proposal.withdraw', { proposal: `proposal:${changed}` })).text, /Nothing was sent\. Homing left its draft as it is, since it was changed in Outlook\.$/);
+    assert.equal((await ana.browser.json(`/api/proposals/${moved}/decide`, { approve: false })).body.proposal.send.draft, 'gone');
     assert.equal((await claude.card('decide', { proposal: sent, approve: false })).proposal?.send.draft, 'sent');
-    assert.match((await claude.act('proposal.withdraw', { proposal: `proposal:${deleted}` })).text, /Nothing was sent, and its draft was deleted in Outlook\.$/);
+    assert.match((await claude.act('proposal.withdraw', { proposal: `proposal:${deleted}` })).text, /Nothing was sent, and its draft was deleted or moved in Outlook\.$/);
     assert.equal(microsoft.asked.changes, changes, 'nothing was changed in the mailbox');
 
     for (const [id, folder, said, draft] of [
-      [changed, 'Drafts', /so it ended and nothing changed\. Nothing was sent\. Homing left its draft as it is, since it was changed or moved in Outlook\./, 'kept'],
-      [moved, 'Northwind', /The user decided not to send it, on .*\. Nothing was sent\. Homing left its draft as it is, since it was changed or moved in Outlook\./, 'kept'],
+      [changed, 'Drafts', /so it ended and nothing changed\. Nothing was sent\. Homing left its draft as it is, since it was changed in Outlook\./, 'kept'],
+      // Moved out of Drafts, it's said as a look at one that waits says it.
+      [moved, 'Northwind', /The user decided not to send it, on .*\. Nothing was sent, and its draft was deleted or moved in Outlook\./, 'gone'],
       // Sent from Outlook, it's never said not to be, so Claude doesn't write it again.
       [sent, 'Sent Items', /The user decided not to send it, on .*\. It was sent from Outlook already, though not by Homing: don't write it again\./, 'sent'],
-      [deleted, undefined, /so it ended and nothing changed\. Nothing was sent, and its draft was deleted in Outlook\./, 'gone'],
+      [deleted, undefined, /so it ended and nothing changed\. Nothing was sent, and its draft was deleted or moved in Outlook\./, 'gone'],
     ] as const) {
       const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
       assert.match(read, said);
@@ -986,8 +1002,12 @@ describe('a send Ana takes over in Outlook', () => {
     microsoft.touchInOutlook(account, await draftOf(saved));
     const changes = microsoft.asked.changes;
     // Six wait, and a look takes the newest five, so the oldest is looked at when Ana opens it.
-    assert.deepEqual(await waitingFor(ana), ['Changed', 'Unchanged', 'Saved']);
+    // The deleted one Graph doesn't have, as while one is being sent, so it ends only once that's lasted.
+    assert.deepEqual(await waitingFor(ana), ['Changed', 'Deleted', 'Unchanged', 'Saved']);
     assert.equal((await page(ana, changed)).body.proposal.state, 'taken over');
+    assert.deepEqual(await waitingFor(ana), ['Deleted', 'Unchanged', 'Saved']);
+    assert.deepEqual([(await page(ana, deleted)).body.proposal.state, (await page(ana, deleted)).body.proposal.send.problem], ['open', draftMissing]);
+    await missingLong(deleted);
     assert.deepEqual(await waitingFor(ana), ['Unchanged', 'Saved']);
 
     for (const [id, draft, said] of [
@@ -1007,6 +1027,120 @@ describe('a send Ana takes over in Outlook', () => {
     await close(w);
   });
 
+  test('one being sent from Outlook, which Microsoft doesn’t have meanwhile, waits saying so, and ends as sent once it’s in Sent Items; one in the Outbox is on its way', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const propose = async (subject: string) => proposalIn((await claude.act('mail.send', { to: [ben], subject, text: subject })).text)!;
+    const [sending, queued] = [await propose('Sending'), await propose('Queued')];
+    const arrives = microsoft.sendingFromOutlook(account, await draftOf(sending));
+    microsoft.move(account, await draftOf(queued), 'outbox');
+    assert.deepEqual(await waitingFor(ana), ['Sending']);
+    assert.deepEqual([(await page(ana, queued)).body.proposal.state, (await page(ana, queued)).body.proposal.send.draft], ['taken over', 'sent']);
+
+    // Not found just now: it still waits, for Ana only to decline, and her assistant is told why.
+    const shown = (await page(ana, sending)).body.proposal;
+    assert.deepEqual([shown.state, shown.send.problem], ['open', draftMissing]);
+    assert.match((await claude.call('read', { ref: `proposal:${sending}` })).text, /It can't be sent: Homing couldn’t find its draft in Outlook just now\./);
+    // Ten minutes on, its copy is in Sent Items, by the same immutable id: sent from Outlook, never said to be deleted.
+    arrives();
+    await missingLong(sending);
+    assert.deepEqual(await waitingFor(ana), []);
+    assert.deepEqual([(await page(ana, sending)).body.proposal.state, (await page(ana, sending)).body.proposal.send.draft], ['taken over', 'sent']);
+    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Sending']);
+    await close(w);
+  });
+
+  test('a draft found again forgets it was missing, and sends', async () => {
+    const w = await world();
+    const { claude, ana } = w;
+    const id = proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'Back', text: 'Hello Ben' })).text)!;
+    await missingLong(id);
+    assert.equal((await page(ana, id)).body.proposal.send.problem, null);
+    const [{ missing }] = await admin<{ missing: Date | null }[]>`select missing_since as missing from proposals where id = ${id}`;
+    assert.equal(missing, null);
+    assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    await close(w);
+  });
+
+  test('Drafts that Microsoft doesn’t find is no answer: nothing ends, and Send says Microsoft didn’t answer', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    const id = proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'Hello', text: 'Hello Ben' })).text)!;
+    microsoft.misplaceFolder(account, 'drafts');
+    try {
+      assert.deepEqual(await waitingFor(ana), ['Hello']);
+      const tried = await sendOnPage(ana, id);
+      assert.deepEqual([tried.status, tried.body.message], [409, 'Microsoft didn’t answer, so nothing was sent. Try again in a moment.']);
+      const [{ state, draft }] = await admin<{ state: string; draft: string | null }[]>`select state, draft from proposals where id = ${id}`;
+      assert.deepEqual([state, draft], ['open', null]);
+    } finally {
+      microsoft.misplaceFolder(account, 'drafts', false);
+    }
+    assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    await close(w);
+  });
+
+  test('a look asks Outlook one thing for each email, at most three at once, and lists that ask meanwhile share it', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    for (const subject of ['One', 'Two', 'Three', 'Four', 'Five']) await claude.act('mail.send', { to: ['ben@beta.test'], subject, text: subject });
+    // Drafts and the Outbox are found once.
+    await waitingFor(ana);
+    microsoft.slow(account, 300);
+    try {
+      const graph = microsoft.asked.graph;
+      await Promise.all([waitingFor(ana), waitingFor(ana), waitingFor(ana)]);
+      assert.equal(microsoft.asked.graph - graph, 5);
+      assert.equal(microsoft.atOnce.get(account.oid), 3);
+    } finally {
+      microsoft.slow(account, 0);
+    }
+    await close(w);
+  });
+
+  test('looks hold nothing of the database while Microsoft answers: Home twice and context at once stay within their bounds, Cara isn’t held up, and Send goes while they look', async () => {
+    const w = await world();
+    const { account, claude, ana, cara, acme } = w;
+    const ben = `ben.${++n}@beta.test`;
+    const ids: string[] = [];
+    for (const subject of ['One', 'Two', 'Three', 'Four', 'Five']) ids.push(proposalIn((await claude.act('mail.send', { to: [ben], subject, text: subject })).text)!);
+    const timed = async (work: () => Promise<unknown>) => {
+      const started = Date.now();
+      await work();
+      return Date.now() - started;
+    };
+    microsoft.slow(account, 8000);
+    let ms: number[];
+    try {
+      ms = await Promise.all([
+        timed(() => waitingFor(ana)),
+        timed(() => waitingFor(ana)),
+        timed(() => claude.call('context', { request: 'Lunch with Ben', space: `space:${acme}` })),
+        new Promise((resolve) => setTimeout(resolve, 500)).then(() => timed(() => cara.browser.json(`/api/spaces/${acme}/connections`))),
+      ]);
+      // Ana presses Send on the newest while its look still waits on Microsoft, which answers her own at once.
+      microsoft.slow(account, 0);
+      ms.push(await timed(async () => assert.equal((await sendOnPage(ana, ids[4])).body.proposal.send.outcome, 'sent')));
+    } finally {
+      microsoft.slow(account, 0);
+    }
+    const [home, again, context, caras, send] = ms;
+    console.log(`Home ${home} ms and ${again} ms, context ${context} ms, Cara ${caras} ms, Send ${send} ms`);
+    assert.ok(home < 3500 && again < 3500, `Home took ${home} and ${again} ms`);
+    assert.ok(context < 4000, `context took ${context} ms`);
+    assert.ok(caras < 1000, `Cara waited ${caras} ms`);
+    assert.ok(send < 4500, `Send took ${send} ms`);
+    // The look under way finds it sent, by Homing this time, and ends nothing.
+    for (let waited = 0; microsoft.answering > 0 && waited < 15_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const [{ state, outcome, draft }] = await admin<{ state: string; outcome: string; draft: string | null }[]>`select state, outcome, draft from proposals where id = ${ids[4]}`;
+    assert.deepEqual([state, outcome, draft], ['approved', 'sent', null]);
+    assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Five']);
+    assert.deepEqual(await waitingFor(ana), ['One', 'Two', 'Three', 'Four']);
+    await close(w);
+  });
+
   test('only Homing, for Ana, ends a send she took over, and only while it waits', async () => {
     const w = await world();
     const { ana, claude } = w;
@@ -1022,6 +1156,25 @@ describe('a send Ana takes over in Outlook', () => {
     await assert.rejects(end({ person: ana.id }, 'kept'), { code: '23514' });
     const [{ state, draft }] = await admin<{ state: string; draft: string }[]>`select state, draft from proposals where id = ${id}`;
     assert.deepEqual([state, draft], ['taken over', 'sent']);
+
+    // Once it's approved, sending or sent, declined or withdrawn, it no longer waits: never taken over, and its draft never missing.
+    const propose = async (subject: string) => proposalIn((await claude.act('mail.send', { to: ['ben@beta.test'], subject, text: subject })).text)!;
+    const [sending, sent, declined, withdrawn] = [await propose('Sending'), await propose('Sent'), await propose('Declined'), await propose('Withdrawn')];
+    await as({ person: ana.id, direct: true }, async (s) => {
+      await s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${sending}`;
+      await s.tx`update proposals set state = 'rejected' where id = ${declined}`;
+      await s.tx`update proposals set state = 'withdrawn' where id = ${withdrawn}`;
+    });
+    assert.equal((await sendOnPage(ana, sent)).body.proposal.send.outcome, 'sent');
+    for (const ended of [sending, sent, declined, withdrawn]) {
+      await assert.rejects(as({ person: ana.id }, (s) => s.tx`update proposals set state = 'taken over', draft = 'sent' where id = ${ended}`), { code: '23514' }, ended);
+      await assert.rejects(as({ person: ana.id }, (s) => s.tx`update proposals set missing_since = now() where id = ${ended}`), { code: '23514' }, ended);
+    }
+    const missing = await propose('Missing');
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set missing_since = now() where id = ${missing}`), refused);
+    await as({ person: ana.id }, (s) => s.tx`update proposals set missing_since = '2000-01-01' where id = ${missing}`);
+    const [{ recent }] = await admin<{ recent: boolean }[]>`select missing_since > now() - interval '1 minute' as recent from proposals where id = ${missing}`;
+    assert.ok(recent, 'when it went missing is the database’s time, never one given');
     await close(w);
   });
 
@@ -1191,6 +1344,53 @@ describe('a signature for each mailbox, kept in Homing', () => {
     const before = microsoft.asked.graph;
     assert.equal((await ana.browser.json(`/api/places/${place}/signature`)).body.suggestion, null);
     assert.equal(microsoft.asked.graph, before);
+    await close(w);
+  });
+
+  test('the suggestion is what Ana wrote below her own text: not her phone’s footer, images, links’ addresses or a table’s tabs, and never the signature of an email she quotes', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    const me = { name: account.name, address: account.address };
+    let minutes = 60;
+    /** What opening the field suggests once Ana's latest sent email is this, as Graph gives its text, with what's new in it or, without that, all of it. */
+    const suggested = async (html: string, unique?: string | null) => {
+      microsoft.deliver(account, { from: me, to: [gunnar], subject: 'Re: Budget', folder: 'sentitems', at: new Date(Date.now() - --minutes * 60_000), html, unique });
+      return (await ana.browser.json(`/api/places/${place}/signature`)).body.suggestion;
+    };
+    assert.equal(await suggested('<p>Friday works.</p><p>Best,<br>Ana Berg<br>Acme AS</p><p>Sent from my iPhone</p>'), 'Ana Berg\nAcme AS');
+    assert.equal(await suggested('<p>Friday works.</p><p>Cheers,<br>Ana</p><p>Get <a href="https://aka.ms/o0ukef">Outlook for iOS</a></p>'), 'Ana');
+    // An HTML signature: a logo, a table of name and title, and links, which Graph's text has as [cid:…], tabs and text<address>.
+    const html = '<p>Thanks, that works.</p><p>Kind regards,</p><p><img src="cid:image001.png@01DB4C2A"></p>'
+      + '<table><tr><td>Ana Berg</td><td>Project manager</td></tr></table>'
+      + '<p><a href="https://acme.test/">Acme AS</a> | <a href="mailto:ana@acme.test">ana@acme.test</a></p>';
+    assert.equal(await suggested(html), 'Ana Berg Project manager\nAcme AS | ana@acme.test');
+    // Without what's new in it, all of it, unless it quotes another, whose signature that would be.
+    assert.equal(await suggested('<p>Sounds good.</p><p>Best,<br>Ana Berg</p>', null), 'Ana Berg');
+    const quoting = '<p>Sounds good.</p><p>Best,<br>Ana Berg</p><hr><p>From: Gunnar Lie<br>Sent: Monday, 1 December 2026 09:00<br>To: Ana Berg<br>Subject: Budget</p><p>Is Friday fine?</p><p>Best regards,<br>Gunnar Lie<br>Northwind</p>';
+    assert.equal(await suggested(quoting, null), null);
+    assert.equal(await suggested(quoting, '<p>Sounds good.</p><p>Best,<br>Ana B.</p>'), 'Ana B.', 'what’s new in it');
+    // Other apps and languages.
+    assert.equal(signatureIn('Ok.\n\nHilsen\nAna Berg\n\nSendt fra min iPad'), 'Ana Berg');
+    assert.equal(signatureIn('Ok.\n\nBest,\nAna\n\nGet Outlook for Android<https://aka.ms/ghei36>'), 'Ana');
+    assert.equal(signatureIn('Ok.\n\nAna Berg\n\nVon meinem iPhone gesendet'), 'Ana Berg');
+    await close(w);
+  });
+
+  test('a signature the text already ends with, near enough, isn’t added again, and with none saved, the assistant is told it’s added only if one is set', async () => {
+    const w = await world();
+    const { account, claude, ana, place } = w;
+    const ben = `ben.${++n}@beta.test`;
+    await saveSignature(ana, place, 'Ana Berg\nAcme');
+    const text = async (written: string) => microsoft.email(account, await draftOf(proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: written })).text)!))!.html;
+    assert.equal(await text('Thanks!\n\nBest,\nAna Berg\nAcme AS'), `${inFont}<p>Thanks!</p><p>Best,<br>Ana Berg<br>Acme AS</p></div>`);
+    assert.equal(await text('Thanks!\n\nBest,\nana berg'), `${inFont}<p>Thanks!</p><p>Best,<br>ana berg</p></div>`);
+    // Her name alone in the text, or her first name, isn't her signature.
+    assert.equal(await text('Ana Berg will be there.\n\nThanks!'), `${inFont}<p>Ana Berg will be there.</p><p>Thanks!</p><p>Ana Berg<br>Acme</p></div>`);
+    assert.equal(await text('Thanks!\n\nAna'), `${inFont}<p>Thanks!</p><p>Ana</p><p>Ana Berg<br>Acme</p></div>`);
+    const { tools } = await claude.client.listTools();
+    const schema = JSON.stringify(tools.find((tool) => tool.name === 'act')!.inputSchema);
+    assert.equal(schema.split("Homing adds the user's signature if they set one").length - 1, 3);
+    assert.doesNotMatch(schema, /Homing adds the user's signature"/);
     await close(w);
   });
 
