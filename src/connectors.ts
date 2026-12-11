@@ -207,6 +207,11 @@ export interface PlaceKind {
    * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches it.
    */
   waitsIn?: string;
+  /**
+   * For a mailbox: what its owner wrote in their latest sent email that isn't withheld, as text,
+   * without what it quotes, or null when there's none, for the app to suggest a signature from.
+   */
+  lastSent?(access: Access): Promise<string | null>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
@@ -235,8 +240,16 @@ export interface Sends<Held = never> {
   needs: string[];
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. */
-  check(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /**
+   * For what waits as a draft, such as an email: whether its owner took it over in the system's own
+   * app, by looking, never changing anything: sent from there or on its way, changed there, or moved
+   * out of where drafts wait; missing when the system doesn't have it just now, as while it's being
+   * sent, or since it was deleted. Undefined while it's still a draft as Homing wrote it, where
+   * drafts wait.
+   */
+  taken?(access: Access, held: Held): Promise<Taken | 'missing' | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
@@ -258,10 +271,13 @@ export interface Sends<Held = never> {
 
 /**
  * What became of the draft of a send that won't go: moved where its owner can get it back, kept
- * as it is since it was changed or moved in the system's own app, sent from there, or gone, as
- * when it was deleted there.
+ * as it is since it was changed in the system's own app, sent from there or on its way, or gone,
+ * deleted or moved out of where drafts wait.
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
+
+/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it out of there. */
+export type Taken = Exclude<Unsent, 'discarded'>;
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't

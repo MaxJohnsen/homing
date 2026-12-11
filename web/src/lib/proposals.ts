@@ -26,8 +26,8 @@ export interface ProposalData {
   rule: { text: string; current: boolean } | null;
   shared: boolean;
   onlyHere: boolean;
-  /** Requested means a member sent it to the space's admins, and it waits for one of them. */
-  state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'expired';
+  /** Requested means a member sent it to the space's admins, and it waits for one of them. Taken over means an email you sent, changed, deleted or moved in Outlook while it waited. */
+  state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
   /**
    * For a request to the space's admins: who asked, or null when it's yours, why, whether it's
    * sent, and the admins who can decide it.
@@ -136,7 +136,10 @@ export interface EmailSendData extends Sending {
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
-  /** Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed or moved in Outlook, sent from Outlook, or deleted there, or null while it's still in Drafts. */
+  /**
+   * Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed in Outlook, sent from Outlook or on its way, or deleted or moved out of Drafts, or null while it's still in Drafts.
+   * Taken over in Outlook: sent from there, changed and left in Drafts, or deleted or moved out of Drafts.
+   */
   draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
 }
 
@@ -433,7 +436,7 @@ export function isGone(proposal: Pick<ProposalData, 'action' | 'rule' | 'publica
 /** Whether the reader can only decline it: an email nobody uses Homing with, or including what they can't open. */
 export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send'>): boolean {
   if (proposal.member?.found === false) return true;
-  // A draft changed, deleted or sent in Outlook since is never sent from here.
+  // What can't go any more, such as an event changed in Outlook since, is never sent from here.
   if (proposal.send?.problem) return true;
   if (proposal.plan) return planBlocked(proposal.plan);
   return proposal.include?.open === false && !(proposal.action === 'exclude' && proposal.include.current);
@@ -481,9 +484,9 @@ export function eitherOf(names: string[]): string {
 /** Where an email's draft is once Homing sent nothing, as Homing found it. */
 const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
   discarded: ' Its draft is in your Deleted Items, where you can get it back.',
-  kept: ' Homing left its draft as it is, since it was changed or moved in Outlook.',
+  kept: ' Homing left its draft as it is, since it was changed in Outlook.',
   sent: ' It was sent from Outlook already, not by Homing.',
-  gone: ' Its draft was deleted in Outlook.',
+  gone: ' Its draft was deleted or moved in Outlook.',
 };
 
 /**
@@ -503,6 +506,12 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
     ? draft ? draftLeft[draft] : ' It’s still in your Drafts.'
     : proposal.send ? ' Nothing in your calendar changed.' : '';
   const withdrew = proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it';
+  // Taken over in Outlook while it waited: yours from then on, as Homing found it.
+  if (state === 'taken over') {
+    if (draft === 'sent') return { kind: 'gone', heading: 'Sent from Outlook', detail: 'It was sent from Outlook, not by Homing.' };
+    if (draft === 'kept') return { kind: 'gone', heading: 'Taken over in Outlook', detail: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' };
+    return { kind: 'gone', heading: 'Taken over in Outlook', detail: 'Its draft was deleted or moved in Outlook, so Homing won’t send it.' };
+  }
   if (draft === 'sent') return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: 'Sent from Outlook', detail: `${state === 'withdrawn' ? `${withdrew}.` : ''}${draftLeft.sent}`.trim() };
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };

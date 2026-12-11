@@ -21,6 +21,7 @@ const planStatus = { ...status, rejected: 'Declined' };
 function sendStatus(proposal: ProposalData): string {
   if (proposal.state === 'expired') return 'Expired';
   if (proposal.state === 'withdrawn') return 'Withdrawn';
+  if (proposal.state === 'taken over') return proposal.send?.what === 'email' && proposal.send.draft === 'sent' ? 'Sent from Outlook' : 'Taken over';
   if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
   return proposal.send?.outcome === 'sending' ? 'Sending' : proposal.send?.outcome === 'unknown' ? 'Unclear' : 'Sent';
 }

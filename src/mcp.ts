@@ -62,7 +62,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Value, Waits, Words } from './connectors.ts';
-import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -108,7 +108,8 @@ import {
   type Read,
   type WaitingIn,
 } from './places.ts';
-import { approveSend, discardUnsent, discardWait, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend } from './sending.ts';
+import { signatureOf } from './signatures.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
   addDocument,
@@ -371,7 +372,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe('What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed'),
+  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature if they set one"),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -379,7 +380,7 @@ const mailSendInput = z.strictObject({
 const mailReplyInput = z.strictObject({
   email: emailRef(),
   all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
-  text: mailText(),
+  text: mailText().describe("Homing adds the user's signature if they set one"),
   cc: recipients().optional(),
   bcc: recipients().optional(),
   draft: z.boolean().optional(),
@@ -390,7 +391,7 @@ const mailForwardInput = z.strictObject({
   to: recipients().min(1),
   cc: recipients().optional(),
   bcc: recipients().optional(),
-  text: mailText().optional(),
+  text: mailText().optional().describe("Homing adds the user's signature if they set one"),
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
@@ -808,9 +809,13 @@ export function mcpServer(
     },
     recorded(inZone(async ({ ref }) => {
       if (connectorOf(broker.connectors, ref)) return readConnected(broker, principal, links, ref);
-      // An email the user approved sending, left unsettled, is settled first by checking, never by sending. Reading changes nothing in the mailbox.
-      const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1];
-      if (proposal) await settleSend(broker, principal.person, proposal.toLowerCase()).catch((error: unknown) => console.error(error));
+      // An email that waits is looked at first, so one the user took over in Outlook says so, and one they approved, left unsettled,
+      // is settled by checking, never by sending. Reading changes nothing in the mailbox, only how Homing records the proposal.
+      const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1]?.toLowerCase();
+      if (proposal) {
+        await lookAtSend(broker, principal.person, proposal);
+        await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+      }
       return answer((s) => read(s, links, ref));
     })),
   );
@@ -950,7 +955,8 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       recorded(async ({ proposal }) => {
-        // The person opening it: a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        // The person opening it: an email they took over in Outlook ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        await lookAtSend(broker, principal.person, proposal);
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         return cardAnswer(sql, principal, proposal, findAccount);
@@ -1322,6 +1328,8 @@ async function contextFor(sql: Sql, broker: Broker, principal: AgentPrincipal, l
   const day = { now, today, dayEnds: midnightIn(dayAfter(today), zone) };
   const began = performance.now();
   const live = waitingIn(broker, principal, day).then((found) => ({ found, ms: Math.round(performance.now() - began) }));
+  // An email of the user's that waits, which they took over in Outlook, ends first, within the time a place has, so no part of the answer offers it.
+  await lookAtSends(broker, principal.person, searchTimeLimit);
   let opened = '';
   let nothing = false;
   let own: OwnWaiting | undefined;
@@ -3040,7 +3048,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
-  // An email whose draft changed in Outlook, or that Homing can't check, can only be declined.
+  // What can't go any more, such as an event changed in Outlook or an email Homing can't check, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : null;
   if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
   // A plan with a change that can no longer be made can't be approved as it is.
@@ -3110,6 +3118,13 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       const unsent = proposal.action === 'send' ? unsentSaid(proposal) : '';
       return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${when(proposal.decidedAt!, 'day')}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
     }
+    case 'taken over': {
+      // The user took the draft over in Outlook, so it's theirs: said as Homing found it, so it's never written again behind their back.
+      const found = `Homing found on ${when(proposal.decidedAt!, 'day')} that`;
+      if (proposal.draft === 'sent') return `${found} it was sent from Outlook, not by Homing, so it ended. Don't write it again.`;
+      if (proposal.draft === 'kept') return `${found} it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.`;
+      return `${found} the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.`;
+    }
     case 'expired':
       return proposal.action === 'add space'
         ? `Nobody decided it before ${when(proposal.expiresAt, 'day')}, so nothing was created.${proposal.change.asked ? '' : " Don't suggest it again unless the user asks."}`
@@ -3119,8 +3134,8 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
 
 /**
  * That Homing sent nothing, and for an email, what became of its draft once its send ended: in
- * Deleted Items, left as it was changed or moved, sent from Outlook all the same, so it's never
- * written again, deleted there, or still in Drafts as far as Homing knows.
+ * Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written
+ * again, deleted or moved there, or still in Drafts as far as Homing knows.
  */
 function unsentSaid(proposal: Proposal): string {
   if (!proposal.change.mail) return ' Nothing was sent.';
@@ -3128,11 +3143,11 @@ function unsentSaid(proposal: Proposal): string {
     case 'discarded':
       return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
     case 'kept':
-      return ' Nothing was sent. Homing left its draft as it is, since it was changed or moved in Outlook.';
+      return ' Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
     case 'sent':
       return " It was sent from Outlook already, though not by Homing: don't write it again.";
     case 'gone':
-      return ' Nothing was sent, and its draft was deleted in Outlook.';
+      return ' Nothing was sent, and its draft was deleted or moved in Outlook.';
     default:
       return ' Nothing was sent, and the draft is still in their Drafts.';
   }
@@ -4011,9 +4026,9 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       action === 'mail.send' ? { ...inputFor(action, mailSendInput, input), kind: 'new' as const }
       : action === 'mail.reply' ? (({ all, ...reply }) => ({ ...reply, kind: all ? ('reply all' as const) : ('reply' as const), to: [] as string[] }))(inputFor(action, mailReplyInput, input))
       : { ...inputFor(action, mailForwardInput, input), kind: 'forward' as const };
-    const text = (asked.text ?? '').replace(/\r\n?/g, '\n');
+    const own = (asked.text ?? '').replace(/\r\n?/g, '\n');
     const subject = 'subject' in asked ? asked.subject : '';
-    if (hides(text) || hides(subject)) throw new Refused(hiddenText, 'bad input');
+    if (hides(own) || hides(subject)) throw new Refused(hiddenText, 'bad input');
     if (/[\n\t]/.test(subject)) throw new Refused('A subject is one line. Write it without line breaks. Nothing was written.', 'bad input');
     const [to, cc, bcc] = [asked.to, asked.cc ?? [], asked.bcc ?? []].map((list) => list.map((address) => address.trim()));
     const hiding = [...to, ...cc, ...bcc].find(hides);
@@ -4022,17 +4037,20 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each recipient by their address alone, such as ben@beta.test. Nothing was written.`, 'bad input');
 
     let place: Place;
-    let compose: Compose;
+    let email: string | undefined;
     if (asked.kind === 'new') {
       const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'mailbox', 'send', asked.mailbox));
       if ('refused' in found) return refusedWith(found.refused, found.refusal);
       place = found;
-      compose = { kind: 'new', from: place.address, to, cc, bcc, subject, text };
     } else {
-      const email = await mailboxOfEmail(broker, principal, asked.email);
-      place = email.place;
-      compose = asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email.id, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email.id, cc, bcc, text };
+      ({ place, id: email } = await mailboxOfEmail(broker, principal, asked.email));
     }
+    // The mailbox's signature below the text, once, which Homing reads for the user, never giving it to the assistant.
+    const signature = await withPrincipal(broker.sql, { person: principal.person }, (s) => signatureOf(s, place.place));
+    const text = signed(own, signature);
+    const compose: Compose = asked.kind === 'new'
+      ? { kind: 'new', from: place.address, to, cc, bcc, subject, text }
+      : asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email!, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email!, cc, bcc, text };
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
     if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));

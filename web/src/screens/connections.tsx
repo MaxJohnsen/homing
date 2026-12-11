@@ -7,6 +7,7 @@ import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/scr
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, PlaceData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
@@ -19,6 +20,10 @@ export interface ConnectionActions {
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
+  /** A signature to suggest for a mailbox of yours, from the end of your latest sent email, read now and never kept, or null when there's none. */
+  suggestSignature: (placeId: string) => Promise<string | null>;
+  /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
+  signature: (placeId: string, text: string) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
@@ -146,6 +151,8 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
+      {/* Only once you let Homing act for you there, since before that it writes no mail there. */}
+      {place.signature !== undefined && connection.status === 'connected' && connection.acting === true && <Signature place={place} actions={actions} />}
       {place.done && place.done.length > 0 && <DoneLately place={place} done={place.done} />}
       {connection.status === 'needs attention' && (
         <p className="text-sm text-destructive">{connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again.</p>
@@ -341,6 +348,89 @@ function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadD
             <Button type="button" variant="outline" size="sm" disabled={busy || !entry.trim()} onClick={() => run('add', { sender: entry })}>Add sender</Button>
             <Button type="button" variant="outline" size="sm" disabled={busy || !entry.trim()} onClick={() => run('add', { folder: entry })}>Add folder</Button>
           </div>
+        </div>
+      )}
+      {problem && <FieldError>{problem}</FieldError>}
+    </div>
+  );
+}
+
+/**
+ * The signature Homing adds below every email it writes in a mailbox, since it can't use the one in
+ * Outlook: what's saved, and a field to change it. Opened without one, the field holds a suggestion
+ * from the end of your latest sent email, read then, which is kept only once you save it.
+ */
+function Signature({ place, actions }: { place: PlaceData; actions?: ConnectionActions }) {
+  const saved = place.signature ?? null;
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState('');
+  const [hint, setHint] = useState<string>();
+  const [problem, setProblem] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  const id = `signature-${place.id}`;
+  const open = async () => {
+    setProblem(undefined);
+    setEditing(true);
+    if (saved !== null || !actions) {
+      setText(saved ?? '');
+      setHint(undefined);
+      return;
+    }
+    setText('');
+    setBusy(true);
+    setHint('Looking for the signature in your latest sent email…');
+    const suggested = await actions.suggestSignature(place.id);
+    setBusy(false);
+    setText(suggested ?? '');
+    setHint(suggested ? 'A suggestion from the end of your latest sent email. Check it, then save it.' : 'Homing found no signature in your latest sent email. Write yours here.');
+  };
+  const close = () => {
+    setEditing(false);
+    setProblem(undefined);
+    requestAnimationFrame(() => opener.current?.focus());
+  };
+  const save = async () => {
+    if (!actions) return;
+    setBusy(true);
+    const answer = await actions.signature(place.id, text);
+    setBusy(false);
+    setProblem(answer);
+    if (!answer) close();
+  };
+  return (
+    <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
+      <div className="flex flex-col gap-0.5">
+        <span id={`${id}-title`} className="text-sm font-semibold">Signature</span>
+        <span className="text-sm text-pretty text-muted-foreground">
+          Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.
+        </span>
+      </div>
+      {editing ? (
+        <div className="flex flex-col gap-2">
+          <label htmlFor={`${id}-text`} className="sr-only">Signature</label>
+          <Textarea
+            id={`${id}-text`}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            rows={3}
+            maxLength={1000}
+            autoFocus
+            disabled={busy}
+            aria-describedby={hint ? `${id}-hint` : undefined}
+            placeholder="Your name, and whatever else goes below your emails"
+            className="text-sm"
+          />
+          {hint && <p id={`${id}-hint`} role="status" className="text-sm text-pretty text-muted-foreground">{hint}</p>}
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={busy} onClick={close}>Cancel</Button>
+            <Button size="sm" disabled={busy || text.trim() === (saved ?? '')} onClick={save}>{text.trim() || !saved ? 'Save signature' : 'Save without a signature'}</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col items-start gap-2">
+          {saved ? <p className="text-sm whitespace-pre-line [overflow-wrap:anywhere]">{saved}</p> : <p className="text-sm">None yet, so Homing adds none.</p>}
+          {actions && <Button ref={opener} variant="outline" size="sm" onClick={open}>{saved ? 'Change' : 'Add signature'}</Button>}
         </div>
       )}
       {problem && <FieldError>{problem}</FieldError>}

@@ -120,9 +120,12 @@ export const sampleConnections: SpaceConnectionsData = {
   choosing: [],
   places: [{
     id: 'mailbox-acme', kind: 'mailbox', addedAt: '2026-10-24T09:30:00+02:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }], connection: sampleConnection, allowed: true,
-    reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }],
+    reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }], signature: null,
   }],
 };
+
+/** The signature at the end of Ana's latest sent email, which Homing suggests for her mailbox. */
+export const sampleSignature = 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567';
 
 // Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
 export const sampleSlack: SpaceConnectionsData = {
@@ -1031,8 +1034,9 @@ export const sendProposal: ProposalData = {
 
 const sampleEmail = sendProposal.send as EmailSendData;
 
-// The same, once Ana changed it in Outlook, and once she sent it.
-export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...sampleEmail, problem: 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' } };
+// The same, once Ana changed it in Outlook, which made it hers, once she sent it from Outlook herself, and once she sent it here.
+export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
+export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
 export const forwardProposal: ProposalData = {
   ...sendProposal,

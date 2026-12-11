@@ -80,10 +80,10 @@ function Framed({ host, sample }: { host: string; sample?: Sample }) {
     const post = (message: Omit<Message, 'jsonrpc'>) => frame.current?.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*');
     const asked = (name: unknown, args: Record<string, unknown>) => {
       if (name === 'approval') return { content: [], structuredContent: { proposal: shown } };
-      // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile.
-      if (args.approve && sample === 'send-changed' && !shown.send?.problem) {
+      // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile, which made it Ana's.
+      if (args.approve && sample === 'send-changed' && shown.state === 'open') {
         shown = changedSendProposal;
-        return { isError: true, content: [{ type: 'text', text: changedSendProposal.send?.problem ?? '' }], structuredContent: { proposal: shown } };
+        return { isError: true, content: [{ type: 'text', text: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' }], structuredContent: { proposal: shown } };
       }
       // Not sending an email moves its draft to Deleted Items, as Homing does.
       const sending = Boolean(shown.request && !shown.request.sent);

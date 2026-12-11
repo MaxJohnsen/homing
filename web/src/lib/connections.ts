@@ -36,6 +36,8 @@ export interface PlaceData {
   neverRead?: NeverReadData | null;
   /** What Homing did there for you lately, newest first. */
   done?: DoneData[];
+  /** For a mailbox: the signature Homing adds below what it writes there, or null for none. */
+  signature?: string | null;
 }
 
 /**

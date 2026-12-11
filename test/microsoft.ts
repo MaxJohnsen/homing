@@ -34,8 +34,8 @@
 // searching change nothing.
 //
 // A mailbox can be written to, with Mail.ReadWrite: a draft, made as plain
-// text, or as a reply, reply to all or forward, which quotes the thread below
-// the comment above it and takes that comment as HTML, as Exchange does;
+// text or HTML, or as a reply, reply to all or forward, which quotes the
+// thread below the comment above it and takes that comment as HTML, as Exchange does;
 // changes to an email's recipients, read state and flag; and moves. Every
 // change gives an email a new change key, as its owner's changes in Outlook
 // do. Sending a draft, with Mail.Send, moves it to Sent Items with the same
@@ -174,6 +174,8 @@ interface Mailbox {
   pageCap?: number;
   /** The well-known folders it lacks, each with the code Graph answers asking for one with. */
   lacks?: Map<string, string>;
+  /** The well-known folders Graph answers a lookup of as if it had none, though it has them. */
+  misplaced?: Set<string>;
 }
 
 /** How Homing asks for the one extended property it reads, what an email's owner last did with it in Outlook. */
@@ -325,12 +327,18 @@ function attachmentOf(email: Kept, attachment: Attachment, index: number, types:
   };
 }
 
-/** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles, and an image in it as its content id. */
+/**
+ * An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles,
+ * an image in it as its content id, a link as its text with its address after it in angle
+ * brackets, and a table's cells with a tab after each.
+ */
 function textOf(html: string): string {
   return html
     .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '')
     .replace(/<img\b[^>]*\bsrc="cid:([^"]*)"[^>]*>/gi, '[cid:$1]')
-    .replace(/<br\s*\/?>|<\/p>|<\/div>/gi, '\n')
+    .replace(/<a\b[^>]*\bhref="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, '$2<$1>')
+    .replace(/<\/t[dh]>/gi, '\t')
+    .replace(/<br\s*\/?>|<\/p>|<\/div>|<\/tr>/gi, '\n')
     .replace(/<[^>]*>/g, '')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -354,6 +362,11 @@ export class MicrosoftStandIn {
     codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0,
     changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0, lastVerbs: 0,
   };
+  /** How many of Graph's answers to one account's mailbox were under way at once, at most, by account, as Outlook limits it. */
+  readonly atOnce = new Map<string, number>();
+  /** How many of Graph's answers to a mailbox are under way now. */
+  answering = 0;
+  private readonly underWay = new Map<string, number>();
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
@@ -394,6 +407,8 @@ export class MicrosoftStandIn {
   private loseSendAnswer = false;
   /** Whether Graph leaves emails' text out of its answers. */
   private bodiesLeftOut = false;
+  /** Whether Graph gives emails' text as HTML even when asked for it as text. */
+  private bodiesAsHtml = false;
   /** How Graph says what each attachment is. */
   private attachmentTypes: AttachmentTypes = 'as documented';
   /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
@@ -579,6 +594,11 @@ export class MicrosoftStandIn {
     this.bodiesLeftOut = leftOut;
   }
 
+  /** Graph gives emails' text as HTML however it's asked for, or as asked again. */
+  giveBodiesAsHtml(html = true) {
+    this.bodiesAsHtml = html;
+  }
+
   /**
    * Graph says what each attachment is another way from now on: without the # its documentation
    * shows, or, in a list of them, not at all, as a list may when it isn't selected. Or as documented again.
@@ -638,6 +658,29 @@ export class MicrosoftStandIn {
   sendFromOutlook(account: Account, id: string) {
     const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
     if (email) this.sent(account, email);
+  }
+
+  /**
+   * The account's owner sends a draft from Outlook, which takes a while: as Microsoft documents,
+   * Graph doesn't have it until its copy is in Sent Items, with the same immutable id. Gives what
+   * puts it there.
+   */
+  sendingFromOutlook(account: Account, id: string): () => void {
+    const mailbox = this.mailboxOf(account);
+    const email = mailbox.emails.find((kept) => kept.id === id);
+    mailbox.emails = mailbox.emails.filter((kept) => kept !== email);
+    return () => {
+      if (!email) return;
+      mailbox.emails.push(email);
+      this.sent(account, email);
+    };
+  }
+
+  /** Graph answers a lookup of the account's folder of this well-known name as if it had none, while its emails stay in it, or answers it again. */
+  misplaceFolder(account: Account, wellKnown: string, misplaced = true) {
+    const mailbox = this.mailboxOf(account);
+    if (misplaced) (mailbox.misplaced ??= new Set()).add(wellKnown);
+    else mailbox.misplaced?.delete(wellKnown);
   }
 
   /** The answer to Homing's next send, or change to a calendar, is lost on the way back, after it was done. */
@@ -874,8 +917,15 @@ export class MicrosoftStandIn {
       const folders = url.pathname.startsWith('/v1.0/me/mailFolders/') && !/^\/v1\.0\/me\/mailFolders\/[^/]+\/messages$/.test(url.pathname);
       if (folders || translating || url.pathname.startsWith('/v1.0/me/messages') || url.pathname.startsWith('/v1.0/me/mailFolders/')) {
         if ((folders || translating) && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
-        const delay = this.slowness.get(held.account.oid) ?? 0;
+        const { oid } = held.account;
+        this.underWay.set(oid, (this.underWay.get(oid) ?? 0) + 1);
+        this.atOnce.set(oid, Math.max(this.atOnce.get(oid) ?? 0, this.underWay.get(oid)!));
+        this.answering++;
+        // Under way while it's slow; it answers at once after that.
+        const delay = this.slowness.get(oid) ?? 0;
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        this.underWay.set(oid, this.underWay.get(oid)! - 1);
+        this.answering--;
         let text = '';
         if (translating || writing) for await (const chunk of req) text += chunk;
         const prefer = [req.headers.prefer ?? ''].flat().join(', ');
@@ -914,6 +964,7 @@ export class MicrosoftStandIn {
     }
     const path = /^\/v1\.0\/me\/mailFolders\/([^/]+)$/.exec(url.pathname);
     const named = path && decodeURIComponent(path[1]);
+    if (named && mailbox.misplaced?.has(named)) return this.noFolder(mailbox, named);
     const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
     if (!folder) return this.noFolder(mailbox, named || '');
     // A folder without a name has none in Graph's answer.
@@ -1030,7 +1081,7 @@ export class MicrosoftStandIn {
     { immutable, prefer, select = [], attachments, lastVerb = false }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[]; lastVerb?: boolean },
   ): Record<string, unknown> {
     const mailbox = this.mailboxOf(account);
-    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) && !this.bodiesAsHtml ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
     const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
     {
       const all: Record<string, unknown> = {
@@ -1166,7 +1217,7 @@ export class MicrosoftStandIn {
 
   /**
    * Changes to a mailbox, as Graph makes them, each giving the email a new change key: a new draft as
-   * plain text, a reply, reply to all or forward, which quotes the thread below its comment and takes
+   * plain text or HTML, a reply, reply to all or forward, which quotes the thread below its comment and takes
    * that comment as HTML, as Exchange does, a change to recipients, read state or flag, a move to a
    * folder, and sending a draft, which answers with nothing.
    */

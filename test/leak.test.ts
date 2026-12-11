@@ -24,6 +24,7 @@ import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, 
 import { connectorsFor } from '../src/connectors.ts';
 import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
+import { setSignature, signatureOf } from '../src/signatures.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { exportSpace, manifestOf } from '../src/export.ts';
@@ -269,6 +270,13 @@ for (const [layer, sql] of [
           assert.deepEqual((await placesIn(s, intruder.space)).map((place) => place.id).sort(), [intruder.connection.place, intruder.connection.calendar].sort());
           assert.deepEqual((await connectionsOf(s)).map((connection) => connection.address), [intruder.connection.address]);
         }, sql);
+        // Nor reads or sets the other's signature, nor their own through an assistant.
+        await as({ ...me, direct: true }, async (s) => {
+          assert.equal(await signatureOf(s, target.connection.place), null);
+          assert.equal(await setSignature(s, target.connection.place, 'Mine now'), undefined);
+          assert.equal(await signatureOf(s, intruder.connection.place), `Signed for ${intruder.connection.address}`);
+        }, sql);
+        assert.equal(await as({ ...me, agent: 'Claude' }, (s) => signatureOf(s, intruder.connection.place), sql), null);
         await as({ ...me, direct: true }, async (s) => {
           assert.equal(await removePlace(s, target.connection.place), false);
           assert.equal(await removePlace(s, target.connection.calendar), false);
@@ -470,6 +478,7 @@ describe('straight against the database', () => {
         const audiences = await s.tx`select audience from sources where audience is not null`;
         const conversations = await s.tx`select conversation from sources where conversation is not null`;
         const readings = await s.tx`select account, never_read from readings`;
+        const signatures = await s.tx`select text from signatures`;
         const modelCalls = await s.tx`select id, spaces from model_calls`;
         const moves = await s.tx`select page_id, moved_from from page_moves order by at`;
         const assistantCalls = await s.tx`select session, space_id from assistant_calls`;
@@ -498,6 +507,7 @@ describe('straight against the database', () => {
         assert.deepEqual(audiences.map((row) => row.audience), [{ people: [{ name: person.name, address: connection.address }], more: 0 }]);
         assert.deepEqual(conversations.map((row) => row.conversation), [`AAQk${connection.address}`]);
         assert.deepEqual(readings.map((row) => [row.account, row.neverRead.map((entry: { sender?: string }) => entry.sender)]), [[connection.account, [undefined, `news@${connection.address.split('@')[1]}`]]]);
+        assert.deepEqual(signatures.map((row) => row.text), [`Signed for ${connection.address}`]);
         assert.deepEqual(modelCalls.map((row) => [row.id, row.spaces]), [[modelCall, [space]]]);
         assert.deepEqual(moves.map((row) => [row.pageId, row.movedFrom]), [[ownPages[1], person.personalSpaceId], [ownPages[1], space]]);
         assert.deepEqual(assistantCalls.map((row) => [row.session, row.spaceId]), [[assistantCall, space]]);
@@ -608,6 +618,10 @@ describe('straight against the database', () => {
         await assert.rejects(as(principal, (s) => s.tx`select change_never_read(${target.connection.place}::uuid, false, ${s.tx.json({ sender: `news@${target.connection.address.split('@')[1]}` })}, '[]')`), refused);
         await assert.rejects(as(principal, (s) => s.tx`update readings set never_read = '[]' where account = ${target.connection.account}`), refused);
         await assert.rejects(as(principal, (s) => s.tx`insert into readings (private_to, provider, tenant, account, kind, resource) values (${target.person.id}, 'microsoft', 't', ${target.connection.account}, 'mailbox', 'x')`), refused);
+        // Nor set or change the other's signature.
+        await assert.rejects(as(principal, (s) => s.tx`select set_signature(${target.connection.place}::uuid, 'Mine now')`), refused);
+        await assert.rejects(as(principal, (s) => s.tx`update signatures set text = 'Mine now' where account = ${target.connection.account}`), refused);
+        await assert.rejects(as(principal, (s) => s.tx`insert into signatures (private_to, provider, tenant, account, kind, resource, text) values (${target.person.id}, 'microsoft', 't', ${target.connection.account}, 'mailbox', 'x', 'Mine')`), refused);
       }
 
       // Nor propose sending from the other's mailbox, in either space, record how the other's send ended, or say what the other's use acted on.
@@ -1042,6 +1056,8 @@ async function mailbox(who: { id: string }, space: string, address: string) {
     const began = new Date(Math.floor((Date.now() - 30 * 24 * 60 * 60_000) / 1000) * 1000);
     await s.tx`select * from move_reading(${placeId}::uuid, true, ${began}, ${began}, ${crypto.randomUUID()}::uuid, ${new Date(began.getTime() + 60_000)}, null)`;
     await s.tx`select change_never_read(${placeId}::uuid, true, ${s.tx.json({ sender: `news@${address.split('@')[1]}` })}, '[{"standard": "junkemail"}]')`;
+    // And a signature, which Homing adds below what it writes there.
+    await s.tx`select set_signature(${placeId}::uuid, ${`Signed for ${address}`})`;
     return { id: connectionId, place: placeId, calendar: calendarId, address, account, send, use };
   });
 }
