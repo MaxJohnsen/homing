@@ -105,14 +105,14 @@ const second = (at: Date) => new Date(Math.floor(at.getTime() / 1000) * 1000);
  * on the list's side of a cut; the cut that leaves out the whole second a moment is in, and the one
  * that takes it in; and the second a list that got through only partly stopped in, by its cut.
  */
-interface Way {
+export interface Way {
   inside(at: Date, cut: Date): boolean;
   without(at: Date): Date;
   with(at: Date): Date;
   partly(cut: Date): Date;
 }
 const oldestFirst: Way = { inside: (at, cut) => at < cut, without: second, with: (at) => new Date(second(at).getTime() + 1000), partly: (cut) => new Date(cut.getTime() - 1000) };
-const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new Date(second(at).getTime() + 1000), with: second, partly: (cut) => cut };
+export const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new Date(second(at).getTime() + 1000), with: second, partly: (cut) => cut };
 
 /**
  * The user's place that the assistant names, of a kind read in order, such as their mailbox by its
@@ -140,34 +140,38 @@ function cutOf(listed: Listed[], through: Date, most: number, way = oldestFirst)
 }
 
 /**
- * What of a list fits in one answer: where it's cut, the emails shown and their entries, whether it
- * ends sooner to fit, what it can't list of a second that holds more, and, in a place's share of an
- * answer, a first second it left whole for where the place has the answer to itself, with how many
- * emails that second holds, or null when the list got through it only partly.
+ * What of a list fits in one answer: where it's cut, the emails shown, or other items with a moment,
+ * and their entries, whether it ends sooner to fit, what it can't list of a second that holds more,
+ * and, in a place's share of an answer, a first second it left whole for where the place has the
+ * answer to itself, with how many items that second holds, or null when the list got through it only
+ * partly.
  */
-export interface Fitted {
+export interface Fitted<T extends Moment = Listed> {
   cut: Date;
-  shown: Listed[];
+  shown: T[];
   text: string;
   short: boolean;
   unlisted?: Unlisted;
   later?: { at: Date; count: number | null };
 }
 
+/** Anything listed by its moment, such as an email by when it arrived or a commit by when it was committed. */
+type Moment = { at: Date | null };
+
 /**
- * What fits in one answer of the emails listed on this side of a cut: a second sooner until their
- * entries fit in so many characters, unless the list stays whole, though never before its first
- * second; and of a first second that alone holds more, as many of its first emails as fit, saying how
- * many more. In a place's share of an answer, that second is left whole instead, and the list goes on
- * from just after it, where the place has the whole answer. A list that got through only partly says
- * that of the second it stopped in.
+ * What fits in one answer of the emails listed on this side of a cut, or other items with a moment: a
+ * second sooner until their entries fit in so many characters, unless the list stays whole, though
+ * never before its first second; and of a first second that alone holds more, as many of its first
+ * items as fit, saying how many more. In a place's share of an answer, that second is left whole
+ * instead, and the list goes on from just after it, where the place has the whole answer. A list that
+ * got through only partly says that of the second it stopped in.
  */
-function fitted(
-  listed: Listed[],
+export function fitted<T extends Moment>(
+  listed: T[],
   cut: Date,
-  framed: (some: Listed[]) => string,
+  framed: (some: T[]) => string,
   { characters, most = linesAtMost, way = oldestFirst, partly = false, whole = false, share = false }: { characters: number; most?: number; way?: Way; partly?: boolean; whole?: boolean; share?: boolean },
-): Fitted {
+): Fitted<T> {
   let lines = listed.filter((line) => way.inside(line.at!, cut));
   let text = framed(lines);
   let short = false;

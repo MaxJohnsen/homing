@@ -136,7 +136,8 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(
     context.includes(
-      `The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, \`read\` opens a file or a folder by its github:… reference, starting from its root, ${ref(place, '/')}, ` +
+      `The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, and with \`from\` and \`until\` lists its commits between two days, ` +
+        `\`read\` opens a file, a folder or a commit by its github:… reference, starting from its root, ${ref(place, '/')}, ` +
         'and `remember` keeps what one says, cited by that reference.',
     ),
     context,
@@ -196,7 +197,7 @@ test('Ana’s assistant remembers the B2 deadline citing the file and the words,
   // Her assistant is told that `read` opens a file by its reference, and what `remember` keeps of one.
   const { tools } = await claude.client.listTools();
   const described = (name: string) => JSON.stringify(tools.find((tool) => tool.name === name));
-  assert.match(described('read'), /a github:… reference a file or a folder in their repository/);
+  assert.match(described('read'), /a github:… reference a file, a folder or a commit in their repository/);
   assert.match(described('remember'), /a file in a repository \(github:…\), give its reference: Homing reads it itself\. .* Of a file it keeps its path, the commit and the sentences with the words you quote, and nothing without them\./);
   const asked = { ...github.asked };
   const saved = await claude.call('remember', {
@@ -397,11 +398,13 @@ test('after a force-push takes away the commit a citation was read at, what Homi
   github.rewrite(handbook, newest);
   const later = github.commit(handbook, { 'status/B2.md': '# B2 Integration\n\nStatus: at risk. The test plan slipped to 9 January.\n' }, { message: 'B2 is at risk again' });
 
-  // The citation opens nothing, and says why in words true whether the file or the commit went, asking GitHub no more than before.
-  const gone = `that file isn't in the user's repository "${org}/handbook" at that commit, or the repository no longer keeps that commit. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B2.md')}.`;
+  // The citation opens nothing, and says the commit went, asking GitHub no more than one request beside the file's.
+  const gone = `the user's repository "${org}/handbook" doesn't keep that commit any more, or never had it. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B2.md')}.`;
   const asked = github.asked.api;
   assert.deepEqual(await claude.call('read', { ref: reference }), { failed: true, text: `T${gone.slice(1)}` });
-  assert.equal(github.asked.api, asked + 2, 'the file at the commit, and whether GitHub still shows her the repository');
+  assert.equal(github.asked.api, asked + 2, 'the file at the commit, and the commit, which tells the commit went from the file');
+  // Asked for the commit's id alone, the least GitHub answers with the same status.
+  assert.equal(github.acceptedForCommits.at(-1), 'application/vnd.github.sha');
   // By its path alone, the file as it is now.
   const now = (await claude.call('read', { ref: ref(place, 'status/B2.md') })).text;
   assert.ok(now.includes(`Commit: "${later.slice(0, 10)}"`) && now.includes('slipped to 9 January') && !now.includes('12 December'), now);
@@ -625,12 +628,12 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
   assert.ok(empty.includes('The file has no text.') && !offers(empty), empty);
   assert.ok(offers((await claude.call('read', { ref: ref(place, 'status/B2.md') })).text));
 
-  // A file that isn't there, as it is now or at a commit, which may also be one GitHub no longer keeps.
+  // A file that isn't there, as it is now or at a commit GitHub keeps.
   const missing = `That file isn't in ${box} any more, or it was renamed, moved or deleted. Search for it again.`;
   assert.deepEqual(await claude.call('read', { ref: ref(place, 'status/B3.md') }), { failed: true, text: missing });
   assert.deepEqual(await claude.call('read', { ref: ref(place, `status/B3.md@${pushed}`) }), {
     failed: true,
-    text: `That file isn't in ${box} at that commit, or the repository no longer keeps that commit. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B3.md')}.`,
+    text: `That file isn't in ${box} at that commit. \`read\` by its path alone shows the file as it is now: ${ref(place, 'status/B3.md')}.`,
   });
   // A path a reference doesn't write that way names nothing: .. isn't a reference at all, and a / or a dot percent-encoded opens nothing.
   const contentsNow = github.asked.contents;
@@ -638,13 +641,13 @@ test('.env and a key file are withheld, a large or binary file says why, and a m
   for (const id of ['status/%2E%2E/tasks.md', 'status%2FB2.md', 'status/%42%32.md']) assert.deepEqual(await claude.call('read', { ref: ref(place, id) }), { failed: true, text: missing }, id);
   assert.equal(github.asked.contents, contentsNow);
 
-  // Once GitHub no longer shows her the repository, that's what it says, by path and at a commit, which takes one more request.
+  // Once GitHub no longer shows her the repository, that's what it says, by path and at a commit, which takes one more request, for the commit.
   github.removeAccess(handbook, accounts.ana);
   const gone = `GitHub didn't let Homing read ${box}, so nothing changed: the permission it needs may have been withdrawn. The user can allow it again in GitHub.`;
   assert.deepEqual(await claude.call('read', { ref: ref(place, 'status/B2.md') }), { failed: true, text: gone });
-  const asked = github.asked.repository;
+  const asked = github.asked.api;
   assert.deepEqual(await claude.call('read', { ref: ref(place, `status/B2.md@${pushed}`) }), { failed: true, text: gone });
-  assert.equal(github.asked.repository, asked + 1);
+  assert.equal(github.asked.api, asked + 2);
   await claude.close();
 });
 

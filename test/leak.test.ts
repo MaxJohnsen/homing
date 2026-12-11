@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchPlaces, searchWhere } from '../src/places.ts';
+import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -336,11 +336,12 @@ for (const [layer, sql] of [
           assert.deepEqual(await placesFor(s), []);
           assert.deepEqual(await placesFor(s, acmeSpace), []);
         }, sql);
-        for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`]) {
+        for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`, `@${'a'.repeat(40)}`]) {
           assert.equal(await readFor(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'github', place, id }), undefined, id);
         }
-        // Nor searches its files, even handed her place itself: her connection isn't theirs.
+        // Nor searches its files or lists its commits, even handed her place itself: her connection isn't theirs.
         assert.deepEqual(await searchPlaces(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, [anas], 'Cara sends the test plan'), []);
+        assert.deepEqual(await searchDays(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, [anas], { from: new Date('2026-11-30T00:00:00Z'), until: new Date('2026-12-07T00:00:00Z') }, { most: 30 }), []);
         // Nor cites a file there: the same as a file that isn't anyone's, before GitHub is asked.
         for (const id of ['status/B2.md', `status/B2.md@${'a'.repeat(40)}#17`]) {
           await assert.rejects(keepSource(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, `github:${place}:${id}`, 'Cara sends the test plan by 12 December'), {
