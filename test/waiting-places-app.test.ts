@@ -80,17 +80,18 @@ test('places are asked all at once: two that are late hold context up no longer 
 
 test("an answer Homing can't frame is that place's alone: it says something went wrong there, and the rest comes whole", async () => {
   const { acme, companies, claude } = await world(['Acme AS', 'Acme Holding', 'Acme Invest']);
-  // One gives an invoice whose time isn't one, one a list that doesn't say what it is, and one answers as it should.
+  // One gives an invoice whose time isn't one, one a list that doesn't say what it is, and one answers as it should, with an invoice
+  // without a number, which shows no empty quotes.
   ledger.waits.set(companies[0].id, async () => [{ what: toApprove, listed: [invoice('INV-1', new Date('soon'))], more: false, rest: {} }]);
   ledger.waits.set(companies[1].id, async () => [{ listed: [invoice('INV-2')], more: false, rest: {} }]);
-  ledger.waits.set(companies[2].id, async () => [{ what: toApprove, listed: [invoice('INV-3')], more: false, rest: {} }]);
+  ledger.waits.set(companies[2].id, async () => [{ what: toApprove, listed: [invoice('INV-3'), { ...invoice('INV-4'), title: null }], more: false, rest: {} }]);
   const answer = await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` });
   assert.ok(!answer.failed, answer.text);
   const section = waitingIn(answer.text);
   for (const name of ['Acme AS', 'Acme Holding']) {
     assert.ok(section.includes(`\n- Something went wrong searching the user's company "${name}", so this leaves it out. Try again later.`), section);
   }
-  assert.match(section, /\n- Company "Acme Invest" in Acme: 1 invoice to approve, 1 overdue: today \d\d:\d\d from "Beta Billing" <billing@beta\.test>, "INV-3", overdue\.$/);
+  assert.match(section, /\n- Company "Acme Invest" in Acme: 2 invoices to approve, 2 overdue: today \d\d:\d\d from "Beta Billing" <billing@beta\.test>, "INV-3", overdue; today \d\d:\d\d from "Beta Billing" <billing@beta\.test>, without a number, overdue\.$/);
   assert.match(section, /\n- Tasks: 1 due today or overdue: Book the kickoff room /);
   assert.doesNotMatch(answer.text, /Invalid time value|Cannot read properties|undefined/);
   assert.match(answer.text, /^# Acme\n[\s\S]*\n## Open tasks\n[\s\S]*\n## Pages\n/);
