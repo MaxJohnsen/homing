@@ -14,6 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { lookAtSends } from './sending.ts';
+import { setSignature, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
@@ -1066,9 +1067,15 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
 
       case 'connections': {
         // The person's own connections in the space, never anyone else's, and whether more can be connected here.
-        const here = await read(async (s) => ((await spaceView(s, route.id)) ? { found: await placesIn(s, route.id), connections: await connectionsOf(s) } : undefined));
+        const here = await read(async (s) => {
+          if (!(await spaceView(s, route.id))) return undefined;
+          const found = await placesIn(s, route.id);
+          // A mailbox's signature, which only its owner sees, here.
+          const signatures = new Map(await Promise.all(found.filter((place) => place.kind === 'mailbox').map(async (place) => [place.id, await signatureOf(s, place.id)] as const)));
+          return { found, signatures, connections: await connectionsOf(s) };
+        });
         if (!here) return answer(res, 404, noSpace);
-        const { found } = here;
+        const { found, signatures } = here;
         // Each account's places together, in the order its connector has its kinds, such as its mailbox, then its calendar.
         const accounts = [...new Set(found.map((place) => place.connection.id))];
         const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
@@ -1098,6 +1105,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
               ) ?? null,
             // What Homing did there for you lately.
             done: place.done,
+            // For a mailbox, the signature Homing adds below what it writes there, or null for none.
+            ...(place.kind === 'mailbox' && { signature: signatures.get(place.id) ?? null }),
           })),
           // The person's accounts that reach places they choose, wherever they're used, so a space can get one from an account with none here yet.
           choosing: here.connections.flatMap((connection) => {
@@ -1157,6 +1166,26 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (!done) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
         if ('refused' in done) return answer(res, 400, { field: 'entry', message: done.refused });
         json(res, 200, {});
+        break;
+      }
+
+      case 'signature': {
+        // A signature to suggest for the person's own mailbox, from their latest sent email, read now, as they open the field, and never kept.
+        const saved = await read((s) => signatureOf(s, route.id));
+        const suggestion = saved === null ? await suggestSignature(app, person, route.id) : null;
+        if (suggestion === undefined) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
+        json(res, 200, { suggestion });
+        break;
+      }
+
+      case 'set signature': {
+        // The person's own mailbox, as they set its signature, only here.
+        const body = await readJson(req);
+        if (typeof body.text !== 'string') return answer(res, 400, { field: 'signature', message: 'Write the signature, or leave it empty for none.' });
+        const done = await write((s) => setSignature(s, route.id, body.text as string));
+        if (!done) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
+        if ('refused' in done) return answer(res, 400, { field: 'signature', message: done.refused });
+        json(res, 200, { signature: done.saved });
         break;
       }
 
@@ -1412,7 +1441,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1447,6 +1476,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['skills', `/api/spaces/${uuid}/skills`],
       ['skill', `/api/skills/${uuid}`],
       ['connections', `/api/spaces/${uuid}/connections`],
+      ['signature', `/api/places/${uuid}/signature`],
     ] as const) {
       const id = match(pattern);
       if (id) return { name, id };
@@ -1490,6 +1520,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['remove include', `/api/includes/${uuid}/remove`],
       ['remove place', `/api/places/${uuid}/remove`],
       ['never read', `/api/places/${uuid}/never-read`],
+      ['set signature', `/api/places/${uuid}/signature`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
       ['document link', `/api/spaces/${uuid}/documents/link`],
       ['remove document', `/api/sources/${uuid}/remove`],

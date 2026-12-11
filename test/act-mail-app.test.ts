@@ -17,6 +17,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
 import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { setSignature, signatureOf } from '../src/signatures.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -1104,6 +1105,121 @@ describe('one font for the mail Homing writes', () => {
       microsoft.giveBodiesAsHtml(false);
     }
     assert.deepEqual(microsoft.deliveredTo(ben).map((one) => one.subject), ['Before', 'As written']);
+    await close(w);
+  });
+});
+
+describe('a signature for each mailbox, kept in Homing', () => {
+  /** Ana saves her mailbox's signature in the app. */
+  const saveSignature = (who: Member, place: string, text: string) => who.browser.json(`/api/places/${place}/signature`, { text }) as Promise<{ status: number; body: { signature?: string | null; message?: string } }>;
+  /** What Ana's Connections in a space say her mailbox's signature is. */
+  const signatureShown = async (who: Member, space: string, place: string) =>
+    ((await who.browser.json(`/api/spaces/${space}/connections`)).body.places as { id: string; signature?: string | null }[]).find((one) => one.id === place)?.signature;
+
+  test('a saved signature goes once below a new email, a reply and a forward, in the font, above what they quote, as the card shows it', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, ana, place, acme } = w;
+    const ben = `ben.${++n}@beta.test`;
+    assert.equal(await signatureShown(ana, acme, place), null);
+    assert.deepEqual((await saveSignature(ana, place, 'Ana Berg  \r\nProject manager, Acme AS\n\n')).body, { signature: 'Ana Berg\nProject manager, Acme AS' });
+    assert.equal(await signatureShown(ana, acme, place), 'Ana Berg\nProject manager, Acme AS');
+    const signature = '<p>Ana Berg<br>Project manager, Acme AS</p>';
+
+    const fresh = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Lunch', text: 'Hi Ben,\n\nLunch on Friday?' })).text)!;
+    assert.equal(microsoft.email(account, await draftOf(fresh))!.html, `${inFont}<p>Hi Ben,</p><p>Lunch on Friday?</p>${signature}</div>`);
+    // The card and the page show it as it goes.
+    assert.equal((await claude.card('approval', { proposal: fresh })).proposal!.send.text, 'Hi Ben,\n\nLunch on Friday?\n\nAna Berg\nProject manager, Acme AS');
+    const reply = proposalIn((await claude.act('mail.reply', { email: ref(budget), text: 'Friday works.' })).text)!;
+    assert.ok(microsoft.email(account, await draftOf(reply))!.html.startsWith(`${inFont}<p>Friday works.</p>${signature}</div><hr>`));
+    const forward = proposalIn((await claude.act('mail.forward', { email: ref(budget), to: [ben] })).text)!;
+    assert.ok(microsoft.email(account, await draftOf(forward))!.html.startsWith(`${inFont}${signature}</div><hr>`));
+    // Text that already ends with it doesn't get it twice.
+    const signed = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Signed', text: 'Thanks!\n\nAna Berg\nProject manager, Acme AS\n' })).text)!;
+    assert.equal(microsoft.email(account, await draftOf(signed))!.html, `${inFont}<p>Thanks!</p>${signature}</div>`);
+    // Each goes as written, signature and all.
+    for (const id of [fresh, reply, forward, signed]) assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    assert.equal(microsoft.deliveredTo(ben).filter((one) => one.html.split('Project manager, Acme AS').length === 2).length, 3);
+
+    // Saved empty, there's none.
+    assert.deepEqual((await saveSignature(ana, place, '  \n')).body, { signature: null });
+    const plain = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Plain', text: 'Hi' })).text)!;
+    assert.equal(microsoft.email(account, await draftOf(plain))!.html, `${inFont}<p>Hi</p></div>`);
+    await close(w);
+  });
+
+  test('another mailbox’s signature never appears', async () => {
+    const w = await world();
+    const { ana, acme, claude, place } = w;
+    const other = personal('Ana');
+    await signIn(ana, acme, other);
+    const [{ id: connection }] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and account = ${other.oid} and revoked_at is null`;
+    await signIn(ana, acme, other, { again: connection, act: true });
+    const [{ id: otherPlace }] = await admin<{ id: string }[]>`select id from places where connection_id = ${connection} and kind = 'mailbox' and removed_at is null`;
+    await saveSignature(ana, place, 'Ana Berg, Acme');
+    await saveSignature(ana, otherPlace, 'Ana, at home');
+    const ben = `ben.${++n}@beta.test`;
+    const work = proposalIn((await claude.act('mail.send', { mailbox: w.account.address, to: [ben], subject: 'Work', text: 'Hi' })).text)!;
+    const home = proposalIn((await claude.act('mail.send', { mailbox: other.address, to: [ben], subject: 'Home', text: 'Hi' })).text)!;
+    assert.equal((await page(ana, work)).body.proposal.send.text, 'Hi\n\nAna Berg, Acme');
+    assert.equal((await page(ana, home)).body.proposal.send.text, 'Hi\n\nAna, at home');
+    await close(w);
+  });
+
+  test('opening the field suggests the signature of Ana’s latest sent email, read then, and keeps nothing until she saves', async () => {
+    const w = await world();
+    const { account, ana, acme, place } = w;
+    const me = { name: account.name, address: account.address };
+    microsoft.deliver(account, { from: me, to: [gunnar], subject: 'Older', folder: 'sentitems', at: new Date(Date.now() - 2 * 60 * 60_000), html: '<p>Hi Gunnar,</p><p>Friday works.</p><p>Best regards,<br>Ana Berg<br>Acme AS</p>' });
+    // Showing Connections reads nothing from her mailbox.
+    const graph = microsoft.asked.graph;
+    assert.equal(await signatureShown(ana, acme, place), null);
+    assert.equal(microsoft.asked.graph, graph);
+    const suggested = await ana.browser.json(`/api/places/${place}/signature`);
+    assert.deepEqual([suggested.status, suggested.body], [200, { suggestion: 'Ana Berg\nAcme AS' }]);
+    assert.ok(microsoft.asked.graph > graph, 'read when she opens the field');
+    assert.equal((await admin`select text from signatures where private_to = ${ana.id}`).length, 0, 'never kept by itself');
+
+    // A newer one to a sender she never wants read is passed over; one after it with nothing that looks like a signature gives none.
+    assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'add', sender: 'secret.test' })).status, 200);
+    microsoft.deliver(account, { from: me, to: [{ name: 'Sec', address: 'x@secret.test' }], subject: 'Secret', folder: 'sentitems', at: new Date(Date.now() - 60 * 60_000), html: '<p>Hi,</p><p>Cheers,<br>Ana at Secret</p>' });
+    assert.equal((await ana.browser.json(`/api/places/${place}/signature`)).body.suggestion, 'Ana Berg\nAcme AS');
+    microsoft.deliver(account, { from: me, to: [gunnar], subject: 'Short', folder: 'sentitems', at: new Date(), html: '<p>Ok, thanks for the update on the budget for 2027, I will read it tonight.</p>' });
+    assert.equal((await ana.browser.json(`/api/places/${place}/signature`)).body.suggestion, null);
+
+    // Once one is saved, opening the field asks Microsoft nothing.
+    await saveSignature(ana, place, 'Ana Berg');
+    const before = microsoft.asked.graph;
+    assert.equal((await ana.browser.json(`/api/places/${place}/signature`)).body.suggestion, null);
+    assert.equal(microsoft.asked.graph, before);
+    await close(w);
+  });
+
+  test('only Ana reads or sets her signature, in the app: not Cara, and not an assistant, through MCP or the database', async () => {
+    const w = await world();
+    const { ana, cara, acme, claude, carasClaude, place } = w;
+    await saveSignature(ana, place, 'Ana Berg, Sigtest');
+    // Cara, in Acme with Ana.
+    assert.equal((await cara.browser.json(`/api/places/${place}/signature`)).status, 404);
+    assert.equal((await saveSignature(cara, place, 'Cara was here')).status, 404);
+    for (const sql of [db, admin]) {
+      await as({ person: cara.id, direct: true }, async (s) => {
+        assert.equal(await signatureOf(s, place), null);
+        assert.equal(await setSignature(s, place, 'Cara was here'), undefined);
+      }, sql);
+    }
+    assert.equal((await as({ person: cara.id }, (s) => s.tx`select text from signatures`)).length, 0);
+    await assert.rejects(as({ person: cara.id, direct: true }, (s) => s.tx`select set_signature(${place}::uuid, 'Cara was here')`), refused);
+    // Ana's assistant, through the database, and through every tool.
+    const asClaude = { person: ana.id, agent: 'Claude' };
+    assert.equal((await as(asClaude, (s) => s.tx`select text from signatures`)).length, 0);
+    assert.equal(await as(asClaude, (s) => signatureOf(s, place)), null);
+    await assert.rejects(as(asClaude, (s) => s.tx`select set_signature(${place}::uuid, 'Claude was here')`), refused);
+    await assert.rejects(as({ person: ana.id }, (s) => s.tx`select set_signature(${place}::uuid, 'Not directly')`), refused);
+    for (const [tool, args] of [['context', { request: 'My mailbox', space: `space:${acme}` }], ['read', { ref: `space:${acme}` }], ['act', { action: 'mailbox.signature', input: { text: 'Claude was here' } }]] as const) {
+      for (const assistant of [claude, carasClaude]) assert.doesNotMatch((await assistant.call(tool, args)).text, /Sigtest/);
+    }
+    const [{ text }] = await admin<{ text: string }[]>`select text from signatures where private_to = ${ana.id}`;
+    assert.equal(text, 'Ana Berg, Sigtest');
     await close(w);
   });
 });

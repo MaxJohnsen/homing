@@ -334,6 +334,22 @@ function connectionActions(spaceId: string): ConnectionActions {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },
+    suggestSignature: async (placeId) => {
+      try {
+        return (await api<{ suggestion: string | null }>(`/api/places/${placeId}/signature`)).suggestion;
+      } catch {
+        return null;
+      }
+    },
+    signature: async (placeId, text) => {
+      try {
+        await api(`/api/places/${placeId}/signature`, { text });
+        await reload(`/api/spaces/${spaceId}/connections`);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) await reload(`/api/spaces/${spaceId}/connections`);
+        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+      }
+    },
     // An account that needs its owner, or is gone, shows as it is now.
     toChoose: async (connectionId, kind) => {
       try {

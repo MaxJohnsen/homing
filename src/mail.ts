@@ -357,6 +357,48 @@ export function mailOfText(text: string): string {
   return `<div style="${mailFont}">${htmlOfText(text)}</div>`;
 }
 
+/**
+ * The text Homing writes, with the mailbox's signature below it after one empty line, unless it
+ * already ends with exactly that signature, or there's none. Line breaks as \n.
+ */
+export function signed(text: string, signature: string | null): string {
+  const lines = (value: string) => value.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trimEnd()).join('\n').trim();
+  const own = signature && lines(signature);
+  if (!own) return text;
+  const written = lines(text);
+  if (written === own || written.endsWith(`\n${own}`)) return text;
+  return written ? `${text.replace(/\s+$/, '')}\n\n${own}` : own;
+}
+
+/** A line that's only a sign-off, such as "Best," or "Med vennlig hilsen". */
+const signOff = /^(best|best wishes|best regards|kind regards|warm regards|regards|cheers|thanks|thank you|many thanks|all the best|sincerely|yours|yours sincerely|vennlig hilsen|med vennlig hilsen|beste hilsen|hilsen|mvh|takk)[,.!]?$/i;
+
+/** The longest signature Homing keeps for a mailbox, and the most lines one taken from an email has. */
+export const signatureLength = 1_000;
+const signatureLines = 8;
+
+/**
+ * The signature an email's own text ends with, as a suggestion: what follows its last "-- " line,
+ * or else its last line that's only a sign-off; without either, its last few short lines, when
+ * something comes before them. Null when nothing sensible is found.
+ */
+export function signatureIn(text: string): string | null {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trimEnd());
+  while (lines.length && !lines.at(-1)) lines.pop();
+  const after = (at: number) => lines.slice(at + 1).join('\n').trim();
+  const separator = lines.findLastIndex((line) => line === '--');
+  const ending = separator >= 0 ? after(separator) : (() => {
+    const signed = lines.findLastIndex((line) => signOff.test(line.trim()));
+    if (signed >= 0) return after(signed);
+    // The last lines after an empty one, each short, with something before them.
+    const gap = lines.findLastIndex((line) => !line.trim());
+    const last = lines.slice(gap + 1);
+    return gap > 0 && last.length <= 4 && last.every((line) => line.trim().length <= 60) ? after(gap) : '';
+  })();
+  const kept = ending.split('\n');
+  return ending && kept.length <= signatureLines && ending.length <= signatureLength ? ending : null;
+}
+
 /** One plain address, nothing a mail program could read as a name and another address. */
 export const plainAddress = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
 

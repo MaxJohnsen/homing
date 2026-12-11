@@ -62,7 +62,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Value, Waits, Words } from './connectors.ts';
-import { mailbox, outside, plainAddress, quotesEarlier, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -109,6 +109,7 @@ import {
   type WaitingIn,
 } from './places.ts';
 import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend } from './sending.ts';
+import { signatureOf } from './signatures.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
   addDocument,
@@ -371,7 +372,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe('What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed'),
+  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature"),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -379,7 +380,7 @@ const mailSendInput = z.strictObject({
 const mailReplyInput = z.strictObject({
   email: emailRef(),
   all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
-  text: mailText(),
+  text: mailText().describe("Homing adds the user's signature"),
   cc: recipients().optional(),
   bcc: recipients().optional(),
   draft: z.boolean().optional(),
@@ -390,7 +391,7 @@ const mailForwardInput = z.strictObject({
   to: recipients().min(1),
   cc: recipients().optional(),
   bcc: recipients().optional(),
-  text: mailText().optional(),
+  text: mailText().optional().describe("Homing adds the user's signature"),
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
@@ -4007,9 +4008,9 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       action === 'mail.send' ? { ...inputFor(action, mailSendInput, input), kind: 'new' as const }
       : action === 'mail.reply' ? (({ all, ...reply }) => ({ ...reply, kind: all ? ('reply all' as const) : ('reply' as const), to: [] as string[] }))(inputFor(action, mailReplyInput, input))
       : { ...inputFor(action, mailForwardInput, input), kind: 'forward' as const };
-    const text = (asked.text ?? '').replace(/\r\n?/g, '\n');
+    const own = (asked.text ?? '').replace(/\r\n?/g, '\n');
     const subject = 'subject' in asked ? asked.subject : '';
-    if (hides(text) || hides(subject)) throw new Refused(hiddenText, 'bad input');
+    if (hides(own) || hides(subject)) throw new Refused(hiddenText, 'bad input');
     if (/[\n\t]/.test(subject)) throw new Refused('A subject is one line. Write it without line breaks. Nothing was written.', 'bad input');
     const [to, cc, bcc] = [asked.to, asked.cc ?? [], asked.bcc ?? []].map((list) => list.map((address) => address.trim()));
     const hiding = [...to, ...cc, ...bcc].find(hides);
@@ -4018,17 +4019,20 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if (odd !== undefined) throw new Refused(`"${plainLine(odd)}" isn't an email address. Give each recipient by their address alone, such as ben@beta.test. Nothing was written.`, 'bad input');
 
     let place: Place;
-    let compose: Compose;
+    let email: string | undefined;
     if (asked.kind === 'new') {
       const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'mailbox', 'send', asked.mailbox));
       if ('refused' in found) return refusedWith(found.refused, found.refusal);
       place = found;
-      compose = { kind: 'new', from: place.address, to, cc, bcc, subject, text };
     } else {
-      const email = await mailboxOfEmail(broker, principal, asked.email);
-      place = email.place;
-      compose = asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email.id, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email.id, cc, bcc, text };
+      ({ place, id: email } = await mailboxOfEmail(broker, principal, asked.email));
     }
+    // The mailbox's signature below the text, once, which Homing reads for the user, never giving it to the assistant.
+    const signature = await withPrincipal(broker.sql, { person: principal.person }, (s) => signatureOf(s, place.place));
+    const text = signed(own, signature);
+    const compose: Compose = asked.kind === 'new'
+      ? { kind: 'new', from: place.address, to, cc, bcc, subject, text }
+      : asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email!, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email!, cc, bcc, text };
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
     if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));

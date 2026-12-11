@@ -238,6 +238,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
         },
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
+        lastSent: async (access) => lastSent(await boxOf(access)),
         inOrder: {
           standard,
           parts: partsSaid,
@@ -739,6 +740,24 @@ async function inTurn<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[
   };
   await Promise.all(Array.from({ length: atOnce }, one));
   return done;
+}
+
+/**
+ * What the account's owner wrote in their latest email in Sent Items that isn't on the never-read
+ * list, as text, without the thread it quotes, or null when there's none: the newest few of the last
+ * year are placed as reading places them, and the text of one is read.
+ */
+async function lastSent(box: Mailbox): Promise<string | null> {
+  const filter = `receivedDateTime ge ${graphTime(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000))}`;
+  const { value } = pageOf(await box.get(`/v1.0/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=5&$select=${lineFields}`));
+  const [newest] = (await keptOf(box, value)).kept;
+  if (!newest) return null;
+  const message = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(newest.message.id as string)}?$select=id,body,uniqueBody`, [immutableIds, textBody]));
+  const textIn = (body: unknown) => {
+    const { contentType, content } = (body ?? {}) as { contentType?: unknown; content?: unknown };
+    return typeof content !== 'string' ? null : contentType === 'html' ? textOf(content) : content;
+  };
+  return textIn(message.uniqueBody) ?? textIn(message.body);
 }
 
 /**

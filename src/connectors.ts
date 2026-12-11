@@ -199,6 +199,11 @@ export interface PlaceKind {
    * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches it.
    */
   waitsIn?: string;
+  /**
+   * For a mailbox: what its owner wrote in their latest sent email that isn't withheld, as text,
+   * without what it quotes, or null when there's none, for the app to suggest a signature from.
+   */
+  lastSent?(access: Access): Promise<string | null>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */

@@ -120,9 +120,12 @@ export const sampleConnections: SpaceConnectionsData = {
   choosing: [],
   places: [{
     id: 'mailbox-acme', kind: 'mailbox', addedAt: '2026-10-24T09:30:00+02:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }], connection: sampleConnection, allowed: true,
-    reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }],
+    reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }], signature: null,
   }],
 };
+
+/** The signature at the end of Ana's latest sent email, which Homing suggests for her mailbox. */
+export const sampleSignature = 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567';
 
 // Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
 export const sampleSlack: SpaceConnectionsData = {
