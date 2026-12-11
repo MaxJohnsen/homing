@@ -35,6 +35,8 @@ export interface Place {
   /** What the system granted the connection, such as Mail.Read, and the account's directory there. */
   scopes: string[];
   tenant: string;
+  /** Its own guidance for assistants, such as a repository's AGENTS.md, by the ids of what it has, as Homing last read it. */
+  guidance: string[];
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
    * null before it begins; the stretch handed out now, its token, end and when the hand-out lapses;
@@ -50,7 +52,7 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
 
@@ -137,19 +139,43 @@ const nameLength = 200;
 
 /**
  * Adds a place the person chose in a space, on their private side there: one their account
- * reaches now, as the system lists them, with its name there on one line. As whoever asks, so
- * only the person themselves in Homing's own app adds one, which the database checks. The place's
- * id, or undefined when the space isn't one they can open, or the place isn't one they can choose.
+ * reaches now, as the system lists them, with its name there on one line, and which of its own
+ * guidance for assistants it has. As whoever asks, so only the person themselves in Homing's own
+ * app adds one, which the database checks. The place's id, or undefined when the space isn't one
+ * they can open, or the place isn't one they can choose.
  */
 export async function choosePlace(broker: Broker, principal: Principal, spaceId: string, connectionId: string, kind: string, resource: string): Promise<string | undefined> {
   if (!(await withPrincipal(broker.sql, principal, (s) => spaceView(s, spaceId)))) return undefined;
   const chosen = (await placesToChoose(broker, principal, connectionId, kind, resource))?.places.find((place) => place.resource === resource);
   if (!chosen) return undefined;
   const name = Array.from(oneLine(chosen.name)).slice(0, nameLength).join('') || null;
-  return withPrincipal(broker.sql, principal, async (s) => {
+  const id = await withPrincipal(broker.sql, principal, async (s) => {
     const [{ id }] = await s.tx<{ id: string }[]>`select add_place(${spaceId}::uuid, ${connectionId}::uuid, ${kind}, ${chosen.resource}, ${name}) as id`;
     return id;
   });
+  // Its own guidance for assistants, as it is now, as part of choosing it, so context names it without asking the system. Without an answer, the next search finds it.
+  const place = await withPrincipal(broker.sql, principal, (s) => placeById(s, id));
+  const connector = place && broker.connectors.get(place.connector);
+  const guidance = connector && kindOf(connector, kind)?.guidance;
+  if (place && guidance) {
+    const found = await using(broker, connector, personOf(principal)!, { connection: place.connection, resource: place.resource }, undefined, AbortSignal.timeout(readTimeLimit), guidance).catch(() => undefined);
+    await keepGuidance(broker, principal, place, found);
+  }
+  return id;
+}
+
+/**
+ * Keeps which of its own guidance for assistants a place has now, as its connector found it, such as
+ * a repository's AGENTS.md, when that changed, as whoever asked, the person or their assistant, on
+ * each of their places for the same thing. Never throws, so it never breaks what it follows.
+ */
+async function keepGuidance(broker: Broker, principal: Principal, place: Place, guidance: string[] | undefined): Promise<void> {
+  if (!guidance || (guidance.length === place.guidance.length && guidance.every((id, n) => id === place.guidance[n]))) return;
+  try {
+    await withPrincipal(broker.sql, principal, (s) => s.tx`select set_guidance(${place.place}::uuid, ${s.tx.array(guidance)}::text[])`);
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 /**
@@ -249,8 +275,9 @@ export type FoundIn = { place: Place; found: Found[]; more?: number } | { place:
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
- * instead, and one revoked meanwhile gives nothing. Never throws, so it never breaks the rest of an
- * answer.
+ * instead, and one revoked meanwhile gives nothing. What a search read also tells which of its own
+ * guidance for assistants a place has now, which is kept when it changed. Never throws, so it never
+ * breaks the rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
@@ -258,8 +285,14 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
       const kind = kindOf(broker.connectors.get(place.connector), place.kind);
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
-      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown));
-      return searched && ('problem' in searched ? { place, ...searched } : { place, ...searched.done });
+      const searched = await inTime(broker, principal, place, async (access) => {
+        const done = await search(access, query, shown);
+        // Which of its own guidance for assistants it has, from what the search read, which a failure to tell leaves as it was.
+        return { done, guidance: await kind.guidance?.(access).catch(() => undefined) };
+      });
+      if (!searched || 'problem' in searched) return searched && { place, ...searched };
+      await keepGuidance(broker, principal, place, searched.done.guidance);
+      return { place, ...searched.done.done };
     }),
   );
   return found.filter((one) => one !== undefined);

@@ -185,6 +185,13 @@ export interface PlaceKind {
    * repository without commits.
    */
   between?(access: Access, window: { from: Date; until: Date; most: number }, words?: string): Promise<Dated>;
+  /**
+   * For a kind whose places can have their own guidance for assistants, such as a repository's
+   * AGENTS.md at its root: the ids of what it has, as it is now, from what the connector holds of the
+   * place after a search, or else asked once. Homing asks when the place is added and after each
+   * search, and keeps them on the place, so context names them without asking the system.
+   */
+  guidance?(access: Access): Promise<string[]>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
@@ -451,6 +458,11 @@ export interface Item {
    * own words. Said before anything from it, and a source keeps nothing of it.
    */
   unread?: string;
+  /**
+   * That it's the place's own guidance for assistants, such as a repository's AGENTS.md, which `read`
+   * frames as the place's, never Homing's. Still outside content.
+   */
+  guidance?: boolean;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
   /**

@@ -7,8 +7,9 @@
 // or moving it changes nothing, and its default branch is GitHub's to say each time. Searching its
 // files asks GitHub for the newest commit every time, and downloads the archive of a new one from
 // GitHub's archive host, which Homing reads in memory. Listing it by days asks for the commits on its
-// default branch then, and for each one shown, the files it changed. What's about repositories in
-// general is in repository.ts.
+// default branch then, and for each one shown, the files it changed. Which of its guidance files for
+// assistants it has comes from what a search read, or from its root when it's added. What's about
+// repositories in general is in repository.ts.
 
 import { createHash } from 'node:crypto';
 import type { Access, Connector, Dated, Found, Grant, Item, Tokens, TooMuch } from './connectors.ts';
@@ -19,6 +20,8 @@ import {
   commitItem,
   commitNamed,
   filesMatching,
+  guidanceFiles,
+  guidanceIn,
   ids,
   itemOf,
   Memory,
@@ -159,6 +162,7 @@ export function githubConnector(settings: GitHubSettings): Connector {
         },
         pinned,
         between: async (access, window, words) => commitsBetween(asking(settings, await access.token(), access.signal), repositoryOf(access), window, words),
+        guidance: (access) => guidanceOf(settings, memory, access),
         more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
       },
     },
@@ -296,6 +300,32 @@ async function atOnce<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
   return given;
 }
 
+/** What a connection's repository is held as: the connection's own, so two people who connect the same repository each load it. */
+const heldAs = (access: Access) => `${access.connection} ${repositoryOf(access)}`;
+
+/**
+ * Which of the repository's own guidance files it has at its root, as it is now: from what's held of
+ * it for the connection, as the search just before found it, without asking GitHub; or else, as when
+ * it's added, from the list of its root on the default branch, one request. Only a file there, never a
+ * folder, a link or a submodule; one the never-read rule or its size keeps out of a search is left out
+ * after one. A repository without commits has none.
+ */
+async function guidanceOf(settings: GitHubSettings, memory: Memory, access: Access): Promise<string[]> {
+  const held = memory.get(heldAs(access));
+  if (held && !('tooMuch' in held.texts)) return guidanceIn(held.texts);
+  const get = asking(settings, await access.token(), access.signal);
+  let body: unknown;
+  try {
+    body = await get(`/repositories/${repositoryOf(access)}/contents/`, objectType);
+  } catch (error) {
+    if (error instanceof GitHubRefused && (error.code === 'not_found' || error.code === 'empty')) return [];
+    throw error;
+  }
+  const entries = (body as { type?: unknown; entries?: unknown } | null)?.entries;
+  if ((body as { type?: unknown } | null)?.type !== 'dir' || !Array.isArray(entries)) throw new GitHubUnreachable('as it documents');
+  return guidanceFiles.filter((name) => entries.some((entry: { path?: unknown; type?: unknown } | null) => entry?.path === name && entry.type === 'file'));
+}
+
 /**
  * The files of a repository that match words, best first, at most so many, and how many more match,
  * as the person reads it now: GitHub is asked for the newest commit every time, with the person's own
@@ -306,8 +336,7 @@ async function atOnce<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
  */
 async function searchFiles(settings: GitHubSettings, memory: Memory, access: Access, words: string, most: number): Promise<{ found: Found[]; more?: number }> {
   const repo = repositoryOf(access);
-  // The connection's own: two people who connect the same repository each load it.
-  const key = `${access.connection} ${repo}`;
+  const key = heldAs(access);
   const token = await access.token();
   const held = memory.get(key);
   let loaded: { texts: Texts; commit: string };
