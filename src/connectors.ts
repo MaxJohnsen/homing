@@ -189,8 +189,9 @@ export interface PlaceKind {
   /**
    * For a kind whose places can have their own guidance for assistants, such as a repository's
    * AGENTS.md at its root: the ids of what it has, as it is now, from what the connector holds of the
-   * place after a search, or else asked once. Homing asks when the place is added and after each
-   * search, and keeps them on the place, so context names them without asking the system.
+   * place after a search, or else asked. Homing asks when the place is added and after each search,
+   * one too large to search included, and keeps them on the place, so context names them without
+   * asking the system.
    */
   guidance?(access: Access): Promise<string[]>;
   /**

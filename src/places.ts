@@ -276,23 +276,35 @@ export type FoundIn = { place: Place; found: Found[]; more?: number } | { place:
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
  * instead, and one revoked meanwhile gives nothing. What a search read also tells which of its own
- * guidance for assistants a place has now, which is kept when it changed. Never throws, so it never
- * breaks the rest of an answer.
+ * guidance for assistants a place has now, and a place too large to search is asked, which is kept
+ * when it changed. Never throws, so it never breaks the rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundIn | undefined> => {
-      const kind = kindOf(broker.connectors.get(place.connector), place.kind);
+      const connector = broker.connectors.get(place.connector);
+      const kind = kindOf(connector, place.kind);
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
+      // Which of its own guidance for assistants it has, from what the search read, or, for one too
+      // large to search, asked on its own; a failure to tell leaves it as it was.
+      let guidance: string[] | undefined;
+      const told = async (access: Access) => {
+        guidance = await kind.guidance?.(access).catch(() => undefined);
+      };
       const searched = await inTime(broker, principal, place, async (access) => {
-        const done = await search(access, query, shown);
-        // Which of its own guidance for assistants it has, from what the search read, which a failure to tell leaves as it was.
-        return { done, guidance: await kind.guidance?.(access).catch(() => undefined) };
+        try {
+          const done = await search(access, query, shown);
+          await told(access);
+          return done;
+        } catch (error) {
+          if (connector?.refused(error) === 'too large') await told(access);
+          throw error;
+        }
       });
+      if (searched && ('done' in searched || searched.problem === 'too large')) await keepGuidance(broker, principal, place, guidance);
       if (!searched || 'problem' in searched) return searched && { place, ...searched };
-      await keepGuidance(broker, principal, place, searched.done.guidance);
-      return { place, ...searched.done.done };
+      return { place, ...searched.done };
     }),
   );
   return found.filter((one) => one !== undefined);

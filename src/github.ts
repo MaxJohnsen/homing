@@ -8,7 +8,8 @@
 // files asks GitHub for the newest commit every time, and downloads the archive of a new one from
 // GitHub's archive host, which Homing reads in memory. Listing it by days asks for the commits on its
 // default branch then, and for each one shown, the files it changed. Which of its guidance files for
-// assistants it has comes from what a search read, or from its root when it's added. What's about
+// assistants it has comes from what a search read, or from its root when it's added or too large to
+// search, and reading one pinned to a commit asks whether that's still the newest. What's about
 // repositories in general is in repository.ts.
 
 import { createHash } from 'node:crypto';
@@ -23,6 +24,7 @@ import {
   guidanceFiles,
   guidanceIn,
   ids,
+  isGuidance,
   itemOf,
   Memory,
   messageShown,
@@ -156,9 +158,10 @@ export function githubConnector(settings: GitHubSettings): Connector {
         },
         search: (access, words, most) => searchFiles(settings, memory, access, words, most),
         read: async (access, id) => {
-          const get = asking(settings, await access.token(), access.signal);
+          const token = await access.token();
+          const get = asking(settings, token, access.signal);
           const sha = commitNamed(id);
-          return sha ? readCommit(get, repositoryOf(access), sha) : readAt(get, repositoryOf(access), id);
+          return sha ? readCommit(get, repositoryOf(access), sha) : readAt(get, repositoryOf(access), id, () => headNow(settings, memory, access, token));
         },
         pinned,
         between: async (access, window, words) => commitsBetween(asking(settings, await access.token(), access.signal), repositoryOf(access), window, words),
@@ -306,24 +309,50 @@ const heldAs = (access: Access) => `${access.connection} ${repositoryOf(access)}
 /**
  * Which of the repository's own guidance files it has at its root, as it is now: from what's held of
  * it for the connection, as the search just before found it, without asking GitHub; or else, as when
- * it's added, from the list of its root on the default branch, one request. Only a file there, never a
- * folder, a link or a submodule; one the never-read rule or its size keeps out of a search is left out
- * after one. A repository without commits has none.
+ * it's added or too large to search, from the list of its root on the default branch, one request,
+ * and one more for each guidance file it lists, read to count it as a search would: only a text file
+ * Homing reads, never a folder, a link or a submodule, which GitHub's list of a folder calls a file,
+ * one over 1 MB or one the never-read rule keeps out. A repository without commits has none.
  */
 async function guidanceOf(settings: GitHubSettings, memory: Memory, access: Access): Promise<string[]> {
   const held = memory.get(heldAs(access));
   if (held && !('tooMuch' in held.texts)) return guidanceIn(held.texts);
   const get = asking(settings, await access.token(), access.signal);
-  let body: unknown;
-  try {
-    body = await get(`/repositories/${repositoryOf(access)}/contents/`, objectType);
-  } catch (error) {
-    if (error instanceof GitHubRefused && (error.code === 'not_found' || error.code === 'empty')) return [];
-    throw error;
-  }
-  const entries = (body as { type?: unknown; entries?: unknown } | null)?.entries;
-  if ((body as { type?: unknown } | null)?.type !== 'dir' || !Array.isArray(entries)) throw new GitHubUnreachable('as it documents');
-  return guidanceFiles.filter((name) => entries.some((entry: { path?: unknown; type?: unknown } | null) => entry?.path === name && entry.type === 'file'));
+  const repo = repositoryOf(access);
+  const at = async (path: string) => {
+    try {
+      return contentsOf(await get(`/repositories/${repo}/contents/${path}`, objectType), path);
+    } catch (error) {
+      if (error instanceof GitHubRefused && (error.code === 'not_found' || error.code === 'empty')) return undefined;
+      throw error;
+    }
+  };
+  const root = await at('');
+  if (!root) return [];
+  if (root.type !== 'folder') throw new GitHubUnreachable('as it documents');
+  const listed = guidanceFiles.filter((name) => root.entries.some((entry) => entry.path === name && !entry.folder));
+  const read = await atOnce(
+    listed.map((name) => async () => {
+      const contents = await at(name);
+      return contents !== undefined && isGuidance(name, contents);
+    }),
+  );
+  return listed.filter((_, n) => read[n]);
+}
+
+/**
+ * The newest commit on the default branch now, as a search asks for it, with the ETag of what's held
+ * for the connection, so an unchanged one is a 304, which costs nothing. Undefined for a repository
+ * without commits.
+ */
+async function headNow(settings: GitHubSettings, memory: Memory, access: Access, token: string): Promise<string | undefined> {
+  const held = memory.get(heldAs(access));
+  const head = await headOf(settings, token, repositoryOf(access), access.signal, held?.etag ?? undefined);
+  if (head === 'empty') return undefined;
+  // Unchanged is only ever the answer to what Homing held.
+  if (head === 'unchanged') return held!.commit;
+  if (held?.commit === head.sha) held.etag = head.etag;
+  return head.sha;
 }
 
 /**
@@ -487,9 +516,10 @@ const objectType = 'application/vnd.github.object+json';
  * shows the person is refused as not allowed, told apart by GitHub's answer to the newest commit. At
  * a commit, GitHub answers a commit it no longer keeps as it does a missing path, so one more request,
  * for the commit, tells the three apart. A commit GitHub gives for the repository may be on any of its
- * branches, or in a fork, which it gives all the same.
+ * branches, or in a fork, which it gives all the same, so one of its own guidance files pinned to a
+ * commit is its guidance only when that's the newest on the default branch, as headNow tells.
  */
-async function readAt(get: Asking, repo: string, id: string): Promise<Item | 'withheld' | 'not kept' | undefined> {
+async function readAt(get: Asking, repo: string, id: string, headNow: () => Promise<string | undefined>): Promise<Item | 'withheld' | 'not kept' | undefined> {
   const named = pathOf(id);
   if (!named) return undefined;
   if (neverRead(named.path.slice(named.path.lastIndexOf('/') + 1))) return 'withheld';
@@ -504,7 +534,9 @@ async function readAt(get: Asking, repo: string, id: string): Promise<Item | 'wi
     if (named.commit && !(await kept(get, repo, named.commit))) return 'not kept';
     return undefined;
   }
-  return itemOf({ path: named.path, commit, ...(newest && { newest: { at: newest.at } }) }, contentsOf(body, named.path));
+  // Without an answer, it's read as outside text like any other.
+  const current = named.commit !== undefined && guidanceFiles.includes(named.path) && (await headNow().catch(() => undefined)) === named.commit;
+  return itemOf({ path: named.path, commit, ...(newest && { newest: { at: newest.at } }), ...(current && { current }) }, contentsOf(body, named.path));
 }
 
 /** A commit by its whole id, with its message and each file's change, or not kept when GitHub doesn't keep it, or never had it. */

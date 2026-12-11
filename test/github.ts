@@ -16,9 +16,10 @@
 // and its git blob id; a folder with its first 1,000 entries, without saying there are more; a
 // symbolic link to a file in the repository followed to that file, as GitHub answers it: the link's
 // own name, path and blob id with the file's size and content; a link to anything else as a link;
-// and a submodule. A repository without commits answers 409. Its history can be rewritten, as a
-// force-push does, after which GitHub doesn't keep the commits it left out. It refuses in GitHub's
-// own shape, with a message and where it's documented.
+// and a submodule, which a folder's list calls a file, as GitHub documents it. A repository without
+// commits answers 409. Its history can be rewritten, as a force-push does, after which GitHub
+// doesn't keep the commits it left out. It refuses in GitHub's own shape, with a message and where
+// it's documented.
 //
 // The newest commit answers with an ETag, as GitHub's lists do, and a 304 when asked with it again
 // while nothing changed. A commit's archive, its zipball, is a redirect to a link on an archive host
@@ -714,7 +715,8 @@ export class GitHubStandIn {
     for (const [one, held] of commit.files) {
       if (!one.startsWith(within)) continue;
       const [first, ...more] = one.slice(within.length).split('/');
-      names.set(first, more.length ? 'dir' : typeof held === 'object' && 'link' in held ? 'symlink' : typeof held === 'object' && 'submodule' in held ? 'submodule' : 'file');
+      // A submodule is a file in a folder's list, as GitHub documents it for compatibility, and a submodule only read by its path.
+      names.set(first, more.length ? 'dir' : typeof held === 'object' && 'link' in held ? 'symlink' : 'file');
     }
     if (names.size === 0) return undefined;
     const entries = [...names].sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, entriesMost).map(([entry, type]) => ({ type, name: entry, path: `${within}${entry}`, sha: sha(entry), size: 0, url: at(`${within}${entry}`) }));

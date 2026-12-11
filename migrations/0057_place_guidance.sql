@@ -1,12 +1,14 @@
 -- A place's own guidance for assistants (#188, spec §7): for a repository,
 -- which of AGENTS.md and CLAUDE.md it has at its root, as Homing last read
 -- it, so context names them and how to read them without asking the code
--- host. Only their names, from a fixed list, never a path or their text, so
--- nothing the repository holds reaches context this way.
+-- host. Only their names, from a fixed list, in its order, each once, never a
+-- path or their text, so nothing the repository holds reaches context this
+-- way. Array equality compares bounds and dimensions too, so no other array
+-- passes.
 
 alter table places
   add column guidance text[] not null default '{}'
-  check (guidance <@ array['AGENTS.md', 'CLAUDE.md'] and cardinality(guidance) <= 2 and (cardinality(guidance) < 2 or guidance[1] <> guidance[2]));
+  check (guidance in ('{}', '{AGENTS.md}', '{CLAUDE.md}', '{AGENTS.md,CLAUDE.md}'));
 
 -- Keeps which guidance one of the person's own places has now, as Homing
 -- read it, which the person or their assistant does: on each of their places
