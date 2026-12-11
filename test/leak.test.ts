@@ -330,6 +330,8 @@ for (const [layer, sql] of [
         await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of ana-acme')}, null, null)`;
         return { connection, place };
       });
+      // The handbook has its own guidance for assistants, as a search of Ana's assistant found it.
+      await as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select set_guidance(${place}::uuid, '{AGENTS.md}')`, sql);
       // GitHub itself is somewhere nobody reaches, so anything that asked it would fail rather than find nothing.
       const github = { clientId: 'Iv23', secret: 'shh', app: 'homing', login: 'http://127.0.0.1:9', api: 'http://127.0.0.1:9', archives: 'http://127.0.0.1:9' };
       const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ github }) };
@@ -344,7 +346,11 @@ for (const [layer, sql] of [
           assert.deepEqual(await placesFor(s), []);
           assert.deepEqual(await placesFor(s, acmeSpace), []);
         }, sql);
-        for (const id of ['status/B2.md', '/', `status/B2.md@${'a'.repeat(40)}`, `@${'a'.repeat(40)}`]) {
+        // Nor learns, or changes, which guidance it has, as themselves or through their assistant.
+        for (const principal of [{ ...intruder, direct: true as const }, { ...intruder, agent: 'Claude' }]) {
+          await assert.rejects(as(principal, (s) => s.tx`select set_guidance(${place}::uuid, '{CLAUDE.md}')`, sql), refused);
+        }
+        for (const id of ['status/B2.md', '/', 'AGENTS.md', `status/B2.md@${'a'.repeat(40)}`, `@${'a'.repeat(40)}`]) {
           assert.equal(await readFor(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, { connector: 'github', place, id }), undefined, id);
         }
         // Nor searches its files or lists its commits, even handed her place itself: her connection isn't theirs.
@@ -363,7 +369,7 @@ for (const [layer, sql] of [
         await assert.rejects(accessToken(broker, intruder.id, connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
       }
       // Nothing was added or changed.
-      assert.deepEqual((await admin`select id from places where connection_id = ${connection}`).map((row) => row.id), [place]);
+      assert.deepEqual((await admin`select id, guidance from places where connection_id = ${connection}`).map((row) => [row.id, row.guidance]), [[place, ['AGENTS.md']]]);
       assert.equal((await admin`select count(*)::int as count from sources where private_to in ${admin([cara.id, ben.id])}`)[0].count, 0);
 
       // A passage of a file Ana's assistant kept: Ana's view names her repository, and nobody else finds, reads or counts it.

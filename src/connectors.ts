@@ -187,6 +187,14 @@ export interface PlaceKind {
    */
   between?(access: Access, window: { from: Date; until: Date; most: number }, words?: string): Promise<Dated>;
   /**
+   * For a kind whose places can have their own guidance for assistants, such as a repository's
+   * AGENTS.md at its root: the ids of what it has, as it is now, from what the connector holds of the
+   * place after a search, or else asked. Homing asks when the place is added and after each search,
+   * one too large to search included, and keeps them on the place, so context names them without
+   * asking the system.
+   */
+  guidance?(access: Access): Promise<string[]>;
+  /**
    * What waits for its owner in the place, as the system itself has it, never judged: each list named
    * in the connector's own words, newest or soonest first, at most most, without what's never read,
    * with whether there's more and how `search` lists them all. Asked live for `context`, within the
@@ -494,6 +502,11 @@ export interface Item {
    * own words. Said before anything from it, and a source keeps nothing of it.
    */
   unread?: string;
+  /**
+   * That it's the place's own guidance for assistants, such as a repository's AGENTS.md, which `read`
+   * frames as the place's, never Homing's. Still outside content.
+   */
+  guidance?: boolean;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
   /**

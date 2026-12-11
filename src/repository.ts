@@ -1,10 +1,10 @@
 // Repositories in general, for any connector to a code host (spec §3, §7): how Homing words a
 // repository and what's in it, how a reference writes a path, a file, a folder and a commit as
-// items, what Homing never reads there, for anyone, how it searches a repository's files by words:
-// from the archive of one commit, read in memory and held there for a while, for each connection on
-// its own, and how a list by days shows its commits. What's GitHub's own, such as its API, stays in
-// github.ts, and what's the same for every system, such as finding places and framing, is in
-// places.ts and mcp.ts.
+// items, which files at its root are its own guidance for assistants, what Homing never reads
+// there, for anyone, how it searches a repository's files by words: from the archive of one commit,
+// read in memory and held there for a while, for each connection on its own, and how a list by days
+// shows its commits. What's GitHub's own, such as its API, stays in github.ts, and what's the same
+// for every system, such as finding places and framing, is in places.ts and mcp.ts.
 
 import { Unanswered } from './connections.ts';
 import type { Envelope, Found, Item, Party, TooMuch, Words } from './connectors.ts';
@@ -48,6 +48,15 @@ export const repository: Words = {
   keeps: 'its path, the commit it was read at and the sentences with the words you quote, which it needs as the excerpt',
   between: { ...commitWords, where: 'on its default branch' },
 };
+
+/**
+ * The files at a repository's root that hold its own guidance for assistants, as coding assistants
+ * read them, by their exact names, in the order context names them. Nothing else counts, never a path.
+ */
+export const guidanceFiles = ['AGENTS.md', 'CLAUDE.md'];
+
+/** Which of a repository's own guidance files are among its text files, as a search holds them, by their ids. */
+export const guidanceIn = (texts: Extract<Texts, { files: Named[] }>) => guidanceFiles.filter((name) => texts.files.some((file) => file.name === name));
 
 /** How Homing words a folder in a repository, beside its files. A folder isn't kept as a source. */
 const folder: NonNullable<Envelope['words']> = { item: 'folder', items: 'folders', anItem: 'a folder', title: 'path', keeps: undefined };
@@ -136,11 +145,16 @@ export function neverRead(name: string, text?: string, { change = false } = {}):
   return [text, withoutHidden(lines)].some((one) => privateKey.test(one) || (change && keyLines.test(one)));
 }
 
-/** Where a file or folder was read: its path, '' for the root, the commit, and, for one read as it is now, when that commit, the newest on the default branch, was made. */
+/**
+ * Where a file or folder was read: its path, '' for the root, the commit, and, for one read as it is
+ * now, when that commit, the newest on the default branch, was made; or, for one pinned to a commit,
+ * that the host said just now that it's the newest there.
+ */
 export interface At {
   path: string;
   commit: string;
   newest?: { at: Date };
+  current?: boolean;
 }
 
 /**
@@ -162,13 +176,16 @@ export type Contents =
  * in /. Its fields are its path and the commit, all a source keeps beside the words, and read as it
  * is now, when that commit was made and that it's the newest, which a source never keeps; read at a
  * commit, that it may be one on another branch, or in a fork, which the host gives all the same.
- * Withheld when Homing never reads the file, by its name or its text, which goes no further.
+ * Withheld when Homing never reads the file, by its name or its text, which goes no further. The
+ * repository's own guidance for assistants says so, but only as it is now, at the newest commit on
+ * the default branch: at any other, such as one in a fork, it's outside text like any other, and
+ * says that.
  */
 export function itemOf(at: At, contents: Contents): Item | 'withheld' {
   const envelope: Envelope = { id: `${pathId(at.path)}@${at.commit}`, title: at.path || '/', at: at.newest?.at ?? null, author: null, audience: 'unknown' };
   const fields: Item['fields'] = [['Path', { text: at.path || '/' }], ['Commit', { text: at.commit.slice(0, 10) }]];
   const now: Item['now'] = at.newest && [['Committed, the newest on the default branch', { at: at.newest.at }]];
-  const said = (withheld?: string) => [at.newest ? '' : "It's read at that commit, which may be on another branch than the default, or in a fork.", withheld].filter(Boolean).join(' ');
+  const said = (withheld?: string) => [at.newest || at.current ? '' : "It's read at that commit, which may be on another branch than the default, or in a fork.", withheld].filter(Boolean).join(' ');
   const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, ...(now && { now }), text, related: [], moreRelated: { earlier: false, later: false }, ...(said(withheld) && { withheld: said(withheld) }) });
   // A file whose text Homing doesn't read, saying why, of which a source keeps nothing.
   const unread = (why: string): Item => ({ ...item(null), unread: why });
@@ -187,14 +204,38 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
     case 'submodule':
       return unread('It’s another repository inside this one, a submodule, which Homing doesn’t follow.');
     case 'file': {
-      if (neverRead(contents.name)) return 'withheld';
-      if (contents.bytes === null || contents.size > documentBytes) return unread(`It’s ${(contents.size / 1_048_576).toFixed(1)} MB, and Homing reads text files up to 1 MB.`);
-      const read = fileText(contents.bytes);
-      if ('refused' in read && read.refused === 'not text') return unread('It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.');
-      const text = 'text' in read ? read.text : '';
-      return neverRead(contents.name, text) ? 'withheld' : item(text);
+      const read = textOf(contents);
+      if (read === 'withheld') return read;
+      if ('unread' in read) return unread(read.unread);
+      if (!guidanceFiles.includes(at.path)) return item(read.text);
+      // The repository's own guidance for assistants, which `read` frames as the repository's, only as it is now.
+      return at.newest || at.current ? { ...item(read.text), guidance: true } : item(read.text, "It's the file at another commit than the newest, so it's outside text like any other.");
     }
   }
+}
+
+/**
+ * A file's text as Homing reads it: withheld when Homing never reads it, by its name or its text;
+ * or, when its size or that it isn't text keeps Homing from reading it, why.
+ */
+function textOf(file: Extract<Contents, { type: 'file' }>): { text: string } | { unread: string } | 'withheld' {
+  if (neverRead(file.name)) return 'withheld';
+  if (file.bytes === null || file.size > documentBytes) return { unread: `It’s ${(file.size / 1_048_576).toFixed(1)} MB, and Homing reads text files up to 1 MB.` };
+  const read = fileText(file.bytes);
+  if ('refused' in read && read.refused === 'not text') return { unread: 'It isn’t a text file, such as an image or a PDF, so Homing doesn’t read it.' };
+  const text = 'text' in read ? read.text : '';
+  return neverRead(file.name, text) ? 'withheld' : { text };
+}
+
+/**
+ * Whether what the code host gives at a path is one of the repository's own guidance files: at its
+ * root, by its exact name, a file whose text Homing reads, as a search would, never a folder, a link
+ * or a submodule, one too large or not text, or one the never-read rule keeps out.
+ */
+export function isGuidance(path: string, contents: Contents): boolean {
+  if (!guidanceFiles.includes(path) || contents.type !== 'file') return false;
+  const read = textOf(contents);
+  return read !== 'withheld' && 'text' in read;
 }
 
 /**
