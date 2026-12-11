@@ -108,7 +108,7 @@ import {
   type Read,
   type WaitingIn,
 } from './places.ts';
-import { approveSend, discardUnsent, discardWait, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend } from './sending.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
   addDocument,
@@ -808,9 +808,13 @@ export function mcpServer(
     },
     recorded(inZone(async ({ ref }) => {
       if (connectorOf(broker.connectors, ref)) return readConnected(broker, principal, links, ref);
-      // An email the user approved sending, left unsettled, is settled first by checking, never by sending. Reading changes nothing in the mailbox.
-      const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1];
-      if (proposal) await settleSend(broker, principal.person, proposal.toLowerCase()).catch((error: unknown) => console.error(error));
+      // An email that waits is looked at first, so one the user took over in Outlook says so, and one they approved, left unsettled,
+      // is settled by checking, never by sending. Reading changes nothing in the mailbox, only how Homing records the proposal.
+      const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1]?.toLowerCase();
+      if (proposal) {
+        await lookAtSend(broker, principal.person, proposal);
+        await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+      }
       return answer((s) => read(s, links, ref));
     })),
   );
@@ -950,7 +954,8 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       recorded(async ({ proposal }) => {
-        // The person opening it: a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        // The person opening it: an email they took over in Outlook ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        await lookAtSend(broker, principal.person, proposal);
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         return cardAnswer(sql, principal, proposal, findAccount);
@@ -1322,6 +1327,8 @@ async function contextFor(sql: Sql, broker: Broker, principal: AgentPrincipal, l
   const day = { now, today, dayEnds: midnightIn(dayAfter(today), zone) };
   const began = performance.now();
   const live = waitingIn(broker, principal, day).then((found) => ({ found, ms: Math.round(performance.now() - began) }));
+  // An email of the user's that waits, which they took over in Outlook, ends first, within the time a place has, so no part of the answer offers it.
+  await lookAtSends(broker, principal.person, searchTimeLimit);
   let opened = '';
   let nothing = false;
   let own: OwnWaiting | undefined;
@@ -3040,7 +3047,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
-  // An email whose draft changed in Outlook, or that Homing can't check, can only be declined.
+  // What can't go any more, such as an event changed in Outlook or an email Homing can't check, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : null;
   if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
   // A plan with a change that can no longer be made can't be approved as it is.
@@ -3109,6 +3116,13 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       const own = (proposal.action === 'add space' || proposal.action === 'archive space' || proposal.action === 'archive page') && !proposal.change.asked;
       const unsent = proposal.action === 'send' ? unsentSaid(proposal) : '';
       return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${when(proposal.decidedAt!, 'day')}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
+    }
+    case 'taken over': {
+      // The user took the draft over in Outlook, so it's theirs: said as Homing found it, so it's never written again behind their back.
+      const found = `Homing found on ${when(proposal.decidedAt!, 'day')} that`;
+      if (proposal.draft === 'sent') return `${found} it was sent from Outlook, not by Homing, so it ended. Don't write it again.`;
+      if (proposal.draft === 'kept') return `${found} it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.`;
+      return `${found} the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.`;
     }
     case 'expired':
       return proposal.action === 'add space'

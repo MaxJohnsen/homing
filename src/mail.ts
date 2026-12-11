@@ -346,6 +346,17 @@ export function htmlOfText(text: string): string {
     .join('');
 }
 
+/**
+ * The one font every email Homing writes is in: Outlook's own default, Aptos, then its default before
+ * it, Calibri, and common fallbacks, at Outlook's usual size.
+ */
+export const mailFont = 'font-family: Aptos, Calibri, Arial, Helvetica, sans-serif; font-size: 11pt;';
+
+/** The text Homing writes in an email, as HTML in its one font, never what it quotes below it. */
+export function mailOfText(text: string): string {
+  return `<div style="${mailFont}">${htmlOfText(text)}</div>`;
+}
+
 /** One plain address, nothing a mail program could read as a name and another address. */
 export const plainAddress = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
 

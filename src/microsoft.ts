@@ -19,7 +19,7 @@ import {
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Tokens } from './connectors.ts';
-import { emailFound, emailItem, htmlOfText, mailbox, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
+import { emailFound, emailItem, mailbox, mailOfText, namesFolders, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 import { isZone, offsetIn, wallTime } from './times.ts';
 
@@ -263,14 +263,16 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         sends: {
           needs: composing,
           personal: (tenant) => tenant.toLowerCase() === personalAccounts,
-          check: async (access, mail, assistant) => {
+          // Taken over: sent from Outlook, deleted or moved out of Drafts, or changed there; Deleted Items is out of Drafts too.
+          taken: async (access, mail) => {
             const now = await checkDraft(await asking(set(), access), mail.draft, mail.from);
-            if (!now) return 'It was deleted in Outlook, so there’s nothing to send.';
-            if (!now.draft) return 'It was sent from Outlook already, so Homing won’t send it again.';
+            if (!now) return 'gone';
+            if (!now.draft) return 'sent';
+            if (!now.inDrafts) return 'gone';
             if (now.shown !== mail.shown) {
               // Which parts, never what they say, so a change nobody made can be told from the journal.
               console.warn(`send: draft changed (${changedIn(mail.shown ?? '', now.shown).join(', ')})`);
-              return `It was changed in Outlook after ${assistant} wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.`;
+              return 'kept';
             }
             return undefined;
           },
@@ -1183,9 +1185,9 @@ const recipients = (parties: Party[]) => parties.map(({ name, address }) => ({ e
 const addressed = (addresses: string[]) => recipients(addresses.map((address) => ({ name: null, address })));
 
 /**
- * Writes an email as a draft in the mailbox, never sending it: a new one, as plain text, or a reply
- * or forward of an email that isn't on the never-read list, which Exchange makes with the thread
- * quoted below the text. Exchange takes the text above it as HTML, so it goes escaped and reads as
+ * Writes an email as a draft in the mailbox, never sending it: a new one, or a reply or forward of
+ * an email that isn't on the never-read list, which Exchange makes with the thread quoted below the
+ * text. The text goes as HTML in the one font Homing writes mail in, escaped, so it reads as
  * written. Those added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
  * back its own draft: its recipients, subject, link and the attachments it takes along, and the
  * fingerprint sending checks it against, never keeping its text. A forward of an email with an
@@ -1197,7 +1199,7 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
   if (input.kind === 'new') {
     created = await box.change('POST', '/v1.0/me/messages', {
       subject: input.subject,
-      body: { contentType: 'Text', content: input.text },
+      body: { contentType: 'HTML', content: mailOfText(input.text) },
       toRecipients: addressed(input.to),
       ccRecipients: addressed(input.cc),
       bccRecipients: addressed(input.bcc),
@@ -1209,7 +1211,7 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
     quoting = { from: found.from, at: found.at, subject: found.subject };
     const how = { reply: 'createReply', 'reply all': 'createReplyAll', forward: 'createForward' }[input.kind];
     created = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(input.email)}/${how}`, {
-      comment: htmlOfText(input.text),
+      comment: mailOfText(input.text),
       ...(input.kind === 'forward' && { toRecipients: addressed(input.to) }),
     });
   }
@@ -1270,7 +1272,10 @@ const draftParts = ['recipients', 'sender', 'subject', 'text', 'attachments'] as
 function fingerprintOfDraft(body: Record<string, unknown>, account: string): string {
   const text = body.body as { content?: unknown; contentType?: unknown } | null | undefined;
   const lists = [body.toRecipients, body.ccRecipients, body.bccRecipients, body.replyTo, body.attachments];
-  if (typeof text?.content !== 'string' || String(text.contentType).toLowerCase() !== 'text' || !lists.every(Array.isArray)) throw new MicrosoftUnreachable('Graph');
+  const type = String(text?.contentType).toLowerCase();
+  if (typeof text?.content !== 'string' || (type !== 'text' && type !== 'html') || !lists.every(Array.isArray)) throw new MicrosoftUnreachable('Graph');
+  // Asked for as text; given as HTML all the same, it's compared by its words.
+  const content = type === 'html' ? textOf(text.content) : text.content;
   const addressOf = (party: unknown) => {
     const address = (party as { emailAddress?: { address?: unknown } } | null)?.emailAddress?.address;
     if (typeof address !== 'string') throw new MicrosoftUnreachable('Graph');
@@ -1283,7 +1288,7 @@ function fingerprintOfDraft(body: Record<string, unknown>, account: string): str
     [addresses(body.toRecipients), addresses(body.ccRecipients), addresses(body.bccRecipients)],
     [body.from ? addressOf(body.from) : account.toLowerCase(), addresses(body.replyTo)],
     typeof body.subject === 'string' ? words(body.subject) : null,
-    words(text.content.replace(/\[cid:[^\]]*\]/gi, ' ')),
+    words(content.replace(/\[cid:[^\]]*\]/gi, ' ')),
     {
       files: attachments.filter((one) => one?.isInline !== true).map((one) => JSON.stringify([one?.name ?? null, one?.size ?? null])).sort(),
       images: attachments.filter((one) => one?.isInline === true).length,

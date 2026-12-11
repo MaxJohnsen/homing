@@ -7,11 +7,12 @@
 // records how that ended. Nothing is ever sent twice: when Homing can't tell
 // whether it went, it looks once, and a send left unsettled is settled later
 // the same way, never by sending. A send that ends without going leaves no
-// draft of Homing's behind.
+// draft of Homing's behind, and an email the person took over in Outlook ends,
+// its draft left to them.
 
 import type { OutgoingEvent } from './calendar.ts';
 import { ConnectionUnusable, kindOf, Unanswered, type Broker } from './connections.ts';
-import type { Access, Sends, Sent } from './connectors.ts';
+import type { Access, Sends, Sent, Taken } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import type { OutgoingMail } from './mail.ts';
 import { asOwner, grants, placeById, problemOf, referenceTo, type Place, type Problem } from './places.ts';
@@ -99,15 +100,22 @@ const wentNow = (broker: Broker, person: string, found: Found) => looking(broker
 
 const isSent = (went: Sent | { waiting: string | null } | undefined | { problem: string }): went is Sent => typeof went === 'object' && 'id' in went;
 
+/** What the person is told when they press Send on an email they took over in Outlook meanwhile. */
+const takenSaid: Record<Taken, string> = {
+  sent: 'It was sent from Outlook, not by Homing, so Homing won’t send it again.',
+  kept: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.',
+  gone: 'Its draft was deleted or moved in Outlook, so there’s nothing to send.',
+};
+
 /**
  * Approves sending what a send proposal holds, as the person, from its card or its page, and sends it
  * (spec §6). First, outside any transaction, Homing checks it can send from the place, and that it can
- * still go as it was shown: a draft changed, deleted or sent in Outlook since, or one Homing can't
- * check, an event changed or gone, or an invitation whose start passed, is never sent, and the
- * proposal stays open, saying why, to be declined. Then, in one transaction, the person's decision,
- * exactly as shown, marks it approved and sending. Then Homing sends it once, outside any
- * transaction, and records how it ended. 'not a send' for any other proposal, and undefined for none
- * of theirs.
+ * still go as it was shown: a draft the person took over in Outlook since, sent, changed, deleted or
+ * moved there, is never sent, and its proposal ends so; one Homing can't check, an event changed or
+ * gone, or an invitation whose start passed, is never sent either, and the proposal stays open,
+ * saying why, to be declined. Then, in one transaction, the person's decision, exactly as shown,
+ * marks it approved and sending. Then Homing sends it once, outside any transaction, and records how
+ * it ended. 'not a send' for any other proposal, and undefined for none of theirs.
  */
 export async function approveSend(
   broker: Broker,
@@ -119,18 +127,25 @@ export async function approveSend(
   if (!found) return 'not a send';
   if (found.state === 'expired') throw new Undecidable('expired', 'This expired, so nothing was sent.');
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
+  if (found.state === 'taken over' && found.draft && found.draft !== 'discarded') throw new Undecidable('decided', takenSaid[found.draft]);
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');
   const cant = cantSend(found);
   if (cant) throw new Undecidable('changed', cant);
   if (decision.shown !== found.held.shown) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
 
-  const why = await looking(broker, person, found.place, (sends, access) => sends.check(access, found.held, found.agent ?? 'your assistant'));
-  if (typeof why === 'object') throw new Undecidable('changed', why.problem);
-  if (why) {
-    await withPrincipal(broker.sql, { person }, (s) => s.tx`
-      update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
-    `);
-    throw new Undecidable('changed', why);
+  if (takesOver(broker, found.place)) {
+    const taken = await lookOnce(broker, person, found);
+    if (typeof taken === 'object') throw new Undecidable('changed', taken.problem);
+    if (taken) throw new Undecidable('decided', takenSaid[taken]);
+  } else {
+    const why = await looking(broker, person, found.place, async (sends, access) => sends.check?.(access, found.held, found.agent ?? 'your assistant'));
+    if (typeof why === 'object') throw new Undecidable('changed', why.problem);
+    if (why) {
+      await withPrincipal(broker.sql, { person }, (s) => s.tx`
+        update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
+      `);
+      throw new Undecidable('changed', why);
+    }
   }
 
   await withPrincipal(broker.sql, { person, direct: true }, async (s) => {
@@ -203,6 +218,83 @@ export async function settleSend(broker: Broker, person: string, proposalId: str
           ? { outcome: 'refused', result: went.waiting }
           : { outcome: 'unknown', result: null };
   if (ended) await record(broker, person, proposalId, ended);
+}
+
+/** Whether what waits in a place is a draft its owner can take over in the system's own app, such as an email. */
+function takesOver(broker: Broker, place: Place): boolean {
+  return Boolean(kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.taken);
+}
+
+/**
+ * Looks once whether the person took over in Outlook the draft a send proposal holds, while it waits,
+ * and if so ends it so, recording what Homing found: sent from Outlook, changed there, or deleted or
+ * moved out of Drafts. Homing only looks, as the person, and never moves, deletes or sends such a
+ * draft. Ending it is Homing's own record, for the person, never through an assistant. One look acts
+ * at a time, under the proposal's own lock, which discarding a draft takes too, and another waits for
+ * it and finds what it recorded. What it found, or { problem } when Homing couldn't look.
+ */
+async function lookOnce(broker: Broker, person: string, found: Found): Promise<Taken | undefined | { problem: string }> {
+  return withPrincipal(broker.sql, { person }, async (s) => {
+    await s.tx`select set_config('lock_timeout', ${`${checkTimeLimit}ms`}, true), pg_advisory_xact_lock(hashtextextended(${`homing.draft ${found.id}`}, 0))`;
+    const [now] = await s.tx<{ state: string; draft: Taken | null; waits: boolean }[]>`
+      select state, draft, state = 'open' and expires_at > now() and outcome is null as waits from proposals where id = ${found.id}::uuid
+    `;
+    if (!now?.waits) return now?.state === 'taken over' ? (now.draft ?? undefined) : undefined;
+    const taken = await looking(broker, person, found.place, async (sends, access) => sends.taken?.(access, found.held));
+    if (typeof taken === 'string') await s.tx`update proposals set state = 'taken over', draft = ${taken} where id = ${found.id}::uuid`;
+    return taken;
+  });
+}
+
+/** How long the person opening a send, or the app listing what waits for them, waits for Homing to look whether they took it over. */
+const lookWait = 3_000;
+
+/** Resolves with what work gave within so many milliseconds, or with undefined after that, while it goes on. */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), ms)));
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Where the person or Homing looks at an email of theirs that waits to be sent, such as its card, its
+ * page or an assistant's `read` of it: whether they took it over in Outlook, which ends it (spec §6).
+ * Waits at most lookWait, and the look goes on after that. Never throws.
+ */
+export async function lookAtSend(broker: Broker, person: string, proposalId: string): Promise<void> {
+  const found = await sendOf(broker, person, proposalId).catch(() => undefined);
+  if (!found || found.state !== 'open' || found.outcome !== null || !found.held.shown || !takesOver(broker, found.place)) return;
+  await within(lookOnce(broker, person, found).catch((error: unknown) => void console.error(error)), lookWait);
+}
+
+/** How many of the person's emails that wait one look at what waits for them looks at: the newest. */
+const lookMost = 5;
+
+/**
+ * Where what waits for the person is listed, such as Home, the list of what waits, and `context`:
+ * whether they took over in Outlook any of their own emails that wait to be sent, the newest few,
+ * which ends those (spec §6). Looks at each at once, as the person, and waits at most so long; the
+ * looks go on after that. Never throws, and asks nothing of any system when nothing of the person's
+ * waits so.
+ */
+export async function lookAtSends(broker: Broker, person: string, wait = lookWait): Promise<void> {
+  const ids = await withPrincipal(broker.sql, { person }, (s) => s.tx<{ id: string }[]>`
+    select id from proposals
+    where private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)}) and action = 'send' and state = 'open' and expires_at > now()
+      and outcome is null and change -> 'mail' ? 'shown'
+    order by created_at desc
+    limit ${lookMost}
+  `).catch((error: unknown) => (console.error(error), [] as { id: string }[]));
+  if (ids.length === 0) return;
+  const looks = ids.map(async ({ id }) => {
+    const found = await sendOf(broker, person, id);
+    if (found && takesOver(broker, found.place)) await lookOnce(broker, person, found);
+  });
+  await within(Promise.all(looks.map((look) => look.catch((error: unknown) => void console.error(error)))), wait);
 }
 
 /** How long someone deciding or withdrawing waits for Homing to move a draft, which goes on after that within the time checking has. */

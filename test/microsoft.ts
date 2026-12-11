@@ -34,8 +34,8 @@
 // searching change nothing.
 //
 // A mailbox can be written to, with Mail.ReadWrite: a draft, made as plain
-// text, or as a reply, reply to all or forward, which quotes the thread below
-// the comment above it and takes that comment as HTML, as Exchange does;
+// text or HTML, or as a reply, reply to all or forward, which quotes the
+// thread below the comment above it and takes that comment as HTML, as Exchange does;
 // changes to an email's recipients, read state and flag; and moves. Every
 // change gives an email a new change key, as its owner's changes in Outlook
 // do. Sending a draft, with Mail.Send, moves it to Sent Items with the same
@@ -394,6 +394,8 @@ export class MicrosoftStandIn {
   private loseSendAnswer = false;
   /** Whether Graph leaves emails' text out of its answers. */
   private bodiesLeftOut = false;
+  /** Whether Graph gives emails' text as HTML even when asked for it as text. */
+  private bodiesAsHtml = false;
   /** How Graph says what each attachment is. */
   private attachmentTypes: AttachmentTypes = 'as documented';
   /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
@@ -577,6 +579,11 @@ export class MicrosoftStandIn {
   /** Graph leaves emails' text out of its answers, as an answer cut short might, or gives it again. */
   leaveOutBodies(leftOut = true) {
     this.bodiesLeftOut = leftOut;
+  }
+
+  /** Graph gives emails' text as HTML however it's asked for, or as asked again. */
+  giveBodiesAsHtml(html = true) {
+    this.bodiesAsHtml = html;
   }
 
   /**
@@ -1030,7 +1037,7 @@ export class MicrosoftStandIn {
     { immutable, prefer, select = [], attachments, lastVerb = false }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[]; lastVerb?: boolean },
   ): Record<string, unknown> {
     const mailbox = this.mailboxOf(account);
-    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) && !this.bodiesAsHtml ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
     const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
     {
       const all: Record<string, unknown> = {
@@ -1166,7 +1173,7 @@ export class MicrosoftStandIn {
 
   /**
    * Changes to a mailbox, as Graph makes them, each giving the email a new change key: a new draft as
-   * plain text, a reply, reply to all or forward, which quotes the thread below its comment and takes
+   * plain text or HTML, a reply, reply to all or forward, which quotes the thread below its comment and takes
    * that comment as HTML, as Exchange does, a change to recipients, read state or flag, a move to a
    * folder, and sending a draft, which answers with nothing.
    */

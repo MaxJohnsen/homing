@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { cancelProposal, changedSendProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -182,7 +182,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/remove': { label: 'Confirm removing a rule', render: () => <SampleConfirm proposal={removeProposal} /> },
   '/confirm/send': { label: 'Confirm sending a reply Claude wrote', render: () => <SampleConfirm proposal={sendProposal} /> },
   '/confirm/send/forward': { label: 'Confirm sending a forward, with what it takes along', render: () => <SampleConfirm proposal={forwardProposal} /> },
-  '/confirm/send/changed': { label: 'A draft changed in Outlook, just after pressing Send, which can only be declined', render: () => <SampleConfirm proposal={changedSendProposal} message={changedSendProposal.send?.problem ?? undefined} /> },
+  '/confirm/send/changed': { label: 'A draft changed in Outlook, which made it yours, found as you press Send', render: () => <SampleConfirm proposal={changedSendProposal} message="It was changed in Outlook, so the draft is yours now, and Homing won’t send it." /> },
+  '/confirm/send/sent-from-outlook': { label: 'An email sent from Outlook while it waited', render: () => <SampleConfirm proposal={sentFromOutlookProposal} /> },
   '/confirm/send/sent': { label: 'An email sent', render: () => <SampleConfirm proposal={sentProposal} /> },
   '/confirm/invitation': { label: 'Confirm sending a Teams meeting Claude prepared', render: () => <SampleConfirm proposal={invitationProposal} /> },
   '/confirm/invitation/passed': { label: 'An invitation whose start passed, which can only be declined', render: () => <SampleConfirm proposal={passedInvitationProposal} /> },
@@ -252,7 +253,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/done': { label: 'The card after a change that needed no approval', render: () => <CardPreview sample="done" /> },
   '/card-preview/refused': { label: 'The card when Homing refused a change', render: () => <CardPreview sample="refused" /> },
   '/card-preview/send': { label: 'The card for sending an email', render: () => <CardPreview sample="send" /> },
-  '/card-preview/send-changed': { label: 'The card for an email changed in Outlook as it’s sent', render: () => <CardPreview sample="send-changed" /> },
+  '/card-preview/send-changed': { label: 'The card for an email changed in Outlook, found as you press Send', render: () => <CardPreview sample="send-changed" /> },
   '/card-preview/invitation': { label: 'The card for sending an invitation', render: () => <CardPreview sample="invitation" /> },
   '/card-preview/update': { label: 'The card for sending a change to a meeting', render: () => <CardPreview sample="update" /> },
   '/card-preview/decline': { label: 'The card for declining an invitation', render: () => <CardPreview sample="decline" /> },

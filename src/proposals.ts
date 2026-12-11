@@ -68,7 +68,7 @@ export interface Proposal {
   /**
    * For something to send, once it's approved: whether it's sending, sent, refused, or Homing can't
    * tell, and when that was known. Its result is the reference of what it sent or changed, or why it was refused,
-   * or, while it waits, why it can't be sent any more, such as that it was changed in Outlook.
+   * or, while it waits, why it can't be sent any more, such as that an event was changed in Outlook.
    */
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
   outcomeAt: Date | null;
@@ -76,7 +76,9 @@ export interface Proposal {
   /**
    * For an email whose send ended without going, what became of its draft: discarded to Deleted
    * Items, kept as it is since it was changed or moved in Outlook, sent from Outlook, or gone from
-   * it, or null while it's still in Drafts as far as Homing knows.
+   * it, or null while it's still in Drafts as far as Homing knows. For one the person took over in
+   * Outlook, what Homing found: sent from there, changed and kept in Drafts, or gone, deleted or
+   * moved out of Drafts.
    */
   draft: Unsent | null;
   /** That space, by name, for someone who can open it. */
@@ -87,7 +89,8 @@ export interface Proposal {
   request: boolean;
   /** Why the person wants it, in their words. */
   reason: string | null;
-  state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'expired';
+  /** Taken over: an email the person sent, changed, deleted or moved in Outlook while it waited, which ended it. */
+  state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
   createdAt: Date;
   expiresAt: Date;
   requestedAt: Date | null;
@@ -1804,7 +1807,7 @@ export async function withdraw(s: Session, proposalId: string): Promise<Proposal
 }
 
 /**
- * The person's proposals in a space that ended in the last day: decided, withdrawn or expired,
+ * The person's proposals in a space that ended in the last day: decided, withdrawn, taken over or expired,
  * newest first, so their assistant knows how they ended instead of going by what it said before.
  */
 export async function endedLately(s: Session, spaceId: string): Promise<Proposal[]> {
@@ -1993,8 +1996,8 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
 /**
  * Why what a send proposal holds can't be sent, while it waits, or null: for an email proposed before
  * Homing kept its draft's fingerprint, that there's nothing to check the draft against, whatever
- * Homing found before; otherwise what it found when the person pressed Send, such as that the draft
- * changed in Outlook.
+ * Homing found before; otherwise what it found when the person pressed Send, such as that an event
+ * changed in Outlook. An email they took over in Outlook ends instead.
  */
 export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change'>): string | null {
   if (proposal.state !== 'open') return null;

@@ -13,6 +13,7 @@ import { addInclude, addRule, editRule, includesIn, includesNotOpen, IncludeRefu
 import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, linksOf, overviewLength, overviewOf, pagesIn, publicationOf, publishItem, readItem, readPage, recentChanges, search, sourcesIn, sourceView, supersedeItem, TooLong, ungather, updateItem, writeItem, writeOverview, type Imported, type PageOrder } from './knowledge.ts';
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
+import { lookAtSends } from './sending.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
@@ -415,6 +416,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'waiting': {
+        // Home and the list of what waits: an email the person took over in Outlook ends first, within a few seconds.
+        await lookAtSends(app, person);
         const waiting = await read(waitingFor);
         json(res, 200, {
           waiting: waiting.map((item) => ({

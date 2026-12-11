@@ -1031,8 +1031,9 @@ export const sendProposal: ProposalData = {
 
 const sampleEmail = sendProposal.send as EmailSendData;
 
-// The same, once Ana changed it in Outlook, and once she sent it.
-export const changedSendProposal: ProposalData = { ...sendProposal, send: { ...sampleEmail, problem: 'It was changed in Outlook after Claude wrote it, so Homing won’t send it. Send it from Outlook if you want it to go as it is now.' } };
+// The same, once Ana changed it in Outlook, which made it hers, once she sent it from Outlook herself, and once she sent it here.
+export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
+export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
 export const forwardProposal: ProposalData = {
   ...sendProposal,

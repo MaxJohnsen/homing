@@ -227,8 +227,14 @@ export interface Sends<Held = never> {
   needs: string[];
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. */
-  check(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /**
+   * For what waits as a draft, such as an email: whether its owner took it over in the system's own
+   * app, by looking, never changing anything: sent from there, changed there, or deleted or moved out
+   * of where drafts wait. Undefined while it's still a draft as Homing wrote it, where drafts wait.
+   */
+  taken?(access: Access, held: Held): Promise<Taken | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
@@ -254,6 +260,9 @@ export interface Sends<Held = never> {
  * when it was deleted there.
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
+
+/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it. */
+export type Taken = Exclude<Unsent, 'discarded'>;
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't
