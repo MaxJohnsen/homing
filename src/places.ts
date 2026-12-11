@@ -277,7 +277,7 @@ export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { 
  * as a mailbox, the items of a kind whose items each have a moment, such as a repository's commits,
  * or why it gave nothing.
  */
-export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; dated: Dated } | { place: Place; problem: Problem };
+export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; dated: Dated } | { place: Place; problem: Problem; retryAfter?: number };
 
 /** Whether a kind gives what's in it by days: a calendar's agenda, a kind read in order, or one whose items each have a moment. */
 export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || kind?.inOrder || kind?.between);
@@ -300,7 +300,8 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
       }
       if (between) {
         const listed = await inTime(broker, principal, place, (access) => between(access, { ...window, most }, words), readTimeLimit);
-        return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, dated: listed.done });
+        // How long the system asked Homing to wait, which only this list says so far.
+        return listed && ('problem' in listed ? { place, problem: listed.problem, retryAfter: listed.retryAfter } : { place, dated: listed.done });
       }
       if (!inOrder || (words !== undefined && !inOrder.search)) return undefined;
       const asking = { ...window, asking: daysAsking };
@@ -368,9 +369,10 @@ export async function searchWhere(broker: Broker, principal: AgentPrincipal, pla
 /**
  * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
  * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
- * again, or undefined when it was revoked meanwhile. Never throws.
+ * again, with how long the system asked Homing to wait, or undefined when it was revoked meanwhile.
+ * Never throws.
  */
-async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch } | undefined> {
+async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch; retryAfter?: number } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
@@ -390,7 +392,8 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
   } catch (error) {
     const problem = problemOf(connector, place, error);
     const tooMuch = (error as { tooMuch?: TooMuch } | undefined)?.tooMuch;
-    return problem === 'gone' ? undefined : { problem, ...(problem === 'too large' && tooMuch && { tooMuch }) };
+    const retryAfter = (error as { retryAfter?: number } | undefined)?.retryAfter;
+    return problem === 'gone' ? undefined : { problem, ...(problem === 'too large' && tooMuch && { tooMuch }), ...(retryAfter && { retryAfter }) };
   }
 }
 

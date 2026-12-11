@@ -111,19 +111,29 @@ export function pinned(id: string): { to: string; now?: string } | undefined {
   return named?.commit ? { to: 'commit', now: pathId(named.path) } : undefined;
 }
 
-/** A private key block, as PEM, OpenSSH and PGP write one. */
-const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+/** The first or the last line of a private key block, as PEM, OpenSSH and PGP write one. */
+const privateKey = /-----(?:BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+
+/**
+ * Two lines in a row of a key's body in a change, after the character that says how each changed:
+ * base64 as wide as PEM and PGP wrap it, 64 characters, or OpenSSH, 70, as in a change made inside a
+ * key, which shows neither its first line nor its last.
+ */
+const keyLines = /^[ +-](?:[A-Za-z0-9+/=]{64}|[A-Za-z0-9+/=]{70})\n[ +-](?:[A-Za-z0-9+/=]{64}|[A-Za-z0-9+/=]{70})$/m;
 
 /**
  * Whether Homing never reads a file, for anyone: one whose name is .env or starts with .env., in any
- * case, or, once its text is known, one holding a private key, as it is and as `read` would show it,
- * without what hides text, so a hidden character can't split a key's first line. A floor, not a
- * scan for secrets.
+ * case, or, once its text is known, one holding a private key, by its first or last line, as it is
+ * and as `read` would show it, without what hides text, so a hidden character can't split that line.
+ * Of a change, such as a commit's, which shows only some of a file's lines, also one with lines of a
+ * key's body. A floor, not a scan for secrets: a change is judged by what it shows.
  */
-export function neverRead(name: string, text?: string): boolean {
+export function neverRead(name: string, text?: string, { change = false } = {}): boolean {
   const named = name.toLowerCase();
   if (named === '.env' || named.startsWith('.env.')) return true;
-  return text !== undefined && (privateKey.test(text) || privateKey.test(withoutHidden(text.replace(/\r\n?/g, '\n'))));
+  if (text === undefined) return false;
+  const lines = text.replace(/\r\n?/g, '\n');
+  return [text, withoutHidden(lines)].some((one) => privateKey.test(one) || (change && keyLines.test(one)));
 }
 
 /** Where a file or folder was read: its path, '' for the root, the commit, and, for one read as it is now, when that commit, the newest on the default branch, was made. */
@@ -150,14 +160,16 @@ export type Contents =
  * and the commit one checked where the host's answer came in: a file's text, or why Homing doesn't read it, such as its size, and a
  * folder as the list of what's in it, each by its path as a reference writes it, a folder's ending
  * in /. Its fields are its path and the commit, all a source keeps beside the words, and read as it
- * is now, when that commit was made and that it's the newest, which a source never keeps. Withheld
- * when Homing never reads the file, by its name or its text, which goes no further.
+ * is now, when that commit was made and that it's the newest, which a source never keeps; read at a
+ * commit, that it may be one on another branch, or in a fork, which the host gives all the same.
+ * Withheld when Homing never reads the file, by its name or its text, which goes no further.
  */
 export function itemOf(at: At, contents: Contents): Item | 'withheld' {
   const envelope: Envelope = { id: `${pathId(at.path)}@${at.commit}`, title: at.path || '/', at: at.newest?.at ?? null, author: null, audience: 'unknown' };
   const fields: Item['fields'] = [['Path', { text: at.path || '/' }], ['Commit', { text: at.commit.slice(0, 10) }]];
   const now: Item['now'] = at.newest && [['Committed, the newest on the default branch', { at: at.newest.at }]];
-  const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, ...(now && { now }), text, related: [], moreRelated: { earlier: false, later: false }, ...(withheld && { withheld }) });
+  const said = (withheld?: string) => [at.newest ? '' : "It's read at that commit, which may be on another branch than the default, or in a fork.", withheld].filter(Boolean).join(' ');
+  const item = (text: string | null, withheld?: string): Item => ({ envelope, fields, ...(now && { now }), text, related: [], moreRelated: { earlier: false, later: false }, ...(said(withheld) && { withheld: said(withheld) }) });
   // A file whose text Homing doesn't read, saying why, of which a source keeps nothing.
   const unread = (why: string): Item => ({ ...item(null), unread: why });
   switch (contents.type) {
@@ -186,9 +198,10 @@ export function itemOf(at: At, contents: Contents): Item | 'withheld' {
 }
 
 /**
- * A commit as a code host gives it: its whole id, its message, the name its author gave, never their
- * address, when it was committed, how many parents it has, more than one for a merge, the files it
- * changed, and whether the host gives more of those than these.
+ * A commit as a code host gives it: its whole id, its message as Homing shows it (`messageShown`),
+ * the name its author gave, never their address, when it was committed, how many parents it has,
+ * more than one for a merge, the files it changed, and whether the host gives more of those than
+ * these.
  */
 export interface Commit {
   sha: string;
@@ -202,14 +215,38 @@ export interface Commit {
 
 /**
  * A file a commit changed: its path, the one it had before, for one renamed or copied, how it
- * changed, and the change's lines as a patch, where the host gives them, which it doesn't for a file
- * that isn't text or a change too large to show.
+ * changed, how many of its lines changed, and the change's lines as a patch, where the host gives
+ * them. A change of no lines, such as a rename alone, a change of a file's mode, an empty file or
+ * one that isn't text, has none, and nor has a change too large for the host to show.
  */
 export interface Changed {
   path: string;
   before?: string;
   how: 'added' | 'removed' | 'modified' | 'renamed' | 'copied' | 'changed';
+  lines: number;
   patch?: string;
+}
+
+/** A line of a message's trailers, such as Co-authored-by: or Signed-off-by:, by its key. */
+const trailer = /^([A-Za-z][A-Za-z0-9-]*:)(.*)$/;
+
+/** Anything shaped like an email address, in angle brackets or not. */
+const address = /\s*(?:<[^<>]*@[^<>]*>|[^\s<>()[\]]*@[^\s<>()[\]]+)/g;
+
+/**
+ * A commit's message as Homing shows it, and finds words in: as it was written, but for the trailers
+ * at its end, the lines such as Co-authored-by: and Signed-off-by: that name people with their email
+ * addresses, which keep only the names, so a commit never shows an address. Its first line is what
+ * someone wrote, and stays as it is.
+ */
+export function messageShown(message: string): string {
+  const lines = message.replace(/\r\n?/g, '\n').split('\n');
+  let end = lines.length;
+  while (end > 1 && !lines[end - 1].trim()) end--;
+  for (let at = end - 1; at > 0 && trailer.test(lines[at]); at--) {
+    lines[at] = lines[at].replace(trailer, (_, key: string, value: string) => `${key}${value.replace(address, '')}`.trimEnd());
+  }
+  return lines.join('\n');
 }
 
 /** A commit's message's first line, as a list names it. */
@@ -278,28 +315,31 @@ function pathsSaid(paths: string[]): string {
   return named.length > 1 ? `${named.slice(0, -1).join(', ')} and ${named.at(-1)}` : named.join('');
 }
 
-/** A file's change as `git show` writes it: which file it is, before and after, how it changed, then its lines. */
+/**
+ * A file's change as `git show` writes it: which file it is, before and after, how it changed, as a
+ * file renamed from the path the host gives it had before, then its lines, where the host gives them.
+ */
 function changeOf(file: Changed): string {
   const before = file.how === 'added' ? null : (file.before ?? file.path);
   const after = file.how === 'removed' ? null : file.path;
-  const moved = file.before && (file.how === 'renamed' || file.how === 'copied') ? [`${file.how === 'copied' ? 'copy' : 'rename'} from ${file.before}`, `${file.how === 'copied' ? 'copy' : 'rename'} to ${file.path}`] : [];
+  const moved = file.before ? [`${file.how === 'copied' ? 'copy' : 'rename'} from ${file.before}`, `${file.how === 'copied' ? 'copy' : 'rename'} to ${file.path}`] : [];
   return [
     `diff --git a/${before ?? file.path} b/${after ?? file.path}`,
     ...(file.how === 'added' ? ['new file'] : file.how === 'removed' ? ['deleted file'] : moved),
-    `--- ${before === null ? '/dev/null' : `a/${before}`}`,
-    `+++ ${after === null ? '/dev/null' : `b/${after}`}`,
-    ...(file.patch ? [file.patch.replace(/\n$/, '')] : []),
+    ...(file.patch ? [`--- ${before === null ? '/dev/null' : `a/${before}`}`, `+++ ${after === null ? '/dev/null' : `b/${after}`}`, file.patch.replace(/\n$/, '')] : []),
   ].join('\n');
 }
 
 /**
  * A commit as Homing reads it, by its id, @ and its whole id: who made it, when it was committed and
  * the files it changed, as fields, and as its text, its message and then each file's change, as `git
- * show` writes it, up to 1 MB, read a stretch at a time. What Homing leaves out it says first, in its
- * own words, naming the code host where it's the host's doing: the change to a file it never reads,
- * by its name or by the change's text, whose path it still names; that the host gave no lines for a
- * change, as for a file that isn't text; the changes past 1 MB; files past those the host gives; and
- * that a merge's commits are listed on their own.
+ * show` writes it, up to 1 MB, read a stretch at a time. First it says, in Homing's own words, naming
+ * the code host where it's the host's doing, that the host gives a commit for the repository from
+ * any branch or a fork, while a list by days keeps to the default branch; for a merge, that the host
+ * shows what it changed against its first parent, and that the commits it brings in are listed on
+ * their own; and what Homing leaves out: the change to a file it never reads, by its name or by what
+ * the change shows, whose path it still names; that the host gave no lines of a change of some, as
+ * for one too large to show; the changes past 1 MB; and files past those the host gives.
  */
 export function commitItem(commit: Commit, host: string): Item {
   const withheld: string[] = [];
@@ -307,7 +347,7 @@ export function commitItem(commit: Commit, host: string): Item {
   const past: string[] = [];
   let text = commit.message.trimEnd();
   for (const file of commit.files) {
-    if ([file.path, file.before].some((path) => path !== undefined && neverRead(nameIn(path), file.patch))) {
+    if ([file.path, file.before].some((path) => path !== undefined && neverRead(nameIn(path), file.patch, { change: true }))) {
       withheld.push(file.path);
       continue;
     }
@@ -321,13 +361,14 @@ export function commitItem(commit: Commit, host: string): Item {
       continue;
     }
     text += `\n\n${change}`;
-    if (file.patch === undefined) ungiven.push(file.path);
+    if (file.patch === undefined && file.lines > 0) ungiven.push(file.path);
   }
   const one = (paths: string[]) => paths.length === 1;
   const said = [
-    ...(commit.parents > 1 ? [`It's a merge commit, joining ${commit.parents} lines of work: the commits it brings in are listed on their own, by days.`] : []),
+    `${host} gives this commit for the repository, from any branch or a fork: only a list by days keeps to the default branch.`,
+    ...(commit.parents > 1 ? [`It's a merge commit, joining ${commit.parents} lines of work: ${host} shows what it changed against the first, and the commits it brings in are listed on their own, by days.`] : []),
     ...(withheld.length ? [`Homing leaves out the change to ${pathsSaid(withheld)}, ${one(withheld) ? 'a file' : 'files'} it never reads, for anyone, since ${one(withheld) ? 'it' : 'they'} may hold a secret.`] : []),
-    ...(ungiven.length ? [`${host} gives no lines of the change to ${pathsSaid(ungiven)}, such as for a file that isn't text, or a change too large to show.`] : []),
+    ...(ungiven.length ? [`${host} gives no lines of the change to ${pathsSaid(ungiven)}, as for a change too large to show.`] : []),
     ...(past.length ? [`The changes to ${pathsSaid(past)} are left out: with them, what it changed would come to more than Homing reads of a commit, ${changesMost / 1_048_576} MB.`] : []),
     ...(commit.moreFiles ? [`${host} gives only the first ${commit.files.length.toLocaleString('en-US')} files a commit changed, and this one changed more, which this leaves out.`] : []),
   ];
@@ -342,7 +383,7 @@ export function commitItem(commit: Commit, host: string): Item {
     text,
     related: [],
     moreRelated: { earlier: false, later: false },
-    ...(said.length && { withheld: said.join(' ') }),
+    withheld: said.join(' '),
   };
 }
 

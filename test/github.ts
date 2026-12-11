@@ -34,11 +34,18 @@
 // answer slowly, and counts the most downloads it answered at once, and its zipball can lead
 // somewhere else.
 //
-// Its commits list newest first, 100 a page at most, between two moments by the committer's date,
-// both ends in, as git's own since and until take them. A commit is read by its whole id, with the
-// files it changed since its first parent, 300 a page, saying in a Link header when there are more,
-// each with its change's lines as a patch, but for a file that isn't text, or whose change is larger
-// than GitHub shows. A commit it doesn't keep answers 422, as GitHub's does.
+// Its commits list as git's log does, in the order they were made on the default branch, newest
+// first unless a clock was wrong, 100 a page at most, the page counted from the newest, so a push
+// moves them, between two moments by the committer's date, both ends in, as GitHub's since and until
+// take them. A commit is read by its whole id, with the files it changed since its first parent, 300
+// a page, saying in a Link header when there are more, each with how many lines changed and its
+// change's lines as a patch: hunks, with three lines around each change, as git writes them. A file
+// moved with nothing in it changed is renamed, from the path it had, without a patch, as are a change
+// to a file's mode alone, an empty file, a file that isn't text and a change larger than GitHub
+// shows. A commit made off the default branch, on another branch or in a fork, is read by its id and
+// at it all the same, as GitHub serves a fork's commits through the repository it was forked from,
+// though it's never listed. A commit it doesn't keep answers 422, as GitHub's does, and asked for its
+// id alone as text, it answers that.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -54,10 +61,14 @@ export interface GitHubAccount {
   name: string;
 }
 
-/** A file as a commit holds it: text, bytes, a symbolic link to another path, or another repository, a submodule. */
-export type GitFile = string | Uint8Array | { link: string } | { submodule: string };
+/** A file as a commit holds it: text, text that can be run, bytes, a symbolic link to another path, or another repository, a submodule. */
+export type GitFile = string | { executable: string } | Uint8Array | { link: string } | { submodule: string };
 
-/** A commit: who made it, when it was committed, and authored, where that's earlier, as after a rebase, its message, the other commits it merges, and every file in the repository then. */
+/**
+ * A commit: who made it, when it was committed, and authored, where that's earlier, as after a
+ * rebase, its message, the other commits it merges, every file in the repository then, and, for one
+ * made off the default branch, the commit it was made on.
+ */
 interface Commit {
   sha: string;
   message: string;
@@ -66,9 +77,10 @@ interface Commit {
   authored?: Date;
   merges: string[];
   files: Map<string, GitFile>;
+  parent?: string;
 }
 
-/** A repository, by its numeric id, with who can read it, whether everyone can, and its commits, newest first. */
+/** A repository, by its numeric id, with who can read it, whether everyone can, its commits on the default branch, newest first, and those made elsewhere, on another branch or in a fork. */
 export interface Repository {
   id: number;
   owner: string;
@@ -76,6 +88,7 @@ export interface Repository {
   readers: Set<number>;
   public: boolean;
   commits: Commit[];
+  elsewhere: Commit[];
 }
 
 /** The app installed on an organization, with the repositories it was given. */
@@ -119,8 +132,9 @@ export class GitHubStandIn {
   readonly issued: string[] = [];
   /** The last sign-in page Homing sent someone to, as GitHub got its parameters. */
   lastSignIn?: URLSearchParams;
-  /** The media types Homing asked for contents with. */
+  /** The media types Homing asked for contents with, and for a commit by its id. */
   readonly accepted: string[] = [];
+  readonly acceptedForCommits: string[] = [];
   /** The most requests it was answering at once since this was last set to 0, and the most downloads its archive host was. */
   mostAtOnce = 0;
   mostDownloadsAtOnce = 0;
@@ -138,6 +152,7 @@ export class GitHubStandIn {
   private delay = 0;
   private badly?: { how: Badly; only: RegExp };
   private onRefresh?: () => Promise<void>;
+  private onListed?: () => void;
   private archiveDelay = 0;
   private archivesElsewhere?: string;
   private readonly archiveLinks = new Map<string, { repository: Repository; commit: Commit; until: number }>();
@@ -156,7 +171,7 @@ export class GitHubStandIn {
         ({ status, body, headers = {}, badly }) => {
           // A redirect, or nothing changed: no body.
           if (status === 302 || status === 304) return res.writeHead(status, headers).end();
-          const text = JSON.stringify(badly === 'not what GitHub documents' ? {} : body);
+          const text = typeof body === 'string' && !badly ? body : JSON.stringify(badly === 'not what GitHub documents' ? {} : body);
           if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
           if (badly === 'not GitHub’s 404') return res.writeHead(404, { 'content-type': 'text/html' }).end('<html><body>404 Not Found</body></html>');
           if (badly !== 'cut short') return res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(text);
@@ -197,7 +212,7 @@ export class GitHubStandIn {
 
   /** A new repository of an organization, without commits, that these people can read, or everyone, when it's public. */
   repository(owner: string, name: string, readers: GitHubAccount[], { public: everyone = false } = {}): Repository {
-    const repository = { id: nextId(), owner, name, readers: new Set(readers.map((reader) => reader.id)), public: everyone, commits: [] };
+    const repository = { id: nextId(), owner, name, readers: new Set(readers.map((reader) => reader.id)), public: everyone, commits: [], elsewhere: [] };
     this.repositories.set(repository.id, repository);
     return repository;
   }
@@ -221,6 +236,22 @@ export class GitHubStandIn {
     const whole = (moment: Date) => new Date(Math.floor(moment.getTime() / 1000) * 1000);
     repository.commits.unshift({ sha, message, author: by, at: whole(at), ...(authored && { authored: whole(authored) }), merges, files: snapshot });
     return sha;
+  }
+
+  /**
+   * Someone commits off the default branch, on another branch or in a fork of the repository: these
+   * files on the newest commit of the default branch. Returns the commit's id.
+   */
+  commitElsewhere(repository: Repository, files: Record<string, GitFile>, { message = 'Try something', by = { name: 'Ana Berg', email: 'ana@acme.test' }, at = new Date() } = {}): string {
+    const [head] = repository.commits;
+    const sha = createHash('sha1').update(`${repository.id} elsewhere ${randomBytes(8).toString('hex')}`).digest('hex');
+    repository.elsewhere.push({ sha, message, author: by, at: new Date(Math.floor(at.getTime() / 1000) * 1000), merges: [], files: new Map([...head.files, ...Object.entries(files)]), parent: head.sha });
+    return sha;
+  }
+
+  /** Runs this once, the next time it answers a page of a repository's commits, as when someone pushes meanwhile. */
+  whenListed(what: () => void) {
+    this.onListed = what;
   }
 
   /**
@@ -473,7 +504,10 @@ export class GitHubStandIn {
     // Counted whether or not the person reaches it, which they learn nothing of.
     if (id && rest === '') this.asked.repository++;
     if (id && rest === '/commits') this.asked.commits++;
-    if (id && one) this.asked.commit++;
+    if (id && one) {
+      this.asked.commit++;
+      this.acceptedForCommits.push(accept);
+    }
     if (id && zipball) this.asked.archives++;
     if (id && contents) {
       this.asked.contents++;
@@ -486,19 +520,23 @@ export class GitHubStandIn {
       if (repository.commits.length === 0) return { status: 409, body: { message: 'Git Repository is empty.', documentation_url: documented } };
     }
     if (one) {
-      const index = repository.commits.findIndex((commit) => commit.sha === one[1]);
-      if (index < 0) return { status: 422, body: { message: `No commit found for SHA: ${one[1]}`, documentation_url: documented } };
-      const files = this.changesOf(repository, index);
+      const commit = this.commitIn(repository, one[1]);
+      if (!commit) return { status: 422, body: { message: `No commit found for SHA: ${one[1]}`, documentation_url: documented } };
+      if (accept === 'application/vnd.github.sha') return { status: 200, body: commit.sha, headers: { 'content-type': 'application/vnd.github.sha; charset=utf-8' } };
+      const files = this.changesOf(repository, commit);
       // The files 300 a page, the rest by the next page's link.
       const at = Math.max(Number(url.searchParams.get('page') ?? 1), 1);
       const next = files.length > at * filesPage ? { link: `<${this.url}${path}?page=${at + 1}>; rel="next", <${this.url}${path}?page=${Math.ceil(files.length / filesPage)}>; rel="last"` } : undefined;
-      return { status: 200, body: { ...this.commitOf(repository, repository.commits[index], index), files: files.slice((at - 1) * filesPage, at * filesPage) }, ...(next && { headers: next }) };
+      return { status: 200, body: { ...this.commitOf(repository, commit), files: files.slice((at - 1) * filesPage, at * filesPage) }, ...(next && { headers: next }) };
     }
     if (rest === '/commits') {
       // Between two moments, by the committer's date, both ends in, as git takes them.
       const [since, until] = ['since', 'until'].map((name) => (url.searchParams.has(name) ? new Date(url.searchParams.get(name)!) : undefined));
-      const listed = repository.commits.map((commit, index) => ({ commit, index })).filter(({ commit }) => (!since || commit.at >= since) && (!until || commit.at <= until));
-      const body = page(listed).map(({ commit, index }) => this.commitOf(repository, commit, index));
+      const listed = repository.commits.filter((commit) => (!since || commit.at >= since) && (!until || commit.at <= until));
+      const body = page(listed).map((commit) => this.commitOf(repository, commit));
+      const listing = this.onListed;
+      this.onListed = undefined;
+      listing?.();
       // As GitHub does, of what it answers, so it's the same while nothing changed.
       const tag = `W/"${createHash('sha256').update(JSON.stringify(body)).digest('hex')}"`;
       if (etag === tag) {
@@ -518,7 +556,7 @@ export class GitHubStandIn {
     }
     if (!contents || repository.commits.length === 0) return notFound;
     const ref = url.searchParams.get('ref');
-    const commit = ref ? repository.commits.find((one) => one.sha === ref) : repository.commits[0];
+    const commit = ref ? this.commitIn(repository, ref) : repository.commits[0];
     if (!commit) return { status: 404, body: { message: `No commit found for the ref ${ref}`, documentation_url: documented } };
     const wanted = (contents[1] ?? '').split('/').map(decodeURIComponent).join('/').replace(/\/$/, '');
     return this.contentsAt(repository, commit, wanted, accept.includes('application/vnd.github.object')) ?? notFound;
@@ -557,6 +595,7 @@ export class GitHubStandIn {
       for (let n = 1; n < parts.length; n++) entries[`${top}${parts.slice(0, n).join('/')}/`] ??= [...folder];
       if (typeof file === 'string') entries[`${top}${path}`] = [Buffer.from(crlf ? file.replace(/\r?\n/g, '\r\n') : file), { level: 6 }];
       else if (file instanceof Uint8Array) entries[`${top}${path}`] = [file, { level: 0 }];
+      else if ('executable' in file) entries[`${top}${path}`] = [Buffer.from(file.executable), { level: 6, os: 3, attrs: (0o100755 << 16) >>> 0 }];
       else if ('link' in file) entries[`${top}${path}`] = [Buffer.from(file.link), { level: 0, os: 3, attrs: (0o120777 << 16) >>> 0 }];
       else entries[`${top}${path}/`] = [...folder];
     }
@@ -569,10 +608,22 @@ export class GitHubStandIn {
     return { id: repository.id, name: repository.name, full_name: `${repository.owner}/${repository.name}`, private: !repository.public, visibility: repository.public ? 'public' : 'private', owner: { login: repository.owner }, default_branch: 'main' };
   }
 
-  private commitOf(repository: Repository, commit: Commit, index: number) {
+  /** A commit of the repository by its whole id, on the default branch or off it. */
+  private commitIn(repository: Repository, sha: string): Commit | undefined {
+    return [...repository.commits, ...repository.elsewhere].find((commit) => commit.sha === sha);
+  }
+
+  /** The commit a commit was made on, its first parent, if it has one. */
+  private parentOf(repository: Repository, commit: Commit): Commit | undefined {
+    if (commit.parent) return this.commitIn(repository, commit.parent);
+    return repository.commits[repository.commits.indexOf(commit) + 1];
+  }
+
+  private commitOf(repository: Repository, commit: Commit) {
     const date = (at: Date) => at.toISOString().replace(/\.\d+Z$/, 'Z');
     const signature = { name: commit.author.name, email: commit.author.email, date: date(commit.at) };
-    const parents = [...(repository.commits[index + 1] ? [repository.commits[index + 1].sha] : []), ...commit.merges].map((sha) => ({ sha, url: `https://api.github.com/repos/${repository.owner}/${repository.name}/commits/${sha}` }));
+    const first = this.parentOf(repository, commit);
+    const parents = [...(first ? [first.sha] : []), ...commit.merges].map((sha) => ({ sha, url: `https://api.github.com/repos/${repository.owner}/${repository.name}/commits/${sha}` }));
     return {
       sha: commit.sha,
       commit: { author: { ...signature, date: date(commit.authored ?? commit.at) }, committer: signature, message: commit.message },
@@ -584,30 +635,53 @@ export class GitHubStandIn {
 
   /**
    * What a commit changed since its first parent, as GitHub lists it: each file by path, added,
-   * removed or modified, with its change's lines as one hunk, for a text file whose text is no larger
-   * than GitHub gives with it, and none for anything else.
+   * removed, modified, renamed from the path it had when nothing in it changed, or changed when only
+   * its mode did, with how many lines changed, and, for a text file whose lines changed, the change
+   * as git writes it: one hunk, from three lines before the first line that changed to three after
+   * the last, unless the file is larger than GitHub gives with it. Anything else has no patch.
    */
-  private changesOf(repository: Repository, index: number) {
-    const commit = repository.commits[index];
-    const before = repository.commits[index + 1]?.files ?? new Map<string, GitFile>();
-    const same = (a: GitFile | undefined, b: GitFile | undefined) =>
-      a === undefined || b === undefined ? a === b : typeof a === 'string' || typeof b === 'string' ? a === b : a instanceof Uint8Array && b instanceof Uint8Array ? Buffer.compare(a, b) === 0 : JSON.stringify(a) === JSON.stringify(b);
-    const text = (file: GitFile | undefined) => (file === undefined ? '' : typeof file === 'string' && Buffer.byteLength(file) <= contentMost ? file : undefined);
+  private changesOf(repository: Repository, commit: Commit) {
+    const before = this.parentOf(repository, commit)?.files ?? new Map<string, GitFile>();
+    const bytes = (file: GitFile | undefined) =>
+      file === undefined ? undefined : typeof file === 'string' ? Buffer.from(file) : file instanceof Uint8Array ? Buffer.from(file) : 'executable' in file ? Buffer.from(file.executable) : Buffer.from(JSON.stringify(file));
+    // A file as git tells it apart: its bytes, and whether it's text that can be run, bytes, a link or a submodule.
+    const key = (file: GitFile | undefined) => (file === undefined ? '' : `${typeof file === 'string' ? 'text' : file instanceof Uint8Array ? 'bytes' : Object.keys(file)[0]} ${bytes(file)!.toString('hex')}`);
+    const same = (a: GitFile | undefined, b: GitFile | undefined) => key(a) === key(b);
+    const text = (file: GitFile | undefined) => (file === undefined ? '' : typeof file === 'string' ? file : typeof file === 'object' && 'executable' in file ? file.executable : undefined);
     const lines = (file: string) => (file === '' ? [] : file.replace(/\n$/, '').split('\n'));
-    return [...new Set([...before.keys(), ...commit.files.keys()])]
-      .sort()
-      .filter((path) => !same(before.get(path), commit.files.get(path)))
+    const changed = [...new Set([...before.keys(), ...commit.files.keys()])].sort().filter((path) => !same(before.get(path), commit.files.get(path)));
+    // A file added with exactly what a file removed held is that file, renamed.
+    const renamed = new Map<string, string>();
+    for (const path of changed) {
+      if (before.has(path) || !commit.files.has(path)) continue;
+      const from = changed.find((other) => !commit.files.has(other) && ![...renamed.values()].includes(other) && Buffer.compare(bytes(before.get(other))!, bytes(commit.files.get(path))!) === 0);
+      if (from) renamed.set(path, from);
+    }
+    return changed
+      .filter((path) => ![...renamed.values()].includes(path))
       .map((path) => {
         const [was, is] = [before.get(path), commit.files.get(path)];
-        const status = was === undefined ? 'added' : is === undefined ? 'removed' : 'modified';
-        const [old, now] = [text(was), text(is)];
-        const patch =
-          old === undefined || now === undefined
-            ? undefined
-            : [`@@ -${lines(old).length ? 1 : 0},${lines(old).length} +${lines(now).length ? 1 : 0},${lines(now).length} @@`, ...lines(old).map((line) => `-${line}`), ...lines(now).map((line) => `+${line}`)].join('\n');
-        const changes = { additions: patch ? lines(now!).length : 0, deletions: patch ? lines(old!).length : 0 };
         const blob = `https://github.com/${repository.owner}/${repository.name}/blob/${commit.sha}/${path}`;
-        return { sha: blobId(Buffer.from(typeof is === 'string' || is instanceof Uint8Array ? is : '')), filename: path, status, ...changes, changes: changes.additions + changes.deletions, blob_url: blob, raw_url: blob, ...(patch !== undefined && { patch }) };
+        const common = { sha: blobId(bytes(is) ?? Buffer.from('')), filename: path, blob_url: blob, raw_url: blob };
+        if (renamed.has(path)) return { ...common, status: 'renamed', additions: 0, deletions: 0, changes: 0, previous_filename: renamed.get(path) };
+        const status = was === undefined ? 'added' : is === undefined ? 'removed' : text(was) === text(is) && text(is) !== undefined ? 'changed' : 'modified';
+        const [old, now] = [lines(text(was) ?? ''), lines(text(is) ?? '')];
+        if (text(was) === undefined || text(is) === undefined || (old.length === 0 && now.length === 0) || status === 'changed') return { ...common, status, additions: 0, deletions: 0, changes: 0 };
+        // The lines alike at the start and at the end, and between them what changed, with three lines around it.
+        let head = 0;
+        while (head < old.length && head < now.length && old[head] === now[head]) head++;
+        let tail = 0;
+        while (tail < old.length - head && tail < now.length - head && old[old.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+        const [first, around] = [Math.max(0, head - 3), (end: number) => Math.min(end, 3)];
+        const after = around(tail);
+        const kept = (all: string[]) => all.slice(head, all.length - tail);
+        const hunk = [...old.slice(first, head).map((line) => ` ${line}`), ...kept(old).map((line) => `-${line}`), ...kept(now).map((line) => `+${line}`), ...old.slice(old.length - tail, old.length - tail + after).map((line) => ` ${line}`)];
+        const range = (start: number, count: number) => (count === 1 ? `${start}` : `${count === 0 ? start - 1 : start},${count}`);
+        const [was_, is_] = [head - first + kept(old).length + after, head - first + kept(now).length + after];
+        const patch = [`@@ -${range(first + 1, was_)} +${range(first + 1, is_)} @@`, ...hunk].join('\n');
+        const counted = { additions: kept(now).length, deletions: kept(old).length, changes: kept(now).length + kept(old).length };
+        const larger = [text(was)!, text(is)!].some((one) => Buffer.byteLength(one) > contentMost);
+        return { ...common, status, ...counted, ...(!larger && { patch }) };
       });
   }
 
@@ -626,11 +700,12 @@ export class GitHubStandIn {
         // A link to anything else is shown as a link.
         const target = commit.files.get(file.link);
         const own = blobId(Buffer.from(file.link));
+        if (typeof target === 'object' && 'executable' in target) return { status: 200, body: { type: 'file', name, path, sha: own, ...given(Buffer.from(target.executable)), url: at(path) } };
         if (typeof target === 'string' || target instanceof Uint8Array) return { status: 200, body: { type: 'file', name, path, sha: own, ...given(Buffer.from(target)), url: at(path) } };
         return { status: 200, body: { type: 'symlink', name, path, sha: own, size: file.link.length, target: file.link, url: at(path) } };
       }
       if (typeof file === 'object' && 'submodule' in file) return { status: 200, body: { type: 'submodule', name, path, sha: sha(file), size: 0, submodule_git_url: file.submodule, url: at(path) } };
-      const bytes = Buffer.from(file);
+      const bytes = Buffer.from(typeof file === 'object' && 'executable' in file ? file.executable : file);
       return { status: 200, body: { type: 'file', name, path, sha: blobId(bytes), ...given(bytes), url: at(path) } };
     }
     // A folder: what's directly in it, files and folders, by name, as GitHub orders them.

@@ -172,13 +172,17 @@ export interface PlaceKind {
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
   /**
-   * For `search` with days, in a kind whose items each have a moment, such as a repository's commits:
-   * its items from one moment until another, newest first, at most so many, each with a few things it
-   * says (`Found.fields`), and, with words, only those whose title or author has every one of them.
-   * Every one from the whole second it got back to, through, which is from when nothing more came
-   * after it, until until, so a list goes on before through with nothing skipped or twice. When the
-   * newest second alone holds more than most, it gives most of them, through that second, partly.
-   * Empty when the place holds nothing at all yet, such as a repository without commits.
+   * For `search` with days, in a kind whose items each have a moment, such as a repository's commits
+   * or a chat's messages: its items from one moment until another, newest first, at most so many,
+   * each with what names it, its title, or else its first words (`Found.preview`) or the words around
+   * a match (`Found.snippet`), and a few things it says (`Found.fields`), and, with words, only those
+   * that have every one of them where `Words.matches` says. Every one from the whole second it got
+   * back to, through, which is from when nothing more came after it, until until, so a list goes on
+   * before through with nothing skipped or twice. When the newest second alone holds more than most,
+   * or more than it gets through at once, it gives the first of them, through that second, partly.
+   * Unordered when the system listed them out of the order of their moments and the list didn't get
+   * to the end, so it may leave some out. Empty when the place holds nothing at all yet, such as a
+   * repository without commits.
    */
   between?(access: Access, window: { from: Date; until: Date; most: number }, words?: string): Promise<Dated>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
@@ -295,6 +299,7 @@ export interface Dated {
   found: Found[];
   through: Date;
   partly?: boolean;
+  unordered?: boolean;
   empty?: boolean;
 }
 
@@ -357,12 +362,14 @@ export interface Words {
   tooMuch?: Record<TooMuch, string>;
   /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources leaves it out. */
   keeps?: string;
+  /** For a kind listed by days, where words match in a list with words: text or sender. Unless it's said, an item's title or author. */
+  matches?: string;
   /**
    * For a kind whose list by days gives another sort of item than search finds by words, such as a
-   * repository's commits beside its files: how Homing words them, and where in the place they're
-   * from, such as on its default branch.
+   * repository's commits beside its files: how Homing words them, where in the place they're from,
+   * such as on its default branch, and where words match in them.
    */
-  between?: NonNullable<Envelope['words']> & { where?: string };
+  between?: NonNullable<Envelope['words']> & Pick<Words, 'matches'> & { where?: string };
 }
 
 /** Someone in an outside system: their name, as they or the system chose it, and how the system knows them, such as an email address. */

@@ -403,6 +403,8 @@ test('after a force-push takes away the commit a citation was read at, what Homi
   const asked = github.asked.api;
   assert.deepEqual(await claude.call('read', { ref: reference }), { failed: true, text: `T${gone.slice(1)}` });
   assert.equal(github.asked.api, asked + 2, 'the file at the commit, and the commit, which tells the commit went from the file');
+  // Asked for the commit's id alone, the least GitHub answers with the same status.
+  assert.equal(github.acceptedForCommits.at(-1), 'application/vnd.github.sha');
   // By its path alone, the file as it is now.
   const now = (await claude.call('read', { ref: ref(place, 'status/B2.md') })).text;
   assert.ok(now.includes(`Commit: "${later.slice(0, 10)}"`) && now.includes('slipped to 9 January') && !now.includes('12 December'), now);

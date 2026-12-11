@@ -22,6 +22,7 @@ import {
   ids,
   itemOf,
   Memory,
+  messageShown,
   neverRead,
   pathId,
   pathOf,
@@ -456,7 +457,8 @@ const objectType = 'application/vnd.github.object+json';
  * isn't there gives undefined, as does a repository without commits; a repository GitHub no longer
  * shows the person is refused as not allowed, told apart by GitHub's answer to the newest commit. At
  * a commit, GitHub answers a commit it no longer keeps as it does a missing path, so one more request,
- * for the commit, tells the three apart.
+ * for the commit, tells the three apart. A commit GitHub gives for the repository may be on any of its
+ * branches, or in a fork, which it gives all the same.
  */
 async function readAt(get: Asking, repo: string, id: string): Promise<Item | 'withheld' | 'not kept' | undefined> {
   const named = pathOf(id);
@@ -470,7 +472,7 @@ async function readAt(get: Asking, repo: string, id: string): Promise<Item | 'wi
     body = await get(`/repositories/${repo}/contents${named.path ? `/${pathId(named.path)}` : ''}?ref=${commit}`, objectType);
   } catch (error) {
     if (!(error instanceof GitHubRefused && error.code === 'not_found')) throw error;
-    if (named.commit && (await commitAt(get, repo, named.commit)) === 'not kept') return 'not kept';
+    if (named.commit && !(await kept(get, repo, named.commit))) return 'not kept';
     return undefined;
   }
   return itemOf({ path: named.path, commit, ...(newest && { newest: { at: newest.at } }) }, contentsOf(body, named.path));
@@ -482,11 +484,32 @@ async function readCommit(get: Asking, repo: string, sha: string): Promise<Item 
   return commit === 'not kept' ? commit : commitItem(commit, 'GitHub');
 }
 
+/** The media type GitHub answers a commit with its whole id alone in, as text: the least it gives of one. */
+const shaType = 'application/vnd.github.sha';
+
 /**
- * A commit by its whole id, as GitHub gives it, with the files it changed, which it gives 300 at once,
- * saying when there are more, or not kept: GitHub answers a commit it doesn't keep with a 422, and in
- * a repository without commits with a 409. A repository it no longer shows the person is a 404, refused
- * as not allowed.
+ * Whether GitHub keeps a commit, asked for its id alone, the least it answers, with the same status
+ * as the whole commit: a 422 for a commit it doesn't keep, or never had, and a 409 in a repository
+ * without commits. A repository it no longer shows the person is a 404, refused as not allowed.
+ */
+async function kept(get: Asking, repo: string, sha: string): Promise<boolean> {
+  let body: unknown;
+  try {
+    body = await get(`/repositories/${repo}/commits/${sha}`, shaType);
+  } catch (error) {
+    if (error instanceof GitHubRefused && (error.code === 'http_422' || error.code === 'empty')) return false;
+    if (error instanceof GitHubRefused && error.code === 'not_found') throw new GitHubRefused('not_shown');
+    throw error;
+  }
+  if (body !== sha) throw new GitHubUnreachable('as it documents');
+  return true;
+}
+
+/**
+ * A commit by its whole id, as GitHub gives it, from any branch or a fork, with the files it changed,
+ * which it gives 300 at once, saying when there are more, or not kept: GitHub answers a commit it
+ * doesn't keep with a 422, and in a repository without commits with a 409. A repository it no longer
+ * shows the person is a 404, refused as not allowed.
  */
 async function commitAt(get: Asking, repo: string, sha: string): Promise<Commit | 'not kept'> {
   let answer: { body: unknown; next: boolean };
@@ -503,9 +526,9 @@ async function commitAt(get: Asking, repo: string, sha: string): Promise<Commit 
 }
 
 /**
- * A commit as GitHub lists it: its id, its message, the name its author gave, never their address,
- * which Homing never takes, when it was committed, by the committer's date, and how many parents it
- * has. Anything else is no answer.
+ * A commit as GitHub lists it: its id, its message as Homing shows it, the name its author gave,
+ * never their address, which Homing never takes, when it was committed, by the committer's date, and
+ * how many parents it has. Anything else is no answer.
  */
 function commitIn(entry: unknown): Commit {
   const one = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>;
@@ -516,47 +539,61 @@ function commitIn(entry: unknown): Commit {
   if (typeof one.sha !== 'string' || !/^[0-9a-f]{40}$/.test(one.sha) || typeof inner.message !== 'string' || Number.isNaN(at.getTime()) || !Array.isArray(one.parents)) {
     throw new GitHubUnreachable('as it documents');
   }
-  return { sha: one.sha, message: inner.message, author: typeof author?.name === 'string' ? author.name : null, at, parents: one.parents.length, files: [], moreFiles: false };
+  return { sha: one.sha, message: messageShown(inner.message), author: typeof author?.name === 'string' ? author.name : null, at, parents: one.parents.length, files: [], moreFiles: false };
 }
 
-/** The files a commit changed, as GitHub gives them: each by its path, the one before, how, and its lines, where GitHub gives them. */
+/**
+ * The files a commit changed, as GitHub gives them: each by its path, the one before, for one renamed
+ * or copied, how, how many of its lines changed, and its lines as a patch, where GitHub gives them,
+ * which it doesn't for a change of no lines, such as a rename alone, a mode, an empty file or one
+ * that isn't text, nor for a change too large to show.
+ */
 function changedIn(files: unknown): Changed[] {
   const bad = () => new GitHubUnreachable('as it documents');
   if (!Array.isArray(files)) throw bad();
   return files.map((file: Record<string, unknown> | null): Changed => {
-    const { filename: path, status, previous_filename: before, patch } = file ?? {};
-    if (typeof path !== 'string' || typeof status !== 'string' || (before !== undefined && typeof before !== 'string') || (patch !== undefined && typeof patch !== 'string')) throw bad();
+    const { filename: path, status, previous_filename: before, changes: lines, patch } = file ?? {};
+    if (typeof path !== 'string' || typeof status !== 'string' || (before !== undefined && typeof before !== 'string') || typeof lines !== 'number' || (patch !== undefined && typeof patch !== 'string')) throw bad();
     const how = (['added', 'removed', 'modified', 'renamed', 'copied'] as const).find((one) => one === status) ?? 'changed';
-    return { path, how, ...(before !== undefined && { before }), ...(patch !== undefined && { patch }) };
+    return { path, how, lines, ...(before !== undefined && { before }), ...(patch !== undefined && { patch }) };
   });
 }
 
-/** How many commits a list by days shows at once at most, since each takes a request for the files it changed, and how many pages of commits it reads to find those with the words. */
+/** How many commits a list by days shows at once at most, since each takes a request for the files it changed, and how many pages of commits it reads at most. */
 const commitsShown = 30;
 const commitPages = 3;
 
 /**
  * The commits on the default branch from one moment until another, newest first, as a list by days
  * shows them (`shownBetween`), with words only those whose message or author has every one, each with
- * the files it changed: one page of 100 commits, or with words up to three, then one request for each
- * commit shown, at most 30, so at most 33 in all. GitHub's documentation doesn't say which date its
- * since and until take, nor whether either end is in: git's, which it follows, takes the committer's
- * and both. So Homing asks for a second more on each side, and keeps the commits whose committer's
- * date is within itself, as it shows and cuts them. A repository without commits is empty.
+ * the files it changed. GitHub's since and until take the committer's date and both ends, as git's
+ * do, which its documentation doesn't say but its answers show, and a commit's date is a whole
+ * second, so Homing asks from the first whole second of the window to the last, and keeps, itself,
+ * the commits whose committer's date is within, as it shows and cuts them. It reads pages of 100, up
+ * to three, until as many as it shows are in seconds it got through, then asks for each commit shown,
+ * at most 30, so at most 33 requests in all. A commit a page repeats, as when a push moved the pages
+ * meanwhile, counts once. When three pages get through no second, all of them in one, it shows the
+ * first of that second, partly, and goes on before it. GitHub lists commits as git's log does, newest
+ * first unless a clock was wrong or a history rewritten: a page out of that order is read on from, and
+ * when the pages don't reach the end, the list may leave some out, which it says. A repository without
+ * commits is empty.
  */
 async function commitsBetween(get: Asking, repo: string, window: { from: Date; until: Date; most: number }, words?: string): Promise<Dated> {
   const most = Math.max(1, Math.min(window.most, commitsShown));
   const iso = (at: number) => new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const since = iso(Math.floor(window.from.getTime() / 1000) * 1000 - 1000);
-  const until = iso(Math.ceil(window.until.getTime() / 1000) * 1000);
+  const second = (at: Date) => Math.floor(at.getTime() / 1000) * 1000;
+  const since = iso(Math.ceil(window.from.getTime() / 1000) * 1000);
+  const until = iso(Math.ceil(window.until.getTime() / 1000) * 1000 - 1000);
   const listed: Commit[] = [];
+  const seen = new Set<string>();
   let ended = false;
   // The whole second the list got back to: from, once GitHub listed every commit then, or else just after the last one it listed, whose second may go on.
-  const reached = () => (ended || !listed.length ? window.from : new Date(Math.floor(listed.at(-1)!.at.getTime() / 1000) * 1000 + 1000));
+  const reached = () => (ended || !listed.length ? window.from : new Date(second(listed.at(-1)!.at) + 1000));
   const within = () =>
     listed
       .filter((one) => one.at >= window.from && one.at < window.until && (words === undefined || commitHas(one, words)))
       .sort((a, b) => b.at.getTime() - a.at.getTime());
+  const ordered = () => listed.every((one, index) => index === 0 || one.at <= listed[index - 1].at);
   for (let page = 1; page <= commitPages; page++) {
     let body: unknown;
     try {
@@ -567,16 +604,18 @@ async function commitsBetween(get: Asking, repo: string, window: { from: Date; u
       throw error;
     }
     if (!Array.isArray(body)) throw new GitHubUnreachable('as it documents');
-    listed.push(...body.map(commitIn));
+    for (const one of body.map(commitIn)) if (!seen.has(one.sha) && seen.add(one.sha)) listed.push(one);
     ended = body.length < pageSize;
-    // Without words, one page has more than are shown; with them, more pages until enough match.
-    if (ended || words === undefined || within().filter((one) => one.at >= reached()).length > most) break;
+    if (ended || (ordered() && within().filter((one) => one.at >= reached()).length >= most)) break;
   }
-  const { shown, through, partly } = shownBetween(within(), { reached: reached(), most });
+  // Three pages all in one second, which goes on: the first of it, partly, so the list goes on before it.
+  const crowded = !ended && listed.every((one) => second(one.at) === second(listed[0].at));
+  const { shown, through, partly } = crowded ? { shown: within().slice(0, most), through: new Date(second(listed[0].at)), partly: true } : shownBetween(within(), { reached: reached(), most });
   const read = await atOnce(shown.map((one) => () => commitAt(get, repo, one.sha)));
   // A commit just listed that GitHub doesn't keep is no answer: the history was rewritten meanwhile.
   if (read.some((one) => one === 'not kept')) throw new GitHubUnreachable('for now');
-  return { found: (read as Commit[]).map(commitFound), through, ...(partly && { partly }) };
+  const unordered = !ended && !ordered();
+  return { found: (read as Commit[]).map(commitFound), through, ...(partly && { partly }), ...(unordered && { unordered }) };
 }
 
 /** The newest commit on the repository's default branch, or undefined for a repository without any. */
@@ -654,11 +693,11 @@ const userAgent = 'Homing';
 
 /**
  * Calls GitHub's REST API with the person's token, at a path, following a redirect only within the
- * API, as when a repository moved, so the token never goes anywhere else. An answer that isn't JSON
- * is no answer, and so is a refusal that isn't GitHub's own, with its message and where it's
- * documented, such as a page from something in between: never "not there". When GitHub limits how
- * often Homing may ask, it says until when, which Homing passes on; a 403 that isn't that is GitHub
- * keeping something from the person.
+ * API, as when a repository moved, so the token never goes anywhere else. An answer that isn't JSON,
+ * but for a commit's id asked for as text, is no answer, and so is a refusal that isn't GitHub's own,
+ * with its message and where it's documented, such as a page from something in between: never "not
+ * there". When GitHub limits how often Homing may ask, it says until when, which Homing passes on; a
+ * 403 that isn't that is GitHub keeping something from the person.
  */
 async function api(settings: GitHubSettings, token: string, path: string, options: { accept?: string; signal: AbortSignal }): Promise<unknown> {
   const answer = await answerOf(settings, token, path, options);
@@ -698,7 +737,8 @@ async function answerOf(
       url = to;
       continue;
     }
-    const body = jsonIn(text);
+    // Asked for a commit's id alone, GitHub answers with it as text.
+    const body = response.ok && accept === shaType ? text : jsonIn(text);
     if (response.ok) {
       if (body === undefined) throw new GitHubUnreachable('as it documents');
       return { body, etag: response.headers.get('etag'), next: /<[^>]*>\s*;\s*rel="next"/.test(response.headers.get('link') ?? '') };
