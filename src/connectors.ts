@@ -177,6 +177,11 @@ export interface PlaceKind {
    * owner's day, as YYYY-MM-DD, and the moment it ends, as Homing tells them.
    */
   waiting?(access: Access, asked: { now: Date; today: string; dayEnds: Date; most: number; asking: number }): Promise<Waits[]>;
+  /**
+   * The part of the place, as `in` names it, that `waiting` lists, where it lists one, such as a
+   * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches it.
+   */
+  waitsIn?: string;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
@@ -291,10 +296,12 @@ export type Nowhere = { nowhere: 'missing' | 'never read' };
 
 /**
  * One list of what waits for a place's owner, in one of the two shapes Homing already frames: the
- * entries of a list in order, newest first, or a calendar's events, soonest first. What it is, after
- * how many, one and several, in the connector's own words: "email in its inbox", "event left today",
- * "invitation the user hasn't answered". Whether there's more than it lists, and how `search` lists
- * them all: by the part of the place they're in, as `in` names it, or from now until a moment.
+ * entries of a list in order, newest first, or a calendar's events, in the order the section shows
+ * them, such as those still to start before those already on. What it is, after how many, one and
+ * several, in the connector's own words: "email in its inbox", "event left today", "invitation the
+ * user hasn't answered". Whether there's more than it lists, which with nothing listed says Homing
+ * didn't get through it this time, and how `search` lists them all: by the part of the place
+ * they're in, as `in` names it, or from now until a moment. Each list gets its own hint.
  */
 export type Waits = {
   what: { one: string; many: string };

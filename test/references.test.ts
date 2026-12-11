@@ -15,15 +15,21 @@ import { addMember, archiveSpace, createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
+import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
+let microsoft: MicrosoftStandIn;
 let homing: Homing;
 
 before(async () => {
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), ...testAssistants });
+  microsoft = await new MicrosoftStandIn().start();
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), ...testAssistants });
 });
 
-after(() => homing.close());
+after(async () => {
+  await homing.close();
+  await microsoft.close();
+});
 
 type Session = Awaited<ReturnType<Assistant['open']>>;
 
@@ -408,12 +414,26 @@ test('context without a space shows what matched, with its space, and the skills
 });
 
 test('context without a space says so when nothing of the user’s matches, and picks a space only on more than a word in common', async () => {
-  const { relaunch, golive, claude } = await world();
+  const { ana, fjord, relaunch, golive, claude } = await world();
+  // Her mailbox holds one newsletter she read, which waits for her all the same.
+  const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@fjord.test`, name: 'Ana Berg' };
+  const started = await ana.browser.json(`/api/spaces/${fjord}/connections/microsoft`, {});
+  const callback = new URL(microsoft.signIn(started.body.url as string, account));
+  await ana.browser.fetch(callback.pathname + callback.search);
+  microsoft.deliver(account, { from: { name: 'Fjord News', address: 'news@fjord.test' }, subject: 'December news', html: '<p>News.</p>', at: new Date(Date.now() - 3_600_000), read: true });
+  const nothing = "You are Ana. Nothing in Homing matches this request. If it isn't about the user's work, answer it without Homing. ";
   for (const request of ['Why is the sky blue?', "What's 15% of 2,400?"]) {
     const text = (await claude.call('context', { request })).text;
-    assert.match(text, /^You are Ana\. Nothing Homing knows matches this request's words\. If it isn't about the user's work, answer it without Homing\./);
+    assert.ok(text.startsWith(`${nothing}If it's about what waits for the user, that's below. Otherwise ask the user which space it's about, or \`search\` with other words.\n`), text);
+    assert.match(text, /\n## Waiting for the user\n.+\n- Mailbox .+ in Fjord Bank: 1 email in its inbox: .+"December news"/);
     assert.doesNotMatch(text, /Spaces that fit|Relevant to the request/);
   }
+  // With Microsoft down, nothing waits that Homing knows of: a line saying so isn't something waiting.
+  microsoft.outage(account);
+  const down = (await claude.call('context', { request: 'Why is the sky blue?' })).text;
+  microsoft.outage(account, 0);
+  assert.ok(down.startsWith(`${nothing}If it is, ask the user which space it's about, or \`search\` with other words.\n`), down);
+  assert.match(down, /\n## Waiting for the user\n.+\n- Microsoft didn't answer for the user's mailbox .+, so this leaves it out\. Try again later\.\n/);
   // Of "website" and "live", only "live" is in the relaunch's knowledge: too little to pick it. With "relaunch" as well, it's picked.
   const one = (await claude.call('context', { request: 'Is the website live?' })).text;
   assert.match(one, new RegExp(`## Spaces that fit\\n- Website relaunch \\(space:${relaunch}\\)\\n\\n## Relevant to the request\\nEach match shows the words around what matched\\. \`read\` gives the whole of any of them\\.\\n(- .*\\n)*- Go-live: The relaunch goes live on 1 March 2027 \\(item:${golive.id}, in Website relaunch, private\\)`));
@@ -471,7 +491,7 @@ test('context without a space leaves out what’s in an archived space, unless t
     return old;
   });
   const text = (await claude.call('context', { request: 'What about the zeppelin budget?' })).text;
-  assert.match(text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
+  assert.match(text, /^You are Ana\. Nothing in Homing matches this request\./);
   assert.doesNotMatch(text, /zeppelin/i);
   assert.match((await claude.call('context', { request: 'What about the zeppelin budget in Old client?' })).text, new RegExp(`^Picked Old client, because the request names it\\.[\\s\\S]*\\(space:${old}\\)[\\s\\S]*40,000 NOK`));
   await claude.close();
@@ -500,13 +520,13 @@ test('the telling words of a request leave out common English and Norwegian word
     await writeItem(s, { pageId: page, body: 'Invoice 20231 was paid on 3 October.', shared: true });
   });
   // "Hva", "er" and "det" are common Norwegian words, which would match Kari's item.
-  assert.match((await claude.call('context', { request: 'Hva er det beste været i Bergen?' })).text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
+  assert.match((await claude.call('context', { request: 'Hva er det beste været i Bergen?' })).text, /^You are Ana\. Nothing in Homing matches this request\./);
   assert.match((await claude.call('context', { request: 'Når fornyes kontrakten?' })).text, /^Picked Fjord Bank, because it is the only space with matching knowledge or skills\./);
   // Common words are left out before the request is cut at 32 words, so a long one still finds what it's about.
   const long = `Is it true that ${'it is the one that '.repeat(8)}kontrakten fornyes?`;
   assert.match((await claude.call('context', { request: long })).text, /^Picked Fjord Bank, because it is the only space with matching knowledge or skills\./);
   // An invoice number counts; numbers of up to three digits, such as 3 in "3 October", don't.
   assert.match((await claude.call('context', { request: 'What about 20231?' })).text, /Invoice 20231 was paid on 3 October/);
-  assert.match((await claude.call('context', { request: 'What about 3 or 202?' })).text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
+  assert.match((await claude.call('context', { request: 'What about 3 or 202?' })).text, /^You are Ana\. Nothing in Homing matches this request\./);
   await claude.close();
 });

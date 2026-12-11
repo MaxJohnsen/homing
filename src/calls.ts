@@ -78,6 +78,8 @@ export type Held = Partial<Record<Section, number>> & { cut?: true; live?: { pla
 interface Note {
   spaceId?: string;
   held: Held;
+  /** What's counted by its id, by section, so something an answer shows twice, such as a task due in the space asked about, counts once. */
+  counted?: Map<Section, Set<string>>;
   refusal?: Refusal;
   failed?: true;
   outcome?: Exclude<Outcome, 'unanswered'>;
@@ -92,10 +94,20 @@ const requests = new AsyncLocalStorage<Map<Id, Note>>();
 /** The note of the call whose handler is running. */
 const notes = new AsyncLocalStorage<Note>();
 
-/** Counts what an answer holds of a kind, such as the emails a search found, 0 for none, adding to what's counted already. */
-export function holds(section: Section, count: number): void {
+/**
+ * Counts what an answer holds of a kind, such as the emails a search found, 0 for none, adding to
+ * what's counted already: so many, or, by their ids, each once however often the answer shows it.
+ */
+export function holds(section: Section, count: number | string[]): void {
   const note = notes.getStore();
-  if (note) note.held[section] = (note.held[section] ?? 0) + count;
+  if (!note) return;
+  let added = typeof count === 'number' ? count : 0;
+  if (typeof count !== 'number') {
+    const seen = (note.counted ??= new Map()).get(section) ?? new Set<string>();
+    note.counted.set(section, seen);
+    for (const id of count) if (!seen.has(id)) (seen.add(id), added++);
+  }
+  note.held[section] = (note.held[section] ?? 0) + added;
 }
 
 /** The answer was cut short and says how to go on. */

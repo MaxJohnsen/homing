@@ -47,8 +47,9 @@
 // for a permission never allowed is refused as missing consent (AADSTS65001).
 // Each token carries the permissions it was given, and Graph refuses a call
 // a token's permissions don't cover (403 ErrorAccessDenied). Graph also keeps
-// a calendar for each account, with single events and weekly series, which
-// it lists as its calendar view does, each occurrence on its own, reads by
+// a calendar for each account, with single events and weekly and daily
+// series, some cancelled by their organizer, which it lists as its calendar
+// view does, each occurrence on its own, reads by
 // id, and searches with the Search API, only in work and school accounts. It
 // gives an all-day event from midnight to midnight in its own time zone, as
 // Graph does, and can give an event's times badly, there and in free and busy
@@ -201,15 +202,18 @@ export interface CalendarEntry {
   organizer: { name: string; address: string };
   /** Who's invited, each with their answer, as optional, or as a room booked for it. */
   attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none'; optional?: boolean; room?: boolean }[];
-  /** The account's own answer: organizer by default when it organizes it, and otherwise not answered. */
-  answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded';
+  /** The account's own answer: organizer by default when it organizes it, and otherwise not answered, or none, as Graph may say of one made with nobody invited. */
+  answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded' | 'none';
   /** A Teams meeting, with its link. */
   teams?: boolean;
   private?: boolean;
   /** Its text as HTML. */
   html?: string;
-  /** A series, once a week this many times from its start. */
+  /** A series, once a week this many times from its start, or once a day. */
   weekly?: number;
+  daily?: number;
+  /** Its organizer cancelled it, and it's still in the calendar, as Outlook keeps one until its owner removes it. */
+  cancelled?: boolean;
   /** Graph gives its times badly: what isn't a time, or a time in another zone than asked for. */
   badTime?: 'not a time' | 'another zone';
   /** How its owner shows meanwhile. Busy by default. */
@@ -538,11 +542,14 @@ export class MicrosoftStandIn {
   /** Every event, each occurrence of a series on its own, with the series it's of. */
   private expanded(account: Account): (KeptEvent & { series?: string })[] {
     const week = 7 * 24 * 60 * 60 * 1000;
-    return this.calendarOf(account).flatMap((event) =>
-      event.weekly
-        ? Array.from({ length: event.weekly }, (_, n) => ({ ...event, id: `${event.id}Occ${n}`, start: new Date(event.start.getTime() + n * week), end: new Date(event.end.getTime() + n * week), weekly: undefined, series: event.id }))
-        : [event],
-    );
+    const day = 24 * 60 * 60 * 1000;
+    return this.calendarOf(account).flatMap((event) => {
+      const times = event.weekly ?? event.daily;
+      const every = event.weekly ? week : day;
+      return times
+        ? Array.from({ length: times }, (_, n) => ({ ...event, id: `${event.id}Occ${n}`, start: new Date(event.start.getTime() + n * every), end: new Date(event.end.getTime() + n * every), weekly: undefined, daily: undefined, series: event.id }))
+        : [event];
+    });
   }
 
   /** Someone sends the account an email, or it's in the account's mailbox already, such as one it sent. Returns its immutable id, as long as Graph's. */
@@ -691,6 +698,13 @@ export class MicrosoftStandIn {
   readonly listings: string[] = [];
   /** The folders whose own emails Homing listed or searched, by well-known name or else by name. */
   readonly foldersListed: string[] = [];
+  /** Every request to Graph, by the token it came with, as each arrived. */
+  readonly requested: { token: string; method: string; path: string }[] = [];
+  /** The paths of the requests to Graph made for an account, as each arrived. */
+  requestsOf(account: Account): string[] {
+    return this.requested.filter((one) => this.accessTokens.get(one.token)?.account.oid === account.oid).map((one) => `${one.method} ${one.path}`);
+  }
+
   /** The folders Homing asked for the folders in, by well-known name or else by name. */
   readonly childFoldersAsked: string[] = [];
   /** What Graph refuses Outlook's last-verb mark beside, and gives the emails of the folders within a folder with its own beside. */
@@ -815,6 +829,7 @@ export class MicrosoftStandIn {
     }
     if ((method === 'GET' || translating || searching || scheduling || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
+      this.requested.push({ token: String(req.headers.authorization ?? '').replace(/^Bearer /, ''), method, path: url.pathname });
       if (writing) this.asked.changes++;
       const arrived = this.arrivals.filter((one) => one.asked.test(`${method} ${url.pathname}`));
       this.arrivals = this.arrivals.filter((one) => !arrived.includes(one));
@@ -1296,6 +1311,7 @@ export class MicrosoftStandIn {
       originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
       location: { displayName: event.where ?? '' },
       organizer: { emailAddress: event.organizer },
+      isOrganizer: organizes,
       attendees: (event.attendees ?? []).map(({ answer, optional, room, ...emailAddress }) => ({ type: room ? 'resource' : optional ? 'optional' : 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
       responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
       sensitivity: event.private ? 'private' : 'normal',
@@ -1305,7 +1321,8 @@ export class MicrosoftStandIn {
       onlineMeeting: event.teams ? { joinUrl: `https://teams.microsoft.com/l/meetup-join/${event.id.slice(-12)}` } : null,
       bodyPreview: textOf(event.html ?? '').slice(0, 255),
       body: content(event.html ?? ''),
-      type: event.series ? 'occurrence' : event.weekly ? 'seriesMaster' : 'singleInstance',
+      isCancelled: event.cancelled === true,
+      type: event.series ? 'occurrence' : event.weekly || event.daily ? 'seriesMaster' : 'singleInstance',
       ...(event.series && { seriesMasterId: event.series }),
       webLink: `https://outlook.office365.com/calendar/item/${encodeURIComponent(id)}`,
       ...(event.transactionId && { transactionId: event.transactionId }),

@@ -212,7 +212,7 @@ test('context gives the same answer as before for times, prices, decimals and da
   await write(ana, home, { Handleliste: ['Gave til Kari, kr 1.500', 'Kjøp 0.5 l melk', 'Bursdag 23.10.2025 hos mamma'] });
   const claude = await assistantOf(ana);
   const context = async (request: string) => (await claude.call('context', { request })).text;
-  const nothing = /^You are Ana\. Nothing Homing knows matches this request's words\./;
+  const nothing = /^You are Ana\. Nothing in Homing matches this request\./;
   const listed = (space: string) => new RegExp(`^You are Ana\\. Choose the space[\\s\\S]*## Spaces that fit\\n- [^\\n]+ \\(space:${space}\\)\\n\\n`);
   const picked = (name: string, space: string) => new RegExp(`^Picked ${name}, because it is the only space with matching knowledge or skills\\.[\\s\\S]*\\(space:${space}\\)`);
 

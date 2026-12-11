@@ -355,7 +355,7 @@ export async function searchWhere(broker: Broker, principal: AgentPrincipal, pla
 export type WaitingIn = { place: Place; waits: Waits[] } | { place: Place; problem: Problem };
 
 /** How many of each list a place gives of what waits there, and how long it asks for more, within the time a search gives it. */
-const waitingMost = 25;
+export const waitingMost = 25;
 const waitingAsking = 1_500;
 
 /**

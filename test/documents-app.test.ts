@@ -167,7 +167,7 @@ describe('what stays out of everyday context', () => {
     assert.match(here, /The user keeps a document here, a whole file such as a transcript\. `search` looks inside it; `act` document\.add adds one\./);
     // Only the document and what was kept from it have the word: without a space, nothing matches.
     const anywhere = (await claude.call('context', { request: `What is ${word}?` })).text;
-    assert.match(anywhere, /^You are Ana\. Nothing Homing knows matches this request's words\./);
+    assert.match(anywhere, /^You are Ana\. Nothing in Homing matches this request\./);
     assert.equal((await claude.call('search', { query: word, known: true })).text, 'No matches.');
     // Searching everything finds both: the document in its section, and what was kept from it, by its name.
     const found = (await claude.call('search', { query: word })).text;

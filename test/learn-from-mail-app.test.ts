@@ -99,7 +99,7 @@ test('a person with a mailbox finds Homing’s skill for learning from it on the
     assert.doesNotMatch(anywhere, /^- learn-from-a-mailbox/m);
   }
   // A request about something else gets its ordinary answer.
-  assert.match((await claude.call('context', { request: 'Read the contract' })).text, /^You are Ana\. Nothing Homing knows matches this request's words\./);
+  assert.match((await claude.call('context', { request: 'Read the contract' })).text, /^You are Ana\. Nothing in Homing matches this request\./);
   assert.doesNotMatch(here, /^- learn-from-a-mailbox/m);
 
   // Read whole, exactly as Homing has it.
