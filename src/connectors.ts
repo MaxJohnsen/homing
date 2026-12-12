@@ -19,6 +19,7 @@ import type { Agenda, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
+import { serviceConnector, type ServiceSettings } from './service.ts';
 import { slackConnector, type SlackSettings } from './slack.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
@@ -81,10 +82,20 @@ export interface OAuth {
   callback: string;
   /** The permissions connecting asks for, such as reading mail. */
   scopes: string[];
+  /**
+   * For a system the person names by its address, such as a service's MCP server: its sign-in page is
+   * found by asking it there, the address is its connection's tenant, and since it doesn't say which
+   * account signed in, each one the person adds is an account of its own, by the name they give it,
+   * until they sign in again for it. Every use of its sign-in gets the address as at.
+   */
+  addressed?: boolean;
   /** The system's sign-in page, for this attempt only, asking for these permissions. */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[] }): URL;
-  /** The account behind the code that came back, and its sign-in, for the permissions the attempt asked for. */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[] }): Promise<Grant>;
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string }): URL | Promise<URL>;
+  /**
+   * The account behind the code that came back, and its sign-in, for the permissions the attempt
+   * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207).
+   */
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null }): Promise<Grant>;
   /**
    * Who the account is, as the system names it, and the places connecting adds at once: the
    * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.
@@ -93,9 +104,11 @@ export interface OAuth {
    */
   account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[]; reachesNone?: boolean }>;
   /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
-  refresh(kept: string, scopes: string[]): Promise<Tokens>;
+  refresh(kept: string, scopes: string[], at?: string): Promise<Tokens>;
   /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
   notice?(error: unknown): string | undefined;
+  /** Why the system can't be connected, in plain words for the person, when it refused before its page, such as an address Homing doesn't reach. */
+  why?(error: unknown): string | undefined;
 }
 
 /** What an account's sign-in holds for Homing: a token to use, and one to get new ones with. */
@@ -156,8 +169,9 @@ export interface PlaceKind {
    * One item by its id, with what it's read with unless left out, or undefined when it isn't there
    * any more, withheld when it's on the place's never-read list, or, for an id pinned to a version or
    * naming one, such as a commit, not kept when the system doesn't keep that version, or never did.
+   * A kind without it has nothing Homing reads by reference, as a service has none yet.
    */
-  read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | 'not kept' | undefined>;
+  read?(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | 'not kept' | undefined>;
   /**
    * For a kind whose ids can pin an item to a version of it, such as a file's to a commit, or name a
    * version itself, such as a commit, which opens nothing once the system no longer keeps that
@@ -553,10 +567,18 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
  * MICROSOFT_CLIENT_ID or SLACK_CLIENT_ID, or there but not ready without them. GitHub is there only
- * once it's set up, so nothing about it shows on a Homing that isn't. Tests add stand-ins of their own.
+ * once it's set up, so nothing about it shows on a Homing that isn't. Services, any system's own MCP
+ * server, are there once Homing knows its own address, which every Homing does. Tests add stand-ins
+ * of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: SlackSettings; github?: GitHubSettings }, more: Connector[] = []): Connectors {
-  const all = [microsoftConnector(settings.microsoft), slackConnector(settings.slack), ...(settings.github ? [githubConnector(settings.github)] : []), ...more];
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: SlackSettings; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
+  const all = [
+    microsoftConnector(settings.microsoft),
+    slackConnector(settings.slack),
+    ...(settings.github ? [githubConnector(settings.github)] : []),
+    ...(settings.service ? [serviceConnector(settings.service)] : []),
+    ...more,
+  ];
   for (const connector of all) {
     if (reserved.has(connector.id) || !/^[a-z][a-z0-9]{1,30}$/.test(connector.id) || all.filter((other) => other.id === connector.id).length > 1) {
       throw new Error(`A connector can't be called ${connector.id}.`);

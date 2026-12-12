@@ -546,8 +546,9 @@ test('without Microsoft set up, whoever looks after Homing is told, and nobody i
     await admin`update people set instance_admin = true where id = ${dan.id}`;
     const forDan = await dan.browser.json(`/api/spaces/${dan.personalSpaceId}/connections`);
     const forEve = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections`);
-    assert.deepEqual(forDan.body, { microsoft: false, slack: false, connectors: [], looksAfter: true, places: [], choosing: [] });
-    assert.deepEqual(forEve.body, { microsoft: false, slack: false, connectors: [], looksAfter: false, places: [], choosing: [] });
+    // Only a service, by its MCP server's address, which needs nothing set up.
+    assert.deepEqual(forDan.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: true, places: [], choosing: [] });
+    assert.deepEqual(forEve.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: false, places: [], choosing: [] });
     const started = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections/microsoft`, {});
     assert.equal(started.status, 409);
     assert.equal((await eve.browser.fetch('/connections/microsoft/callback?code=x&state=y')).status, 404);

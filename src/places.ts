@@ -488,10 +488,12 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
   const connector = broker.connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   if (!connector?.ready || !kind) return { place, problem: 'not set up' };
+  // A kind with nothing read by reference, whose connector's ids name nothing, never gets here.
+  if (!kind.read) return { place, problem: 'not there' };
   if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
     const deadline = AbortSignal.timeout(readTimeLimit);
-    const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read(access, ref.id, { related }));
+    const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read!(access, ref.id, { related }));
     if (item === 'withheld') return { place, problem: 'never read' };
     if (item === 'not kept') return { place, problem: 'not kept' };
     return item ? { place, item } : { place, problem: 'not there' };

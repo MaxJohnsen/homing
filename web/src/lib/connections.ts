@@ -109,6 +109,8 @@ export interface SpaceConnectionsData {
   microsoft: boolean;
   slack?: boolean;
   connectors: ConnectorData[];
+  /** Whether you can connect another system here by its MCP server's address. */
+  services?: boolean;
   /** Whether you look after this Homing, so you're told how to set it up. */
   looksAfter: boolean;
   places: PlaceData[];

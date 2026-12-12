@@ -316,6 +316,19 @@ function connectionActions(spaceId: string): ConnectionActions {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },
+    addService: async (address, name) => {
+      try {
+        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/service`, { address, name });
+        try {
+          sessionStorage.setItem(connectingKey, 'service');
+        } catch {
+          // Without it, what happened is said in Microsoft's words.
+        }
+        location.assign(url);
+      } catch (error) {
+        return { field: error instanceof ApiError ? error.field : undefined, message: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+      }
+    },
     remove: async (placeId) => {
       try {
         await api(`/api/places/${placeId}/remove`, {});

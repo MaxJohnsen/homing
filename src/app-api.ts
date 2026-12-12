@@ -16,7 +16,8 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { choosePlace, entryName, grants, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
+import { choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
+import { serviceAddress } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -1083,10 +1084,13 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
         found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
         const connectors = connectorsData(app.connectors);
+        // Whether a person can add another system by its MCP server's address here.
+        const services = [...app.connectors.values()].some((connector) => connector.auth.addressed && connector.ready);
         json(res, 200, {
           microsoft,
           slack,
           connectors,
+          services,
           // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
           looksAfter: !connectors.length && (await looksAfter()),
           places: found.map((place) => ({
@@ -1199,13 +1203,23 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (!connector) return answer(res, 404, { message: 'Not found.' });
         const body = await readJson(req);
         const again = typeof body.again === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.again) ? body.again.toLowerCase() : undefined;
+        // A system the person names by its address, such as a service's MCP server: the address, and their own name for it, on one line.
+        let named: { at?: string; name?: string } = {};
+        if (connector.auth.addressed && !again) {
+          const at = typeof body.address === 'string' ? serviceAddress(body.address) : undefined;
+          if (!at) return answer(res, 400, { field: 'address', message: 'That isn’t a web address. Copy the address the service gives for its MCP server, such as https://mcp.linear.app/mcp.' });
+          const name = typeof body.name === 'string' ? body.name.trim() : '';
+          if (!name || hides(name) || /[\p{Cc}]/u.test(name)) return answer(res, 400, { field: 'name', message: 'Give it a name, such as Acme’s Linear.' });
+          if (Array.from(name).length > 80) return answer(res, 400, { field: 'name', message: 'Keep the name to 80 characters.' });
+          named = { at, name };
+        }
         try {
           // Letting Homing act for them asks for more, on the system's own page, only when the person asks.
-          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true });
+          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true, ...named });
           if (!address) return answer(res, 404, noSpace);
           json(res, 200, { url: address.toString() });
         } catch (error) {
-          if (error instanceof ConnectRefused) return answer(res, 409, { message: error.message });
+          if (error instanceof ConnectRefused) return answer(res, 409, { ...(connector.auth.addressed && !again && { field: 'address' }), message: error.message });
           throw error;
         }
         break;
@@ -1349,8 +1363,8 @@ function connectionData(connectors: Connectors, connection: Connection) {
   const { id, provider, address, name, status, connectedAt, refreshedAt } = connection;
   const connector = connectors.get(provider);
   const service = connector?.name ?? provider;
-  // Whose page signing in again is on, such as Microsoft's.
-  const vendor = connector?.vendor ?? service;
+  // Whose page signing in again is on, such as Microsoft's, or for a system named by its address, such as a service's MCP server, that address.
+  const vendor = connector?.auth.addressed ? address : (connector?.vendor ?? service);
   // Whether Homing may act with it, or null where there's nothing more to allow.
   const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
   return { id, provider, service, vendor, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
@@ -1363,7 +1377,7 @@ function connectionData(connectors: Connectors, connection: Connection) {
  */
 function connectorsData(connectors: Connectors) {
   return [...connectors.values()]
-    .filter((connector) => connector.ready)
+    .filter((connector) => connector.ready && !connector.auth.addressed)
     .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })) }));
 }
 

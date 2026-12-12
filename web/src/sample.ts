@@ -1158,3 +1158,18 @@ export const cancelProposal: ProposalData = {
   id: 'send-5',
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
 };
+
+// Ana's own Linear, which she added to Acme by the address of its MCP server.
+const sampleLinear: ConnectionData = {
+  id: 'service-linear', provider: 'service', service: 'MCP server', vendor: 'mcp.linear.app/mcp', address: 'mcp.linear.app/mcp', name: 'Acme’s Linear', can: [], acting: null,
+  status: 'connected', connectedAt: '2026-12-12T10:05:00+01:00', refreshedAt: '2026-12-12T10:05:00+01:00',
+};
+
+// Before Ana adds a service in Acme, on a Homing where anyone can.
+export const sampleServices: SpaceConnectionsData = { ...sampleConnections, services: true };
+
+// With Acme's Linear added.
+export const sampleServiceAdded: SpaceConnectionsData = {
+  ...sampleServices,
+  places: [...sampleConnections.places, { id: 'service-acme', kind: 'service', name: 'Acme’s Linear', addedAt: '2026-12-12T10:05:00+01:00', elsewhere: [], connection: sampleLinear, allowed: true, reading: null, neverRead: null }],
+};

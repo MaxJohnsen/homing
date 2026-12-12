@@ -1,0 +1,241 @@
+// Issue #190, piece one, its first part: another system's MCP server becomes a place (spec §7).
+// Ana adds Acme's Linear to Acme by the address of its MCP server, signs in on its own page, and it's
+// a service of hers there: `context` in Acme says it's connected. Cara, her colleague in Acme, and
+// Ben, at Beta, learn nothing of it. Signing in keeps the other side's rules: a code works once, comes
+// back from its own issuer, for its own resource, and a refresh token works once. Homing asks only
+// public https addresses, follows no redirect, and never asks the stand-in that sits on a private
+// address. A server of the era before 2026-07-28 connects too. The servers are stand-ins
+// (test/service.ts).
+
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { accessToken } from '../src/connections.ts';
+import { connectorsFor } from '../src/connectors.ts';
+import { authDatabaseUrl } from '../src/db.ts';
+import { developmentSecret, startServer, type Homing } from '../src/server.ts';
+import { addMember, createSpace } from '../src/spaces.ts';
+import { vault } from '../src/vault.ts';
+import { Assistant, testAssistants } from './assistant.ts';
+import { admin, as, db, member, type Member } from './helpers.ts';
+import { inTestDatabase } from './reset.ts';
+import { guardFor, ServiceStandIn } from './service.ts';
+
+let linear: ServiceStandIn;
+let older: ServiceStandIn;
+let inside: ServiceStandIn;
+let homing: Homing;
+/** The stand-ins Homing may reach. The one inside isn't among them: it stands for a server on a private address. */
+let reachable: ServiceStandIn[] = [];
+const guard = guardFor(() => reachable);
+
+/** Everything Homing wrote to its log while a test ran. */
+let logged: string[] = [];
+const write = { log: console.log, error: console.error, warn: console.warn };
+
+before(async () => {
+  linear = await new ServiceStandIn('linear.service.test').start();
+  older = await new ServiceStandIn('older.service.test', { era: 'legacy' }).start();
+  inside = await new ServiceStandIn('inside.service.test').start();
+  reachable = [linear, older];
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, ...testAssistants, logRequests: true });
+  for (const level of ['log', 'error', 'warn'] as const) console[level] = (...said: unknown[]) => void logged.push(said.map(String).join(' '));
+});
+
+after(async () => {
+  Object.assign(console, write);
+  await homing.close();
+  await Promise.all([linear.close(), older.close(), inside.close()]);
+});
+
+beforeEach(() => {
+  for (const standIn of [linear, older, inside]) standIn.reset();
+  logged = [];
+});
+
+/** Where the person lands back in Homing, after adding a service by its address and signing in on its page, as the stand-in sends them back. */
+async function addService(who: Member, space: string, standIn: ServiceStandIn, name: string, back: { code?: string; iss?: string } = {}): Promise<string | null> {
+  const started = await who.browser.json(`/api/spaces/${space}/connections/service`, { address: standIn.address, name });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const callback = new URL(await standIn.signIn(started.body.url as string, back));
+  const answer = await who.browser.fetch(callback.pathname + callback.search);
+  return answer.headers.get('location');
+}
+
+/** Ana and Cara in Acme, Ben in Beta. */
+async function world() {
+  const [ana, cara, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara'), await member(homing.url, 'Ben')];
+  const acme = await as(ana, async (s) => {
+    const acme = await createSpace(s, { name: 'Acme' });
+    await addMember(s, acme, cara.id);
+    return acme;
+  });
+  const beta = await as(ben, (s) => createSpace(s, { name: 'Beta' }));
+  return { ana, cara, ben, acme, beta };
+}
+
+async function contextFor(who: Member, space: string) {
+  const assistant = new Assistant(homing.url);
+  await assistant.connect(who.browser);
+  const claude = await assistant.open();
+  return (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${space}` })).text;
+}
+
+/** Someone's connections to a service, live ones only. */
+const servicesOf = async (who: Member) => [...await admin<{ id: string; tenant: string; address: string; name: string; status: string }[]>`
+  select id, tenant, address, name, status from connections where person_id = ${who.id} and provider = 'service' and revoked_at is null order by connected_at
+`];
+
+test('Ana adds Acme’s Linear by its address and signs in there, and context in Acme says it’s connected, while Cara in Acme and Ben at Beta learn nothing', async () => {
+  const { ana, cara, ben, acme } = await world();
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
+
+  // Its page was asked for a code with a PKCE challenge, for its own address as the resource, with the scopes its challenge named,
+  // by Homing's client metadata document, which it read.
+  const asked = linear.lastSignIn!;
+  assert.deepEqual(
+    [asked.get('client_id'), asked.get('redirect_uri'), asked.get('code_challenge_method'), asked.get('resource'), asked.get('scope')],
+    [new URL('/oauth/client.json', homing.url).toString(), new URL('/connections/service/callback', homing.url).toString(), 'S256', linear.address, 'read write'],
+  );
+  assert.equal(linear.documentsRead > 0, true);
+  const document = await (await fetch(new URL('/oauth/client.json', homing.url))).json();
+  assert.deepEqual(document, {
+    client_id: new URL('/oauth/client.json', homing.url).toString(),
+    client_name: 'Homing',
+    client_uri: new URL('/', homing.url).toString(),
+    redirect_uris: [new URL('/connections/service/callback', homing.url).toString()],
+    grant_types: ['authorization_code', 'refresh_token'],
+    response_types: ['code'],
+    token_endpoint_auth_method: 'none',
+  });
+  // It spoke MCP with the token, in the newest era, without initialize.
+  assert.ok(linear.asked.filter((one) => one === 'POST /mcp').length >= 2);
+  assert.equal(linear.initialized, 0);
+
+  // A connection of its own, by the server's address, with Ana's name for it, and the place in Acme.
+  const [connection] = await servicesOf(ana);
+  assert.deepEqual([connection.tenant, connection.address, connection.name, connection.status], [linear.address, `linear.service.test:${linear.port}/mcp`, 'Acme’s Linear', 'connected']);
+  const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
+  assert.equal(listed.services, true);
+  assert.deepEqual(listed.places.map((place: { kind: string; name: string; connection: { provider: string; address: string; vendor: string; can: string[] } }) =>
+    [place.kind, place.name, place.connection.provider, place.connection.address, place.connection.vendor, place.connection.can]), [
+    ['service', 'Acme’s Linear', 'service', `linear.service.test:${linear.port}/mcp`, `linear.service.test:${linear.port}/mcp`, []],
+  ]);
+
+  const context = await contextFor(ana, acme);
+  assert.ok(
+    context.includes(
+      `The user's service "Acme’s Linear" in Acme (space:${acme}), through its own MCP server at linear.service.test:${linear.port}/mcp, is connected to Homing, but nothing in it can be reached through Homing yet.`,
+    ),
+    context,
+  );
+
+  // Cara shares Acme with Ana, and Ben works elsewhere: neither sees it, or that it's there.
+  for (const [intruder, space] of [[cara, acme], [ben, ben.personalSpaceId]] as const) {
+    const theirs = (await intruder.browser.json(`/api/spaces/${space}/connections`)).body;
+    assert.deepEqual(theirs.places, []);
+    assert.deepEqual((await intruder.browser.json('/api/connections')).body.connections, []);
+    assert.ok(!(await contextFor(intruder, space)).includes('Linear'));
+  }
+  assert.equal((await ben.browser.json(`/api/spaces/${acme}/connections`)).status, 404);
+});
+
+test('a code used twice, a wrong issuer and a resource that isn’t the server’s own connect nothing', async () => {
+  const { ana, acme } = await world();
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
+  const used = linear.codesIssued.at(-1)!;
+
+  // Back from a second sign-in with the code the first one used: the server refuses it, so that sign-in expired.
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear again', { code: used }), `/spaces/${acme}/connections?connection=expired`);
+  // Back with another issuer than the server's, as in a mix-up: the code never goes to the server.
+  const redeemed = linear.asked.filter((one) => one === 'POST /token').length;
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear again', { iss: 'https://elsewhere.service.test' }), `/spaces/${acme}/connections?connection=failed`);
+  assert.equal(linear.asked.filter((one) => one === 'POST /token').length, redeemed);
+
+  // Metadata that names another server's address as the resource: Homing never sends anyone to sign in.
+  linear.resourceNamed = 'https://other.service.test/mcp';
+  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear again' });
+  assert.deepEqual([started.status, started.body], [409, { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }]);
+
+  assert.deepEqual((await servicesOf(ana)).map((one) => one.name), ['Acme’s Linear']);
+  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places.length, 1);
+});
+
+test('a refresh token used twice never marks the connection, and no token is in any answer or log', async () => {
+  const { ana, acme } = await world();
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
+  const [{ id }] = await servicesOf(ana);
+  const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard } }) };
+
+  // Its token runs out: two uses at once share one refresh, and the next uses the refresh token that one gave.
+  for (const uses of [2, 1]) {
+    await admin`update credentials set access_expires_at = now() - interval '1 minute' where connection_id = ${id}`;
+    const tokens = await Promise.all(Array.from({ length: uses }, () => accessToken(broker, ana.id, id)));
+    assert.equal(new Set(tokens).size, 1);
+    assert.ok(linear.issued.includes(tokens[0]));
+  }
+  assert.equal(linear.refreshedAgain, 0);
+  assert.equal(linear.asked.filter((one) => one === 'POST /token').length, 3);
+  assert.equal((await servicesOf(ana))[0].status, 'connected');
+
+  // Nothing Homing answers or logs holds a token, of those the server issued.
+  const answers = [
+    JSON.stringify((await ana.browser.json(`/api/spaces/${acme}/connections`)).body),
+    JSON.stringify((await ana.browser.json('/api/connections')).body),
+    await contextFor(ana, acme),
+  ];
+  for (const token of linear.issued) {
+    for (const text of [...answers, ...logged]) assert.ok(!text.includes(token), 'a token was in an answer or the log');
+  }
+});
+
+test('metadata naming a private address, a redirect, plain http and an address that resolves to a private one are refused, and the server on a private address is never asked', async () => {
+  const { ana, acme } = await world();
+  const add = (address: string) => ana.browser.json(`/api/spaces/${acme}/connections/service`, { address, name: 'Acme’s Linear' });
+  const inside_ = 'That address is inside a private network, or leads there, and Homing never asks anything there.';
+
+  // Linear's metadata names the server inside as its authorization server.
+  linear.authorizationServer = inside.issuer;
+  assert.deepEqual([(await add(linear.address)).body.message], [inside_]);
+  linear.reset();
+  // Linear's address sends Homing on to the server inside.
+  linear.redirectTo = inside.address;
+  assert.deepEqual([(await add(linear.address)).body.message], ['That address sends Homing somewhere else, which it never follows. Use the address the service gives for its MCP server.']);
+  linear.reset();
+  // The server inside, asked directly, and a name that resolves to a private address.
+  assert.deepEqual([(await add(inside.address)).body.message], [inside_]);
+  assert.deepEqual([(await add('https://private.service.test/mcp')).body.message], [inside_]);
+  // Plain http, even to Linear itself, and something that isn't a web address.
+  assert.deepEqual((await add(linear.address.replace('https:', 'http:'))).body, { field: 'address', message: 'Homing connects only to an address that starts with https://.' });
+  assert.deepEqual((await add('mcp.linear.app')).body, { field: 'address', message: 'That isn’t a web address. Copy the address the service gives for its MCP server, such as https://mcp.linear.app/mcp.' });
+
+  assert.deepEqual(inside.asked, []);
+  assert.deepEqual(await servicesOf(ana), []);
+});
+
+test('a server that takes only registered clients says so, and connects nothing', async () => {
+  const { ana, acme } = await world();
+  linear.registeredOnly = true;
+  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  assert.deepEqual([started.status, started.body.message], [409, 'That server takes only apps registered with it in advance, so Homing can’t connect to it.']);
+  assert.deepEqual(await servicesOf(ana), []);
+});
+
+test('a server of the era before 2026-07-28 connects, with initialize and a session', async () => {
+  const { ana, acme } = await world();
+  assert.equal(await addService(ana, acme, older, 'Our old tracker'), `/spaces/${acme}/connections?connection=connected`);
+  assert.ok(older.initialized >= 1);
+  assert.deepEqual((await servicesOf(ana)).map((one) => [one.name, one.status]), [['Our old tracker', 'connected']]);
+});
+
+test('signing in again keeps the service, its name and its place', async () => {
+  const { ana, acme } = await world();
+  assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
+  const [{ id }] = await servicesOf(ana);
+  await admin`update connections set status = 'needs attention' where id = ${id}`;
+  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { again: id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const callback = new URL(await linear.signIn(started.body.url as string));
+  assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+  assert.deepEqual((await servicesOf(ana)).map((one) => [one.id, one.name, one.status]), [[id, 'Acme’s Linear', 'connected']]);
+  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places.length, 1);
+});

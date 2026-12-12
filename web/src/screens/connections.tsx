@@ -1,11 +1,11 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { cn } from 'cn';
 import { Check, Copy, Hash, Lock, Plug, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
 import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
 import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
-import { FieldError } from '@/components/ui/field';
+import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
@@ -16,6 +16,8 @@ import type { SpaceData } from '@/lib/spaces';
 export interface ConnectionActions {
   /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
   connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
+  /** Sends you to a service's own page to sign in, after Homing found it at the address of its MCP server, with your name for it, or says why it can't, and about which field. */
+  addService: (address: string, name: string) => Promise<{ field?: string; message: string } | undefined>;
   /** Stops using something of yours in this space. The account stays connected. */
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
@@ -71,6 +73,14 @@ const notices = (vendor: string, chosen?: string, more?: string): Record<Connect
   },
 });
 
+/** What's said after coming back from a service's own page, where it differs from the rest: the service isn't Homing's to vouch for. */
+const serviceNotices: Partial<Record<ConnectionNotice, { text: ReactNode; problem: boolean }>> = {
+  connected: { text: 'Connected. Only you see it.', problem: false },
+  declined: { text: 'Nothing was connected, because the service didn’t let Homing in.', problem: true },
+  failed: { text: 'The service didn’t connect, so nothing changed. Try again, and if it keeps happening, check the address with whoever runs the service.', problem: true },
+  unreachable: { text: 'Homing couldn’t reach the service, so nothing was connected. Try again in a moment.', problem: true },
+};
+
 /** Notices that open the places to choose, such as repositories, since choosing is what comes next. */
 const choosingNext: (ConnectionNotice | undefined)[] = ['connected', 'more', 'requested'];
 
@@ -83,7 +93,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
   // Said in the words of the service the person went to, or when the browser didn't keep which, the one where you let Homing reach more, or Microsoft's.
   const went = data.connectors.find((connector) => connector.id === from) ?? (notice === 'more' || notice === 'requested' ? data.connectors.find((connector) => connector.chosen.some((kind) => kind.more)) : undefined);
   const reached = went?.chosen.find((kind) => kind.more);
-  const shown = notice && notices(went?.vendor ?? 'Microsoft', went?.chosen.length ? placesOf(went) : undefined, went && reached ? moreAddress(went.id, space, reached.kind) : undefined)[notice];
+  const shown = notice && ((from === 'service' && serviceNotices[notice]) || notices(went?.vendor ?? 'Microsoft', went?.chosen.length ? placesOf(went) : undefined, went && reached ? moreAddress(went.id, space, reached.kind) : undefined)[notice]);
   return (
     <div className="flex max-w-2xl flex-col gap-10">
       <Section
@@ -120,7 +130,8 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
           />
         ),
       )}
-      {data.connectors.length === 0 && <NotSetUp looksAfter={data.looksAfter} />}
+      {data.services && <AddService space={space} first={!data.places.some((place) => place.kind === 'service')} add={actions?.addService} />}
+      {data.connectors.length === 0 && (!data.services || data.looksAfter) && <NotSetUp looksAfter={data.looksAfter} services={Boolean(data.services)} />}
     </div>
   );
 }
@@ -158,7 +169,9 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
             <OnlyYou />
           </div>
           <span className="text-sm text-pretty text-muted-foreground">
-            {place.name
+            {place.kind === 'service'
+              ? `Service, through its MCP server at ${connection.address}. Connected on ${dateOf(connection.connectedAt)}.`
+              : place.name
               ? `${connection.service} ${place.kind}, through your account ${connection.address}.${first ? mayDo(connection) : ''} Added on ${dateOf(place.addedAt)}.`
               : first ? `${whatItIs(place)} Connected on ${dateOf(connection.connectedAt)}.` : `${connection.service} ${place.kind}. Added on ${dateOf(place.addedAt)}.`}
             {place.reading && ` Your assistant has read it in order from ${dateOf(place.reading.began)} up to ${dateOf(place.reading.reached)}.`}
@@ -690,6 +703,64 @@ function ConnectSlack({ space, connect }: { space: SpaceData; connect?: Connecti
   );
 }
 
+/**
+ * Connecting another system here, only for you, by the address of its MCP server, such as Linear's,
+ * and your own name for it, then signing in on its own page. Whoever runs the server sees what your
+ * assistant asks it, which it says before you go.
+ */
+function AddService({ space, first, add }: { space: SpaceData; first: boolean; add?: ConnectionActions['addService'] }) {
+  const [address, setAddress] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<{ field?: string; message: string }>();
+  const go = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!add) return;
+    setBusy(true);
+    setProblem(undefined);
+    const answer = await add(address, name);
+    // On its way to the service, the page stays busy until it's gone.
+    if (answer) {
+      setProblem(answer);
+      setBusy(false);
+    }
+  };
+  return (
+    <Section
+      title={first ? 'Connect a service' : 'Connect another service'}
+      tone="raised"
+      description="Connect another system, such as Linear, Notion or Tripletex, by the address of its MCP server, then sign in on its own page. Whoever runs that server sees everything your assistant asks it through Homing, so connect only a server you trust with that."
+    >
+      <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
+        <span className="flex items-center gap-2 text-base font-semibold">
+          <Lock aria-hidden="true" className="size-4 text-private-foreground" />
+          Only for me
+        </span>
+        <span className="pl-6 text-sm text-muted-foreground">
+          {space.private ? 'Nobody else can see it.' : `Nobody else in ${space.name} can see it, what Homing reads from it, or that it’s connected.`}
+        </span>
+      </div>
+      <form className="flex flex-col gap-4" onSubmit={go} noValidate>
+        <Field data-invalid={problem?.field === 'address' || undefined}>
+          <FieldLabel htmlFor="service-address">Address of its MCP server</FieldLabel>
+          <Input id="service-address" type="url" inputMode="url" autoComplete="off" spellCheck={false} className="h-11" value={address} maxLength={500} placeholder="https://mcp.linear.app/mcp" onChange={(event) => setAddress(event.target.value)} aria-invalid={problem?.field === 'address' || undefined} disabled={busy} />
+        </Field>
+        <Field data-invalid={problem?.field === 'name' || undefined}>
+          <FieldLabel htmlFor="service-name">Your name for it</FieldLabel>
+          <Input id="service-name" autoComplete="off" className="h-11" value={name} maxLength={80} placeholder={space.personal ? 'My Linear' : `${space.name}’s Linear`} onChange={(event) => setName(event.target.value)} aria-invalid={problem?.field === 'name' || undefined} disabled={busy} />
+        </Field>
+        <div>
+          <Button type="submit" variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy || !address.trim() || !name.trim()}>
+            <ServiceMark provider="service" />Connect service
+          </Button>
+        </div>
+      </form>
+      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening the service’s sign-in…</p>}
+      {problem && <FieldError>{problem.message}</FieldError>}
+    </Section>
+  );
+}
+
 /** What you choose at a service, as Homing words it: "repositories". */
 const placesOf = (connector: ConnectorData) => listed(connector.chosen.map((kind) => kind.places));
 
@@ -909,12 +980,12 @@ function ServiceMark({ provider }: { provider?: string }) {
 }
 
 /** Without Microsoft set up, whoever looks after Homing learns how, and nobody is offered what can't work. */
-function NotSetUp({ looksAfter }: { looksAfter: boolean }) {
+function NotSetUp({ looksAfter, services }: { looksAfter: boolean; services: boolean }) {
   if (!looksAfter) {
     return <p className="text-base">Nothing can be connected on this Homing yet. Whoever looks after it can set up Microsoft 365.</p>;
   }
   return (
-    <Section title="Microsoft 365 isn’t set up yet" tone="raised" description="To let people connect their Microsoft 365 or Outlook.com mailbox, register this Homing with Microsoft and add its settings. Until then, nobody can connect anything here.">
+    <Section title="Microsoft 365 isn’t set up yet" tone="raised" description={`To let people connect their Microsoft 365 or Outlook.com mailbox, register this Homing with Microsoft and add its settings. Until then, ${services ? 'people can connect only a service, by its MCP server' : 'nobody can connect anything here'}.`}>
       <a href={deploymentGuide} target="_blank" rel="noreferrer" className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
         How to set it up
       </a>
@@ -971,9 +1042,9 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
       <div className="flex items-center gap-3">
         <ServiceMark provider={connection.provider} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <span className="text-base font-semibold [overflow-wrap:anywhere]">{connection.address}</span>
+          <span className="text-base font-semibold [overflow-wrap:anywhere]">{connection.provider === 'service' ? (connection.name ?? connection.address) : connection.address}</span>
           <span className="text-sm text-pretty text-muted-foreground">
-            {connection.service}.{' '}
+            {connection.provider === 'service' ? `Service, through its MCP server at ${connection.address}` : connection.service}.{' '}
             {spaces.length === 0 ? 'Not used in any space now.' : (
               <>
                 Used in{' '}

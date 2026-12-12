@@ -18,6 +18,8 @@ import { approvalCard, askedOf, mcpServer } from './mcp.ts';
 import { githubFromEnvironment, type GitHubSettings } from './github.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
+import type { Guard } from './guard.ts';
+import { clientDocument, clientDocumentPath } from './service.ts';
 import { slackFromEnvironment, type SlackSettings } from './slack.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
@@ -61,6 +63,8 @@ export interface ServerOptions {
   github?: GitHubSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
+  /** How requests to a service's MCP server, and the addresses it names, are checked. By default only public addresses, which tests widen to their stand-in. */
+  guard?: Guard;
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
   model?: ModelSettings | null;
 }
@@ -81,7 +85,8 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
   const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
   const github = options.github === undefined ? githubFromEnvironment() : (options.github ?? undefined);
-  const connectors = connectorsFor({ microsoft, slack, github }, options.connectors);
+  // Services read Homing's address once it listens, as their sign-in needs it.
+  const connectors = connectorsFor({ microsoft, slack, github, service: { home: () => app!.url, guard: options.guard } }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
@@ -118,6 +123,9 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
         }
         const info: AuthInfo = { token: principal.token, clientId: principal.agent, scopes: [], extra: { principal } };
         await mcp(Object.assign(req, { auth: info }) as IncomingMessage & { auth: AuthInfo }, res);
+      } else if (path === clientDocumentPath) {
+        // How Homing introduces itself to a service's MCP server, which reads it while someone signs in there.
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=3600' }).end(JSON.stringify(clientDocument(app.url)));
       } else if (path.startsWith('/api/auth/') || path.startsWith('/.well-known/')) {
         if (authEndpoints.has(`${req.method} ${path}`)) await auth(req, res);
         else res.writeHead(404).end();
