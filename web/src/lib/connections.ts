@@ -37,8 +37,24 @@ export interface PlaceData {
   /** What Homing did there for you lately, newest first. */
   done?: DoneData[];
   /** For a mailbox: the signature Homing adds below what it writes there, or null for none. */
-  signature?: string | null;
+  signature?: SignatureData | null;
 }
+
+/**
+ * A mailbox's signature: its text, line by line, and unless it's plain text, its HTML, which shows
+ * its images by their content ids, each with its type and bytes in base64.
+ */
+export interface SignatureData {
+  text: string;
+  html: string | null;
+  images: { id: string; type: string; data: string }[];
+}
+
+/** A signature Homing found in the emails you sent, and how many of its images it left out. */
+export type SuggestedSignature = SignatureData & { left: number };
+
+/** A signature as you save it: written as text, or a suggestion's HTML with its images. */
+export type SavedSignature = { text: string } | { html: string; images: { id: string; data: string }[] };
 
 /**
  * Something Homing did in a place for you: the action, such as mail.move, or send for an email you

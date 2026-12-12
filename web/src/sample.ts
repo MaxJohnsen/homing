@@ -1,4 +1,4 @@
-import type { ConnectedAccountsData, ConnectionData, ConnectorData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
+import type { ConnectedAccountsData, ConnectionData, ConnectorData, PlaceToChooseData, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
@@ -124,8 +124,17 @@ export const sampleConnections: SpaceConnectionsData = {
   }],
 };
 
-/** The signature at the end of Ana's latest sent email, which Homing suggests for her mailbox. */
-export const sampleSignature = 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567';
+/** The signature the emails Ana sent lately share, Acme's logo beside her name, which Homing suggests for her mailbox. */
+export const sampleSignature: SuggestedSignature = {
+  text: 'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\nacme.no',
+  html: '<div><p><span style="color: #1F3864">Med vennlig hilsen</span></p><table><tr><td><img width="56" height="56" src="cid:logo@acme"></td>'
+    + '<td><b><span style="color: #1F3864">Ana Berg</span></b><br>Project manager, Acme AS<br><a href="https://acme.no">acme.no</a></td></tr></table></div>',
+  images: [{ id: 'logo@acme', type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAYAAACohjseAAAA/UlEQVR42u3awQ3DMAwDwGzSNTpQ91/BffXRAm1lg6IpUwL8ChLkwk9g8xpjXCev1Iff7o8RWWWAURATLAXLgErCkFBpGAJaBreKLANbhZbEzSDL4qLI0rgI0hdYBfcPeQTuF9IPWBX3DUkFvmYbkPB104GfSHp67BTp6bFT3JIeM8UGZuGykW/AHemxUtyaHiPFBiJxkWsNVABGAAxkA7NwLCQNODPSQNTAgSikEhD+L4qeEkDGvRQg4gXRSOiWRdZI7MlkDxS4glQDQvdFWQMFTvZbpIB9NmFzfNYnvKcAjy8hWNRILIpAFlUumzKeRZ3SphBrU2m2KaUrrifcOyyRTw9FXwAAAABJRU5ErkJggg==' }],
+  left: 0,
+};
+
+/** A signature Ana wrote as text. */
+export const samplePlainSignature: SignatureData = { text: 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567', html: null, images: [] };
 
 // Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
 export const sampleSlack: SpaceConnectionsData = {

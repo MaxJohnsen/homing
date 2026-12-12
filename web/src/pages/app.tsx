@@ -28,7 +28,7 @@ import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
-import { connectionNotices, type PlaceToChooseData, type SpaceConnectionsData } from '@/lib/connections';
+import { connectionNotices, type PlaceToChooseData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
 
@@ -336,14 +336,14 @@ function connectionActions(spaceId: string): ConnectionActions {
     },
     suggestSignature: async (placeId) => {
       try {
-        return (await api<{ suggestion: string | null }>(`/api/places/${placeId}/signature`)).suggestion;
+        return (await api<{ suggestion: SuggestedSignature | null }>(`/api/places/${placeId}/signature`)).suggestion;
       } catch {
         return null;
       }
     },
-    signature: async (placeId, text) => {
+    signature: async (placeId, saved) => {
       try {
-        await api(`/api/places/${placeId}/signature`, { text });
+        await api(`/api/places/${placeId}/signature`, saved);
         await reload(`/api/spaces/${spaceId}/connections`);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) await reload(`/api/spaces/${spaceId}/connections`);

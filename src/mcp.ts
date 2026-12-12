@@ -62,7 +62,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Value, Waits, Words } from './connectors.ts';
-import { mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { endsWithSignature, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -4046,11 +4046,13 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       ({ place, id: email } = await mailboxOfEmail(broker, principal, asked.email));
     }
     // The mailbox's signature below the text, once, which Homing reads for the user, never giving it to the assistant.
-    const signature = await withPrincipal(broker.sql, { person: principal.person }, (s) => signatureOf(s, place.place));
-    const text = signed(own, signature);
+    const saved = await withPrincipal(broker.sql, { person: principal.person }, (s) => signatureOf(s, place.place));
+    const signature = saved && !endsWithSignature(own, saved.text) ? saved : null;
+    // The text as the card shows it, the signature's text below it.
+    const text = signature ? signed(own, signature.text) : own;
     const compose: Compose = asked.kind === 'new'
-      ? { kind: 'new', from: place.address, to, cc, bcc, subject, text }
-      : asked.kind === 'forward' ? { kind: 'forward', from: place.address, email: email!, to, cc, bcc, text } : { kind: asked.kind, from: place.address, email: email!, cc, bcc, text };
+      ? { kind: 'new', from: place.address, signature, to, cc, bcc, subject, text: own }
+      : asked.kind === 'forward' ? { kind: 'forward', from: place.address, signature, email: email!, to, cc, bcc, text: own } : { kind: asked.kind, from: place.address, signature, email: email!, cc, bcc, text: own };
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
     if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));

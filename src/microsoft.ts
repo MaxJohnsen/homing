@@ -19,7 +19,8 @@ import {
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Taken, Tokens } from './connectors.ts';
-import { emailFound, emailItem, mailbox, mailOfText, namesFolders, quotesAnother, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type Where } from './mail.ts';
+import { emailFound, emailItem, htmlOfText, imageTypeOf, mailbox, mailOfText, namesFolders, signatureHtmlLength, signatureImages, signatureLength, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type SignatureImage, type SignatureSuggested, type Where } from './mail.ts';
+import { sharedEnding, signatureOfHtml } from './signature-html.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 import { isZone, offsetIn, wallTime } from './times.ts';
 
@@ -238,7 +239,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread);
         },
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
-        lastSent: async (access) => lastSent(await boxOf(access)),
+        signature: async (access) => ownSignature(await boxOf(access)),
         inOrder: {
           standard,
           parts: partsSaid,
@@ -742,25 +743,47 @@ async function inTurn<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[
   return done;
 }
 
+/** How many of the newest emails in Sent Items a signature is looked for in. */
+const signatureFrom = 10;
+
 /**
- * What the account's owner wrote in their latest email in Sent Items that isn't on the never-read
- * list, as text, without the thread it quotes, or null when there's none or Homing can't tell it
- * from what it quotes: the newest few of the last year are placed as reading places them, and the
- * text of one is read.
+ * The signature the account's owner's newest emails in Sent Items share, with its images, as a
+ * suggestion, or null when they share none: the newest ten of the last year, in one request, each
+ * with Graph's part of it that's its own, as HTML, without what's on the never-read list, and the
+ * signature their own parts end with (`sharedEnding`). Its images are the inline attachments of the
+ * newest email that ends with it, by their content ids: each listed, and fetched only when Graph's
+ * size for it is within the most an image may be. One larger, or past the most a signature shows,
+ * or that isn't PNG, JPEG or GIF, is left out, and counted.
  */
-async function lastSent(box: Mailbox): Promise<string | null> {
+async function ownSignature(box: Mailbox): Promise<SignatureSuggested | null> {
   const filter = `receivedDateTime ge ${graphTime(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000))}`;
-  const { value } = pageOf(await box.get(`/v1.0/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=5&$select=${lineFields}`));
-  const [newest] = (await keptOf(box, value)).kept;
-  if (!newest) return null;
-  const message = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(newest.message.id as string)}?$select=id,body,uniqueBody`, [immutableIds, textBody]));
-  const textIn = (body: unknown) => {
+  const { value } = pageOf(await box.get(`/v1.0/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${signatureFrom}&$select=${lineFields},uniqueBody`, [immutableIds]));
+  const { kept } = await keptOf(box, value);
+  const htmlIn = (body: unknown) => {
     const { contentType, content } = (body ?? {}) as { contentType?: unknown; content?: unknown };
-    return typeof content !== 'string' ? null : contentType === 'html' ? textOf(content) : content;
+    return typeof content !== 'string' ? '' : contentType === 'html' ? content : htmlOfText(content);
   };
-  // Without Graph's text of what's new in it, the whole of it only when it quotes nothing, whose signature would be another's.
-  const whole = textIn(message.body);
-  return textIn(message.uniqueBody) ?? (whole && !quotesAnother(whole) ? whole : null);
+  const found = sharedEnding(kept.map(({ message }) => htmlIn(message.uniqueBody)), { text: signatureLength, html: signatureHtmlLength });
+  if (!found) return null;
+  const shown = [...new Set(found.images.map((id) => id.toLowerCase()))];
+  const images = new Map<string, SignatureImage>();
+  if (shown.length) {
+    const path = `/v1.0/me/messages/${encodeURIComponent(kept[found.email].message.id as string)}`;
+    const wanted = new Set(shown.slice(0, signatureImages.most));
+    const { value: attachments } = await attachmentsOn(box, path);
+    for (const listed of attachments.filter((one) => one.isInline === true && typeof one.size === 'number' && one.size <= signatureImages.bytes + sizeMargin)) {
+      if (images.size === wanted.size) break;
+      if (typeof listed.id !== 'string' || !graphIds.test(listed.id)) continue;
+      const file = await box.get(`${path}/attachments/${encodeURIComponent(listed.id)}`);
+      const id = typeof file.contentId === 'string' ? file.contentId.replace(/^<|>$/g, '') : '';
+      if (!wanted.has(id.toLowerCase()) || typeof file.contentBytes !== 'string') continue;
+      const bytes = Buffer.from(file.contentBytes, 'base64');
+      const type = imageTypeOf(bytes);
+      if (type && bytes.length <= signatureImages.bytes) images.set(id.toLowerCase(), { id, type, bytes });
+    }
+  }
+  const signature = signatureOfHtml(found.html, (id) => (images.has(id.toLowerCase()) ? `cid:${images.get(id.toLowerCase())!.id}` : null));
+  return { text: signature.text, html: signature.html, images: [...images.values()], left: shown.length - images.size };
 }
 
 /**
@@ -1210,21 +1233,34 @@ const addressed = (addresses: string[]) => recipients(addresses.map((address) =>
  * Writes an email as a draft in the mailbox, never sending it: a new one, or a reply or forward of
  * an email that isn't on the never-read list, which Exchange makes with the thread quoted below the
  * text. The text goes as HTML in the one font Homing writes mail in, escaped, so it reads as
- * written. Those added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
+ * written, with the mailbox's signature below it, if it gets one, and the images it shows as images
+ * in the text: a new email's in the request that makes it, a reply's or forward's right after. Those
+ * added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
  * back its own draft: its recipients, subject, link and the attachments it takes along, and the
  * fingerprint sending checks it against, never keeping its text. A forward of an email with an
  * attachment whose name hides characters isn't written at all.
  */
 async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withheld' | undefined> {
   let quoting: Quoting | null = null;
+  // The signature's images, shown in its HTML by their content ids, as images in the text.
+  const images = (input.signature?.html ? input.signature.images : []).map((image, at) => ({
+    '@odata.type': `#${fileAttachment}`,
+    name: `signature-${at + 1}.${image.type.slice('image/'.length).replace('jpeg', 'jpg')}`,
+    contentType: image.type,
+    contentBytes: image.bytes.toString('base64'),
+    contentId: image.id,
+    isInline: true,
+  }));
   let created: Record<string, unknown>;
   if (input.kind === 'new') {
     created = await box.change('POST', '/v1.0/me/messages', {
       subject: input.subject,
-      body: { contentType: 'HTML', content: mailOfText(input.text) },
+      body: { contentType: 'HTML', content: mailOfText(input.text, input.signature) },
       toRecipients: addressed(input.to),
       ccRecipients: addressed(input.cc),
       bccRecipients: addressed(input.bcc),
+      // The signature's images with it, so the draft is never without them.
+      ...(images.length && { attachments: images }),
     });
   } else {
     const found = await toActOn(box, input.email, { attachments: input.kind === 'forward' });
@@ -1233,13 +1269,15 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
     quoting = { from: found.from, at: found.at, subject: found.subject };
     const how = { reply: 'createReply', 'reply all': 'createReplyAll', forward: 'createForward' }[input.kind];
     created = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(input.email)}/${how}`, {
-      comment: mailOfText(input.text),
+      comment: mailOfText(input.text, input.signature),
       ...(input.kind === 'forward' && { toRecipients: addressed(input.to) }),
     });
   }
   const id = created.id;
   if (typeof id !== 'string' || !graphIds.test(id)) throw new MicrosoftUnreachable('Graph');
   const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
+  // A reply or forward takes only a comment as it's made, so the signature's images follow, one by one.
+  if (input.kind !== 'new') for (const image of images) await box.change('POST', `${path}/attachments`, image);
   if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
     // Whoever the draft has stays exactly as Exchange gave them.
     const already = (value: unknown) => (Array.isArray(value) ? value : []);
