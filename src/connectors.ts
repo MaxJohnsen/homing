@@ -85,17 +85,21 @@ export interface OAuth {
   /**
    * For a system the person names by its address, such as a service's MCP server: its sign-in page is
    * found by asking it there, the address is its connection's tenant, and since it doesn't say which
-   * account signed in, each one the person adds is an account of its own, by the name they give it,
-   * until they sign in again for it. Every use of its sign-in gets the address as at.
+   * account signed in, the person has one connection to each address, by the name they give it.
+   * Every use of its sign-in gets the address as at.
    */
   addressed?: boolean;
-  /** The system's sign-in page, for this attempt only, asking for these permissions. */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string }): URL | Promise<URL>;
+  /**
+   * The system's sign-in page, for this attempt only, asking for these permissions, and for one found
+   * by asking it, what redeeming the code must hold to, such as where the page is, kept with the attempt.
+   */
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string }): URL | Promise<URL | { page: URL; kept: string }>;
   /**
    * The account behind the code that came back, and its sign-in, for the permissions the attempt
-   * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207).
+   * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207),
+   * and what signing in kept with the attempt.
    */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null }): Promise<Grant>;
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string }): Promise<Grant>;
   /**
    * Who the account is, as the system names it, and the places connecting adds at once: the
    * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.

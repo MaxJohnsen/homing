@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
+import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceStep, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -16,8 +16,12 @@ import type { SpaceData } from '@/lib/spaces';
 export interface ConnectionActions {
   /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
   connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
-  /** Sends you to a service's own page to sign in, after Homing found it at the address of its MCP server, with your name for it, or says why it can't, and about which field. */
-  addService: (address: string, name: string) => Promise<{ field?: string; message: string } | undefined>;
+  /**
+   * Asks to connect a service here: by the address of its MCP server and your name for it, which
+   * comes to where you'll sign in, or the service of yours there already; one of yours added here
+   * too; or signing in to one again. Or why not, and about which field.
+   */
+  service: (ask: { address: string; name: string } | { use: string } | { again: string }) => Promise<ServiceStep>;
   /** Stops using something of yours in this space. The account stays connected. */
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
@@ -130,7 +134,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
           />
         ),
       )}
-      {data.services && <AddService space={space} first={!data.places.some((place) => place.kind === 'service')} add={actions?.addService} />}
+      {data.services && <AddService space={space} first={!data.places.some((place) => place.kind === 'service')} ask={actions?.service} />}
       {data.connectors.length === 0 && (!data.services || data.looksAfter) && <NotSetUp looksAfter={data.looksAfter} services={Boolean(data.services)} />}
     </div>
   );
@@ -150,6 +154,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
   const [removing, setRemoving] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [signIn, setSignIn] = useState<ServiceSignIn>();
   const opener = useRef<HTMLButtonElement>(null);
   const run = async (action: () => Promise<string | undefined>) => {
     setBusy(true);
@@ -158,6 +163,13 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
     setProblem(answer);
     return answer;
   };
+  // A service says where you'll sign in before you go.
+  const signInAgain = () => run(async () => {
+    if (place.kind !== 'service') return actions?.connect(connection.id, false, connection.provider);
+    const step = await actions?.service({ again: connection.id });
+    if (step && 'signIn' in step) setSignIn(step.signIn);
+    return step && 'problem' in step ? step.problem.message : undefined;
+  });
   const elsewhere = listed(place.elsewhere.map((other) => (other.personal ? 'your personal space' : other.name)));
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3">
@@ -197,10 +209,11 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {notAllowed(place) && (
         <p className="text-sm text-destructive">Microsoft no longer lets Homing act for you, so it isn’t used until you allow it again.</p>
       )}
-      {actions && !removing && (
+      {signIn && <SignInAt signIn={signIn} server={connection.address} cancel={() => setSignIn(undefined)} />}
+      {actions && !removing && !signIn && (
         <div className="flex flex-wrap gap-2">
           {connection.status === 'needs attention' && (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, false, connection.provider))}>Sign in again</Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={signInAgain}>Sign in again</Button>
           )}
           {notAllowed(place) && (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.connect(connection.id, true))}>Let Homing act for you</Button>
@@ -706,25 +719,33 @@ function ConnectSlack({ space, connect }: { space: SpaceData; connect?: Connecti
 /**
  * Connecting another system here, only for you, by the address of its MCP server, such as Linear's,
  * and your own name for it, then signing in on its own page. Whoever runs the server sees what your
- * assistant asks it, which it says before you go.
+ * assistant asks it, which it says before you go, and before you go, where you'll sign in. A server
+ * you connected already is offered instead, to add here as well or to sign in to again.
  */
-function AddService({ space, first, add }: { space: SpaceData; first: boolean; add?: ConnectionActions['addService'] }) {
+function AddService({ space, first, ask }: { space: SpaceData; first: boolean; ask?: ConnectionActions['service'] }) {
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ field?: string; message: string }>();
-  const go = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!add) return;
+  const [step, setStep] = useState<ServiceStep>();
+  const asking = async (what: Parameters<ConnectionActions['service']>[0]) => {
+    if (!ask) return;
     setBusy(true);
     setProblem(undefined);
-    const answer = await add(address, name);
-    // On its way to the service, the page stays busy until it's gone.
-    if (answer) {
-      setProblem(answer);
-      setBusy(false);
-    }
+    const answer = await ask(what);
+    setBusy(false);
+    if ('problem' in answer) setProblem(answer.problem);
+    else if ('added' in answer) {
+      setStep(undefined);
+      setAddress('');
+      setName('');
+    } else setStep(answer);
   };
+  const go = (event: FormEvent) => {
+    event.preventDefault();
+    void asking({ address, name });
+  };
+  const existing = step && 'existing' in step ? step.existing : undefined;
   return (
     <Section
       title={first ? 'Connect a service' : 'Connect another service'}
@@ -743,21 +764,55 @@ function AddService({ space, first, add }: { space: SpaceData; first: boolean; a
       <form className="flex flex-col gap-4" onSubmit={go} noValidate>
         <Field data-invalid={problem?.field === 'address' || undefined}>
           <FieldLabel htmlFor="service-address">Address of its MCP server</FieldLabel>
-          <Input id="service-address" type="url" inputMode="url" autoComplete="off" spellCheck={false} className="h-11" value={address} maxLength={500} placeholder="https://mcp.linear.app/mcp" onChange={(event) => setAddress(event.target.value)} aria-invalid={problem?.field === 'address' || undefined} disabled={busy} />
+          <Input id="service-address" type="url" inputMode="url" autoComplete="off" spellCheck={false} className="h-11" value={address} maxLength={500} placeholder="https://mcp.linear.app/mcp" onChange={(event) => setAddress(event.target.value)} aria-invalid={problem?.field === 'address' || undefined} disabled={busy || Boolean(step)} />
         </Field>
         <Field data-invalid={problem?.field === 'name' || undefined}>
           <FieldLabel htmlFor="service-name">Your name for it</FieldLabel>
-          <Input id="service-name" autoComplete="off" className="h-11" value={name} maxLength={80} placeholder={space.personal ? 'My Linear' : `${space.name}’s Linear`} onChange={(event) => setName(event.target.value)} aria-invalid={problem?.field === 'name' || undefined} disabled={busy} />
+          <Input id="service-name" autoComplete="off" className="h-11" value={name} maxLength={80} placeholder={space.personal ? 'My Linear' : `${space.name}’s Linear`} onChange={(event) => setName(event.target.value)} aria-invalid={problem?.field === 'name' || undefined} disabled={busy || Boolean(step)} />
         </Field>
-        <div>
-          <Button type="submit" variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy || !address.trim() || !name.trim()}>
-            <ServiceMark provider="service" />Connect service
-          </Button>
-        </div>
+        {!step && (
+          <div>
+            <Button type="submit" variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy || !address.trim() || !name.trim()}>
+              <ServiceMark provider="service" />Connect service
+            </Button>
+          </div>
+        )}
       </form>
-      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening the service’s sign-in…</p>}
+      {step && 'signIn' in step && <SignInAt signIn={step.signIn} server={address} cancel={() => setStep(undefined)} />}
+      {existing && (
+        <div role="group" aria-label={`${existing.name ?? existing.address}, connected already`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
+          <p className="text-sm text-pretty">
+            You connected {existing.name ?? 'a service'} through its MCP server at {existing.address} already. Add it here too, without signing in again, or sign in to it again.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => setStep(undefined)}>Cancel</Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => void asking({ again: existing.id })}>Sign in again</Button>
+            <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={busy} autoFocus onClick={() => void asking({ use: existing.id })}>Add it here</Button>
+          </div>
+        </div>
+      )}
       {problem && <FieldError>{problem.message}</FieldError>}
     </Section>
+  );
+}
+
+/**
+ * Where a service signs you in, said before you go there: its MCP server names the page, so a server
+ * you didn't mean could name someone else's.
+ */
+function SignInAt({ signIn, server, cancel }: { signIn: ServiceSignIn; server: string; cancel: () => void }) {
+  const [going, setGoing] = useState(false);
+  return (
+    <div role="group" aria-label={`Sign in at ${signIn.at}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
+      <p className="text-sm text-pretty [overflow-wrap:anywhere]">You’ll sign in at {signIn.at}, which {signIn.server ?? server} names as its sign-in.</p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={going} onClick={cancel}>Cancel</Button>
+        <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={going} autoFocus onClick={() => {
+          setGoing(true);
+          signIn.go();
+        }}>Sign in at {signIn.at}</Button>
+      </div>
+    </div>
   );
 }
 
@@ -999,6 +1054,8 @@ export interface AccountConnectionActions {
   revoke: (id: string) => Promise<string | undefined>;
   /** Signs in again for the account, from a space it's used in, on its service's page. */
   signInAgain: (spaceId: string, id: string, service?: string) => Promise<string | undefined>;
+  /** For a service, where you'll sign in again, which it says before you go, or why not. */
+  serviceAgain: (spaceId: string, id: string) => Promise<ServiceStep>;
 }
 
 /**
@@ -1028,6 +1085,7 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
   const [revoking, setRevoking] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [signIn, setSignIn] = useState<ServiceSignIn>();
   const opener = useRef<HTMLButtonElement>(null);
   const run = async (action: () => Promise<string | undefined>) => {
     setBusy(true);
@@ -1036,6 +1094,13 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
     setProblem(answer);
   };
   const spaces = connection.places.map((place) => place.space);
+  // A service says where you'll sign in before you go.
+  const signInAgain = (space: string) => run(async () => {
+    if (connection.provider !== 'service') return actions?.signInAgain(space, connection.id, connection.provider);
+    const step = await actions?.serviceAgain(space, connection.id);
+    if (step && 'signIn' in step) setSignIn(step.signIn);
+    return step && 'problem' in step ? step.problem.message : undefined;
+  });
   const named = (space: { name: string; personal: boolean }) => (space.personal ? 'your personal space' : space.name);
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
@@ -1068,9 +1133,10 @@ function AccountRow({ connection, actions }: { connection: AccountConnectionData
           <p className="text-sm text-destructive">
             {connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
           </p>
-          {actions && spaces.length > 0 && (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => actions.signInAgain(spaces[0].id, connection.id, connection.provider))}>Sign in again</Button>
+          {actions && spaces.length > 0 && !signIn && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => signInAgain(spaces[0].id)}>Sign in again</Button>
           )}
+          {signIn && <SignInAt signIn={signIn} server={connection.address} cancel={() => setSignIn(undefined)} />}
         </div>
       )}
       {actions && revoking && (

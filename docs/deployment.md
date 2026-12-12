@@ -210,7 +210,7 @@ People can connect any system that has its own MCP server, such as Linear, Notio
 - **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT.
 - **A server that takes only apps registered with it in advance,** such as Asana's or Slack's, can't be connected: Homing says so when someone tries.
 - **A server whose organization approves clients,** such as [Atlassian's](https://support.atlassian.com/security-and-access-policies/docs/available-atlassian-rovo-mcp-server-domains/), needs its admin to add your `HOMING_URL` to the domains allowed there.
-- **Your network.** Homing asks only public HTTPS addresses, for the server itself and every address it names for signing in, never one inside your network, and follows no redirect. A server on your own network can't be connected.
+- **Your network.** Homing asks only public HTTPS addresses on the usual port, 443, for the server itself and every address it names for signing in, never one inside your network, and follows no redirect. A server on your own network, or on another port, can't be connected. Each person can have Homing ask servers ten times an hour, adding services or signing in to them again.
 
 ## A model
 

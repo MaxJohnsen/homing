@@ -339,7 +339,11 @@ const sampleConnectionActions: ConnectionActions = {
   signature: async () => 'Samples don’t save anything.',
   toChoose: async () => ({ places: sampleRepositories }),
   choose: async () => 'Samples don’t save anything.',
-  addService: async () => ({ field: 'address', message: 'That address is inside a private network, or leads there, and Homing never asks anything there.' }),
+  // Linear's address is one Ana connected already; any other signs in at its own page.
+  service: async (ask) =>
+    'address' in ask && ask.address.includes('mcp.linear.app')
+      ? { existing: { id: 'service-linear', name: 'Acme’s Linear', address: 'mcp.linear.app/mcp' } }
+      : { signIn: { at: 'auth.notion.com', server: 'mcp.notion.com/mcp', go: () => {} } },
 };
 
 /** The same, with what a service answers when asked for the places an account reaches, a moment later, as it would. */
@@ -351,6 +355,7 @@ const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | {
 const sampleAccountConnections: AccountConnectionActions = {
   revoke: async () => 'Samples don’t save anything.',
   signInAgain: async () => 'Samples don’t connect anything.',
+  serviceAgain: async () => ({ problem: { message: 'Samples don’t connect anything.' } }),
 };
 
 function InApp({ children, route = { name: 'home' }, spaceId, waiting = 2, spaces = sampleSpaces, recent = [], looksAfterHoming = false }: {

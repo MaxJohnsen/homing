@@ -205,6 +205,8 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   app = {
     sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, model,
     uploads: links, uploadLimit: rateLimit ? limiter(200, 10 * 60_000) : () => true,
+    // On every Homing, local ones too, since it limits what Homing asks other servers, not sign-in.
+    serviceLimit: limiter(10, 60 * 60_000),
   };
   // What imports left on the way, when Homing stopped during one, goes, and keeps going.
   const stopTidying = keepTidy(sql);

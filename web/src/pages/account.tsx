@@ -3,7 +3,7 @@ import { WebAuthnError } from '@simplewebauthn/browser';
 import { api, ApiError } from '@/lib/api';
 import { reload, useLoad } from '@/lib/load';
 import { cancelled, createPasskey } from '@/lib/passkeys';
-import type { ConnectedAccountsData } from '@/lib/connections';
+import { askService, type ConnectedAccountsData } from '@/lib/connections';
 import type { ModelUseData } from '@/lib/model';
 import { Account, signInAgainMessage, type AccountData, type AccountNotice } from '@/screens/account';
 
@@ -43,6 +43,7 @@ export function AccountPage() {
             return error instanceof Error ? error.message : 'Something went wrong. Try again.';
           }
         },
+        serviceAgain: (spaceId, id) => askService(spaceId, { again: id }),
         async signInAgain(spaceId, id, service = 'microsoft') {
           try {
             const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, { again: id });

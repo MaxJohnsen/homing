@@ -9,7 +9,10 @@
 // that takes only clients registered with it in advance can't be connected. Every request goes
 // through the guarded fetch (guard.ts), the server's own and those to every address its metadata
 // names. An MCP server doesn't say which account signed in, so the person names what they add, and
-// each one is a connection of its own.
+// has one connection to each server's address. The authorization server a person signed in at is
+// kept, with the attempt and then sealed with the tokens: a code is redeemed, and a refresh token
+// used, only while the server still names that one, so a server that names another meanwhile gets
+// neither, as in a mix-up.
 
 import {
   checkResourceAllowed,
@@ -80,9 +83,10 @@ export const shownAddress = (address: string) => {
 /**
  * A server refused, or isn't one Homing can sign in to, by Homing's own word for why: it asks no
  * sign-in, isn't an MCP server, names a resource other than its own address, has no metadata Homing
- * can use, takes only registered clients, offers no PKCE with S256, has a sign-in page that isn't
- * https, gives no refresh token, came back from another issuer, refused a token, or refused with
- * an OAuth error, by its code. Never with anything the server wrote.
+ * can use, takes only registered clients, offers no PKCE with S256, has its sign-in page on Homing
+ * itself, gives no refresh token, came back from another issuer, now names another authorization
+ * server than the one the person signed in at, refused a token, or refused with an OAuth error, by
+ * its code as RFC 6749 and RFC 6750 define them, or other. Never with anything the server wrote.
  */
 export class ServiceRefused extends Error {
   override name = 'ServiceRefused';
@@ -112,30 +116,43 @@ interface Found {
   scope?: string;
 }
 
-/** How long Homing remembers what a server's metadata says, between sending someone to sign in and their coming back, and between refreshes. */
-const remembered = 10 * 60_000;
+/** The authorization server a person signed in at, for the resource, kept with the attempt and then with the tokens. */
+interface SignedInAt {
+  issuer: string;
+  resource: string;
+}
+
 /** How long connecting to a server may take, from asking it to sign in to what it answers with the token. */
 const connectTime = 10_000;
 
+/** The OAuth error codes Homing logs as they are (RFC 6749 and RFC 6750). Any other is "other". */
+const oauthCodes = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope', 'access_denied',
+  'unsupported_response_type', 'server_error', 'temporarily_unavailable', 'invalid_token', 'insufficient_scope',
+]);
+
 /**
  * A service as a connector: any MCP server a person adds by its address. Its connection's tenant is
- * the server's address, its account the person's own name for it, and its one place the server.
+ * the server's address, its account empty, as a person has one for each server, and its one place
+ * the server, by the person's own name for it.
  * What it can do, and asking it, come through its kind.
  */
 export function serviceConnector(settings: ServiceSettings): Connector {
   const fetch = guardedFetch(settings.guard);
-  const memory = new Map<string, { until: number; found: Promise<Found> }>();
   const client = () => ({ client_id: new URL(clientDocumentPath, settings.home()).toString() });
 
-  /** What a server's metadata says, found anew or as Homing remembers it for a while. */
-  const found = (server: string, anew = false): Promise<Found> => {
-    const kept = memory.get(server);
-    if (!anew && kept && kept.until > Date.now()) return kept.found;
-    for (const [key, value] of memory) if (value.until <= Date.now()) memory.delete(key);
-    const finding = discover(fetch, server);
-    memory.set(server, { until: Date.now() + remembered, found: finding });
-    finding.catch(() => memory.get(server)?.found === finding && memory.delete(server));
-    return finding;
+  /** What a server's metadata says, asked anew each time, so nobody else's sign-in changes what anyone's uses. */
+  const found = (server: string) => translated(() => discover(fetch, server, settings.home()));
+
+  /**
+   * What a server's metadata says now, only while it still names the authorization server the
+   * person signed in at, for the same resource: otherwise neither a code nor a refresh token goes
+   * anywhere, and the person signs in again, where they see where.
+   */
+  const stillAt = async (server: string, at: SignedInAt | undefined): Promise<Found> => {
+    const now = await found(server);
+    if (!at || now.issuer !== at.issuer || now.resource !== at.resource) throw new ServiceRefused('another issuer');
+    return now;
   };
 
   return {
@@ -153,7 +170,7 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       addressed: true,
       signIn: async ({ redirectUri, state, challenge, at }) => {
         if (!at) throw new ServiceRefused('no address');
-        const { metadata, resource, scope } = await translated(() => found(at, true));
+        const { metadata, resource, issuer, scope } = await found(at);
         const page = new URL(metadata.authorization_endpoint);
         page.search = new URLSearchParams({
           ...Object.fromEntries(page.searchParams),
@@ -166,16 +183,17 @@ export function serviceConnector(settings: ServiceSettings): Connector {
           resource,
           ...(scope && { scope }),
         }).toString();
-        return page;
+        const signedIn: SignedInAt = { issuer, resource };
+        return { page, kept: JSON.stringify(signedIn) };
       },
-      redeem: async ({ code, verifier, redirectUri, at, issuer }): Promise<Grant> => {
+      redeem: async ({ code, verifier, redirectUri, at, issuer, kept }): Promise<Grant> => {
         if (!at) throw new ServiceRefused('no address');
-        const { metadata, resource, issuer: server } = await translated(() => found(at));
+        const now = await stillAt(at, keptAt(kept));
         const tokens = await translated(() =>
-          exchangeAuthorization(server, { metadata, clientInformation: client(), authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource, fetchFn: fetch }),
+          exchangeAuthorization(now.issuer, { metadata: now.metadata, clientInformation: client(), authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource: now.resource, fetchFn: fetch }),
         );
-        // The server doesn't say which account signed in: the person's own name for it stands for it.
-        return { tenant: at, account: '', username: null, scopes: [], tokens: tokensOf(tokens) };
+        // The server doesn't say which account signed in: the person has one connection to each server's address.
+        return { tenant: at, account: '', username: null, scopes: [], tokens: tokensOf(tokens, now) };
       },
       account: async (grant) => {
         // Speaking MCP to it with the token, in either era, shows it's the server it says.
@@ -184,8 +202,11 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       },
       refresh: async (kept, _scopes, at) => {
         if (!at) throw new ServiceRefused('no address');
-        const { metadata, resource, issuer } = await translated(() => found(at));
-        return tokensOf(await translated(() => refreshAuthorization(issuer, { metadata, clientInformation: client(), refreshToken: kept, resource, fetchFn: fetch })));
+        // The refresh token, and the authorization server it's for, which it goes only to.
+        const held = keptAt(kept);
+        const refreshToken = held?.token ?? '';
+        const now = await stillAt(at, refreshToken ? held : undefined);
+        return tokensOf(await translated(() => refreshAuthorization(now.issuer, { metadata: now.metadata, clientInformation: client(), refreshToken, resource: now.resource, fetchFn: fetch })), now);
       },
       // A code used before, or one that expired, as when the page is opened again.
       notice: (error) => (error instanceof ServiceRefused && error.code === 'oauth invalid_grant' ? 'expired' : undefined),
@@ -200,21 +221,38 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       if (error instanceof ServiceUnreachable) return 'try later';
       if (error instanceof Unguarded) return 'refused';
       if (!(error instanceof ServiceRefused)) return undefined;
-      // The person withdrew Homing's access there, the sign-in ended, or the server no longer takes Homing's client document.
-      if (['oauth invalid_grant', 'oauth invalid_client', 'oauth unauthorized_client'].includes(error.code)) return 'sign in again';
+      // The person withdrew Homing's access there, the sign-in ended, the server no longer takes Homing's client document, or it names another authorization server.
+      if (['oauth invalid_grant', 'oauth invalid_client', 'oauth unauthorized_client', 'another issuer'].includes(error.code)) return 'sign in again';
       if (error.code === 'unauthorized' || error.code === 'oauth invalid_token') return 'renew';
       return 'refused';
     },
   };
 }
 
+/** What was kept of where the person signed in, with the attempt or sealed with the tokens, or undefined for nothing Homing can read. */
+function keptAt(kept: string | undefined): (SignedInAt & { token?: string }) | undefined {
+  try {
+    const held = JSON.parse(kept ?? '') as Partial<SignedInAt> & { token?: unknown };
+    if (typeof held.issuer !== 'string' || typeof held.resource !== 'string') return undefined;
+    return { issuer: held.issuer, resource: held.resource, ...(typeof held.token === 'string' && { token: held.token }) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether an address a server's metadata names is https on its usual port, the only kind Homing uses. */
+const httpsOnly = (address: string) => {
+  const url = new URL(address);
+  return url.protocol === 'https:' && !url.port;
+};
+
 /**
  * Asks a server, without a token, as an MCP client starts, and follows what its 401 names: its
  * protected resource metadata, which must name its own address as the resource, and the first
  * authorization server it trusts, whose metadata must offer PKCE with S256, take Homing's client
- * metadata document, and sign people in on an https page.
+ * metadata document, and name https addresses on their usual port, its sign-in page not on Homing.
  */
-async function discover(fetch: ReturnType<typeof guardedFetch>, server: string): Promise<Found> {
+async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, home: URL): Promise<Found> {
   const asked = await fetch(server, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
@@ -233,7 +271,9 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string):
   if (!metadata) throw new ServiceRefused('no metadata');
   if (!metadata.code_challenge_methods_supported?.includes('S256')) throw new ServiceRefused('no pkce');
   if (metadata.client_id_metadata_document_supported !== true) throw new ServiceRefused('registered clients only');
-  if (new URL(metadata.authorization_endpoint).protocol !== 'https:') throw new ServiceRefused('page not https');
+  if (![metadata.authorization_endpoint, metadata.token_endpoint].every(httpsOnly)) throw new Unguarded('not https');
+  // A sign-in page on Homing itself would have the person act in Homing while they think they're signing in elsewhere.
+  if (new URL(metadata.authorization_endpoint).hostname === home.hostname) throw new ServiceRefused('sign-in on homing');
   return { resource: resource.resource, issuer, metadata, scope: scope ?? resource.scopes_supported?.join(' ') };
 }
 
@@ -248,12 +288,17 @@ async function speaks(fetch: ReturnType<typeof guardedFetch>, server: string, to
   }
 }
 
-/** Tokens as Homing keeps them: an access token, a refresh token, which signing in again needs, and when the first expires, an hour when the server doesn't say. */
-function tokensOf(tokens: OAuthTokens): Tokens {
+/**
+ * Tokens as Homing keeps them: an access token, a refresh token, which signing in again needs, with
+ * the authorization server it's for, sealed together, and when the first expires, an hour when the
+ * server doesn't say.
+ */
+function tokensOf(tokens: OAuthTokens, at: SignedInAt): Tokens {
   if (!tokens.access_token) throw new ServiceUnreachable();
   if (!tokens.refresh_token) throw new ServiceRefused('no refresh token');
   const seconds = typeof tokens.expires_in === 'number' && tokens.expires_in > 0 ? tokens.expires_in : 3600;
-  return { access: tokens.access_token, refresh: tokens.refresh_token, expiresAt: new Date(Date.now() + seconds * 1000) };
+  const refresh = JSON.stringify({ issuer: at.issuer, resource: at.resource, token: tokens.refresh_token });
+  return { access: tokens.access_token, refresh, expiresAt: new Date(Date.now() + seconds * 1000) };
 }
 
 /**
@@ -266,7 +311,8 @@ async function translated<T>(fn: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (error instanceof Unguarded || error instanceof ServiceRefused || error instanceof ServiceUnreachable) throw error;
     if (error instanceof IssuerMismatchError) throw new ServiceRefused('issuer');
-    if (error instanceof OAuthError) throw new ServiceRefused(`oauth ${error.code}`);
+    // The code as the RFCs define it, never other words a server put there.
+    if (error instanceof OAuthError) throw new ServiceRefused(`oauth ${oauthCodes.has(error.code) ? error.code : 'other'}`);
     const status = (error as { data?: { status?: unknown } } | undefined)?.data?.status;
     if (status === 401 || status === 403) throw new ServiceRefused('unauthorized');
     if (typeof status === 'number' && status >= 400 && status < 500) throw new ServiceRefused('not mcp');
@@ -276,21 +322,19 @@ async function translated<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Why a server can't be connected, in plain words for the person, when it refused before its own page. */
+/**
+ * Why a server can't be connected, in plain words for the person, when it refused before its own
+ * page. Whatever kept Homing from reaching an MCP server there, it's said the same way, so what's
+ * said never shows what listens where.
+ */
 function whyNot(error: unknown): string | undefined {
-  if (error instanceof Unguarded) {
-    return {
-      'not https': 'Homing connects only to an address that starts with https://.',
-      'not public': 'That address is inside a private network, or leads there, and Homing never asks anything there.',
-      'not found': 'Homing couldn’t find that address. Check it and try again.',
-      redirect: 'That address sends Homing somewhere else, which it never follows. Use the address the service gives for its MCP server.',
-      'too large': 'That server answered with far more than Homing reads, so nothing was connected.',
-    }[error.why];
-  }
-  if (error instanceof ServiceUnreachable) return 'Homing couldn’t reach that server. Try again in a moment.';
+  const unreached = 'Homing couldn’t reach an MCP server at that address. Check it and try again.';
+  if (error instanceof Unguarded) return error.why === 'not https' ? 'Homing connects only to an address that starts with https:// and has no port number.' : unreached;
+  if (error instanceof ServiceUnreachable) return unreached;
   if (!(error instanceof ServiceRefused)) return undefined;
+  if (error.code === 'not mcp') return unreached;
   if (error.code === 'no sign-in') return 'That server doesn’t ask you to sign in, and Homing connects only a server you sign in to.';
-  if (error.code === 'not mcp') return 'That address doesn’t answer as an MCP server does. Check it and try again.';
   if (error.code === 'registered clients only') return 'That server takes only apps registered with it in advance, so Homing can’t connect to it.';
+  if (error.code === 'sign-in on homing') return 'That server names a page on Homing itself as its sign-in, so nothing was connected.';
   return 'That server’s sign-in isn’t one Homing can use, so nothing was connected.';
 }

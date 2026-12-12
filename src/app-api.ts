@@ -17,7 +17,7 @@ import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
-import { serviceAddress } from './service.ts';
+import { serviceAddress, shownAddress } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -1205,19 +1205,50 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const again = typeof body.again === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.again) ? body.again.toLowerCase() : undefined;
         // A system the person names by its address, such as a service's MCP server: the address, and their own name for it, on one line.
         let named: { at?: string; name?: string } = {};
-        if (connector.auth.addressed && !again) {
-          const at = typeof body.address === 'string' ? serviceAddress(body.address) : undefined;
-          if (!at) return answer(res, 400, { field: 'address', message: 'That isn’t a web address. Copy the address the service gives for its MCP server, such as https://mcp.linear.app/mcp.' });
-          const name = typeof body.name === 'string' ? body.name.trim() : '';
-          if (!name || hides(name) || /[\p{Cc}]/u.test(name)) return answer(res, 400, { field: 'name', message: 'Give it a name, such as Acme’s Linear.' });
-          if (Array.from(name).length > 80) return answer(res, 400, { field: 'name', message: 'Keep the name to 80 characters.' });
-          named = { at, name };
+        if (connector.auth.addressed) {
+          // One of the person's services, used here too, without signing in again.
+          const use = typeof body.use === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.use) ? body.use.toLowerCase() : undefined;
+          if (use) {
+            const added = await write(async (s) => {
+              if (!(await spaceView(s, route.id))) return undefined;
+              const [connection] = await s.tx<{ id: string; tenant: string; name: string | null }[]>`
+                select id, tenant, name from connections where id = ${use}::uuid and person_id = ${person}::uuid and provider = ${connector.id} and revoked_at is null
+              `;
+              if (!connection) return undefined;
+              await s.tx`select add_place(${route.id}::uuid, ${connection.id}::uuid, 'service', ${connection.tenant}, ${connection.name})`;
+              return {};
+            });
+            if (!added) return answer(res, 404, { message: 'There’s no service of yours to add here.' });
+            json(res, 200, { added: true });
+            break;
+          }
+          if (!again) {
+            const at = typeof body.address === 'string' ? serviceAddress(body.address) : undefined;
+            if (!at) return answer(res, 400, { field: 'address', message: 'That isn’t a web address. Copy the address the service gives for its MCP server, such as https://mcp.linear.app/mcp.' });
+            const name = typeof body.name === 'string' ? body.name.trim() : '';
+            if (!name || hides(name) || /[\p{Cc}]/u.test(name)) return answer(res, 400, { field: 'name', message: 'Give it a name, such as Acme’s Linear.' });
+            if (Array.from(name).length > 80) return answer(res, 400, { field: 'name', message: 'Keep the name to 80 characters.' });
+            // A person has one connection to each server: one they have is offered, to add here or sign in to again.
+            const [existing] = await read((s) => s.tx<{ id: string; name: string | null }[]>`
+              select id, name from connections where person_id = ${person}::uuid and provider = ${connector.id} and tenant = ${at} and revoked_at is null
+            `);
+            if (existing) {
+              json(res, 200, { existing: { id: existing.id, name: existing.name, address: shownAddress(at) } });
+              break;
+            }
+            named = { at, name };
+          }
+          // Each time asks the server, and every address it names, so nobody can use Homing to look around many of them.
+          if (!app.serviceLimit(person)) {
+            return answer(res, 429, { ...(!again && { field: 'address' }), message: 'You tried to connect a service ten times in the last hour, which is as often as Homing asks servers for you. Try again later.' });
+          }
         }
         try {
           // Letting Homing act for them asks for more, on the system's own page, only when the person asks.
           const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true, ...named });
           if (!address) return answer(res, 404, noSpace);
-          json(res, 200, { url: address.toString() });
+          // For a system found at an address, where it signs people in, which the person sees before going there.
+          json(res, 200, { url: address.toString(), ...(connector.auth.addressed && { signInAt: address.host, ...(named.at && { server: shownAddress(named.at) }) }) });
         } catch (error) {
           if (error instanceof ConnectRefused) return answer(res, 409, { ...(connector.auth.addressed && !again && { field: 'address' }), message: error.message });
           throw error;

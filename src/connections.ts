@@ -478,12 +478,11 @@ interface Attempt {
   again?: { connection: string; tenant: string; account: string };
   /**
    * For a system the person names by its address, such as a service: the address, the name they
-   * gave it, and the account it stands for, new for each one they add and the connection's own when
-   * they sign in again.
+   * gave it, and what finding its sign-in page kept, which redeeming the code holds to.
    */
   at?: string;
   name?: string;
-  account?: string;
+  kept?: string;
   /** The permissions it asked the system for, and of them, those that let Homing act. */
   scopes: string[];
   acting: string[];
@@ -496,6 +495,12 @@ interface Attempt {
 
 const attemptKey = (state: string) => `homing-connect:${state}`;
 const attemptMinutes = 10;
+
+/** The errors a sign-in page sends back, as OAuth (RFC 6749) and OpenID Connect define them, which Homing logs as they are. */
+const signInErrors = new Set([
+  'invalid_request', 'unauthorized_client', 'unsupported_response_type', 'invalid_scope', 'server_error', 'temporarily_unavailable',
+  'login_required', 'account_selection_required', 'invalid_request_uri', 'invalid_request_object', 'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
+]);
 
 /**
  * Starts connecting an account in a space, such as a Microsoft 365 mailbox: the address of the
@@ -525,11 +530,7 @@ export async function startConnecting(
   });
   if (!found) return undefined;
   if (!connector.ready) throw new ConnectRefused(`${connector.name} isn’t set up on this Homing.`);
-  const addressed = connector.auth.addressed
-    ? found.again
-      ? { at: found.again.tenant, name: found.again.name ?? undefined, account: found.again.account }
-      : { at, name, account: randomUUID() }
-    : {};
+  const addressed = connector.auth.addressed ? (found.again ? { at: found.again.tenant, name: found.again.name ?? undefined } : { at, name }) : {};
   if (connector.auth.addressed && (!addressed.at || !addressed.name)) throw new ConnectRefused('Give the server’s address and a name for it.');
   const acting = act || connector.acting?.some((scope) => found.again?.scopes.includes(scope)) ? (connector.acting ?? []) : [];
   const scopes = [...new Set([...connector.auth.scopes, ...acting])];
@@ -553,7 +554,7 @@ export async function startConnecting(
   };
   let page: URL;
   try {
-    page = await connector.auth.signIn({
+    const signIn = await connector.auth.signIn({
       redirectUri: callbackAddress(app, connector),
       state,
       challenge: createHash('sha256').update(verifier).digest('base64url'),
@@ -562,6 +563,8 @@ export async function startConnecting(
       scopes,
       at: addressed.at,
     });
+    page = signIn instanceof URL ? signIn : signIn.page;
+    if (!(signIn instanceof URL)) attempt.kept = signIn.kept;
   } catch (error) {
     const why = connector.auth.why?.(error);
     if (why === undefined) throw error;
@@ -628,7 +631,8 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   if (error) {
     // The person said no on the system's page, or their organization hasn't allowed Homing, or not to act.
     const declined = ['access_denied', 'consent_required', 'interaction_required'].includes(error);
-    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${error.replace(/[^\w.-]/g, '').slice(0, 60)})`);
+    // Its code as OAuth and OpenID Connect define them, never other words the system put there.
+    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${signInErrors.has(error) ? error : 'other'})`);
     return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
   }
   const code = query.get('code');
@@ -636,10 +640,10 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
 
   try {
     const redeemed = await connector.auth.redeem({
-      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'),
+      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept,
     });
     // A system that doesn't say which account signed in: the one the person added, by its address.
-    const grant = connector.auth.addressed ? { ...redeemed, tenant: attempt.at ?? '', account: attempt.account ?? '' } : redeemed;
+    const grant = connector.auth.addressed ? { ...redeemed, tenant: attempt.at ?? '' } : redeemed;
     // Signing in again with another account fixes nothing, and connects nothing new either.
     if (attempt.again && (grant.tenant !== attempt.again.tenant || grant.account !== attempt.again.account)) return back('another-account');
     // Only what this attempt asked for, and what the account's connection holds already, as when it's connected in
