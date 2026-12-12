@@ -602,8 +602,10 @@ async function take<T extends Attempt | Trip>(app: App, key: (state: string) => 
  * letting Homing act for a connection that doesn't yet changes nothing. Otherwise Homing keeps the
  * connection, its places by what it keeps, and the sealed sign-in, in one transaction: the places in
  * the attempt's space, and a place of a kind the connection didn't reach yet, such as the calendar
- * once acting is allowed, also in every other space where the connection is used. The person lands
- * back on the space's Connections, with what happened; nothing the system said goes into the address.
+ * once acting is allowed, also in every other space where the connection is used. For a system the
+ * person named by its address, such as a service, the connection is the one the attempt stands for,
+ * by that address and the person's name for it, which its place takes too. The person lands back on
+ * the space's Connections, with what happened; nothing the system said goes into the address.
  */
 export async function finishConnecting(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const go = (to: string) => {
