@@ -14,7 +14,7 @@ import { archivePage, createPage, gather, historyOf, importedAuthor, lastMove, l
 import { modelName, modelProcessingOf, modelStatement, modelUsageOfEveryone, modelUseThisMonth, monthlyLimit, setModelProcessing, setMonthlyLimit } from './model.ts';
 import { publicationData, requestsSent, shortAction, waitingFor } from './proposals.ts';
 import { lookAtSends } from './sending.ts';
-import { setSignature, signatureOf, suggestSignature } from './signatures.ts';
+import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
 import { changeNeverRead } from './reading.ts';
@@ -39,6 +39,8 @@ const tooBig = 'That space holds more than one export can, so Homing didn’t ma
 const tooSlowToCheck = 'Homing took too long to check that the export imports again, so it didn’t hand it out. Try again in a quiet moment.';
 const kinds: RuleKind[] = ['requirement', 'preference'];
 const orders: PageOrder[] = ['recent', 'name', 'match'];
+/** The most a saved signature's request may be: its HTML and five images of 200 KB, in base64. */
+const signatureBody = 1_536 * 1024;
 
 /**
  * The endpoints of the app's own screens: spaces, exporting and importing them, what's waiting, knowledge, search, guidance, and looking after Homing. Each answers only
@@ -1106,7 +1108,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             // What Homing did there for you lately.
             done: place.done,
             // For a mailbox, the signature Homing adds below what it writes there, or null for none.
-            ...(place.kind === 'mailbox' && { signature: signatures.get(place.id) ?? null }),
+            ...(place.kind === 'mailbox' && { signature: ((found) => found && signatureData(found))(signatures.get(place.id) ?? null) }),
           })),
           // The person's accounts that reach places they choose, wherever they're used, so a space can get one from an account with none here yet.
           choosing: here.connections.flatMap((connection) => {
@@ -1170,22 +1172,24 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'signature': {
-        // A signature to suggest for the person's own mailbox, from their latest sent email, read now, as they open the field, and never kept.
-        const saved = await read((s) => signatureOf(s, route.id));
-        const suggestion = saved === null ? await suggestSignature(app, person, route.id) : null;
+        // A signature to suggest for the person's own mailbox, the one their newest sent emails share, read now, as they ask, and never kept.
+        const suggestion = await suggestSignature(app, person, route.id);
         if (suggestion === undefined) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
-        json(res, 200, { suggestion });
+        // Or why there's none, for the field to say.
+        json(res, 200, 'none' in suggestion ? { suggestion: null, none: suggestion.none } : { suggestion: { ...signatureData(suggestion), left: suggestion.left } });
         break;
       }
 
       case 'set signature': {
-        // The person's own mailbox, as they set its signature, only here.
-        const body = await readJson(req);
-        if (typeof body.text !== 'string') return answer(res, 400, { field: 'signature', message: 'Write the signature, or leave it empty for none.' });
-        const done = await write((s) => setSignature(s, route.id, body.text as string));
+        // The person's own mailbox, as they set its signature, only here: written as text, or a suggestion's HTML with its images.
+        const body = await readJson(req, signatureBody);
+        const images = Array.isArray(body.images) ? (body.images as { id: string; data: string }[]) : [];
+        const saved = typeof body.text === 'string' ? { text: body.text } : typeof body.html === 'string' ? { html: body.html, images } : undefined;
+        if (!saved) return answer(res, 400, { field: 'signature', message: 'Write the signature, or leave it empty for none.' });
+        const done = await write((s) => setSignature(s, route.id, saved));
         if (!done) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
         if ('refused' in done) return answer(res, 400, { field: 'signature', message: done.refused });
-        json(res, 200, { signature: done.saved });
+        json(res, 200, { signature: done.saved && signatureData(done.saved) });
         break;
       }
 

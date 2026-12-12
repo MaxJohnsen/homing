@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, PlaceData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
+import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -20,10 +20,10 @@ export interface ConnectionActions {
   remove: (placeId: string) => Promise<string | undefined>;
   /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
-  /** A signature to suggest for a mailbox of yours, from the end of your latest sent email, read now and never kept, or null when there's none. */
-  suggestSignature: (placeId: string) => Promise<string | null>;
+  /** A signature to suggest for a mailbox of yours, the one the emails you sent lately share, read now and never kept, or why there's none. */
+  suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
   /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
-  signature: (placeId: string, text: string) => Promise<string | undefined>;
+  signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
@@ -356,48 +356,120 @@ function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadD
 }
 
 /**
+ * A signature as it shows in your emails: its HTML, its images shown from what Homing keeps, or its
+ * text as written. Its HTML is only what Homing keeps of a signature, so nothing in it runs or
+ * fetches anything, and its links don't lead away from here. Within it, in the font Homing writes
+ * mail in, the page's own styles give way to the browser's, as in an email, and an image the email
+ * shows from the web, which the app never loads, is a small box saying where it's from.
+ */
+function SignatureShown({ signature, id }: { signature: SignatureData; id?: string }) {
+  if (!signature.html) return <p id={id} className="rounded-lg bg-card p-3 text-sm whitespace-pre-line [overflow-wrap:anywhere]">{signature.text}</p>;
+  const images = new Map(signature.images.map((image) => [image.id, image]));
+  const html = signature.html
+    .replace(/src="cid:([^"]*)"/g, (whole, contentId: string) => {
+      const image = images.get(contentId);
+      return image ? `src="data:${image.type};base64,${image.data}"` : whole;
+    })
+    .replace(/<img [^>]*src="https:\/\/([^/"?#:]*)[^"]*"[^>]*>/g, (whole, host: string) =>
+      `<span style="display: inline-block; border: 1px dashed currentColor; border-radius: 4px; padding: 0 4px; opacity: 0.7">Image from ${host}</span>`);
+  return (
+    <div
+      id={id}
+      role="img"
+      aria-label={`Your signature: ${signature.text.replace(/\n/g, ', ')}`}
+      className="max-w-full overflow-x-auto rounded-lg bg-card p-3 text-sm [overflow-wrap:anywhere] [&_*]:[all:revert] [&_a]:pointer-events-none [&_img]:max-w-none"
+      // The font Homing writes mail in.
+      style={{ fontFamily: 'Aptos, Calibri, Arial, Helvetica, sans-serif' }}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
+/** What a field holds while you change the signature: one Homing found, as HTML with its images, or text you write. */
+type Editing = { found: SignatureData } | { text: string };
+
+/** Says which images of a signature Homing found it left out, and why. */
+function leftOut({ large, many, missing }: SuggestedSignature['left']): string {
+  const images = (count: number) => (count === 1 ? 'an image' : `${count} images`);
+  return [
+    large ? `Homing left out ${images(large)} larger than 200 KB.` : '',
+    many ? `A signature keeps up to five images, so Homing left out ${many === 1 ? 'one' : many}.` : '',
+    missing ? `Homing couldn’t find ${images(missing)} in the email${missing === 1 ? ', so it’s' : ', so they’re'} left out.` : '',
+  ].filter(Boolean).join(' ');
+}
+
+/** Why Homing suggests no signature, as the field says it. */
+const noSignature: Record<NoSignature, string> = {
+  'none shared': 'Homing found no signature the emails you sent lately share. Write yours here.',
+  'too long': 'What the emails you sent lately end with is too long to suggest as a signature. Write yours here.',
+  unreachable: 'Homing couldn’t read your mailbox just now. Write yours here, or try again in a moment.',
+  'sign in': 'Homing needs you to sign in to Microsoft again before it can look. Write yours here.',
+};
+
+/**
  * The signature Homing adds below every email it writes in a mailbox, since it can't use the one in
- * Outlook: what's saved, and a field to change it. Opened without one, the field holds a suggestion
- * from the end of your latest sent email, read then, which is kept only once you save it.
+ * Outlook: what's saved, as it shows in your emails, and a field to change it. Opened without one,
+ * it holds the signature the emails you sent lately share, images and all, read then, and kept only
+ * once you save it. Changing a saved one can ask for that again. Edited as text, it's plain text.
  */
 function Signature({ place, actions }: { place: PlaceData; actions?: ConnectionActions }) {
   const saved = place.signature ?? null;
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState('');
+  const [editing, setEditing] = useState<Editing>();
   const [hint, setHint] = useState<string>();
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [suggested, setSuggested] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const id = `signature-${place.id}`;
+  const suggest = async () => {
+    if (!actions) return;
+    setProblem(undefined);
+    setBusy(true);
+    setHint('Looking for the signature in the emails you sent lately…');
+    const found = await actions.suggestSignature(place.id);
+    setBusy(false);
+    // Asking again helps only when Homing couldn't read the mailbox.
+    setSuggested(!('none' in found && found.none === 'unreachable'));
+    if ('none' in found) {
+      setEditing({ text: '' });
+      setHint(noSignature[found.none]);
+      return;
+    }
+    setEditing(found.html ? { found } : { text: found.text });
+    setHint(['A suggestion from the end of the emails you sent lately. Check it, then save it.', leftOut(found.left)].filter(Boolean).join(' '));
+  };
   const open = async () => {
     setProblem(undefined);
-    setEditing(true);
-    if (saved !== null || !actions) {
-      setText(saved ?? '');
+    setSuggested(false);
+    if (saved) {
+      setEditing(saved.html ? { found: saved } : { text: saved.text });
       setHint(undefined);
       return;
     }
-    setText('');
-    setBusy(true);
-    setHint('Looking for the signature in your latest sent email…');
-    const suggested = await actions.suggestSignature(place.id);
-    setBusy(false);
-    setText(suggested ?? '');
-    setHint(suggested ? 'A suggestion from the end of your latest sent email. Check it, then save it.' : 'Homing found no signature in your latest sent email. Write yours here.');
+    if (!actions) return setEditing({ text: '' });
+    await suggest();
+  };
+  const asText = () => {
+    if (!editing || !('found' in editing)) return;
+    setEditing({ text: editing.found.text });
+    setHint('As text, it’s plain text, without its images and formatting.');
   };
   const close = () => {
-    setEditing(false);
+    setEditing(undefined);
     setProblem(undefined);
+    setHint(undefined);
     requestAnimationFrame(() => opener.current?.focus());
   };
   const save = async () => {
-    if (!actions) return;
+    if (!actions || !editing) return;
     setBusy(true);
-    const answer = await actions.signature(place.id, text);
+    const answer = await actions.signature(place.id, 'found' in editing ? { html: editing.found.html!, images: editing.found.images.map(({ id, data }) => ({ id, data })) } : { text: editing.text });
     setBusy(false);
     setProblem(answer);
     if (!answer) close();
   };
+  const empty = editing !== undefined && 'text' in editing && !editing.text.trim();
+  const unchanged = editing !== undefined && ('found' in editing ? editing.found === saved : saved?.html === null && editing.text.trim() === saved.text) || (empty && !saved);
   return (
     <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
       <div className="flex flex-col gap-0.5">
@@ -406,30 +478,40 @@ function Signature({ place, actions }: { place: PlaceData; actions?: ConnectionA
           Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.
         </span>
       </div>
-      {editing ? (
+      {editing === undefined && busy ? (
+        <p role="status" className="text-sm text-muted-foreground">{hint}</p>
+      ) : editing !== undefined ? (
         <div className="flex flex-col gap-2">
-          <label htmlFor={`${id}-text`} className="sr-only">Signature</label>
-          <Textarea
-            id={`${id}-text`}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            rows={3}
-            maxLength={1000}
-            autoFocus
-            disabled={busy}
-            aria-describedby={hint ? `${id}-hint` : undefined}
-            placeholder="Your name, and whatever else goes below your emails"
-            className="text-sm"
-          />
+          {'found' in editing ? (
+            <SignatureShown signature={editing.found} id={`${id}-shown`} />
+          ) : (
+            <>
+              <label htmlFor={`${id}-text`} className="sr-only">Signature</label>
+              <Textarea
+                id={`${id}-text`}
+                value={editing.text}
+                onChange={(event) => setEditing({ text: event.target.value })}
+                rows={4}
+                maxLength={1000}
+                autoFocus
+                disabled={busy}
+                aria-describedby={hint ? `${id}-hint` : undefined}
+                placeholder="Your name, and whatever else goes below your emails"
+                className="text-sm"
+              />
+            </>
+          )}
           {hint && <p id={`${id}-hint`} role="status" className="text-sm text-pretty text-muted-foreground">{hint}</p>}
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={busy} onClick={close}>Cancel</Button>
-            <Button size="sm" disabled={busy || text.trim() === (saved ?? '')} onClick={save}>{text.trim() || !saved ? 'Save signature' : 'Save without a signature'}</Button>
+            {'found' in editing && <Button variant="outline" size="sm" disabled={busy} onClick={asText}>Edit as text</Button>}
+            {actions && !suggested && <Button variant="outline" size="sm" disabled={busy} onClick={suggest}>Suggest again from what I’ve sent</Button>}
+            <Button size="sm" disabled={busy || unchanged} onClick={save}>{!empty || !saved ? 'Save signature' : 'Save without a signature'}</Button>
           </div>
         </div>
       ) : (
         <div className="flex flex-col items-start gap-2">
-          {saved ? <p className="text-sm whitespace-pre-line [overflow-wrap:anywhere]">{saved}</p> : <p className="text-sm">None yet, so Homing adds none.</p>}
+          {saved ? <SignatureShown signature={saved} /> : <p className="text-sm">None yet, so Homing adds none.</p>}
           {actions && <Button ref={opener} variant="outline" size="sm" onClick={open}>{saved ? 'Change' : 'Add signature'}</Button>}
         </div>
       )}

@@ -124,6 +124,9 @@ before(async () => {
   });
 });
 
+/** The content id of the logo in the signature of a mailbox, by its address. */
+const logoOf = (address: string) => `logo.${address.replace(/[^A-Za-z0-9.-]/g, '-').slice(0, 58)}@homing`;
+
 // Both directions, so neither client is special.
 const attempts = () => [
   { intruder: beta, target: acme },
@@ -273,8 +276,9 @@ for (const [layer, sql] of [
         // Nor reads or sets the other's signature, nor their own through an assistant.
         await as({ ...me, direct: true }, async (s) => {
           assert.equal(await signatureOf(s, target.connection.place), null);
-          assert.equal(await setSignature(s, target.connection.place, 'Mine now'), undefined);
-          assert.equal(await signatureOf(s, intruder.connection.place), `Signed for ${intruder.connection.address}`);
+          assert.equal(await setSignature(s, target.connection.place, { text: 'Mine now' }), undefined);
+          const own = await signatureOf(s, intruder.connection.place);
+          assert.deepEqual([own?.text, own?.images.map((image) => image.id)], [`Signed for ${intruder.connection.address}`, [logoOf(intruder.connection.address)]]);
         }, sql);
         assert.equal(await as({ ...me, agent: 'Claude' }, (s) => signatureOf(s, intruder.connection.place), sql), null);
         await as({ ...me, direct: true }, async (s) => {
@@ -479,6 +483,7 @@ describe('straight against the database', () => {
         const conversations = await s.tx`select conversation from sources where conversation is not null`;
         const readings = await s.tx`select account, never_read from readings`;
         const signatures = await s.tx`select text from signatures`;
+        const signatureImages = await s.tx`select content_id from signature_images`;
         const modelCalls = await s.tx`select id, spaces from model_calls`;
         const moves = await s.tx`select page_id, moved_from from page_moves order by at`;
         const assistantCalls = await s.tx`select session, space_id from assistant_calls`;
@@ -508,6 +513,7 @@ describe('straight against the database', () => {
         assert.deepEqual(conversations.map((row) => row.conversation), [`AAQk${connection.address}`]);
         assert.deepEqual(readings.map((row) => [row.account, row.neverRead.map((entry: { sender?: string }) => entry.sender)]), [[connection.account, [undefined, `news@${connection.address.split('@')[1]}`]]]);
         assert.deepEqual(signatures.map((row) => row.text), [`Signed for ${connection.address}`]);
+        assert.deepEqual(signatureImages.map((row) => row.contentId), [logoOf(connection.address)]);
         assert.deepEqual(modelCalls.map((row) => [row.id, row.spaces]), [[modelCall, [space]]]);
         assert.deepEqual(moves.map((row) => [row.pageId, row.movedFrom]), [[ownPages[1], person.personalSpaceId], [ownPages[1], space]]);
         assert.deepEqual(assistantCalls.map((row) => [row.session, row.spaceId]), [[assistantCall, space]]);
@@ -622,6 +628,13 @@ describe('straight against the database', () => {
         await assert.rejects(as(principal, (s) => s.tx`select set_signature(${target.connection.place}::uuid, 'Mine now')`), refused);
         await assert.rejects(as(principal, (s) => s.tx`update signatures set text = 'Mine now' where account = ${target.connection.account}`), refused);
         await assert.rejects(as(principal, (s) => s.tx`insert into signatures (private_to, provider, tenant, account, kind, resource, text) values (${target.person.id}, 'microsoft', 't', ${target.connection.account}, 'mailbox', 'x', 'Mine')`), refused);
+        // Nor its images.
+        await assert.rejects(as(principal, (s) => s.tx`update signature_images set bytes = ${Buffer.from([0])} where account = ${target.connection.account}`), refused);
+        await assert.rejects(as(principal, (s) => s.tx`delete from signature_images where account = ${target.connection.account}`), refused);
+        await assert.rejects(as(principal, (s) => s.tx`
+          insert into signature_images (private_to, provider, tenant, account, kind, resource, position, content_id, content_type, bytes)
+          select private_to, provider, tenant, account, kind, resource, 2, 'mine@homing', 'image/png', ${Buffer.from([0x89, 0x50])} from signature_images where account = ${target.connection.account}
+        `), refused);
       }
 
       // Nor propose sending from the other's mailbox, in either space, record how the other's send ended, or say what the other's use acted on.
@@ -1057,7 +1070,8 @@ async function mailbox(who: { id: string }, space: string, address: string) {
     await s.tx`select * from move_reading(${placeId}::uuid, true, ${began}, ${began}, ${crypto.randomUUID()}::uuid, ${new Date(began.getTime() + 60_000)}, null)`;
     await s.tx`select change_never_read(${placeId}::uuid, true, ${s.tx.json({ sender: `news@${address.split('@')[1]}` })}, '[{"standard": "junkemail"}]')`;
     // And a signature, which Homing adds below what it writes there.
-    await s.tx`select set_signature(${placeId}::uuid, ${`Signed for ${address}`})`;
+    const logo = { id: logoOf(address), type: 'image/png', bytes: Buffer.from(`\x89PNG\r\n\x1a\n${address}`, 'latin1').toString('base64') };
+    await s.tx`select set_signature(${placeId}::uuid, ${`Signed for ${address}`}, ${`<p>Signed for ${address}</p><img src="cid:${logo.id}">`}, ${s.tx.json([logo])})`;
     return { id: connectionId, place: placeId, calendar: calendarId, address, account, send, use };
   });
 }

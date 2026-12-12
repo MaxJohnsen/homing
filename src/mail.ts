@@ -243,9 +243,10 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
 /**
  * An email an assistant writes in the person's mailbox (spec §6): a new one, a reply to its sender
  * or to everyone on it, or a forward, always as a draft first, by the email it answers or forwards,
- * from the mailbox's own address. Its text is plain text, which goes as it is, HTML and all.
+ * from the mailbox's own address. Its text is plain text, which goes as it is, HTML and all, with
+ * the mailbox's signature below it, if it gets one.
  */
-export type Compose = { from: string } & (
+export type Compose = { from: string; signature: Signature | null } & (
   | { kind: 'new'; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string }
   | { kind: 'reply' | 'reply all'; email: string; cc: string[]; bcc: string[]; text: string }
   | { kind: 'forward'; email: string; to: string[]; cc: string[]; bcc: string[]; text: string }
@@ -359,9 +360,61 @@ export const mailFont = `font-family: ${mailFonts.join(', ')}; font-size: 11pt;`
  */
 const wordFont = `<!--[if mso]><style>div.homing-text { font-family: ${mailFonts.slice(1).join(', ')} !important; }</style><![endif]-->`;
 
-/** The text Homing writes in an email, as HTML in its one font, never what it quotes below it. */
-export function mailOfText(text: string): string {
-  return `${wordFont}<div class="homing-text" style="${mailFont}">${htmlOfText(text)}</div>`;
+/**
+ * A mailbox's signature, as the person keeps it in Homing: its text, line by line, and unless it's
+ * plain text, its HTML, which shows the images it carries along, each by its content id.
+ */
+export interface Signature {
+  text: string;
+  html: string | null;
+  images: SignatureImage[];
+}
+
+/** An image a signature shows, by its content id, which its HTML names it by, with its type and bytes. */
+export interface SignatureImage {
+  id: string;
+  type: string;
+  bytes: Buffer;
+}
+
+/**
+ * A signature found in the person's sent emails, to suggest, and how many of its images were left
+ * out, by why: larger than an image may be, past the most a signature shows, or not found in the
+ * email, which includes one at an address Homing doesn't keep, such as http.
+ */
+export type SignatureSuggested = Signature & { left: { large: number; many: number; missing: number } };
+
+/**
+ * Why no signature is suggested: the person's recent emails share no ending, what they share is
+ * longer than a signature may be, Homing couldn't read the mailbox just now, or the account needs
+ * signing in again.
+ */
+export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+
+/** The longest a signature's text is, and its HTML. */
+export const signatureLength = 1_000;
+export const signatureHtmlLength = 50_000;
+
+/** The most images a signature shows, and the most each may be. */
+export const signatureImages = { most: 5, bytes: 200 * 1024 };
+
+/** The types of image a signature shows, by the bytes each starts with. */
+const imageTypes: [string, number[]][] = [
+  ['image/png', [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
+  ['image/jpeg', [0xff, 0xd8, 0xff]],
+  ['image/gif', [0x47, 0x49, 0x46, 0x38]],
+];
+
+/** What an image is, by its bytes, whatever it says it is: PNG, JPEG or GIF, or undefined for anything else. */
+export const imageTypeOf = (bytes: Uint8Array) => imageTypes.find(([, start]) => start.every((byte, at) => bytes[at] === byte))?.[0];
+
+/**
+ * The text Homing writes in an email, as HTML in its one font, never what it quotes below it, with
+ * the mailbox's signature below it, as HTML, or its text as HTML when it's plain text.
+ */
+export function mailOfText(text: string, signature: Signature | null = null): string {
+  const below = signature ? (signature.html ?? htmlOfText(signature.text)) : '';
+  return `${wordFont}<div class="homing-text" style="${mailFont}">${text || !below ? htmlOfText(text) : ''}${below}</div>`;
 }
 
 /** Text's lines as written, without the spaces that end them, and without empty lines around them. Line breaks as \n. */
@@ -371,80 +424,24 @@ const linesOf = (value: string) => value.replace(/\r\n?/g, '\n').split('\n').map
 const wordsOf = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /**
- * The text Homing writes, with the mailbox's signature below it after one empty line, unless it
- * already ends with it, or near enough, or there's none: among the text's last lines, one that says
- * what the signature's first line says, such as the person's name, from which on most of the
- * signature's words follow. Line breaks as \n.
+ * Whether the text Homing writes already ends with the mailbox's signature, or near enough: among
+ * the text's last lines, one that says what the signature's first line says, such as the person's
+ * name, from which on most of the signature's words follow.
  */
-export function signed(text: string, signature: string | null): string {
-  const own = signature && linesOf(signature);
-  if (!own) return text;
-  const written = linesOf(text);
+export function endsWithSignature(text: string, signature: string): boolean {
+  const own = linesOf(signature);
   const first = wordsOf(own.split('\n')[0]).join(' ');
-  const last = written.split('\n').slice(-(own.split('\n').length + 2));
+  const last = linesOf(text).split('\n').slice(-(own.split('\n').length + 2));
   const at = last.findLastIndex((line) => first !== '' && wordsOf(line).join(' ') === first);
   const following = new Set(wordsOf(last.slice(Math.max(at, 0)).join('\n')));
   const words = wordsOf(own);
-  if (at >= 0 && words.filter((word) => following.has(word)).length * 2 > words.length) return text;
-  return written ? `${text.replace(/\s+$/, '')}\n\n${own}` : own;
+  return at >= 0 && words.filter((word) => following.has(word)).length * 2 > words.length;
 }
 
-/** A line that's only a sign-off, such as "Best," or "Med vennlig hilsen". */
-const signOff = /^(best|best wishes|best regards|kind regards|warm regards|regards|cheers|thanks|thank you|many thanks|all the best|sincerely|yours|yours sincerely|vennlig hilsen|med vennlig hilsen|beste hilsen|hilsen|mvh|takk)[,.!]?$/i;
-
-/**
- * A last line a mail app adds below what's written, naming the device or app it went from, such as
- * "Sent from my iPhone", "Sendt fra min iPad" or "Get Outlook for Android".
- */
-const appFooter = /^(?:(?:sent|sendt|skickat|gesendet|envoyé|enviado|inviato|verzonden|lähetetty)\s+(?:from|with|via|using|on|fra|frå|med|från|von|mit|de|depuis|desde|da|con|van|met|vanaf|iPhone|iPad)\b|get\s+\S+(?:\s+\S+)?\s+for\s+\S+|von\s+meinem\s.*\sgesendet)/i;
-
-/**
- * Whether an email's text holds an earlier message it quotes or forwards below what was written, as
- * Outlook and other mail apps mark one: a line of underscores or an "Original message" line, a
- * From line followed by a Sent or Date line, an "On … wrote:" line, or lines starting with ">".
- */
-export function quotesAnother(text: string): boolean {
-  return /^(?:_{8,}\s*$|-{2,}\s*\S[^\n]*?-{2,}\s*$|>|(?:on|den|am|le|el|op|il)\s.+\b(?:wrote|skrev|schrieb|écrit|escribió|schreef|scrisse)\b.*:\s*$)/im.test(text)
-    || /^(?:from|fra|från|von|de|van|da):\s.+\n(?:.*\n){0,4}?(?:sent|sendt|skickat|date|dato|datum|gesendet|envoyé|enviado|verzonden|inviato):\s/im.test(text);
-}
-
-/** The longest signature Homing keeps for a mailbox, and the most lines one taken from an email has. */
-export const signatureLength = 1_000;
-const signatureLines = 8;
-
-/**
- * The signature an email's own text ends with, as a suggestion: what follows its last "-- " line,
- * or else its last line that's only a sign-off; without either, its last few short lines, when
- * something comes before them. Null when nothing sensible is found. First, it's read as written:
- * without the images Graph's text names by their content ids, links as their text without the
- * address Graph adds after it, a table's cells apart by one space rather than tabs, and without a
- * last line a mail app adds, such as "Sent from my iPhone".
- */
-export function signatureIn(text: string): string | null {
-  const lines = text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .flatMap((line) => {
-      const plain = line.replace(/\[cid:[^\]]*\]/gi, '').replace(/<(?:https?|mailto|tel):[^<>\s]*>/gi, '');
-      // A line that held only an image or a link's address goes.
-      return plain.trim() || !line.trim() ? [plain.replace(/[ \t]*\t[ \t]*/g, ' ').trim()] : [];
-    });
-  const trim = () => {
-    while (lines.length && !lines.at(-1)) lines.pop();
-  };
-  for (trim(); lines.length && lines.at(-1)!.length <= 80 && appFooter.test(lines.at(-1)!); trim()) lines.pop();
-  const after = (at: number) => lines.slice(at + 1).join('\n').trim();
-  const separator = lines.findLastIndex((line) => line === '--');
-  const ending = separator >= 0 ? after(separator) : (() => {
-    const signed = lines.findLastIndex((line) => signOff.test(line.trim()));
-    if (signed >= 0) return after(signed);
-    // The last lines after an empty one, each short, with something before them.
-    const gap = lines.findLastIndex((line) => !line.trim());
-    const last = lines.slice(gap + 1);
-    return gap > 0 && last.length <= 4 && last.every((line) => line.trim().length <= 60) ? after(gap) : '';
-  })();
-  const kept = ending.split('\n');
-  return ending && kept.length <= signatureLines && ending.length <= signatureLength ? ending : null;
+/** The text Homing writes with the signature's text below it after one empty line, as it shows the email. Line breaks as \n. */
+export function signed(text: string, signature: string): string {
+  const written = linesOf(text);
+  return written ? `${text.replace(/\s+$/, '')}\n\n${linesOf(signature)}` : linesOf(signature);
 }
 
 /** One plain address, nothing a mail program could read as a name and another address. */
