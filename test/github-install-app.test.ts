@@ -9,13 +9,14 @@
 // (test/github.ts).
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { testAssistants } from './assistant.ts';
 import { GitHubStandIn, type GitHubAccount } from './github.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { Browser } from './browser.ts';
+import { admin, as, authDb, db, member, type Member } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 
 let github: GitHubStandIn;
@@ -30,6 +31,11 @@ before(async () => {
 after(async () => {
   await homing.close();
   await github.close();
+});
+
+// Each test starts with GitHub answering as it should.
+beforeEach(() => {
+  github.answerBadly();
 });
 
 /** Where Homing's answer sends the browser. */
@@ -181,4 +187,63 @@ test('a callback with someone else’s state, a code GitHub issued for another c
   const mine = new URL(await setOut(ana, acme));
   assert.equal(await follow(ana, `${github.setupUrl}?installation_id=${beta.id}&setup_action=install&state=${mine.searchParams.get('state')}`), `/spaces/${acme}/connections?connection=more`);
   assert.deepEqual(await offered(ana, acme, connection.id), [`${org}/handbook`]);
+});
+
+test('a return from GitHub in another of Ana’s sign-in sessions, or after the trip or the sign-in expired, connects nothing and lands on Homing’s start', async () => {
+  const { ana, acme, accounts, org } = await world();
+  const handbook = github.repository(org, 'handbook', [accounts.ana]);
+  github.install(org, [handbook]);
+  const returned = (page: string) => `${github.setupUrl}?${new URLSearchParams({ setup_action: 'update', state: new URL(page).searchParams.get('state')! })}`;
+
+  // Ana signed in on another device: a trip started here doesn't come back there, and is used up.
+  const elsewhere = new Browser(homing.url);
+  assert.equal((await elsewhere.signIn(ana.browser.passkeys)).status, 200);
+  const trip = returned(await setOut(ana, acme));
+  assert.equal(await follow({ ...ana, browser: elsewhere }, trip), '/');
+  assert.equal(await follow(ana, trip), '/');
+
+  // A trip half an hour old.
+  const late = returned(await setOut(ana, acme));
+  await authDb`update auth.verification set "expiresAt" = now() - interval '1 minute' where identifier = ${`homing-more:${new URL(late).searchParams.get('state')}`}`;
+  assert.equal(await follow(ana, late), '/');
+
+  // A sign-in ten minutes old.
+  const signIn = await pressConnect(ana, acme);
+  await authDb`update auth.verification set "expiresAt" = now() - interval '1 minute' where identifier = ${`homing-connect:${new URL(signIn).searchParams.get('state')}`}`;
+  assert.equal(await follow(ana, github.signIn(signIn, accounts.ana)), '/account?connection=expired');
+  assert.equal((await connectionsOf(ana)).length, 0);
+});
+
+test('when GitHub doesn’t say which installations Ana reaches, or it lists only a suspended one, connecting still works, going on to install only where nothing is reachable', async () => {
+  const { ana, cara, acme, accounts, org } = await world();
+  github.repository(accounts.ana.login, 'notes', [accounts.ana]);
+  // Not answered as GitHub documents: connected, without going on to install.
+  for (const how of ['not JSON', 'not GitHub’s 404'] as const) {
+    github.answerBadly(how, /^\/user\/installations\?/);
+    assert.equal(await follow(ana, github.signIn(await pressConnect(ana, acme), accounts.ana)), `/spaces/${acme}/connections?connection=connected`, how);
+  }
+  github.answerBadly();
+  assert.equal((await connectionsOf(ana)).length, 1);
+
+  // An installation the organization's owner suspended reaches nothing, so Cara goes on to install.
+  const handbook = github.repository(org, 'handbook', [accounts.cara]);
+  github.suspend(github.install(org, [handbook]));
+  const next = new URL(await follow(cara, github.signIn(await pressConnect(cara, acme), accounts.cara)));
+  assert.equal(next.origin + next.pathname, `${github.url}/apps/homing-test/installations/new`);
+});
+
+test('when Homing can’t keep the trip to GitHub’s install page, Ana lands back connected', async () => {
+  const { ana, acme, accounts } = await world();
+  // The trip's record is refused, as if the database failed, for Ana alone.
+  const name = `refuse_trip_${ana.id.replaceAll('-', '_')}`;
+  await admin.unsafe(`create function auth.${name}() returns trigger language plpgsql as $$ begin
+    if new.identifier like 'homing-more:%' and new.value like '%${ana.id}%' then raise exception 'refused'; end if; return new; end $$`);
+  await admin.unsafe(`create trigger ${name} before insert on auth.verification for each row execute function auth.${name}()`);
+  try {
+    assert.equal(await follow(ana, github.signIn(await pressConnect(ana, acme), accounts.ana)), `/spaces/${acme}/connections?connection=connected`);
+    assert.equal((await connectionsOf(ana)).length, 1);
+  } finally {
+    await admin.unsafe(`drop trigger ${name} on auth.verification`);
+    await admin.unsafe(`drop function auth.${name}()`);
+  }
 });

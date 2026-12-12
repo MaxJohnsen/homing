@@ -643,7 +643,17 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     });
     // An account that reaches none of the places a person chooses there yet goes on to where they let Homing reach some, and comes back here.
     const kind = Object.entries(connector.kinds).find(([, one]) => one.discover && one.more)?.[0];
-    if (account.reachesNone && kind) return go((await startTrip(app, attempt, connector, kind, true)).toString());
+    if (account.reachesNone && kind) {
+      let page: URL;
+      try {
+        page = await startTrip(app, attempt, connector, kind, true);
+      } catch (error) {
+        // It's connected all the same, and the list's own link goes there.
+        console.error(`connections: couldn’t send someone on to let Homing reach ${connector.kinds[kind].words.places} (${messageOf(error)})`);
+        return back('connected');
+      }
+      return go(page.toString());
+    }
     return back('connected');
   } catch (error) {
     const meaning = connector.refused(error);

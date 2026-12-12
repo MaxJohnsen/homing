@@ -9,7 +9,8 @@
 // is installed on some organizations, each installation with the repositories it was given. On the
 // app's install page, a person installs it on their own account, or on an organization they own, for
 // the repositories they choose, or changes what an installation there reaches; on one they don't
-// own, GitHub sends its owners a request, and nothing is installed. Either way, GitHub sends their
+// own, GitHub sends its owners a request, and nothing is installed. An owner can suspend an
+// installation, which GitHub still lists, saying since when, and which reaches nothing. Either way, GitHub sends their
 // browser to the app's Setup URL with the state the page was given, what came of it as setup_action,
 // and the installation's id, but for a request. A
 // person's token lists only the installations, and in them the repositories, the app was installed
@@ -97,11 +98,12 @@ export interface Repository {
   elsewhere: Commit[];
 }
 
-/** The app installed on an organization, with the repositories it was given. */
+/** The app installed on an organization, with the repositories it was given, and since when it's suspended, if it is. */
 interface Installation {
   id: number;
   owner: string;
   repositories: Set<number>;
+  suspendedAt?: Date;
 }
 
 /** How GitHub answers a request badly: with a 200 all the same, or with a 404 page that isn't GitHub's, as from something in between. */
@@ -316,6 +318,11 @@ export class GitHubStandIn {
     return answer({ installation_id: String(this.install(owner, repositories).id), setup_action: 'install' });
   }
 
+  /** The organization's owner suspends the app's installation: GitHub still lists it, and the app reaches nothing through it. */
+  suspend(installation: Installation) {
+    installation.suspendedAt = new Date();
+  }
+
   /** The organization's owner takes a repository out of the app's installation. */
   takeOut(installation: Installation, repository: Repository) {
     installation.repositories.delete(repository.id);
@@ -509,7 +516,7 @@ export class GitHubStandIn {
 
   /** Whether the app was installed on a repository the person can read, which is all their token lists. */
   private reaches(account: GitHubAccount, repository: Repository | undefined): repository is Repository {
-    return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => installation.repositories.has(repository.id)));
+    return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => !installation.suspendedAt && installation.repositories.has(repository.id)));
   }
 
   /** Whether the person's token reads a repository: one it reaches, or any public one. */
@@ -526,11 +533,17 @@ export class GitHubStandIn {
     };
     const path = url.pathname;
     if (path === '/user') return { status: 200, body: { id: account.id, login: account.login, name: account.name, type: 'User' } };
-    // The installations with a repository the person can read.
-    const visible = this.installations.filter((installation) => [...installation.repositories].some((id) => this.reaches(account, this.repositories.get(id))));
+    // The installations with a repository the person can read, suspended or not.
+    const visible = this.installations.filter((installation) => [...installation.repositories].some((id) => this.repositories.get(id)?.readers.has(account.id)));
     if (path === '/user/installations') {
       this.asked.installations++;
-      return { status: 200, body: { total_count: visible.length, installations: page(visible).map((installation) => ({ id: installation.id, account: { login: installation.owner, type: 'Organization' }, repository_selection: 'selected' })) } };
+      return {
+        status: 200,
+        body: {
+          total_count: visible.length,
+          installations: page(visible).map((installation) => ({ id: installation.id, account: { login: installation.owner, type: 'Organization' }, repository_selection: 'selected', suspended_at: installation.suspendedAt?.toISOString() ?? null, suspended_by: null })),
+        },
+      };
     }
     const listing = /^\/user\/installations\/(\d+)\/repositories$/.exec(path);
     if (listing) {

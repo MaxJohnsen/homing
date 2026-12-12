@@ -141,13 +141,10 @@ export function githubConnector(settings: GitHubSettings): Connector {
         const user = await whoIs(settings, tokens.access);
         return { tenant: new URL(settings.login).host, account: String(user.id), username: user.login, scopes: reading, tokens };
       },
-      // And whether the app was installed anywhere the person can read, by GitHub's own list, one page of one.
       account: async (grant) => {
         const user = await whoIs(settings, grant.tokens.access);
         if (String(user.id) !== grant.account) throw new GitHubRefused('another_account');
-        const installations = (await api(settings, grant.tokens.access, '/user/installations?per_page=1', { signal: AbortSignal.timeout(requestTime) })) as Record<string, unknown> | undefined;
-        if (!Number.isSafeInteger(installations?.total_count)) throw new GitHubUnreachable('as it documents');
-        return { address: user.login, name: user.name, places: [], reachesNone: installations?.total_count === 0 };
+        return { address: user.login, name: user.name, places: [], reachesNone: await reachesNone(settings, grant.tokens.access) };
       },
       // GitHub gives a new refresh token each time, and the one used works no more.
       refresh: (kept) => token(settings, { grant_type: 'refresh_token', refresh_token: kept }),
@@ -198,6 +195,23 @@ export function githubConnector(settings: GitHubSettings): Connector {
       return 'refused';
     },
   };
+}
+
+/**
+ * Whether the app reaches nothing the person can read: GitHub's first page of the installations
+ * their token reaches lists none that isn't suspended, and says there are no more. One that GitHub
+ * didn't answer, or not as it documents, counts as reaching some, so connecting goes on as it
+ * would without the install page, where the list's own link still leads.
+ */
+async function reachesNone(settings: GitHubSettings, token: string): Promise<boolean> {
+  try {
+    const body = (await api(settings, token, `/user/installations?per_page=${pageSize}`, { signal: AbortSignal.timeout(requestTime) })) as Record<string, unknown> | undefined;
+    const listed = body?.installations;
+    if (!Array.isArray(listed) || body?.total_count !== listed.length) return false;
+    return listed.every((installation) => typeof installation === 'object' && installation !== null && 'suspended_at' in installation && installation.suspended_at !== null);
+  } catch {
+    return false;
+  }
 }
 
 /** The repository a place is, by GitHub's numeric id for it. */

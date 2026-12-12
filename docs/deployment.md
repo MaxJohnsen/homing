@@ -182,7 +182,7 @@ People connect a GitHub account from a space's Connections and add a repository 
    - **Repository permissions:** Contents, read-only. GitHub adds Metadata, read-only. Nothing for organizations or accounts.
    - **Where can it be installed:** "Any account" if people will add repositories of other organizations, such as a client's. Otherwise "Only on this account".
 
-   Someone who connects GitHub and whose account the app reaches nothing of yet goes on from signing in to the app's install page, and the Setup URL brings them back to the space they came from, as does letting Homing into more repositories later. The redirect on update brings back someone who only changed which repositories it reaches.
+   Someone who connects GitHub and whose account the app reaches nothing of yet goes on from signing in to the app's install page, and the Setup URL brings them back to the space they came from, as does letting Homing into more repositories later. The redirect on update brings back someone who only changed which repositories it reaches. An app you made before Homing had this route still has your `HOMING_URL` as its Setup URL: change it to the address above.
 2. Generate a client secret, and set the client ID, the secret and the app's name in `.env`. Then `docker compose up -d`. Homing won't start with only some of the three, and says so.
 
    ```sh
