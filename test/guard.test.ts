@@ -13,7 +13,7 @@ import { guardedFetch, isPublic, Unguarded, type Guard } from '../src/guard.ts';
 import { standInAuthority } from './service.ts';
 
 test('only public addresses are public, in every form an address inside can take', () => {
-  const public_ = ['8.8.8.8', '1.1.1.1', '2606:4700::1111', '::ffff:8.8.8.8', '2a00:1450:4001:80b::200e'];
+  const public_ = ['8.8.8.8', '1.1.1.1', '2606:4700::1111', '2a00:1450:4001:80b::200e', '2001:4860:4860::8888', '3ffe::1'];
   const inside = [
     // Unspecified, loopback, private and shared (CGNAT).
     '0.0.0.0', '127.0.0.1', '127.255.255.254', '10.0.0.7', '172.16.0.1', '172.31.255.255', '192.168.1.1', '100.64.0.1', '100.127.255.255',
@@ -23,12 +23,13 @@ test('only public addresses are public, in every form an address inside can take
     '192.0.2.1', '198.51.100.1', '203.0.113.1', '198.18.0.1', '192.88.99.1', '224.0.0.1', '239.255.255.250', '240.0.0.1', '255.255.255.255',
     // IPv6: unspecified, loopback, unique local, link-local, site-local, multicast, documentation.
     '::', '::1', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'fec0::1', 'ff02::1', '2001:db8::1', '3fff::1',
-    // IPv4 mapped into IPv6, written either way, checked as the IPv4 address it is.
-    '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a00:1', '::ffff:10.0.0.7', '::ffff:169.254.169.254', '::ffff:192.168.1.1',
-    // IPv4-compatible, NAT64 (well-known and local), 6to4, Teredo, ORCHID and the discard prefix, refused whole.
+    // IPv4 mapped into IPv6, written either way, a public one too, and IPv4-translated (SIIT), each outside global unicast.
+    '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a00:1', '::ffff:10.0.0.7', '::ffff:169.254.169.254', '::ffff:192.168.1.1', '::ffff:8.8.8.8',
+    '::ffff:0:7f00:1', '::ffff:0:127.0.0.1', '::ffff:0:808:808',
+    // IPv4-compatible, NAT64 (well-known and local), 6to4, Teredo, ORCHID and the discard prefix.
     '::127.0.0.1', '::a00:1', '64:ff9b::808:808', '64:ff9b::a00:1', '64:ff9b:1::1', '2002:808:808::1', '2002:a00:1::1', '2001::1', '2001:0:4136:e378::1', '2001:10::1', '100::1',
-    // The segment-routing prefix.
-    '5f00::1',
+    // The segment-routing prefix, and anything else outside 2000::/3 that no list names.
+    '5f00::1', '1fff:ffff::1', '4000::1', '8000::1', 'e000::1',
   ];
   assert.deepEqual(public_.filter((address) => !isPublic(address)), []);
   assert.deepEqual(inside.filter((address) => isPublic(address)), []);

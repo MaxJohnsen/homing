@@ -97,9 +97,10 @@ export interface OAuth {
   /**
    * The account behind the code that came back, and its sign-in, for the permissions the attempt
    * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207),
-   * and what signing in kept with the attempt.
+   * what signing in kept with the attempt, and for a system the person names by its address, the
+   * addresses of their other connections to it, which it mustn't connect again under another.
    */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string }): Promise<Grant>;
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string; taken?: string[] }): Promise<Grant>;
   /**
    * Who the account is, as the system names it, and the places connecting adds at once: the
    * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.

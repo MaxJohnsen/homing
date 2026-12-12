@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
-import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
+import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
@@ -403,7 +403,7 @@ for (const [layer, sql] of [
       const server = 'https://mcp.linear.example/mcp';
       const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
         const [{ connection }] = await s.tx<{ connection: string }[]>`
-          select connect_account(${acmeSpace}::uuid, 'service', ${server}, ${crypto.randomUUID()}, 'mcp.linear.example/mcp', 'Acme’s Linear', '{}') as connection
+          select connect_account(${acmeSpace}::uuid, 'service', ${server}, '', 'mcp.linear.example/mcp', 'Acme’s Linear', '{}') as connection
         `;
         const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'service', ${server}, 'Acme’s Linear') as place`;
         await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of Acme’s Linear')}, null, null)`;
@@ -413,10 +413,13 @@ for (const [layer, sql] of [
       const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: { reachable: () => false } } }) };
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
+      assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
       for (const intruder of [cara, ben]) {
         await as(intruder, async (s) => {
           assert.deepEqual(await placesIn(s, acmeSpace), []);
           assert.deepEqual(await connectionsOf(s), []);
+          // So adding the same server's address offers them nothing of hers.
+          assert.deepEqual(await addressedConnections(s, 'service'), []);
         }, sql);
         await as({ ...intruder, direct: true }, async (s) => {
           assert.equal(await removePlace(s, place), false);

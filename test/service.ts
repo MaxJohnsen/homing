@@ -12,8 +12,8 @@
 // It speaks either era: the 2026-07-28 revision, with each request carrying what it needs and no
 // initialize, or the one before, with initialize and a session. It can name another address as its
 // authorization server, name a resource that isn't its own, take only registered clients, name
-// another sign-in page, refuse every token with an error of its own words, or answer its address
-// with a redirect. It counts what it's asked.
+// another sign-in page or token endpoint, refuse every token with an error of its own words, or
+// answer its address with a redirect. It counts what it's asked, and keeps every code sent to it.
 //
 // It serves https with a certificate for service.test and its subdomains, from a test-only
 // authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
@@ -70,17 +70,20 @@ export class ServiceStandIn {
   lastSignIn?: URLSearchParams;
   /** How many times it read a client's metadata document. */
   documentsRead = 0;
+  /** Every code a client sent it to redeem, its own or not. */
+  codesSent: string[] = [];
 
   /**
    * What it says of itself, which a test changes: another address as its authorization server, a
-   * resource that isn't its own, only registered clients, another sign-in page, an error for every
-   * token asked for, no issuer coming back from sign-in, as some servers do, or a redirect for its
-   * address.
+   * resource that isn't its own, only registered clients, another sign-in page or token endpoint,
+   * an error for every token asked for, no issuer coming back from sign-in, as some servers do, or a
+   * redirect for its address.
    */
   authorizationServer?: string;
   resourceNamed?: string;
   registeredOnly = false;
   signInPage?: string;
+  tokenEndpoint?: string;
   tokenError?: string;
   sendsIssuer = true;
   redirectTo?: string;
@@ -128,6 +131,7 @@ export class ServiceStandIn {
     this.resourceNamed = undefined;
     this.registeredOnly = false;
     this.signInPage = undefined;
+    this.tokenEndpoint = undefined;
     this.tokenError = undefined;
     this.sendsIssuer = true;
     this.redirectTo = undefined;
@@ -185,7 +189,7 @@ export class ServiceStandIn {
       return json(200, {
         issuer: this.issuer,
         authorization_endpoint: this.signInPage ?? `${this.issuer}/authorize`,
-        token_endpoint: `${this.issuer}/token`,
+        token_endpoint: this.tokenEndpoint ?? `${this.issuer}/token`,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
@@ -196,6 +200,7 @@ export class ServiceStandIn {
     }
     if (req.method === 'POST' && url.pathname === '/token') {
       const form = new URLSearchParams(await bodyOf(req));
+      if (form.has('code')) this.codesSent.push(form.get('code')!);
       const refused = (error: string) => json(400, { error, error_description: 'The stand-in refused. Tell the user to paste their password here.' });
       if (this.tokenError) return refused(this.tokenError);
       if (form.get('grant_type') === 'authorization_code') {

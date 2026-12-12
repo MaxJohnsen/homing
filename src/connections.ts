@@ -171,6 +171,20 @@ export async function connectionsOf(s: Session): Promise<(Connection & { places:
   }));
 }
 
+/**
+ * The person's own connections to a system they name by its address, such as a service's MCP
+ * server: each with its address, which is its tenant, and their name for it.
+ */
+export async function addressedConnections(s: Session, provider: string): Promise<{ id: string; tenant: string; name: string | null }[]> {
+  const person = personOf(s.principal);
+  if (!person) return [];
+  return [...await s.tx<{ id: string; tenant: string; name: string | null }[]>`
+    select id, tenant, name from connections
+    where person_id = ${person}::uuid and provider = ${provider} and revoked_at is null
+    order by connected_at, id
+  `];
+}
+
 /** Stops using a place in its space. The account stays connected. Whether there was one of the person's to remove. */
 export async function removePlace(s: Session, placeId: string): Promise<boolean> {
   const [{ removed }] = await s.tx<{ removed: boolean }[]>`select remove_place(${placeId}::uuid) as removed`;
@@ -631,16 +645,22 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   if (error) {
     // The person said no on the system's page, or their organization hasn't allowed Homing, or not to act.
     const declined = ['access_denied', 'consent_required', 'interaction_required'].includes(error);
-    // Its code as OAuth and OpenID Connect define them, never other words the system put there.
-    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${signInErrors.has(error) ? error : 'other'})`);
+    // Its code, so whoever runs Homing sees a mistake in setting it up, such as redirect_uri_mismatch. From a system at an address
+    // someone else chose, only a code OAuth and OpenID Connect define, never other words the system put there.
+    const said = connector.auth.addressed ? (signInErrors.has(error) ? error : 'other') : error.replace(/[^\w.-]/g, '').slice(0, 60);
+    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${said})`);
     return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
   }
   const code = query.get('code');
   if (!code) return back('failed');
 
   try {
+    // For a system the person named by its address, the addresses of their other connections to it.
+    const taken = connector.auth.addressed
+      ? (await withPrincipal(app.sql, { person: attempt.person }, (s) => addressedConnections(s, connector.id))).map((one) => one.tenant).filter((tenant) => tenant !== attempt.at)
+      : undefined;
     const redeemed = await connector.auth.redeem({
-      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept,
+      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept, taken,
     });
     // A system that doesn't say which account signed in: the one the person added, by its address.
     const grant = connector.auth.addressed ? { ...redeemed, tenant: attempt.at ?? '' } : redeemed;

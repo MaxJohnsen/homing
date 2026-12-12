@@ -9,10 +9,12 @@
 // that takes only clients registered with it in advance can't be connected. Every request goes
 // through the guarded fetch (guard.ts), the server's own and those to every address its metadata
 // names. An MCP server doesn't say which account signed in, so the person names what they add, and
-// has one connection to each server's address. The authorization server a person signed in at is
-// kept, with the attempt and then sealed with the tokens: a code is redeemed, and a refresh token
-// used, only while the server still names that one, so a server that names another meanwhile gets
-// neither, as in a mix-up.
+// has one connection to each server, however its address is written. Its sign-in page and its token
+// endpoint must be on its authorization server's own host, which the person is shown, so a code goes
+// only where they signed in. The authorization server a person signed in at is kept, with the
+// attempt and then sealed with the tokens: a code is redeemed, and a refresh token used, only while
+// the server still names that one, so a server that names another meanwhile gets neither, as in a
+// mix-up.
 
 import {
   checkResourceAllowed,
@@ -58,9 +60,11 @@ export function clientDocument(home: URL) {
 }
 
 /**
- * A server's address as a person gave it, made plain: https, with no account or fragment in it, and
- * at most 500 characters, or undefined for one that isn't a web address at all. A plain-http one
- * stays as it is, for the guarded fetch to refuse with its reason.
+ * A server's address as a person gave it, made plain: https, with no account in it, no fragment and
+ * no empty query, and at most 500 characters, or undefined for one that isn't a web address at all.
+ * Its path stays as given, since some servers answer only with a trailing slash and others only
+ * without; sameServer finds it under either. A plain-http one stays as it is, for the guarded fetch
+ * to refuse with its reason.
  */
 export function serviceAddress(given: string): string | undefined {
   let url: URL;
@@ -69,9 +73,21 @@ export function serviceAddress(given: string): string | undefined {
   } catch {
     return undefined;
   }
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.href.length > 500) return undefined;
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return undefined;
   url.hash = '';
-  return url.href;
+  // A lone ? is no query: setting it empty drops it.
+  if (!url.search) url.search = '';
+  return url.href.length > 500 ? undefined : url.href;
+}
+
+/** Whether two server addresses, each as serviceAddress made it, are the same but for a trailing slash on the path. */
+export function sameServer(one: string, other: string): boolean {
+  const plain = (address: string) => {
+    const url = new URL(address);
+    url.pathname = url.pathname.replace(/(.)\/$/, '$1');
+    return url.href;
+  };
+  return plain(one) === plain(other);
 }
 
 /** How a server's address shows to people: its host and path, without https://. */
@@ -84,9 +100,11 @@ export const shownAddress = (address: string) => {
  * A server refused, or isn't one Homing can sign in to, by Homing's own word for why: it asks no
  * sign-in, isn't an MCP server, names a resource other than its own address, has no metadata Homing
  * can use, takes only registered clients, offers no PKCE with S256, has its sign-in page on Homing
- * itself, gives no refresh token, came back from another issuer, now names another authorization
- * server than the one the person signed in at, refused a token, or refused with an OAuth error, by
- * its code as RFC 6749 and RFC 6750 define them, or other. Never with anything the server wrote.
+ * itself, or it or its token endpoint elsewhere than its issuer's host, gives no refresh token, came
+ * back from another issuer, now names another authorization server than the one the person signed in
+ * at, is one the person connected already at another address, refused a token, or refused with an
+ * OAuth error, by its code as RFC 6749 and RFC 6750 define them, or other. Never with anything the
+ * server wrote.
  */
 export class ServiceRefused extends Error {
   override name = 'ServiceRefused';
@@ -186,9 +204,11 @@ export function serviceConnector(settings: ServiceSettings): Connector {
         const signedIn: SignedInAt = { issuer, resource };
         return { page, kept: JSON.stringify(signedIn) };
       },
-      redeem: async ({ code, verifier, redirectUri, at, issuer, kept }): Promise<Grant> => {
+      redeem: async ({ code, verifier, redirectUri, at, issuer, kept, taken = [] }): Promise<Grant> => {
         if (!at) throw new ServiceRefused('no address');
         const now = await stillAt(at, keptAt(kept));
+        // One connection to each server: none for a resource the person has under another spelling of its address, such as with a query.
+        if (taken.some((address) => checkResourceAllowed({ requestedResource: address, configuredResource: now.resource }))) throw new ServiceRefused('connected already');
         const tokens = await translated(() =>
           exchangeAuthorization(now.issuer, { metadata: now.metadata, clientInformation: client(), authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource: now.resource, fetchFn: fetch }),
         );
@@ -250,7 +270,8 @@ const httpsOnly = (address: string) => {
  * Asks a server, without a token, as an MCP client starts, and follows what its 401 names: its
  * protected resource metadata, which must name its own address as the resource, and the first
  * authorization server it trusts, whose metadata must offer PKCE with S256, take Homing's client
- * metadata document, and name https addresses on their usual port, its sign-in page not on Homing.
+ * metadata document, and name its sign-in page and token endpoint as https addresses on their usual
+ * port, on its own host, the page not on Homing.
  */
 async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, home: URL): Promise<Found> {
   const asked = await fetch(server, {
@@ -274,6 +295,10 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, 
   if (![metadata.authorization_endpoint, metadata.token_endpoint].every(httpsOnly)) throw new Unguarded('not https');
   // A sign-in page on Homing itself would have the person act in Homing while they think they're signing in elsewhere.
   if (new URL(metadata.authorization_endpoint).hostname === home.hostname) throw new ServiceRefused('sign-in on homing');
+  // The sign-in page, whose host the person is shown, and the token endpoint, where the code goes, both on the issuer's own
+  // host: so a code goes only where they signed in, even from a server whose metadata names another's page as its own.
+  const host = new URL(issuer).host;
+  if (![metadata.authorization_endpoint, metadata.token_endpoint].every((address) => new URL(address).host === host)) throw new ServiceRefused('elsewhere');
   return { resource: resource.resource, issuer, metadata, scope: scope ?? resource.scopes_supported?.join(' ') };
 }
 

@@ -40,11 +40,8 @@ export class Unguarded extends Error {
 }
 
 /**
- * Addresses that aren't public: unspecified, loopback, private, shared, link-local, documentation,
- * benchmarking, multicast and reserved ranges, and IPv6 forms that carry an IPv4 address inside,
- * which are refused whole rather than unwrapped. An IPv4 address mapped into IPv6, ::ffff:a.b.c.d,
- * is checked against the IPv4 ranges, as BlockList does for both, so it has no range of its own:
- * one would hold every IPv4 address.
+ * IPv4 addresses that aren't public: unspecified, loopback, private, shared, link-local,
+ * documentation, benchmarking, multicast and reserved ranges.
  */
 const notPublic = new BlockList();
 for (const [network, prefix] of [
@@ -52,15 +49,23 @@ for (const [network, prefix] of [
   ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
   ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
 ] as const) notPublic.addSubnet(network, prefix, 'ipv4');
-for (const [network, prefix] of [
-  ['::', 128], ['::1', 128], ['::', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 23],
-  ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20], ['5f00::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
-] as const) notPublic.addSubnet(network, prefix, 'ipv6');
+
+/**
+ * Public IPv6 addresses: global unicast, 2000::/3, and nothing outside it, so loopback, unique local,
+ * link-local, multicast and every form that carries an IPv4 address there, mapped, compatible or
+ * translated, aren't. Within it, the ranges that aren't public either: IETF protocol assignments with
+ * Teredo, documentation and 6to4.
+ */
+const globalUnicast = new BlockList();
+globalUnicast.addSubnet('2000::', 3, 'ipv6');
+const notPublicWithin = new BlockList();
+for (const [network, prefix] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]] as const) notPublicWithin.addSubnet(network, prefix, 'ipv6');
 
 /** Whether an address is public, which is the only kind Homing reaches at an address someone else chose. */
 export function isPublic(address: string): boolean {
   const family = isIP(address);
-  return family !== 0 && !notPublic.check(address, family === 4 ? 'ipv4' : 'ipv6');
+  if (family === 4) return !notPublic.check(address, 'ipv4');
+  return family === 6 && globalUnicast.check(address, 'ipv6') && !notPublicWithin.check(address, 'ipv6');
 }
 
 /** How long a request may take, answer included, unless its signal says otherwise sooner. */
@@ -81,8 +86,8 @@ export function guardedFetch(guard: Guard = {}): (input: string | URL | Request,
   return async (input, init) => {
     const asked = new Request(input, init);
     const url = new URL(asked.url);
-    // An address with a port of its own isn't on https's, which is the only one Homing asks.
-    if (url.protocol !== 'https:' || url.port || url.username || url.password) throw new Unguarded('not https');
+    // An address with a port of its own isn't on https's, which is the only one Homing asks. Request refuses one with an account in it.
+    if (url.protocol !== 'https:' || url.port) throw new Unguarded('not https');
     const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
     const port = guard.port?.(host) ?? 443;
     let addresses: { address: string; family: number }[];

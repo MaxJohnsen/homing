@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { abilitiesOf, ConnectionUnusable, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, Unanswered, type Connection } from './connections.ts';
+import { abilitiesOf, addressedConnections, ConnectionUnusable, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, Unanswered, type Connection } from './connections.ts';
 import type { Connector, Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
@@ -17,7 +17,7 @@ import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
-import { serviceAddress, shownAddress } from './service.ts';
+import { sameServer, serviceAddress, shownAddress } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -1229,11 +1229,9 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             if (!name || hides(name) || /[\p{Cc}]/u.test(name)) return answer(res, 400, { field: 'name', message: 'Give it a name, such as Acme’s Linear.' });
             if (Array.from(name).length > 80) return answer(res, 400, { field: 'name', message: 'Keep the name to 80 characters.' });
             // A person has one connection to each server: one they have is offered, to add here or sign in to again.
-            const [existing] = await read((s) => s.tx<{ id: string; name: string | null }[]>`
-              select id, name from connections where person_id = ${person}::uuid and provider = ${connector.id} and tenant = ${at} and revoked_at is null
-            `);
+            const existing = (await read((s) => addressedConnections(s, connector.id))).find((one) => sameServer(one.tenant, at));
             if (existing) {
-              json(res, 200, { existing: { id: existing.id, name: existing.name, address: shownAddress(at) } });
+              json(res, 200, { existing: { id: existing.id, name: existing.name, address: shownAddress(existing.tenant) } });
               break;
             }
             named = { at, name };
