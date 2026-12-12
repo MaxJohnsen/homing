@@ -96,7 +96,7 @@ const microsoftSetUp: ConnectorData = { id: 'microsoft', name: 'Microsoft 365', 
 const slackSetUp: ConnectorData = { id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [] };
 const githubSetUp: ConnectorData = {
   id: 'github', name: 'GitHub', vendor: 'GitHub',
-  chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: 'https://github.com/apps/homing-sample/installations/new' }],
+  chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }],
 };
 
 // Ana's work mailbox, connected in Acme only for her, and in her personal space too.

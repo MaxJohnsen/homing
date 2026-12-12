@@ -6,7 +6,13 @@
 // answer that's a 200 all the same. A person who withdraws the app's authorization loses every token.
 //
 // Its people have accounts, its organizations repositories, which some people can read, and the app
-// is installed on some organizations, each installation with the repositories it was given. A
+// is installed on some organizations, each installation with the repositories it was given. On the
+// app's install page, a person installs it on their own account, or on an organization they own, for
+// the repositories they choose, or changes what an installation there reaches; on one they don't
+// own, GitHub sends its owners a request, and nothing is installed. An owner can suspend an
+// installation, which GitHub still lists, saying since when, and which reaches nothing. Either way, GitHub sends their
+// browser to the app's Setup URL with the state the page was given, what came of it as setup_action,
+// and the installation's id, but for a request. A
 // person's token lists only the installations, and in them the repositories, the app was installed
 // on that the person can read, and reads only those, and any public repository, as GitHub lets an
 // app's token read public ones; anything else answers 404, as a private repository does. A
@@ -92,11 +98,12 @@ export interface Repository {
   elsewhere: Commit[];
 }
 
-/** The app installed on an organization, with the repositories it was given. */
+/** The app installed on an organization, with the repositories it was given, and since when it's suspended, if it is. */
 interface Installation {
   id: number;
   owner: string;
   repositories: Set<number>;
+  suspendedAt?: Date;
 }
 
 /** How GitHub answers a request badly: with a 200 all the same, or with a 404 page that isn't GitHub's, as from something in between. */
@@ -133,6 +140,11 @@ export class GitHubStandIn {
   readonly issued: string[] = [];
   /** The last sign-in page Homing sent someone to, as GitHub got its parameters. */
   lastSignIn?: URLSearchParams;
+  /** The app's Setup URL, as its owner registered it, where GitHub sends people after its install page. */
+  setupUrl?: string;
+  /** Requests to install the app, which an organization's owners get, and nothing comes of until one of them installs it. */
+  readonly requests: { owner: string; by: number; repositories: number[] }[] = [];
+  private readonly owners = new Map<string, Set<number>>();
   /** The media types Homing asked for contents with, and for a commit by its id. */
   readonly accepted: string[] = [];
   readonly acceptedForCommits: string[] = [];
@@ -271,6 +283,44 @@ export class GitHubStandIn {
     const installation = { id: nextId(), owner, repositories: new Set(repositories.map((repository) => repository.id)) };
     this.installations.push(installation);
     return installation;
+  }
+
+  /** These people own an organization, so they can install apps on it. Everyone owns their own account. */
+  own(owner: string, accounts: GitHubAccount[]) {
+    this.owners.set(owner, new Set([...(this.owners.get(owner) ?? []), ...accounts.map((account) => account.id)]));
+  }
+
+  /**
+   * The person, on the app's install page at this address, chooses their own account or an
+   * organization, and repositories of it: installs the app there for them, or where it's installed
+   * already, has it reach these from now on; or, on an organization they don't own, sends its owners
+   * a request. Where GitHub sends their browser back to: the Setup URL, with what came of it.
+   */
+  installPage(address: string, account: GitHubAccount, owner: string, repositories: Repository[]): string {
+    const page = new URL(address);
+    if (page.origin !== this.url || page.pathname !== `/apps/${this.app}/installations/new`) throw new Error(`That isn't the app's install page: ${address}`);
+    if (!this.setupUrl) throw new Error('The app has no Setup URL');
+    const back = new URL(this.setupUrl);
+    const answer = (fields: Record<string, string>) => {
+      const state = page.searchParams.get('state');
+      back.search = new URLSearchParams({ ...fields, ...(state !== null && { state }) }).toString();
+      return back.toString();
+    };
+    if (owner !== account.login && !this.owners.get(owner)?.has(account.id)) {
+      this.requests.push({ owner, by: account.id, repositories: repositories.map((repository) => repository.id) });
+      return answer({ setup_action: 'request' });
+    }
+    const installed = this.installations.find((installation) => installation.owner === owner);
+    if (installed) {
+      installed.repositories = new Set(repositories.map((repository) => repository.id));
+      return answer({ installation_id: String(installed.id), setup_action: 'update' });
+    }
+    return answer({ installation_id: String(this.install(owner, repositories).id), setup_action: 'install' });
+  }
+
+  /** The organization's owner suspends the app's installation: GitHub still lists it, and the app reaches nothing through it. */
+  suspend(installation: Installation) {
+    installation.suspendedAt = new Date();
   }
 
   /** The organization's owner takes a repository out of the app's installation. */
@@ -466,7 +516,7 @@ export class GitHubStandIn {
 
   /** Whether the app was installed on a repository the person can read, which is all their token lists. */
   private reaches(account: GitHubAccount, repository: Repository | undefined): repository is Repository {
-    return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => installation.repositories.has(repository.id)));
+    return Boolean(repository?.readers.has(account.id) && this.installations.some((installation) => !installation.suspendedAt && installation.repositories.has(repository.id)));
   }
 
   /** Whether the person's token reads a repository: one it reaches, or any public one. */
@@ -483,11 +533,17 @@ export class GitHubStandIn {
     };
     const path = url.pathname;
     if (path === '/user') return { status: 200, body: { id: account.id, login: account.login, name: account.name, type: 'User' } };
-    // The installations with a repository the person can read.
-    const visible = this.installations.filter((installation) => [...installation.repositories].some((id) => this.reaches(account, this.repositories.get(id))));
+    // The installations with a repository the person can read, suspended or not.
+    const visible = this.installations.filter((installation) => [...installation.repositories].some((id) => this.repositories.get(id)?.readers.has(account.id)));
     if (path === '/user/installations') {
       this.asked.installations++;
-      return { status: 200, body: { total_count: visible.length, installations: page(visible).map((installation) => ({ id: installation.id, account: { login: installation.owner, type: 'Organization' }, repository_selection: 'selected' })) } };
+      return {
+        status: 200,
+        body: {
+          total_count: visible.length,
+          installations: page(visible).map((installation) => ({ id: installation.id, account: { login: installation.owner, type: 'Organization' }, repository_selection: 'selected', suspended_at: installation.suspendedAt?.toISOString() ?? null, suspended_by: null })),
+        },
+      };
     }
     const listing = /^\/user\/installations\/(\d+)\/repositories$/.exec(path);
     if (listing) {

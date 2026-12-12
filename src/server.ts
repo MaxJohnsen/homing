@@ -7,7 +7,7 @@ import { Pool } from 'pg';
 import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
 import { callRecorder, callRecordsFromEnvironment, type CallRecords } from './calls.ts';
-import { finishConnecting } from './connections.ts';
+import { finishConnecting, finishMore, goMore } from './connections.ts';
 import { connectorsFor, type Connector } from './connectors.ts';
 import { uploads } from './documents.ts';
 import { authDatabaseUrl, connect, type Sql } from './db.ts';
@@ -84,6 +84,10 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const connectors = connectorsFor({ microsoft, slack, github }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
+  // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
+  const reaching = [...connectors.values()].filter((connector) => Object.values(connector.kinds).some((kind) => kind.more));
+  const outs = new Map(reaching.map((connector) => [`/connections/${connector.id}/more`, connector]));
+  const backs = new Map(reaching.flatMap((connector) => Object.values(connector.kinds).flatMap((kind) => (kind.more ? [[kind.more.back, connector] as const] : []))));
   const modelSettings = options.model === undefined ? modelFromEnvironment() : (options.model ?? undefined);
   let app: App | undefined;
   let mcp: ReturnType<typeof toNodeHandler>;
@@ -119,6 +123,10 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
         else res.writeHead(404).end();
       } else if (callbacks.has(path)) {
         await finishConnecting(app, callbacks.get(path)!, req, res);
+      } else if (outs.has(path)) {
+        await goMore(app, outs.get(path)!, req, res);
+      } else if (backs.has(path)) {
+        await finishMore(app, backs.get(path)!, req, res);
       } else if (path.startsWith('/api/')) {
         await handleApi(app, req, res, path);
       } else {

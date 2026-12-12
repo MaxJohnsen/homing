@@ -82,13 +82,13 @@ export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string 
 /**
  * A service this Homing is set up to reach: its connector, its name, whose page signing in is on, and
  * the kinds of place you choose there among those your account reaches, such as repositories, with
- * where on the service's own page you let Homing reach more of them.
+ * whether you let Homing reach more of them on the service's own page.
  */
 export interface ConnectorData {
   id: string;
   name: string;
   vendor: string;
-  chosen: { kind: string; place: string; places: string; more: string | null }[];
+  chosen: { kind: string; place: string; places: string; more: boolean }[];
 }
 
 /** One of your accounts that reaches places you choose, such as repositories, wherever it's used, and which kinds. */
@@ -127,7 +127,10 @@ export interface ConnectedAccountsData {
   connections: AccountConnectionData[];
 }
 
-/** What happened when you came back from signing in with a service, such as Microsoft. */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization';
+/**
+ * What happened when you came back from signing in with a service, such as Microsoft, or from its
+ * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve.
+ */
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization' | 'more' | 'requested';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization', 'more', 'requested'];

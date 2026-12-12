@@ -1359,12 +1359,12 @@ function connectionData(connectors: Connectors, connection: Connection) {
 /**
  * The systems this Homing is set up to reach, for the app to offer connecting: each by its id, its
  * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
- * words them, and where they let Homing reach more of them on the system's own page.
+ * words them, and whether they can let Homing reach more of them on the system's own page.
  */
 function connectorsData(connectors: Connectors) {
   return [...connectors.values()]
     .filter((connector) => connector.ready)
-    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: more ?? null })) }));
+    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })) }));
 }
 
 /** The kinds of place a person chooses among those their account reaches, in a system this Homing is set up to reach. */

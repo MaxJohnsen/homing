@@ -88,8 +88,10 @@ export interface OAuth {
   /**
    * Who the account is, as the system names it, and the places connecting adds at once: the
    * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.
+   * And whether it reaches none of the places a person chooses there yet, such as no repository the
+   * app was installed on, so connecting goes on to where they let Homing reach some.
    */
-  account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[] }>;
+  account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[]; reachesNone?: boolean }>;
   /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
   refresh(kept: string, scopes: string[]): Promise<Tokens>;
   /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
@@ -127,8 +129,15 @@ export interface PlaceKind {
    * it is the account's own, which connecting adds.
    */
   discover?(access: Access, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean }>;
-  /** For a kind whose places are chosen: where on the system's own page the person lets Homing reach more of them, such as installing its app on another repository. */
-  more?: string;
+  /**
+   * For a kind whose places are chosen: letting Homing reach more of them on the system's own page,
+   * such as installing its app on another repository. The page, for this trip only, which sends the
+   * person back to Homing at its path with the state, as the system's app registration has it, and
+   * whether what they did there became a request for someone else to approve, such as an
+   * organization's owners. What the system sends back says nothing more to Homing: what the account
+   * reaches is asked of the system itself.
+   */
+  more?: { page(state: string): URL; back: string; requested(answer: URLSearchParams): boolean };
   /**
    * Live search, newest first, or best first for a kind found by words in long texts, such as files,
    * saying how many more match than it gives, where it makes sense. A kind without it is still read
