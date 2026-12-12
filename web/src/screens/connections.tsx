@@ -50,7 +50,12 @@ const notices = (vendor: string, chosen?: string): Record<ConnectionNotice, { te
   'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
   'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
   organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
+  more: { text: `Back from ${vendor}. Choose the ${chosen} Homing may read here.`, problem: false },
+  requested: { text: `${vendor} asked the organization’s owners to let Homing in, since one of them has to approve it first. Once they do, its ${chosen} show here. Meanwhile, you can let Homing into your own account’s ${chosen}.`, problem: false },
 });
+
+/** Notices that open the places to choose, such as repositories, since choosing is what comes next. */
+const choosingNext: (ConnectionNotice | undefined)[] = ['connected', 'more', 'requested'];
 
 /**
  * A space's Connections: what Homing can reach for you there, such as your work mailbox, and
@@ -58,8 +63,8 @@ const notices = (vendor: string, chosen?: string): Record<ConnectionNotice, { te
  * sees it here, or that it's there.
  */
 export function Connections({ space, data, notice, from, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; from?: string; actions?: ConnectionActions }) {
-  // Said in the words of the service the person went to, or Microsoft's when the browser didn't keep which.
-  const went = data.connectors.find((connector) => connector.id === from);
+  // Said in the words of the service the person went to, or when the browser didn't keep which, the one where you let Homing reach more, or Microsoft's.
+  const went = data.connectors.find((connector) => connector.id === from) ?? (notice === 'more' || notice === 'requested' ? data.connectors.find((connector) => connector.chosen.some((kind) => kind.more)) : undefined);
   const shown = notice && notices(went?.vendor ?? 'Microsoft', went?.chosen.length ? placesOf(went) : undefined)[notice];
   return (
     <div className="flex max-w-2xl flex-col gap-10">
@@ -91,7 +96,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
             space={space}
             connector={connector}
             accounts={data.choosing.filter((account) => account.connection.provider === connector.id)}
-            open={notice === 'connected' && from === connector.id}
+            open={choosingNext.includes(notice) && went?.id === connector.id}
             actions={actions}
           />
         ),
@@ -790,8 +795,9 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
   const words = filter.trim().toLowerCase();
   const matching = list?.filter((place) => place.name.toLowerCase().includes(words)) ?? [];
   const id = `choose-${account.id}-${kind.kind}`;
-  const more = kind.more && (
-    <a href={kind.more} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+  // To the service's page and back, where the list opens again by itself.
+  const more = kind.more && account.provider && (
+    <a href={`/connections/${account.provider}/more?${new URLSearchParams({ space: space.id, kind: kind.kind })}`} className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
       {cut ? `let Homing into fewer ${kind.places} on ${account.vendor}` : list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
     </a>
   );
@@ -821,7 +827,7 @@ function ChooseFrom({ space, account, kind, open, actions }: { space: SpaceData;
       {usable && list && list.length === 0 && !asking && (
         <div ref={opened} tabIndex={-1} className="flex flex-col items-start gap-2 rounded-sm outline-none">
           <p className="text-sm text-pretty">There are no {kind.places} to add yet: on {account.vendor}, Homing isn’t let into any that {account.address} can read.</p>
-          {more && <p className="text-sm text-pretty text-muted-foreground">{more}, then look again. In an organization, its owners may need to approve it first.</p>}
+          {more && <p className="text-sm text-pretty text-muted-foreground">{more}. In an organization, its owners may need to approve it first.</p>}
           <Button variant="outline" size="sm" onClick={() => look(true)}>Look again</Button>
         </div>
       )}

@@ -6,7 +6,12 @@
 // answer that's a 200 all the same. A person who withdraws the app's authorization loses every token.
 //
 // Its people have accounts, its organizations repositories, which some people can read, and the app
-// is installed on some organizations, each installation with the repositories it was given. A
+// is installed on some organizations, each installation with the repositories it was given. On the
+// app's install page, a person installs it on their own account, or on an organization they own, for
+// the repositories they choose, or changes what an installation there reaches; on one they don't
+// own, GitHub sends its owners a request, and nothing is installed. Either way, GitHub sends their
+// browser to the app's Setup URL with the state the page was given, what came of it as setup_action,
+// and the installation's id, but for a request. A
 // person's token lists only the installations, and in them the repositories, the app was installed
 // on that the person can read, and reads only those, and any public repository, as GitHub lets an
 // app's token read public ones; anything else answers 404, as a private repository does. A
@@ -133,6 +138,11 @@ export class GitHubStandIn {
   readonly issued: string[] = [];
   /** The last sign-in page Homing sent someone to, as GitHub got its parameters. */
   lastSignIn?: URLSearchParams;
+  /** The app's Setup URL, as its owner registered it, where GitHub sends people after its install page. */
+  setupUrl?: string;
+  /** Requests to install the app, which an organization's owners get, and nothing comes of until one of them installs it. */
+  readonly requests: { owner: string; by: number; repositories: number[] }[] = [];
+  private readonly owners = new Map<string, Set<number>>();
   /** The media types Homing asked for contents with, and for a commit by its id. */
   readonly accepted: string[] = [];
   readonly acceptedForCommits: string[] = [];
@@ -271,6 +281,39 @@ export class GitHubStandIn {
     const installation = { id: nextId(), owner, repositories: new Set(repositories.map((repository) => repository.id)) };
     this.installations.push(installation);
     return installation;
+  }
+
+  /** These people own an organization, so they can install apps on it. Everyone owns their own account. */
+  own(owner: string, accounts: GitHubAccount[]) {
+    this.owners.set(owner, new Set([...(this.owners.get(owner) ?? []), ...accounts.map((account) => account.id)]));
+  }
+
+  /**
+   * The person, on the app's install page at this address, chooses their own account or an
+   * organization, and repositories of it: installs the app there for them, or where it's installed
+   * already, has it reach these from now on; or, on an organization they don't own, sends its owners
+   * a request. Where GitHub sends their browser back to: the Setup URL, with what came of it.
+   */
+  installPage(address: string, account: GitHubAccount, owner: string, repositories: Repository[]): string {
+    const page = new URL(address);
+    if (page.origin !== this.url || page.pathname !== `/apps/${this.app}/installations/new`) throw new Error(`That isn't the app's install page: ${address}`);
+    if (!this.setupUrl) throw new Error('The app has no Setup URL');
+    const back = new URL(this.setupUrl);
+    const answer = (fields: Record<string, string>) => {
+      const state = page.searchParams.get('state');
+      back.search = new URLSearchParams({ ...fields, ...(state !== null && { state }) }).toString();
+      return back.toString();
+    };
+    if (owner !== account.login && !this.owners.get(owner)?.has(account.id)) {
+      this.requests.push({ owner, by: account.id, repositories: repositories.map((repository) => repository.id) });
+      return answer({ setup_action: 'request' });
+    }
+    const installed = this.installations.find((installation) => installation.owner === owner);
+    if (installed) {
+      installed.repositories = new Set(repositories.map((repository) => repository.id));
+      return answer({ installation_id: String(installed.id), setup_action: 'update' });
+    }
+    return answer({ installation_id: String(this.install(owner, repositories).id), setup_action: 'install' });
   }
 
   /** The organization's owner takes a repository out of the app's installation. */

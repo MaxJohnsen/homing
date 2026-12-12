@@ -2,7 +2,8 @@
 // Homing's own GitHub App and adds repositories to a space, among those the app was installed on
 // that they can read (spec §7). Homing then reads them live, as the person, with the user access
 // token GitHub gives the app for them, which can do only what both the app and the person may. This
-// is the sign-in, OAuth 2.0's authorization code flow with PKCE and the app's client secret, and the
+// is the sign-in, OAuth 2.0's authorization code flow with PKCE and the app's client secret, the
+// app's install page, where someone the app reaches nothing of yet goes on to from signing in, and the
 // calls to GitHub's REST API, which all read. A repository is reached by its numeric id, so renaming
 // or moving it changes nothing, and its default branch is GitHub's to say each time. Searching its
 // files asks GitHub for the newest commit every time, and downloads the archive of a new one from
@@ -70,8 +71,9 @@ export function githubFromEnvironment(env: Record<string, string | undefined> = 
   return { clientId, secret, app, login: 'https://github.com', api: 'https://api.github.com', archives: 'https://codeload.github.com' };
 }
 
-/** Where GitHub sends the person back to, the same on every Homing. */
+/** Where GitHub sends the person back to, the same on every Homing: after signing in, and after installing the app, its Setup URL. */
 export const callbackPath = '/connections/github/callback';
+export const setupPath = '/connections/github/setup';
 
 /** What the app may do for the person, as Homing names it: read the contents of repositories it was installed on. */
 const reading = ['contents:read'];
@@ -139,10 +141,13 @@ export function githubConnector(settings: GitHubSettings): Connector {
         const user = await whoIs(settings, tokens.access);
         return { tenant: new URL(settings.login).host, account: String(user.id), username: user.login, scopes: reading, tokens };
       },
+      // And whether the app was installed anywhere the person can read, by GitHub's own list, one page of one.
       account: async (grant) => {
         const user = await whoIs(settings, grant.tokens.access);
         if (String(user.id) !== grant.account) throw new GitHubRefused('another_account');
-        return { address: user.login, name: user.name, places: [] };
+        const installations = (await api(settings, grant.tokens.access, '/user/installations?per_page=1', { signal: AbortSignal.timeout(requestTime) })) as Record<string, unknown> | undefined;
+        if (!Number.isSafeInteger(installations?.total_count)) throw new GitHubUnreachable('as it documents');
+        return { address: user.login, name: user.name, places: [], reachesNone: installations?.total_count === 0 };
       },
       // GitHub gives a new refresh token each time, and the one used works no more.
       refresh: (kept) => token(settings, { grant_type: 'refresh_token', refresh_token: kept }),
@@ -166,7 +171,17 @@ export function githubConnector(settings: GitHubSettings): Connector {
         pinned,
         between: async (access, window, words) => commitsBetween(asking(settings, await access.token(), access.signal), repositoryOf(access), window, words),
         guidance: (access) => guidanceOf(settings, memory, access),
-        more: new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login).toString(),
+        // The app's install page, with Homing's state, which GitHub gives back at the Setup URL with what came of it:
+        // installed, updated, or a request to an organization's owners. The installation's id beside it is never used.
+        more: {
+          page: (state) => {
+            const url = new URL(`/apps/${encodeURIComponent(settings.app)}/installations/new`, settings.login);
+            url.search = new URLSearchParams({ state }).toString();
+            return url;
+          },
+          back: setupPath,
+          requested: (answer) => answer.get('setup_action') === 'request',
+        },
       },
     },
     refused: (error) => {

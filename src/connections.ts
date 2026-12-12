@@ -533,13 +533,7 @@ export async function startConnecting(
     acting,
     insists,
   };
-  // Attempts nobody came back from go once they've expired.
-  await app.authPool.query(`delete from verification where identifier like 'homing-connect:%' and "expiresAt" < now()`);
-  await app.authPool.query(`insert into verification (identifier, value, "expiresAt") values ($1, $2, now() + make_interval(mins => $3))`, [
-    attemptKey(state),
-    JSON.stringify(attempt),
-    attemptMinutes,
-  ]);
+  await keep(app, attemptKey(state), attempt, attemptMinutes);
   return connector.auth.signIn({
     redirectUri: callbackAddress(app, connector),
     state,
@@ -553,14 +547,20 @@ export async function startConnecting(
 /** Where the system sends the person back to this Homing, as its app registration has it. */
 const callbackAddress = (app: App, connector: Connector) => new URL(connector.auth.callback, app.url).toString();
 
-/** The attempt a state names, used up in the same statement that finds it, so a callback works once. */
-async function takeAttempt(app: App, state: string): Promise<Attempt | undefined> {
+/** Keeps an attempt, or a trip, under its key for so many minutes. Those nobody came back from go once they've expired. */
+async function keep(app: App, key: string, value: Attempt | Trip, minutes: number): Promise<void> {
+  await app.authPool.query(`delete from verification where (identifier like 'homing-connect:%' or identifier like 'homing-more:%') and "expiresAt" < now()`);
+  await app.authPool.query(`insert into verification (identifier, value, "expiresAt") values ($1, $2, now() + make_interval(mins => $3))`, [key, JSON.stringify(value), minutes]);
+}
+
+/** The attempt, or trip, a state names, used up in the same statement that finds it, so coming back works once. */
+async function take<T extends Attempt | Trip>(app: App, key: (state: string) => string, state: string): Promise<T | undefined> {
   if (!state || state.length > 200) return undefined;
   const { rows } = await app.authPool.query<{ value: string; current: boolean }>(
     `delete from verification where identifier = $1 returning value, "expiresAt" > now() as current`,
-    [attemptKey(state)],
+    [key(state)],
   );
-  return rows[0]?.current ? (JSON.parse(rows[0].value) as Attempt) : undefined;
+  return rows[0]?.current ? (JSON.parse(rows[0].value) as T) : undefined;
 }
 
 /**
@@ -587,7 +587,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   }
   const query = new URL(req.url ?? '/', app.url).searchParams;
   const session = await app.auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
-  const attempt = await takeAttempt(app, query.get('state') ?? '');
+  const attempt = await take<Attempt>(app, attemptKey, query.get('state') ?? '');
   // A state that isn't this person's, from this session and for this system, says nothing about where it came from.
   if (!session || !attempt || attempt.connector !== connector.id || attempt.session !== session.session.id || attempt.person !== session.user.id) {
     return go('/account?connection=expired');
@@ -641,6 +641,9 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
       }
       await keepTokens(s, app.vault, id, grant.tokens);
     });
+    // An account that reaches none of the places a person chooses there yet goes on to where they let Homing reach some, and comes back here.
+    const kind = Object.entries(connector.kinds).find(([, one]) => one.discover && one.more)?.[0];
+    if (account.reachesNone && kind) return go((await startTrip(app, attempt, connector, kind, true)).toString());
     return back('connected');
   } catch (error) {
     const meaning = connector.refused(error);
@@ -653,4 +656,83 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     if (error instanceof postgres.PostgresError && error.code === '42501') return back('failed');
     throw error;
   }
+}
+
+/**
+ * A trip to the system's own page to let Homing reach more of a kind of place the person chooses,
+ * such as installing GitHub's app on more repositories, between sending them there and their coming
+ * back. Like an attempt, it comes back to the sign-in session it started in. It carries no code and
+ * connects nothing: coming back only says where to land.
+ */
+interface Trip {
+  person: string;
+  session: string;
+  space: string;
+  connector: string;
+  kind: string;
+  /** Whether it goes on from connecting an account that reached none, so coming back finishes connecting. */
+  connecting: boolean;
+}
+
+const tripKey = (state: string) => `homing-more:${state}`;
+/** Choosing repositories, or asking an organization's owners, can take a while. */
+const tripMinutes = 30;
+
+/** Keeps a trip for this person, session and space, and gives the system's page for it. */
+async function startTrip(app: App, who: { person: string; session: string; space: string }, connector: Connector, kind: string, connecting: boolean): Promise<URL> {
+  const state = randomBytes(24).toString('base64url');
+  const trip: Trip = { person: who.person, session: who.session, space: who.space, connector: connector.id, kind, connecting };
+  await keep(app, tripKey(state), trip, tripMinutes);
+  return kindOf(connector, kind)!.more!.page(state);
+}
+
+/**
+ * Starts letting Homing reach more of a kind of place in a space, from its Connections, such as
+ * installing GitHub's app on more repositories: sends the person to the system's page, for this trip
+ * only. Someone signed out, or a space they can't open or a kind without such a page, lands on
+ * Homing's start. The trip connects nothing, so a link to it from anywhere does no more than open the
+ * system's page.
+ */
+export async function goMore(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const go = (to: string) => {
+    res.writeHead(302, { location: to, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }).end();
+  };
+  if (req.method !== 'GET' || !connector.ready) {
+    res.writeHead(404).end();
+    return;
+  }
+  const query = new URL(req.url ?? '/', app.url).searchParams;
+  const space = query.get('space') ?? '';
+  const kind = query.get('kind') ?? '';
+  const session = await app.auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+  if (!session || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(space) || !kindOf(connector, kind)?.more) return go('/');
+  const who = { person: session.user.id, session: session.session.id, space: space.toLowerCase() };
+  if (!(await withPrincipal(app.sql, { person: who.person }, (s) => spaceView(s, who.space)))) return go('/');
+  return go((await startTrip(app, who, connector, kind, false)).toString());
+}
+
+/**
+ * Where the system sends the person back after its page, such as GitHub's Setup URL. The trip must
+ * be one this person started, in this sign-in session, for this system, in the last half hour, and is
+ * used up; otherwise they land on Homing's start, as when they installed the app from GitHub itself.
+ * They land back on the space's Connections, where the places to choose open by themselves: just
+ * connected, more of them, or a request that waits for someone else to approve it. Nothing the system
+ * sent goes into the address, and nothing it sent is trusted: what the account reaches is asked of
+ * the system when the list opens.
+ */
+export async function finishMore(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const go = (to: string) => {
+    res.writeHead(302, { location: to, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }).end();
+  };
+  if (req.method !== 'GET' || !connector.ready) {
+    res.writeHead(404).end();
+    return;
+  }
+  const query = new URL(req.url ?? '/', app.url).searchParams;
+  const session = await app.auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+  const trip = await take<Trip>(app, tripKey, query.get('state') ?? '');
+  const more = trip && kindOf(connector, trip.kind)?.more;
+  if (!session || !trip || !more || trip.connector !== connector.id || trip.session !== session.session.id || trip.person !== session.user.id) return go('/');
+  const outcome = more.requested(query) ? 'requested' : trip.connecting ? 'connected' : 'more';
+  return go(`/spaces/${trip.space}/connections?connection=${outcome}`);
 }

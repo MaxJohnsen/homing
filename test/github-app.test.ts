@@ -123,7 +123,7 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   // The space's Connections shows the repository by its name, through her GitHub account.
   const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
   assert.deepEqual(listed.connectors.map((connector: { id: string; vendor: string }) => [connector.id, connector.vendor]), [['github', 'GitHub']]);
-  assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: `${github.url}/apps/homing-test/installations/new` }]);
+  assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
   assert.deepEqual(listed.places.map((shown: { kind: string; name: string; connection: { service: string; vendor: string; can: string[] } }) => [shown.kind, shown.name, shown.connection.service, shown.connection.vendor, shown.connection.can]), [
     ['repository', `${org}/handbook`, 'GitHub', 'GitHub', ['read the repositories you add']],
   ]);
@@ -806,6 +806,7 @@ test('without its settings, GitHub isn’t offered and nothing about it shows', 
     assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/github`, {})).status, 404);
     // Nor is there anywhere for GitHub to send anyone back to.
     assert.equal((await ana.browser.fetch('/connections/github/callback?code=x&state=y')).headers.get('location'), null);
+    assert.equal((await ana.browser.fetch('/connections/github/setup?installation_id=1&setup_action=install&state=y')).headers.get('location'), null);
   } finally {
     await without.close();
   }

@@ -175,11 +175,14 @@ People connect a GitHub account from a space's Connections and add a repository 
 
 1. On GitHub, under Settings, Developer settings, GitHub Apps, choose New GitHub App.
    - **Name:** Homing, or what people know your Homing as.
-   - **Homepage URL** and **Setup URL:** your `HOMING_URL`.
-   - **Callback URL:** your `HOMING_URL` followed by `/connections/github/callback`, such as `https://homing.example.com/connections/github/callback`.
-   - Leave "Request user authorization (OAuth) during installation" off, since connecting starts in Homing. Leave "Expire user authorization tokens" on: Homing doesn't take a token that never expires. Turn the webhook off.
+   - **Homepage URL:** your `HOMING_URL`.
+   - **Callback URL:** your `HOMING_URL` followed by `/connections/github/callback`, such as `https://homing.example.com/connections/github/callback`. Leave "Expire user authorization tokens" on: Homing doesn't take a token that never expires. Leave "Request user authorization (OAuth) during installation" and "Enable Device Flow" off: connecting starts in Homing, which signs people in itself.
+   - **Setup URL:** your `HOMING_URL` followed by `/connections/github/setup`, such as `https://homing.example.com/connections/github/setup`. Turn "Redirect on update" on.
+   - **Webhook:** turn "Active" off.
    - **Repository permissions:** Contents, read-only. GitHub adds Metadata, read-only. Nothing for organizations or accounts.
    - **Where can it be installed:** "Any account" if people will add repositories of other organizations, such as a client's. Otherwise "Only on this account".
+
+   Someone who connects GitHub and whose account the app reaches nothing of yet goes on from signing in to the app's install page, and the Setup URL brings them back to the space they came from, as does letting Homing into more repositories later. The redirect on update brings back someone who only changed which repositories it reaches.
 2. Generate a client secret, and set the client ID, the secret and the app's name in `.env`. Then `docker compose up -d`. Homing won't start with only some of the three, and says so.
 
    ```sh
@@ -192,7 +195,7 @@ Without these settings, nothing about GitHub shows in Homing.
 
 ### For an organization
 
-- **Installing.** An organization's owner installs the app and chooses which repositories it reaches. [A repository's admin can install it](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party) for repositories they administer, since the app asks for no organization permissions, unless the owners turned that off. Anyone else who tries sends the owners a request.
+- **Installing.** An organization's owner installs the app and chooses which repositories it reaches. [A repository's admin can install it](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party) for repositories they administer, since the app asks for no organization permissions, unless the owners turned that off. Anyone else who tries [sends the owners a request](https://docs.github.com/en/apps/using-github-apps/requesting-a-github-app-from-your-organization-owner), and Homing tells them an owner has to approve it.
 - **What the owner approves.** Reading the contents and metadata of the chosen repositories. Nothing is written.
 - **Stopping.** The owner uninstalls the app or takes a repository out, and Homing can't reach it from the next use. A person withdraws their own consent under Settings, Applications, Authorized GitHub Apps; their connection then needs them to sign in again.
 
