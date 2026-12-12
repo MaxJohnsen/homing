@@ -743,47 +743,97 @@ async function inTurn<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[
   return done;
 }
 
-/** How many of the newest emails in Sent Items a signature is looked for in. */
+/** How many of the newest emails in Sent Items a signature is looked for in, and how many attachments of the one it's taken from Homing fetches at most for its images. */
 const signatureFrom = 10;
+const signatureFetches = 10;
 
 /**
  * The signature the account's owner's newest emails in Sent Items share, with its images, as a
- * suggestion, or null when they share none: the newest ten of the last year, in one request, each
- * with Graph's part of it that's its own, as HTML, without what's on the never-read list, and the
- * signature their own parts end with (`sharedEnding`). Its images are the inline attachments of the
- * newest email that ends with it, by their content ids: each listed, and fetched only when Graph's
- * size for it is within the most an image may be. One larger, or past the most a signature shows,
- * or that isn't PNG, JPEG or GIF, is left out, and counted.
+ * suggestion, or why there's none: the newest ten of the last year, in one request, each with
+ * Graph's part of it that's its own, as HTML, without meetings' messages, such as a Teams
+ * invitation, or what's on the never-read list, and each conversation once, by its newest, so a
+ * thread whose replies all quote the same message counts once. When Graph gives none of them their
+ * own part in a list, each is read on its own. Then the signature their own parts end with
+ * (`sharedEnding`). Its images come from the email ending with it that has the fewest attachments,
+ * by their content ids: its attachments listed, and each file that may be an image, by its type,
+ * fetched when Graph's size for it is within the most an image may be, ten at most, whether or not
+ * Graph says it's shown in the text, as it doesn't always for Outlook's own. One larger, past the
+ * most a signature shows, or not found, as when Homing asked Graph all it may, is left out, and
+ * counted.
  */
-async function ownSignature(box: Mailbox): Promise<SignatureSuggested | null> {
+async function ownSignature(box: Mailbox): Promise<SignatureSuggested | 'none shared' | 'too long'> {
   const filter = `receivedDateTime ge ${graphTime(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000))}`;
   const { value } = pageOf(await box.get(`/v1.0/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${signatureFrom}&$select=${lineFields},uniqueBody`, [immutableIds]));
-  const { kept } = await keptOf(box, value);
+  const meeting = (message: Record<string, unknown>) => /^#?microsoft\.graph\.eventMessage/.test(String(message['@odata.type'] ?? ''));
+  const conversations = new Set<string>();
+  const emails = (await keptOf(box, value.filter((message) => !meeting(message)))).kept.map(({ message }) => message).filter((message) => {
+    const conversation = typeof message.conversationId === 'string' ? message.conversationId : undefined;
+    if (conversation !== undefined && conversations.has(conversation)) return false;
+    if (conversation !== undefined) conversations.add(conversation);
+    return true;
+  });
   const htmlIn = (body: unknown) => {
     const { contentType, content } = (body ?? {}) as { contentType?: unknown; content?: unknown };
     return typeof content !== 'string' ? '' : contentType === 'html' ? content : htmlOfText(content);
   };
-  const found = sharedEnding(kept.map(({ message }) => htmlIn(message.uniqueBody)), { text: signatureLength, html: signatureHtmlLength });
-  if (!found) return null;
-  const shown = [...new Set(found.images.map((id) => id.toLowerCase()))];
+  // Graph may leave the part that's its own out of a list; it gives it for one email.
+  const own = emails.some((message) => message.uniqueBody !== undefined) ? emails.map((message) => message.uniqueBody)
+    : await inTurn(emails, async (message) => emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(message.id as string)}?$select=id,uniqueBody`, [immutableIds])).uniqueBody);
+  const endings = sharedEnding(own.map(htmlIn), { text: signatureLength, html: signatureHtmlLength });
+  if (endings === null) return 'none shared';
+  if (endings === 'too long') return endings;
+  // The content ids of the images an ending shows, each once, and those Homing looks for, the first five.
+  const shownIn = (ending: (typeof endings)[number]) => [...new Set(ending.images.map((id) => id.toLowerCase()))];
+  let found = endings[0];
   const images = new Map<string, SignatureImage>();
-  if (shown.length) {
-    const path = `/v1.0/me/messages/${encodeURIComponent(kept[found.email].message.id as string)}`;
-    const wanted = new Set(shown.slice(0, signatureImages.most));
-    const { value: attachments } = await attachmentsOn(box, path);
-    for (const listed of attachments.filter((one) => one.isInline === true && typeof one.size === 'number' && one.size <= signatureImages.bytes + sizeMargin)) {
-      if (images.size === wanted.size) break;
-      if (typeof listed.id !== 'string' || !graphIds.test(listed.id)) continue;
-      const file = await box.get(`${path}/attachments/${encodeURIComponent(listed.id)}`);
-      const id = typeof file.contentId === 'string' ? file.contentId.replace(/^<|>$/g, '') : '';
-      if (!wanted.has(id.toLowerCase()) || typeof file.contentBytes !== 'string') continue;
-      const bytes = Buffer.from(file.contentBytes, 'base64');
-      const type = imageTypeOf(bytes);
-      if (type && bytes.length <= signatureImages.bytes) images.set(id.toLowerCase(), { id, type, bytes });
+  // Those found larger than an image may be, and those Graph's size says are, which are never fetched.
+  let large = 0;
+  let unfetched = 0;
+  try {
+    if (shownIn(found).length) {
+      // The email ending with it that has the fewest attachments, newest first: one with no more than it shows has as few as any.
+      let attachments: Record<string, unknown>[] | undefined;
+      for (const ending of endings) {
+        const { value } = await attachmentsOn(box, `/v1.0/me/messages/${encodeURIComponent(emails[ending.email].id as string)}`);
+        if (!attachments || value.length < attachments.length) [found, attachments] = [ending, value];
+        if (value.length <= shownIn(ending).length) break;
+      }
+      const wanted = new Set(shownIn(found).slice(0, signatureImages.most));
+      const path = `/v1.0/me/messages/${encodeURIComponent(emails[found.email].id as string)}`;
+      let fetches = 0;
+      for (const listed of attachments!) {
+        if (images.size + large === wanted.size || fetches === signatureFetches) break;
+        // Only a file that may be an image, by its type where Graph says it.
+        if ((typeOf(listed) !== undefined && typeOf(listed) !== fileAttachment) || (typeof listed.contentType === 'string' && !/^image\//i.test(listed.contentType))) continue;
+        if (typeof listed.id !== 'string' || !graphIds.test(listed.id) || typeof listed.size !== 'number') continue;
+        if (listed.size > signatureImages.bytes + sizeMargin) {
+          unfetched++;
+          continue;
+        }
+        fetches++;
+        const file = await box.get(`${path}/attachments/${encodeURIComponent(listed.id)}`);
+        const id = typeof file.contentId === 'string' ? file.contentId.replace(/^<|>$/g, '') : '';
+        if (!wanted.has(id.toLowerCase()) || images.has(id.toLowerCase()) || typeof file.contentBytes !== 'string') continue;
+        const bytes = Buffer.from(file.contentBytes, 'base64');
+        const type = imageTypeOf(bytes);
+        if (bytes.length > signatureImages.bytes) large++;
+        else if (type) images.set(id.toLowerCase(), { id, type, bytes });
+      }
     }
+  } catch (error) {
+    // Once Homing asked Graph all it may, it suggests the signature with the images it has.
+    if (!(error instanceof AskedEnough)) throw error;
   }
   const signature = signatureOfHtml(found.html, (id) => (images.has(id.toLowerCase()) ? `cid:${images.get(id.toLowerCase())!.id}` : null));
-  return { text: signature.text, html: signature.html, images: [...images.values()], left: shown.length - images.size };
+  const shown = shownIn(found).length;
+  const missing = Math.min(shown, signatureImages.most) - images.size;
+  const tooLarge = Math.min(missing, large + unfetched);
+  return {
+    text: signature.text,
+    html: signature.html,
+    images: [...images.values()],
+    left: { large: tooLarge, many: Math.max(0, shown - signatureImages.most), missing: missing - tooLarge + found.dropped },
+  };
 }
 
 /**
@@ -1054,7 +1104,7 @@ const attachmentPages = 4;
  * requests one use makes; whether Homing stopped with more to list comes along.
  */
 async function attachmentsOn(box: Mailbox, path: string): Promise<{ value: Record<string, unknown>[]; more: boolean }> {
-  let link: string | undefined = `${path}/attachments?$select=id,name,size,isInline&$top=${listLength}`;
+  let link: string | undefined = `${path}/attachments?$select=id,name,size,isInline,contentType&$top=${listLength}`;
   const value: Record<string, unknown>[] = [];
   for (let pages = 0; link && pages < attachmentPages; pages++) {
     let page: ReturnType<typeof pageOf>;
@@ -1235,8 +1285,8 @@ const addressed = (addresses: string[]) => recipients(addresses.map((address) =>
  * text. The text goes as HTML in the one font Homing writes mail in, escaped, so it reads as
  * written, with the mailbox's signature below it, if it gets one, and the images it shows as images
  * in the text: a new email's in the request that makes it, a reply's or forward's right after. Those
- * added on Cc or Bcc join whoever the draft has, in one change. Then Homing reads
- * back its own draft: its recipients, subject, link and the attachments it takes along, and the
+ * added on Cc or Bcc join whoever the draft has, in one change. When either fails, the draft is
+ * deleted, as far as Graph lets it, so none is left half written. Then Homing reads back its own draft: its recipients, subject, link and the attachments it takes along, and the
  * fingerprint sending checks it against, never keeping its text. A forward of an email with an
  * attachment whose name hides characters isn't written at all.
  */
@@ -1276,15 +1326,21 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
   const id = created.id;
   if (typeof id !== 'string' || !graphIds.test(id)) throw new MicrosoftUnreachable('Graph');
   const path = `/v1.0/me/messages/${encodeURIComponent(id)}`;
-  // A reply or forward takes only a comment as it's made, so the signature's images follow, one by one.
-  if (input.kind !== 'new') for (const image of images) await box.change('POST', `${path}/attachments`, image);
-  if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
-    // Whoever the draft has stays exactly as Exchange gave them.
-    const already = (value: unknown) => (Array.isArray(value) ? value : []);
-    await box.change('PATCH', path, {
-      ccRecipients: [...already(created.ccRecipients), ...addressed(input.cc)],
-      bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
-    });
+  try {
+    // A reply or forward takes only a comment as it's made, so the signature's images follow, one by one.
+    if (input.kind !== 'new') for (const image of images) await box.change('POST', `${path}/attachments`, image);
+    if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
+      // Whoever the draft has stays exactly as Exchange gave them.
+      const already = (value: unknown) => (Array.isArray(value) ? value : []);
+      await box.change('PATCH', path, {
+        ccRecipients: [...already(created.ccRecipients), ...addressed(input.cc)],
+        bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
+      });
+    }
+  } catch (error) {
+    // A draft without its images or recipients isn't the email that was asked for: it goes, as far as Graph lets it.
+    await box.change('DELETE', path).catch(() => undefined);
+    throw error;
   }
   const draft = draftOf(await box.get(readDraft(id), [immutableIds, textBody]), input.from);
   await box.acted(draft.id, draft.link);

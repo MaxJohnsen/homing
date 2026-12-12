@@ -50,8 +50,14 @@ export interface SignatureData {
   images: { id: string; type: string; data: string }[];
 }
 
-/** A signature Homing found in the emails you sent, and how many of its images it left out. */
-export type SuggestedSignature = SignatureData & { left: number };
+/** A signature Homing found in the emails you sent, and how many of its images it left out, by why: larger than 200 KB, past five, or not found in the email. */
+export type SuggestedSignature = SignatureData & { left: { large: number; many: number; missing: number } };
+
+/**
+ * Why Homing suggests no signature: the emails you sent lately share no ending, what they share is
+ * too long for a signature, Homing couldn't read the mailbox just now, or the account needs signing in again.
+ */
+export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
 
 /** A signature as you save it: written as text, or a suggestion's HTML with its images. */
 export type SavedSignature = { text: string } | { html: string; images: { id: string; data: string }[] };

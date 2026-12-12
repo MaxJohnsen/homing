@@ -1272,7 +1272,10 @@ describe('a signature for each mailbox, kept in Homing', () => {
   const signatureShown = async (who: Member, space: string, place: string) =>
     ((await who.browser.json(`/api/spaces/${space}/connections`)).body.places as { id: string; signature?: Shown | null }[]).find((one) => one.id === place)?.signature;
   /** What opening the field, or asking again, suggests. */
-  const suggestion = async (who: Member, place: string) => (await who.browser.json(`/api/places/${place}/signature`)).body.suggestion as (Shown & { left: number }) | null;
+  const suggestion = async (who: Member, place: string) =>
+    (await who.browser.json(`/api/places/${place}/signature`)).body.suggestion as (Shown & { left: { large: number; many: number; missing: number } }) | null;
+  /** Why opening the field suggests nothing. */
+  const whyNone = async (who: Member, place: string) => (await who.browser.json(`/api/places/${place}/signature`)).body.none as string | undefined;
 
   /** An image as PNG, its bytes after PNG's own start saying which it is, and as large as asked. */
   const png = (label: string, size = 0) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(label), Buffer.alloc(size)]);
@@ -1292,7 +1295,11 @@ describe('a signature for each mailbox, kept in Homing', () => {
    * An email Ana sent, in her Sent Items, a minute later than the one before: its own part, as
    * Exchange gives it, followed by what it quotes, with its images as inline attachments.
    */
-  const sent = (account: Account, own: string, { quoted = '', images = [] as { cid: string; bytes: Buffer }[], to = gunnar, unique = own } = {}) =>
+  const sent = (
+    account: Account,
+    own: string,
+    { quoted = '', images = [] as { cid: string; bytes: Buffer; name?: string }[], to = gunnar, unique = own as string | null, conversation = undefined as string | undefined, invitation = false } = {},
+  ) =>
     microsoft.deliver(account, {
       from: { name: account.name, address: account.address },
       to: [to],
@@ -1300,8 +1307,10 @@ describe('a signature for each mailbox, kept in Homing', () => {
       folder: 'sentitems',
       at: new Date(Date.now() - 60 * 60_000 + ++sentAt * 1000),
       html: `<html><head><style>p.MsoNormal { margin: 0 }</style></head><body><div class="WordSection1">${own}${quoted}</div></body></html>`,
-      unique: `<html><body><div class="WordSection1">${unique}</div></body></html>`,
-      attachments: images.map(({ cid, bytes }) => ({ name: cid.split('@')[0], inline: true, contentId: cid, contentType: 'image/png', content: bytes })),
+      unique: unique === null ? null : `<html><body><div class="WordSection1">${unique}</div></body></html>`,
+      conversation,
+      invitation,
+      attachments: images.map(({ cid, bytes, name }) => ({ name: name ?? cid.split('@')[0], inline: true, contentId: cid, contentType: 'image/png', content: bytes })),
     });
 
   /** What Tor's message, quoted below a reply, ends with: his signature. */
@@ -1329,19 +1338,21 @@ describe('a signature for each mailbox, kept in Homing', () => {
     assert.equal(await signatureShown(ana, acme, place), null);
     assert.equal(microsoft.requestsOf(account).length, before);
     const found = await suggestion(ana, place);
-    assert.deepEqual(found && [found.text, found.left, found.images.map((image) => [image.type, Buffer.from(image.data, 'base64').equals(logo)])], [
-      'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\nacme.test', 0, [['image/png', true]],
+    assert.deepEqual(found && [found.text, found.images.map((image) => [image.type, Buffer.from(image.data, 'base64').equals(logo)])], [
+      'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\nacme.test', [['image/png', true]],
     ]);
-    assert.equal(found!.images[0].id, 'image001.png@01DB0002', 'from the newest of her emails that ends with it');
-    // Only what's safe to show and send: her font and color, the link, the image by its content id; nothing that runs.
-    // Within what it was written in, here Outlook's own section.
+    assert.deepEqual(found!.left, { large: 0, many: 0, missing: 0 });
+    // Her latest ends with it too, once what it quotes is left out, but it has Tor's logo besides: the image comes from the newest with fewer.
+    assert.equal(found!.images[0].id, 'image001.png@01DB0002', 'from the newest of her emails with the fewest attachments that ends with it');
+    // Only what's safe to show and send: her font, color and spacing, the link, the image by its content id; nothing that runs.
+    // Within what it was written in, here Outlook's own section, its paragraphs without the margins Outlook's own style took away.
     assert.equal(found!.html,
-      '<div><p><span style="font-family: Aptos; color: #1F3864">Med vennlig hilsen</span></p>'
-      + '<table><tr><td><img width="64" height="64" src="cid:image001.png@01DB0002"></td><td><b><span style="color: #1F3864">Ana Berg</span></b><br>Project manager, Acme AS<br><a href="https://acme.test/">acme.test</a></td></tr></table></div>');
-    // One list of Sent Items, her own parts and all, then her logo, listed and fetched once.
+      '<div><p style="margin: 0"><span style="font-family: Aptos; color: #1F3864">Med vennlig hilsen</span></p>'
+      + '<table><tr><td style="padding: 0cm 5.4pt"><img width="64" height="64" src="cid:image001.png@01DB0002"></td><td><b><span style="color: #1F3864">Ana Berg</span></b><br>Project manager, Acme AS<br><a href="https://acme.test/">acme.test</a></td></tr></table></div>');
+    // One list of Sent Items, her own parts and all, then the attachments of the two newest ending with it listed, and her logo fetched once.
     const asked = microsoft.requestsOf(account).slice(before).map((request) => request.replace(/\?.*/, '').replace(/messages\/[^/]+/, 'messages/…').replace(/attachments\/[^/]+/, 'attachments/…'));
     assert.deepEqual(asked.filter((request) => !request.includes('mailFolders/') || request.includes('sentitems')), [
-      'GET /v1.0/me/mailFolders/sentitems/messages', 'GET /v1.0/me/messages/…/attachments', 'GET /v1.0/me/messages/…/attachments/…',
+      'GET /v1.0/me/mailFolders/sentitems/messages', 'GET /v1.0/me/messages/…/attachments', 'GET /v1.0/me/messages/…/attachments', 'GET /v1.0/me/messages/…/attachments/…',
     ]);
     assert.equal((await admin`select text from signatures where private_to = ${ana.id}`).length, 0, 'never kept by itself');
     await close(w);
@@ -1364,6 +1375,180 @@ describe('a signature for each mailbox, kept in Homing', () => {
     await close(w);
   });
 
+  /** Ana's signature as she writes it in Outlook, without images. */
+  const hers = '<p class="MsoNormal">Med vennlig hilsen</p><p class="MsoNormal">Ana Berg<br>Project manager, Acme AS<br>+47 900 11 222</p>';
+  const hersAsText = 'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\n+47 900 11 222';
+  /** Tor's message, as Outlook quotes it below a reply: a line drawn above it, a header, and his signature at its end. */
+  const torsQuoted = (n: number) => `<div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1"><div id="divRplyFwdMsg" dir="ltr"><b>From:</b> Tor Liby &lt;tor@blue.test&gt;<br><b>Sent:</b> Day ${n}<br><b>Subject:</b> Budget</div><div><p>Message ${n} from Tor</p>`
+    + '<p>Tor Liby<br>Blue Energy AS<br>+47 900 00 000</p></div>';
+
+  test('replies in one thread count once, so five that end with Tor’s signature, quoted in a way Homing can’t tell, don’t outweigh hers', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 0; at < 5; at++) sent(account, `<p>New ${at}</p>${hers}`);
+    // As a mail app that marks its quote no way Homing knows, and Exchange gave the whole thread as her own part.
+    const quote = '<div style="border-top:solid #E1E1E1 1.0pt"><p>Tor Liby, Monday:</p><p>Can we meet?</p><p>Tor Liby<br>Blue Energy AS<br>+47 900 00 000</p></div>';
+    for (let at = 0; at < 5; at++) sent(account, `<p>Reply ${at}</p>${hers}`, { quoted: quote, unique: `<p>Reply ${at}</p>${hers}${quote}`, conversation: 'AAQkTorsBudget=' });
+    assert.equal((await suggestion(ana, place))?.text, hersAsText);
+    await close(w);
+  });
+
+  test('in a thread Tor started, where each of her replies quotes all before it, her own part ends with her signature', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    let thread = torsQuoted(0);
+    // Each reply in a thread of its own, so each counts.
+    for (let at = 1; at <= 4; at++) {
+      const own = `<p>Reply ${at}</p>${hers}`;
+      sent(account, own, { quoted: thread, unique: `${own}${thread}`, conversation: `AAQkThread${at}=` });
+      thread = `${torsQuoted(at)}<div id="divRplyFwdMsg"><b>From:</b> Ana Berg<br><b>Sent:</b> Day ${at}</div><div>${own}</div>${thread}`;
+    }
+    for (let at = 0; at < 2; at++) sent(account, `<p>Other ${at}</p><p>Thanks</p><p>Ana</p>`);
+    assert.equal((await suggestion(ana, place))?.text, hersAsText);
+    await close(w);
+  });
+
+  test('two replies from her phone that quote Tor, in threads of their own, and one email of hers suggest nothing, not Tor’s signature', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    sent(account, `<p>Sure.</p>${hers}`);
+    // As her iPhone quotes: Apple Mail's cited quote, and Exchange gave all of it as her own part.
+    for (const [at, text] of ['ok', 'ja'].entries()) {
+      const quote = `<div dir="ltr"><br><blockquote type="cite">On Day ${at}, Tor Liby wrote:</blockquote></div><blockquote type="cite"><p>Can we meet?</p><p>Tor Liby<br>Blue Energy AS<br>+47 900 00 000</p></blockquote>`;
+      sent(account, `<div dir="ltr">${text}</div>`, { quoted: quote, unique: `<div dir="ltr">${text}</div>${quote}` });
+    }
+    // And Gmail's way, the same.
+    const gmail = '<div class="gmail_quote"><div class="gmail_attr">On Day 3 Tor Liby wrote:</div><blockquote class="gmail_quote"><p>Tor Liby<br>Blue Energy AS<br>+47 900 00 000</p></blockquote></div>';
+    sent(account, '<div dir="ltr">fint</div>', { unique: `<div dir="ltr">fint</div>${gmail}` });
+    assert.equal(await suggestion(ana, place), null);
+    assert.equal(await whyNone(ana, place), 'none shared');
+    await close(w);
+  });
+
+  test('a meeting’s invitation she sent, such as a Teams meeting’s, isn’t an email to learn her signature from', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 0; at < 3; at++) sent(account, `<p>Sure ${at}.</p>${hers}`);
+    const teams = '<div>________________________________________________________________________________</div><div>Microsoft Teams meeting</div><div>Join on your computer, mobile app or room device</div>'
+      + '<div><a href="https://teams.microsoft.com/l/meetup-join/x">Click here to join the meeting</a></div><div>Meeting ID: 123 456 789</div><div>________________________________________________________________________________</div>';
+    for (let at = 0; at < 5; at++) sent(account, `<p>Agenda ${at}</p>${teams}`, { invitation: true });
+    assert.equal((await suggestion(ana, place))?.text, hersAsText);
+    await close(w);
+  });
+
+  test('a signature with a long notice below it, longer than a signature keeps, isn’t suggested in pieces', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    const notice = (part: number) => `<p>Notice, part ${part}: ${'This e-mail is confidential and may be privileged. '.repeat(8)}</p>`;
+    for (let at = 0; at < 3; at++) sent(account, `<p>Mail ${at}</p>${hers}${notice(1)}${notice(2)}${notice(3)}`);
+    assert.equal(await suggestion(ana, place), null);
+    assert.equal(await whyNone(ana, place), 'too long');
+    await close(w);
+  });
+
+  test('when Graph lists her sent emails without their own parts, each is read on its own', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 0; at < 3; at++) sent(account, `<p>Mail ${at}</p>${hers}`);
+    microsoft.leaveOutUniqueInLists();
+    try {
+      const reads = microsoft.asked.reads;
+      assert.equal((await suggestion(ana, place))?.text, hersAsText);
+      assert.equal(microsoft.asked.reads - reads, 3);
+    } finally {
+      microsoft.leaveOutUniqueInLists(false);
+    }
+    await close(w);
+  });
+
+  test('why nothing is suggested: Homing couldn’t read the mailbox just now, or the account needs signing in again', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 0; at < 2; at++) sent(account, `<p>Mail ${at}</p>${hers}`);
+    microsoft.outage(account);
+    try {
+      assert.equal(await whyNone(ana, place), 'unreachable');
+    } finally {
+      microsoft.outage(account, 0);
+    }
+    microsoft.refuse(account);
+    microsoft.expireAccess();
+    try {
+      assert.equal(await whyNone(ana, place), 'sign in');
+      assert.equal(await whyNone(ana, place), 'sign in', 'once it needs attention, Microsoft isn’t asked');
+    } finally {
+      microsoft.allow(account);
+    }
+    await close(w);
+  });
+
+  test('Outlook’s own signature images come along, though Graph says they aren’t in the text, and other files are never fetched', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 1; at <= 2; at++) {
+      const id = `Outlook-zx${at}abcd.png@acme`;
+      // Graph says an image named Outlook-… isn't in the text; a PDF goes along too.
+      const email = sent(account, `<p>Mail ${at}</p><p>Ana Berg</p><p><img src="cid:${id}"></p>`, { images: [{ cid: id, bytes: logo, name: `Outlook-zx${at}abcd.png` }] });
+      microsoft.editInOutlook(account, email, { attachments: [{ name: 'Report.pdf', contentType: 'application/pdf', size: 4096 }, ...microsoft.email(account, email)!.attachments!] });
+    }
+    const fetched = microsoft.asked.fetched;
+    const found = await suggestion(ana, place);
+    assert.deepEqual(found && [found.text, found.images.map((image) => [image.id, Buffer.from(image.data, 'base64').equals(logo)]), found.left], [
+      'Ana Berg', [['Outlook-zx2abcd.png@acme', true]], { large: 0, many: 0, missing: 0 },
+    ]);
+    assert.equal(microsoft.asked.fetched - fetched, 1, 'the PDF isn’t fetched');
+    await close(w);
+  });
+
+  test('its images come from the email ending with it that has the fewest attachments, and with many, Homing fetches ten at most and suggests it without the rest', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    const signature = (at: number) => `<p>Ana Berg</p><p><img src="cid:logo${at}@acme"></p>`;
+    const pasted = (at: number) => Array.from({ length: 30 }, (_, shot) => ({ cid: `shot${shot}.${at}@acme`, bytes: png(`Screenshot ${shot}`) }));
+    sent(account, `<p>Older</p>${signature(0)}`, { images: [{ cid: 'logo0@acme', bytes: logo }] });
+    for (const at of [1, 2]) sent(account, `<p>Screenshots ${at}</p>${signature(at)}`, { images: [...pasted(at), { cid: `logo${at}@acme`, bytes: logo }] });
+    let fetched = microsoft.asked.fetched;
+    const found = await suggestion(ana, place);
+    assert.deepEqual(found && [found.images.map((image) => image.id), found.left], [['logo0@acme'], { large: 0, many: 0, missing: 0 }]);
+    assert.equal(microsoft.asked.fetched - fetched, 1);
+
+    // Each email ending with it has the screenshots: ten are fetched, and the logo, after them, is left out.
+    const other = await world();
+    for (const at of [1, 2]) sent(other.account, `<p>Screenshots ${at}</p>${signature(at)}`, { images: [...pasted(at), { cid: `logo${at}@acme`, bytes: logo }] });
+    fetched = microsoft.asked.fetched;
+    const without = await suggestion(other.ana, other.place);
+    assert.deepEqual(without && [without.text, without.images, without.left], ['Ana Berg', [], { large: 0, many: 0, missing: 1 }]);
+    assert.equal(microsoft.asked.fetched - fetched, 10);
+    await Promise.all([close(w), close(other)]);
+  });
+
+  test('once Homing asked Graph all it may, it suggests the signature with the images it has', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    // Ten emails ending with it, each with a hundred attachments, which take four pages each to list.
+    for (let at = 0; at < 10; at++) {
+      const email = sent(account, `<p>Mail ${at}</p><p>Ana Berg</p><p><img src="cid:logo${at}@acme"></p>`, { images: [{ cid: `logo${at}@acme`, bytes: logo }] });
+      microsoft.editInOutlook(account, email, { attachments: [...Array.from({ length: 99 }, (_, file) => ({ name: `File ${file}.txt`, contentType: 'text/plain' })), ...microsoft.email(account, email)!.attachments!] });
+    }
+    const found = await suggestion(ana, place);
+    assert.deepEqual(found && [found.text, found.images, found.left], ['Ana Berg', [], { large: 0, many: 0, missing: 1 }]);
+    await close(w);
+  });
+
+  test('an image the signature shows from the web goes with it, and one over http is left out and said', async () => {
+    const w = await world();
+    const { account, ana, place } = w;
+    for (let at = 0; at < 2; at++) sent(account, `<p>Mail ${at}</p><p>Ana Berg</p><p><img src="https://cdn.acme.test/logo.png" alt="Acme"><img src="http://cdn.acme.test/banner.png"></p>`);
+    const found = (await suggestion(ana, place))!;
+    assert.deepEqual([found.html, found.images, found.left], ['<div><p style="margin: 0">Ana Berg</p><p style="margin: 0"><img src="https://cdn.acme.test/logo.png" alt="Acme"></p></div>', [], { large: 0, many: 0, missing: 1 }]);
+    const saved = await saveSignature(ana, place, { html: found.html!, images: [] });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const ben = `ben.${++n}@beta.test`;
+    const fresh = proposalIn((await w.claude.act('mail.send', { to: [ben], subject: 'Lunch', text: 'Lunch?' })).text)!;
+    assert.ok(microsoft.email(account, await draftOf(fresh))!.html.includes('<img src="https://cdn.acme.test/logo.png" alt="Acme">'));
+    await close(w);
+  });
+
   test('an image larger than a signature keeps is left out, and said', async () => {
     const w = await world();
     const { account, ana, place } = w;
@@ -1374,8 +1559,8 @@ describe('a signature for each mailbox, kept in Homing', () => {
     }
     const fetched = microsoft.asked.fetched;
     const found = await suggestion(ana, place);
-    assert.deepEqual(found && [found.text, found.left, found.images.map((image) => image.id)], ['Ana Berg', 1, ['logo2@acme']]);
-    assert.equal(found!.html, '<div><p>Ana Berg</p><p><img src="cid:logo2@acme"> </p></div>');
+    assert.deepEqual(found && [found.text, found.left, found.images.map((image) => image.id)], ['Ana Berg', { large: 1, many: 0, missing: 0 }, ['logo2@acme']]);
+    assert.equal(found!.html, '<div><p style="margin: 0">Ana Berg</p><p style="margin: 0"><img src="cid:logo2@acme"> </p></div>');
     assert.equal(microsoft.asked.fetched - fetched, 1, 'the banner is never fetched');
     // Saving it with the banner after all is refused.
     const tried = await saveSignature(ana, place, { html: `${found!.html}<img src="cid:banner">`, images: [...found!.images, { id: 'banner', data: banner.toString('base64') }] });
@@ -1421,6 +1606,27 @@ describe('a signature for each mailbox, kept in Homing', () => {
     const tried = await sendOnPage(ana, forward);
     assert.deepEqual([tried.status, tried.body.message], [409, 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.']);
     assert.equal(microsoft.deliveredTo(ben).length, 1);
+    await close(w);
+  });
+
+  test('when adding the signature’s images to a reply fails, its draft is deleted, and the assistant is told the email wasn’t written', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, ana, place } = w;
+    await saveSignature(ana, place, { html: '<p>Ana Berg</p><img src="cid:logo">', images: [{ id: 'logo', data: logo.toString('base64') }] });
+    microsoft.refuseAttaching(account, 'ErrorAttachmentSizeLimitExceeded');
+    try {
+      const before = microsoft.requestsOf(account).length;
+      const answer = await claude.act('mail.reply', { email: ref(budget), text: 'Friday works.' });
+      assert.ok(answer.failed);
+      assert.match(answer.text, /refused what Homing asked of the user's mailbox .*\. The email wasn't written\.$/);
+      assert.equal(proposalIn(answer.text), undefined);
+      const deleted = microsoft.requestsOf(account).slice(before).filter((request) => request.startsWith('DELETE '));
+      assert.equal(deleted.length, 1);
+      const draft = decodeURIComponent(deleted[0].replace('DELETE /v1.0/me/messages/', ''));
+      assert.equal(microsoft.email(account, draft)?.wellKnown, 'deleteditems', 'no half-written draft waits in her Drafts');
+    } finally {
+      microsoft.refuseAttaching(account);
+    }
     await close(w);
   });
 

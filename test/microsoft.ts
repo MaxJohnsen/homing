@@ -128,6 +128,8 @@ export interface Email {
   flag?: 'flagged' | 'complete' | 'notFlagged';
   /** What its owner last did with it in Outlook, which Exchange keeps as PidTagLastVerbExecuted. */
   lastVerb?: 'replied' | 'replied all' | 'forwarded';
+  /** A meeting's invitation, sent from the calendar, such as a Teams meeting's, which Graph lists among emails as an eventMessageRequest. */
+  invitation?: boolean;
 }
 
 /** Something attached to an email. */
@@ -330,7 +332,9 @@ function attachmentOf(email: Kept, attachment: Attachment, index: number, types:
     id: `${email.id.replace(/=+$/, '')}AAABEgAQ${index}`,
     name: attachment.name,
     size: attachment.size ?? (attachment.content === undefined ? 2048 : Buffer.from(attachment.content).length + 140),
-    isInline: attachment.inline ?? false,
+    // As Graph is reported to say of the images Outlook embeds in a signature, named Outlook-…: not in the text, though they are.
+    isInline: /^Outlook-/.test(attachment.name ?? '') ? false : (attachment.inline ?? false),
+    contentType: attachment.contentType ?? (kind === 'file' ? 'application/octet-stream' : null),
   };
 }
 
@@ -363,11 +367,11 @@ export class MicrosoftStandIn {
    * What it was asked: codes redeemed, refreshes, calls to Graph, and assertions it accepted, and of
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
    * lists of an email's attachments and attachments fetched with their content, attachments added
-   * to drafts, and anything that would change a mailbox, which it refuses.
+   * to drafts, emails deleted, and anything that would change a mailbox, which it refuses.
    */
   readonly asked = {
     codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0, attachmentsAdded: 0,
-    changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0, lastVerbs: 0,
+    changes: 0, sends: 0, deletes: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0, lastVerbs: 0,
   };
   /** How many of Graph's answers to one account's mailbox were under way at once, at most, by account, as Outlook limits it. */
   readonly atOnce = new Map<string, number>();
@@ -418,6 +422,10 @@ export class MicrosoftStandIn {
   private bodiesAsHtml = false;
   /** How Graph says what each attachment is. */
   private attachmentTypes: AttachmentTypes = 'as documented';
+  /** Whether a list of emails gives each one's own part, uniqueBody, as a read of one email does. */
+  private uniqueInLists = true;
+  /** Accounts whose drafts Graph won't add an attachment to, with its code for why. */
+  private readonly attachingRefusals = new Map<string, string>();
   /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
   private onFetch?: () => Promise<void>;
   /** Who waits for Homing to ask Graph something, by what. */
@@ -599,6 +607,17 @@ export class MicrosoftStandIn {
   /** Graph leaves emails' text out of its answers, as an answer cut short might, or gives it again. */
   leaveOutBodies(leftOut = true) {
     this.bodiesLeftOut = leftOut;
+  }
+
+  /** A list of emails leaves out each one's own part, uniqueBody, which only a read of one email gives, or gives it again. */
+  leaveOutUniqueInLists(leftOut = true) {
+    this.uniqueInLists = !leftOut;
+  }
+
+  /** Graph refuses to add an attachment to the account's drafts, with its code for why, or adds them again without one. */
+  refuseAttaching(account: Account, code?: string) {
+    if (code) this.attachingRefusals.set(account.oid, code);
+    else this.attachingRefusals.delete(account.oid);
   }
 
   /** Graph gives emails' text as HTML however it's asked for, or as asked again. */
@@ -1080,7 +1099,11 @@ export class MicrosoftStandIn {
       // As Graph on a real mailbox: an email read by its ordinary id gives that id back, whatever it's asked for.
       return email ? { status: 200, body: { ...fields(email), ...(id !== email.id && { id }) } } : notFound;
     }
-    return this.list(account, url, fields);
+    // A list may leave out each email's own part.
+    return this.list(account, url, (email) => {
+      const { uniqueBody, ...rest } = fields(email);
+      return this.uniqueInLists ? { ...rest, ...(uniqueBody !== undefined && { uniqueBody }) } : rest;
+    });
   }
 
   /** An email as Graph gives it, with the fields selected, or all of them, its attachments' fields selected when they're expanded, and its id as asked for. */
@@ -1118,6 +1141,8 @@ export class MicrosoftStandIn {
         webLink: `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(email.id)}&exvsurl=1&viewmodel=ReadMessageItem`,
       };
       const chosen = Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+      // As Graph: a meeting's message says what it is, whatever is selected.
+      if (email.invitation) chosen['@odata.type'] = '#microsoft.graph.eventMessageRequest';
       if (lastVerb && email.lastVerb) chosen.singleValueExtendedProperties = [{ id: 'Integer 0x1081', value: { replied: '102', 'replied all': '103', forwarded: '104' }[email.lastVerb] }];
       const attachment = (one: NonNullable<Email['attachments']>[number]): Record<string, unknown> => ({ name: one.name, isInline: one.inline ?? false, size: one.size ?? 2048 });
       return attachments ? { ...chosen, attachments: (email.attachments ?? []).map((one) => Object.fromEntries(Object.entries(attachment(one)).filter(([name]) => attachments.includes(name)))) } : chosen;
@@ -1228,7 +1253,7 @@ export class MicrosoftStandIn {
    * Changes to a mailbox, as Graph makes them, each giving the email a new change key: a new draft as
    * plain text or HTML, a reply, reply to all or forward, which quotes the thread below its comment and takes
    * that comment as HTML, as Exchange does, a change to recipients, read state or flag, a move to a
-   * folder, and sending a draft, which answers with nothing.
+   * folder, deleting an email, which goes to Deleted Items, and sending a draft, which answers with nothing.
    */
   private write(account: Account, method: string, url: URL, text: string, prefer: string): { status: number; body: unknown; lost?: boolean } {
     const mailbox = this.mailboxOf(account);
@@ -1282,6 +1307,8 @@ export class MicrosoftStandIn {
     if (method === 'POST' && adding) {
       const draft = found(decodeURIComponent(adding[1]));
       if (!draft) return notFound;
+      const refusal = this.attachingRefusals.get(account.oid);
+      if (refusal) return { status: 403, body: { error: { code: refusal } } };
       const one = attached(asked);
       if (!one || (!draft.draft && draft.folder !== this.folderOf(mailbox, 'drafts').id)) return bad;
       this.asked.attachmentsAdded++;
@@ -1307,6 +1334,12 @@ export class MicrosoftStandIn {
       }
       email.changeKey = changeKey();
       return message(email);
+    }
+    if (method === 'DELETE' && !how) {
+      // As Exchange: a deleted email goes to Deleted Items.
+      Object.assign(email, { folder: this.folderOf(mailbox, 'deleteditems').id, draft: false, changeKey: changeKey() });
+      this.asked.deletes++;
+      return { status: 204, body: undefined };
     }
     if (method !== 'POST' || !how) return bad;
     if (how === 'move') {

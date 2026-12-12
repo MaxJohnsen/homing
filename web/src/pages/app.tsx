@@ -28,7 +28,7 @@ import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
-import { connectionNotices, type PlaceToChooseData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
+import { connectionNotices, type NoSignature, type PlaceToChooseData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
 
@@ -336,9 +336,10 @@ function connectionActions(spaceId: string): ConnectionActions {
     },
     suggestSignature: async (placeId) => {
       try {
-        return (await api<{ suggestion: SuggestedSignature | null }>(`/api/places/${placeId}/signature`)).suggestion;
+        const { suggestion, none } = await api<{ suggestion: SuggestedSignature | null; none?: NoSignature }>(`/api/places/${placeId}/signature`);
+        return suggestion ?? { none: none ?? 'none shared' };
       } catch {
-        return null;
+        return { none: 'unreachable' };
       }
     },
     signature: async (placeId, saved) => {

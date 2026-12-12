@@ -377,8 +377,19 @@ export interface SignatureImage {
   bytes: Buffer;
 }
 
-/** A signature found in the person's sent emails, to suggest, and how many of its images were left out, as too large or too many. */
-export type SignatureSuggested = Signature & { left: number };
+/**
+ * A signature found in the person's sent emails, to suggest, and how many of its images were left
+ * out, by why: larger than an image may be, past the most a signature shows, or not found in the
+ * email, which includes one at an address Homing doesn't keep, such as http.
+ */
+export type SignatureSuggested = Signature & { left: { large: number; many: number; missing: number } };
+
+/**
+ * Why no signature is suggested: the person's recent emails share no ending, what they share is
+ * longer than a signature may be, Homing couldn't read the mailbox just now, or the account needs
+ * signing in again.
+ */
+export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
 
 /** The longest a signature's text is, and its HTML. */
 export const signatureLength = 1_000;

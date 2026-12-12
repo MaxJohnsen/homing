@@ -4055,7 +4055,11 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       : asked.kind === 'forward' ? { kind: 'forward', from: place.address, signature, email: email!, to, cc, bcc, text: own } : { kind: asked.kind, from: place.address, signature, email: email!, cc, bcc, text: own };
     const name = action.slice('mail.'.length);
     const acted = await actIn<Compose, Composed | 'withheld' | undefined>(broker, principal, place, name, compose, action);
-    if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));
+    if ('problem' in acted) {
+      // When the system failed on the way, the email isn't in their drafts either: Homing deletes one it couldn't finish.
+      const unwritten = ['unreachable', 'refused', 'failed'].includes(acted.problem) ? " The email wasn't written." : '';
+      return refusedWith(`${actingProblem(links, place, acted.problem, acted.retryAfter)}${unwritten}`, problemRefusal(acted.problem));
+    }
     if (acted.done === 'withheld') return refusedWith(actingProblem(links, place, 'never read'), problemRefusal('never read'));
     if (!acted.done) return refusedWith(actingProblem(links, place, 'not there'), problemRefusal('not there'));
     if ('hidden' in acted.done) {

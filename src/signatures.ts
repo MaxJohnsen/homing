@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { kindOf, type Broker } from './connections.ts';
 import { personOf, withPrincipal, type Session } from './db.ts';
 import { hides } from './framing.ts';
-import { imageTypeOf, signatureHtmlLength, signatureImages, signatureLength, type Signature, type SignatureImage, type SignatureSuggested } from './mail.ts';
+import { imageTypeOf, signatureHtmlLength, signatureImages, signatureLength, type NoSignature, type Signature, type SignatureImage, type SignatureSuggested } from './mail.ts';
 import { asOwner, grants, placesFor, problemOf, type Place } from './places.ts';
 import { signatureOfHtml } from './signature-html.ts';
 
@@ -103,21 +103,23 @@ export async function setSignature(s: Session, placeId: string, saved: Signature
 
 /**
  * A signature to suggest for one of the person's mailboxes, the one their newest sent emails share,
- * read as the person when they ask for it, never kept. Null when they share none, or when Homing
- * can't read the mailbox now; undefined when there's no such mailbox of theirs.
+ * read as the person when they ask for it, never kept, or why there's none: they share none, what
+ * they share is too long for a signature, Homing can't read the mailbox now, or the account needs
+ * signing in again. Undefined when there's no such mailbox of theirs.
  */
-export async function suggestSignature(broker: Broker, person: string, placeId: string): Promise<SignatureSuggested | null | undefined> {
+export async function suggestSignature(broker: Broker, person: string, placeId: string): Promise<SignatureSuggested | { none: NoSignature } | undefined> {
   const place = await withPrincipal(broker.sql, { person }, (s) => placeOf(s, placeId));
   if (!place || place.kind !== 'mailbox') return undefined;
   const connector = broker.connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
-  if (!connector?.ready || !kind?.signature || place.status === 'needs attention' || !grants(place, kind.needs)) return null;
+  if (!connector?.ready || !kind?.signature) return { none: 'unreachable' };
+  if (place.status === 'needs attention' || !grants(place, kind.needs)) return { none: 'sign in' };
   try {
     const found = await asOwner(broker, connector, { person }, place, 'read', AbortSignal.timeout(15_000), (access) => kind.signature!(access));
-    return found?.text ? found : null;
+    return typeof found === 'string' ? { none: found } : found.text ? found : { none: 'none shared' };
   } catch (error) {
-    // Said in the journal as reading would say it; the field is empty all the same.
-    problemOf(connector, place, error);
-    return null;
+    // Said in the journal as reading would say it.
+    const problem = problemOf(connector, place, error);
+    return { none: problem === 'needs attention' || problem === 'withdrawn' ? 'sign in' : 'unreachable' };
   }
 }

@@ -127,10 +127,19 @@ export const sampleConnections: SpaceConnectionsData = {
 /** The signature the emails Ana sent lately share, Acme's logo beside her name, which Homing suggests for her mailbox. */
 export const sampleSignature: SuggestedSignature = {
   text: 'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\nacme.no',
-  html: '<div><p><span style="color: #1F3864">Med vennlig hilsen</span></p><table><tr><td><img width="56" height="56" src="cid:logo@acme"></td>'
+  html: '<div><p style="margin: 0"><span style="color: #1F3864">Med vennlig hilsen</span></p><table><tr><td style="padding: 0cm 5.4pt 0cm 0cm"><img width="56" height="56" src="cid:logo@acme"></td>'
     + '<td><b><span style="color: #1F3864">Ana Berg</span></b><br>Project manager, Acme AS<br><a href="https://acme.no">acme.no</a></td></tr></table></div>',
   images: [{ id: 'logo@acme', type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAYAAACohjseAAAA/UlEQVR42u3awQ3DMAwDwGzSNTpQ91/BffXRAm1lg6IpUwL8ChLkwk9g8xpjXCev1Iff7o8RWWWAURATLAXLgErCkFBpGAJaBreKLANbhZbEzSDL4qLI0rgI0hdYBfcPeQTuF9IPWBX3DUkFvmYbkPB104GfSHp67BTp6bFT3JIeM8UGZuGykW/AHemxUtyaHiPFBiJxkWsNVABGAAxkA7NwLCQNODPSQNTAgSikEhD+L4qeEkDGvRQg4gXRSOiWRdZI7MlkDxS4glQDQvdFWQMFTvZbpIB9NmFzfNYnvKcAjy8hWNRILIpAFlUumzKeRZ3SphBrU2m2KaUrrifcOyyRTw9FXwAAAABJRU5ErkJggg==' }],
-  left: 0,
+  left: { large: 0, many: 0, missing: 0 },
+};
+
+/** A signature whose logo is at an address on the web, as signature tools keep one, with a banner Homing left out as too large. */
+export const sampleWebSignature: SuggestedSignature = {
+  text: 'Med vennlig hilsen\nAna Berg\nProject manager, Acme AS\nacme.no',
+  html: '<div><p style="margin: 0"><span style="color: #1F3864">Med vennlig hilsen</span></p><table><tr><td style="padding: 0cm 5.4pt 0cm 0cm; vertical-align: top"><img width="56" height="56" src="https://cdn.acme.no/logo.png"></td>'
+    + '<td style="vertical-align: top"><p style="margin: 0"><b><span style="color: #1F3864">Ana Berg</span></b></p><p style="margin: 0">Project manager, Acme AS</p><p style="margin: 0"><a href="https://acme.no">acme.no</a></p></td></tr></table></div>',
+  images: [],
+  left: { large: 1, many: 0, missing: 0 },
 };
 
 /** A signature Ana wrote as text. */

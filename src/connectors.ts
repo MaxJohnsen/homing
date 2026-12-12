@@ -210,9 +210,10 @@ export interface PlaceKind {
   waitsIn?: string;
   /**
    * For a mailbox: the signature its owner's newest sent emails that aren't withheld share at the end
-   * of what they wrote, with the images it shows, for the app to suggest, or null when they share none.
+   * of what they wrote, with the images it shows, for the app to suggest, or why there's none: they
+   * share none, or what they share is too long for a signature.
    */
-  signature?(access: Access): Promise<SignatureSuggested | null>;
+  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'too long'>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
