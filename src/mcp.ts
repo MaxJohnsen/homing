@@ -368,7 +368,7 @@ const daysAtMost = 62;
 /** Recipients by address alone, since a name can say anything: the user sees each address. */
 const recipients = () => z.array(text().max(254)).max(50);
 const recipientsOf = (who: string) => recipients().describe(`${who}, each by email address alone, such as ben@beta.test`);
-/** What the user writes, as plain text, which goes exactly as written. */
+/** What the user writes, as plain text, HTML or Markdown shown as typed. */
 const mailText = () => text().max(50_000);
 const emailRef = () => text().describe('The email, by its reference, as `search` gives it');
 /** What an email's text says of the signature Homing adds below it, or the user's name, so the name isn't there twice. */
@@ -380,7 +380,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe(`What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. ${signedBelow}`),
+  text: mailText().describe(`What it says, as plain text, HTML or Markdown shown as typed. ${signedBelow}`),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -4356,13 +4356,13 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       ({ place, id: email } = await mailboxOfEmail(broker, principal, asked.email));
     }
     // The mailbox's signature below the text, once, which Homing reads for the user, never giving it to the assistant.
-    // With none saved, their name in Homing on one line, unless the text's last line already is it or starts it, such as their first name.
+    // With none saved, their name in Homing on one line, unless the text's last line already is it or starts it, such as their first name, or it ends with it and more, such as their company.
     const { saved, ownName } = await withPrincipal(broker.sql, { person: principal.person }, async (s) => ({
       saved: await signatureOf(s, place.place),
       ownName: plainLine((await s.tx<{ name: string }[]>`select name from people where id = ${principal.person}::uuid`)[0]?.name ?? ''),
     }));
     const signature = saved ? (endsWithSignature(own, saved.text) ? null : saved)
-      : ownName && !endsWithStartOf(own, ownName) ? { text: ownName, html: null, images: [] } : null;
+      : ownName && !endsWithStartOf(own, ownName) && !endsWithSignature(own, ownName) ? { text: ownName, html: null, images: [] } : null;
     // The text as the card shows it, the signature's text below it.
     const text = signature ? signed(own, signature.text) : own;
     const compose: Compose = asked.kind === 'new'

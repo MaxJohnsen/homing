@@ -1231,7 +1231,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it;
         // or accepting several that only read, or taking several back, at once, each as shown.
         const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
-        const named = (Array.isArray(body.tools) ? (body.tools as unknown[]) : [body]).map((one) => (one && typeof one === 'object' ? (one as Record<string, unknown>) : {}));
+        const several = Array.isArray(body.tools);
+        const named = (several ? (body.tools as unknown[]) : [body]).map((one) => (one && typeof one === 'object' ? (one as Record<string, unknown>) : {}));
         const names = named.map((one) => one.tool);
         const fingerprints = named.map((one) => one.fingerprint);
         if (runs === undefined || named.length === 0 || named.length > 1000 || !names.every((name) => typeof name === 'string') || !fingerprints.every((fingerprint) => typeof fingerprint === 'string') || new Set(names).size < names.length) {
@@ -1249,6 +1250,10 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         });
         if (changed) {
           return answer(res, 409, { message: named.length === 1 ? 'That tool changed since this page showed it. Look at it again.' : 'Some of those tools changed since this page showed them. Look at them again.' });
+        }
+        // One the server changed since the person accepted it is accepted again only on its own, as they read what it says now.
+        if (several && runs !== null && named.some(({ tool: name, fingerprint }) => place.accepted.some((one) => one.name === name && one.fingerprint !== fingerprint))) {
+          return answer(res, 409, { message: 'Some of those tools changed since you accepted them. Accept each of those on its own, once you’ve read what it says now.' });
         }
         await write((s) => s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(names as string[])}::text[], ${s.tx.array(fingerprints as string[])}::text[], ${runs})`);
         json(res, 200, {});

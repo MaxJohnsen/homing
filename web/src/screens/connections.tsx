@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode }
 import { cn } from 'cn';
 import { Check, Copy, Hash, Lock, Plug, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
+import { readingMarked, readingTools } from '@/lib/service-tools';
 import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
 import { dateOf, focusRing, Section, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
@@ -627,10 +628,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
   };
   const id = `tools-${place.id}`;
   const service = place.name ?? place.connection.address;
-  // Those the server marks as only reading: those that wait for you, which you can accept all at once, and those that run at once.
-  const reads = shown && 'tools' in shown ? shown.tools.filter((tool) => tool.onlyReads) : [];
-  const waiting = reads.filter((tool) => tool.runs === null);
-  const running = reads.filter((tool) => tool.runs !== null);
+  const { reads, waiting, running } = readingTools(shown && 'tools' in shown ? shown.tools : []);
   const row = (tool: ServiceToolData) => {
     const runs = tool.runs !== null;
     // Changed since you took it as it's marked now: Accept again or Allow again. One that lost its mark since you accepted it is Allow, which asks first.
@@ -712,10 +710,10 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
         <p className="text-sm">Its server lists no tools.</p>
       ) : (
         <>
-          {group('reads', 'Only read', `The server marks ${reads.length} of its ${shown.tools.length} tools as only reading, which is its word for them. Accept those your assistant may use without asking.`, reads, (waiting.length > 1 || running.length > 1) && (
+          {group('reads', 'Only read', `The server marks ${readingMarked(reads.length, shown.tools.length)} as only reading, which is its word for them. Accept those your assistant may use without asking.`, reads, (waiting.length > 1 || running.length > 1) && (
             <div className="flex flex-wrap gap-2">
               {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>Accept all {waiting.length} that only read</Button>}
-              {running.length > 1 && <Button variant="ghost" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
+              {running.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
             </div>
           ))}
           {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant can’t use them through Homing yet, unless you allow one.', shown.tools.filter((tool) => !tool.onlyReads))}

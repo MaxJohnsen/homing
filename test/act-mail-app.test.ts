@@ -1701,6 +1701,8 @@ describe('a signature for each mailbox, kept in Homing', () => {
     const schema = JSON.stringify(tools.find((tool) => tool.name === 'act')!.inputSchema);
     assert.equal(schema.split("Homing adds the user's signature, or their name if they set none, so end with the sign-off alone").length - 1, 3);
     assert.doesNotMatch(schema, /Homing adds the user's signature"/);
+    // It doesn't say the text goes exactly as written, since a last line that only starts her name gives way to what Homing adds.
+    assert.doesNotMatch(schema, /exactly as written: HTML/);
     await close(w);
   });
 
@@ -1739,7 +1741,7 @@ describe('a signature for each mailbox, kept in Homing', () => {
     await close(w);
   });
 
-  test('with no signature saved, her name in Homing goes below the text after one blank line, unless the text already ends with it or her first name', async () => {
+  test('with no signature saved, her name in Homing goes below the text after one blank line, unless the text already ends with it, her first name, or her name and more', async () => {
     const w = await world();
     const { account, claude, ana } = w;
     const ben = `ben.${++n}@beta.test`;
@@ -1747,6 +1749,8 @@ describe('a signature for each mailbox, kept in Homing', () => {
     const card = async (written: string) => (await claude.card('approval', { proposal: proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: written })).text)! })).proposal!.send.text;
     assert.equal(await card('Friday works.\n\nMvh'), 'Friday works.\n\nMvh\n\nAna Berg');
     for (const written of ['Friday works.\n\nMvh\nAna Berg', 'Friday works.\n\nMvh\nAna', 'Friday works.\n\nBest,\nana berg']) assert.equal(await card(written), written, written);
+    // Nor when the assistant signed with her name and more below it, such as her company, or her title and phone.
+    for (const written of ['Thanks!\n\nMvh\nAna Berg\nAcme AS', 'Thanks!\n\nMvh\nAna Berg\nProject manager\n+47 900 11 222']) assert.equal(await card(written), written, written);
     assert.equal(await card('Friday works.\n\nMvh\nAnna'), 'Friday works.\n\nMvh\nAnna\n\nAna Berg');
     // What the card shows is what goes.
     const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: 'Friday works.\n\nMvh' })).text)!;

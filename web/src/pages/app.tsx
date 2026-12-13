@@ -357,7 +357,8 @@ function connectionActions(spaceId: string): ConnectionActions {
     },
     acceptTools: async (placeId, tools, runs) => {
       try {
-        await api(`/api/places/${placeId}/tools`, { tools: tools.map((tool) => ({ tool: tool.name, fingerprint: tool.fingerprint })), runs });
+        // One tool as it was shown, or a list, which never accepts one that changed since the person accepted it.
+        await api(`/api/places/${placeId}/tools`, tools.length === 1 ? { tool: tools[0].name, fingerprint: tools[0].fingerprint, runs } : { tools: tools.map((tool) => ({ tool: tool.name, fingerprint: tool.fingerprint })), runs });
       } catch (error) {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
