@@ -330,11 +330,11 @@ test('Ana’s assistant can’t read or use her credentials, or connect anything
   const said: string[] = [];
   for (const query of [account.address, 'Microsoft 365', 'mailbox', 'token']) said.push((await mcp.call('search', { query })).text);
   said.push((await mcp.call('context', { request: 'What is in my Microsoft 365 mailbox?' })).text);
-  // Reading the connection by its id gets nothing back but the reference it was given.
-  for (const ref of [`connection:${place.connection.id}`, `place:${place.id}`]) {
-    const read = await mcp.call('read', { ref });
-    assert.equal(read.text, `"${ref}" isn't a reference. References look like page:… or item:….`);
-  }
+  // Reading the connection by its id gets nothing back but the reference it was given, and the mailbox's place, that only a service's opens.
+  const connectionRead = await mcp.call('read', { ref: `connection:${place.connection.id}` });
+  assert.equal(connectionRead.text, `"connection:${place.connection.id}" isn't a reference. References look like page:… or item:….`);
+  const placeRead = await mcp.call('read', { ref: `place:${place.id}` });
+  assert.equal(placeRead.text, 'There is no service with that reference that you can see. A place:… reference that `context` names for a service lists what it can do.');
   await mcp.close();
   const all = said.join('\n');
   for (const token of microsoft.issued) assert.ok(!all.includes(token));
