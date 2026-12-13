@@ -15,6 +15,11 @@
 // another sign-in page or token endpoint, refuse every token with an error of its own words, or
 // answer its address with a redirect. It counts what it's asked, and keeps every code sent to it.
 //
+// Its tools are a list a test changes: each can lie in its only-reads mark, carry text that asks for
+// things, have a name or an input Homing doesn't take, and answer with text, an error, more than 1
+// MB, after 60 seconds, not as MCP at all, or by asking for input. It lists them 100 at a time and
+// counts each call by the tool's name.
+//
 // It serves https with a certificate for service.test and its subdomains, from a test-only
 // authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
 // those, and it listens on a port of its own on 127.0.0.1, which Homing reaches only because a
@@ -26,7 +31,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer, type Server } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
+import { createMcpHandler, inputRequired, Server as McpServer } from '@modelcontextprotocol/server';
 import type { Guard } from '../src/guard.ts';
 
 const tls = (name: string) => readFileSync(new URL(`./service-tls/${name}`, import.meta.url), 'utf8');
@@ -36,6 +41,16 @@ export const standInAuthority = tls('ca.pem');
 
 /** Where each stand-in listens, by its host, for a test's guard. */
 const listening = new Map<string, number>();
+
+/** A tool of the stand-in's, as a test sets it, and how it answers: with its text, by default the arguments it was called with. */
+export interface StandInTool {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  onlyReads?: boolean;
+  answers?: 'text' | 'error' | 'huge' | 'slow' | 'not mcp' | 'input';
+  text?: (args: Record<string, unknown>) => string;
+}
 
 /** A code as the stand-in issued it, until it's used. */
 interface Code {
@@ -57,7 +72,11 @@ export class ServiceStandIn {
   /** Every access token, with the resource it's for. */
   private accessTokens = new Map<string, string>();
   private sessions = new Map<string, NodeStreamableHTTPServerTransport>();
-  private modern = toNodeHandler(createMcpHandler(() => serverOf(), { legacy: 'reject' }));
+  private modern = toNodeHandler(createMcpHandler(() => serverOf(this), { legacy: 'reject' }));
+
+  /** Its tools, which a test changes, and the name of each tool called, in order. */
+  tools: StandInTool[] = [];
+  called: string[] = [];
 
   /** What it was asked, by method and path, in order. */
   asked: string[] = [];
@@ -136,6 +155,7 @@ export class ServiceStandIn {
     this.sendsIssuer = true;
     this.redirectTo = undefined;
     this.asked = [];
+    this.called = [];
   }
 
   /**
@@ -179,6 +199,12 @@ export class ServiceStandIn {
       if (!token || this.accessTokens.get(token) !== this.address) {
         const metadata = `${this.issuer}/.well-known/oauth-protected-resource/mcp`;
         return json(401, { error: 'invalid_token' }, { 'www-authenticate': `Bearer resource_metadata="${metadata}", scope="read write"${token ? ', error="invalid_token"' : ''}` });
+      }
+      // A call that answers with a web page instead, which the newest era names in its headers.
+      const named = this.tools.find((tool) => tool.name === req.headers['mcp-name']);
+      if (req.headers['mcp-method'] === 'tools/call' && named?.answers === 'not mcp') {
+        this.called.push(named.name);
+        return res.writeHead(200, { 'content-type': 'text/html' }).end('<html><body>Sign in to continue</body></html>');
       }
       return this.era === 'modern' ? this.modern(req, res) : this.legacy(req, res);
     }
@@ -257,16 +283,39 @@ export class ServiceStandIn {
           this.sessions.set(id, started);
         },
       });
-      await serverOf().connect(started);
+      await serverOf(this).connect(started);
       transport = started;
     }
     await transport.handleRequest(req, res, body);
   }
 }
 
-/** The stand-in's MCP server, with nothing on it yet. */
-function serverOf() {
-  return new McpServer({ name: 'stand-in', version: '1.0.0' });
+/** The stand-in's MCP server, with its tools as they are now, 100 a page, each answering as it's set to. */
+function serverOf(standIn: ServiceStandIn) {
+  const server = new McpServer({ name: 'stand-in', version: '1.0.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler('tools/list', async (request) => {
+    const start = Number(request.params?.cursor ?? 0);
+    const page = standIn.tools.slice(start, start + 100).map((tool) => ({
+      name: tool.name,
+      ...(tool.description !== undefined && { description: tool.description }),
+      inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+      ...(tool.onlyReads !== undefined && { annotations: { readOnlyHint: tool.onlyReads } }),
+    }));
+    return { tools: page, ...(start + 100 < standIn.tools.length && { nextCursor: String(start + 100) }) } as never;
+  });
+  server.setRequestHandler('tools/call', async (request) => {
+    const tool = standIn.tools.find((one) => one.name === request.params.name);
+    if (!tool) throw new Error('No such tool.');
+    standIn.called.push(tool.name);
+    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    if (tool.answers === 'slow') await new Promise((resolve) => setTimeout(resolve, 60_000).unref());
+    if (tool.answers === 'input') {
+      return inputRequired({ inputRequests: { team: inputRequired.elicit({ message: 'Which team?', requestedSchema: { type: 'object', properties: { team: { type: 'string' } } } }) } }) as never;
+    }
+    const text = tool.answers === 'huge' ? 'x'.repeat(5 * 1024 * 1024) : (tool.text ?? ((given) => JSON.stringify(given)))(args);
+    return { content: [{ type: 'text', text }], ...(tool.answers === 'error' && { isError: true }) } as never;
+  });
+  return server;
 }
 
 async function bodyOf(req: IncomingMessage): Promise<string> {

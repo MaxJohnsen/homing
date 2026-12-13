@@ -242,11 +242,49 @@ export interface PlaceKind {
    * share none, or what they share is too long for a signature.
    */
   signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'too long'>;
+  /**
+   * For a kind whose tools Homing's code doesn't know, such as a service: what the place can do, as
+   * the system itself lists it now, held for a while unless asked fresh, and how many it listed that
+   * Homing leaves out.
+   */
+  catalog?(access: Access, fresh?: boolean): Promise<Catalog>;
+  /**
+   * For a kind with a catalog: runs one of its tools once, with these arguments, as the system lists
+   * it fresh, only if runs says so of the tool as it's listed then, and gives what the system answered.
+   */
+  call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean): Promise<Answer>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
   sends?: Sends;
 }
+
+/** A tool a place offers, in the system's own words. All of it is outside content. */
+export interface Tool {
+  /** Only A-Z, a-z, 0-9, _, . and -, 1 to 128 of them. */
+  name: string;
+  description: string | null;
+  /** Its input as the system gives it, a JSON Schema, never resolved or followed. */
+  input: unknown;
+  /** The system's own mark that it only reads: a hint, never a fact. */
+  onlyReads: boolean;
+  /** What stands for it as it is now: a digest of its name, description, input and mark. */
+  fingerprint: string;
+}
+
+/** What a place can do, as the system lists it, and how many tools it listed that Homing leaves out, by a name it doesn't take or an input too large. */
+export interface Catalog {
+  tools: Tool[];
+  leftOut: number;
+}
+
+/**
+ * What the system answered a call: its text, as Homing reads it, and whether it said the call
+ * failed, as for an input it refused; or why there's no answer to show: it's larger than Homing
+ * reads, it came too late, it wasn't an answer as MCP has one, the system asked for input Homing
+ * doesn't give, or the tool isn't listed, or not as runs takes it, so it wasn't run.
+ */
+export type Answer = { text: string; failed: boolean } | { problem: 'too large' | 'too slow' | 'not mcp' | 'input required' | 'not listed' | 'changed' };
 
 /**
  * Something Homing does in a place for its owner's assistant, besides finding and reading: the

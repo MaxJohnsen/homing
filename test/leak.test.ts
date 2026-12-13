@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
+import { catalogFor, choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { setSignature, signatureOf } from '../src/signatures.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
@@ -414,7 +414,20 @@ for (const [layer, sql] of [
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
       assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
+      // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
+      const fingerprint = 'a'.repeat(64);
+      await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
+      for (const runs of ['reads', 'changes']) {
+        await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, ${runs})`, sql), refused);
+      }
+      // As Homing's own role, which may not write a place at all; the admin role may, and the functions above are the floor there.
+      if (sql === db) await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update places set accepted = '[{"name":"save_comment","fingerprint":"${s.tx.unsafe(fingerprint)}","runs":"changes"}]' where id = ${place}::uuid`, sql), refused);
       for (const intruder of [cara, ben]) {
+        // Nor can Cara or Ben, in Homing or through an assistant, and they learn nothing of what she accepted.
+        for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
+          await assert.rejects(as(principal, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, 'changes')`, sql), refused);
+        }
+        assert.ok('problem' in (await catalogFor(broker, { person: intruder.id }, anas)));
         await as(intruder, async (s) => {
           assert.deepEqual(await placesIn(s, acmeSpace), []);
           assert.deepEqual(await connectionsOf(s), []);
@@ -438,7 +451,9 @@ for (const [layer, sql] of [
         }
       }
       // Nothing was added or changed.
-      assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
+      assert.deepEqual((await admin`select id, name, accepted from places where connection_id = ${connection}`).map((row) => [row.id, row.name, row.accepted]), [
+        [place, 'Acme’s Linear', [{ name: 'get_issue', fingerprint, runs: 'reads' }]],
+      ]);
     });
 
     test('nobody sees or follows another client’s guidance', async () => {

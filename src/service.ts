@@ -16,6 +16,7 @@
 // the server still names that one, so a server that names another meanwhile gets neither, as in a
 // mix-up.
 
+import { createHash } from 'node:crypto';
 import {
   checkResourceAllowed,
   Client,
@@ -23,14 +24,16 @@ import {
   discoverOAuthProtectedResourceMetadata,
   exchangeAuthorization,
   extractWWWAuthenticateParams,
+  isInputRequiredResult,
   IssuerMismatchError,
   OAuthError,
   refreshAuthorization,
   StreamableHTTPClientTransport,
   type AuthorizationServerMetadata,
+  type CallToolResult,
   type OAuthTokens,
 } from '@modelcontextprotocol/client';
-import type { Connector, Grant, Tokens } from './connectors.ts';
+import type { Access, Answer, Catalog, Connector, Grant, Tokens, Tool } from './connectors.ts';
 import { guardedFetch, Unguarded, type Guard } from './guard.ts';
 
 /** How this Homing reaches services: its own address, which servers send people back to, and how the guarded fetch checks addresses. */
@@ -157,6 +160,14 @@ const oauthCodes = new Set([
  */
 export function serviceConnector(settings: ServiceSettings): Connector {
   const fetch = guardedFetch(settings.guard);
+  // Using a service: a call may take longer than signing in, up to the call's own time.
+  const using = guardedFetch({ ...settings.guard, time: Math.min(settings.guard?.time ?? callTime, callTime) });
+  /** Each connection's list of tools, while it's held. */
+  const held = new Map<string, { until: number; catalog: Catalog }>();
+  const hold = (access: Access, catalog: Catalog, ttl: number | undefined) => {
+    for (const [key, one] of held) if (one.until <= Date.now()) held.delete(key);
+    held.set(`${access.connection} ${access.resource}`, { until: Date.now() + Math.max(0, Math.min(ttl ?? catalogHeld, catalogHeld)), catalog });
+  };
   const client = () => ({ client_id: new URL(clientDocumentPath, settings.home()).toString() });
 
   /** What a server's metadata says, asked anew each time, so nobody else's sign-in changes what anyone's uses. */
@@ -179,8 +190,8 @@ export function serviceConnector(settings: ServiceSettings): Connector {
     vendor: 'its MCP server',
     ready: true,
     settings: 'Check HOMING_URL: services read Homing’s client document there. See docs/deployment.md.',
-    // Nothing in a service is read by reference yet, so no reference names anything there.
-    ids: /(?!)/,
+    // A tool by its name, and a call by its name and its arguments, as JSON in base64url.
+    ids: /^[A-Za-z0-9_.-]{1,128}(?::[A-Za-z0-9_-]{1,4000})?$/,
     abilities: {},
     auth: {
       callback: serviceCallback,
@@ -235,11 +246,36 @@ export function serviceConnector(settings: ServiceSettings): Connector {
     kinds: {
       service: {
         words: { place: 'service', places: 'services', item: 'answer', items: 'answers', anItem: 'an answer' },
+        catalog: async (access, fresh = false) => {
+          const kept = held.get(`${access.connection} ${access.resource}`);
+          if (!fresh && kept && kept.until > Date.now()) return kept.catalog;
+          const { catalog, ttl } = await translated(async () => session(using, access, (client) => listed(client, access.signal)));
+          hold(access, catalog, ttl);
+          return catalog;
+        },
+        // Listed fresh, and run only as runs takes the tool as it's listed now, in one session.
+        call: (access, name, args, runs) =>
+          answered(access.signal, () =>
+            session(using, access, async (client): Promise<Answer> => {
+              const { catalog, ttl } = await listed(client, access.signal);
+              hold(access, catalog, ttl);
+              const tool = catalog.tools.find((one) => one.name === name);
+              if (!tool) return { problem: 'not listed' };
+              if (!runs(tool)) return { problem: 'changed' };
+              const result = await client.callTool(
+                { name, arguments: args },
+                { toolDefinition: { name, inputSchema: tool.input as { type: 'object' } }, allowInputRequired: true, signal: access.signal, timeout: callTime },
+              );
+              if (isInputRequiredResult(result)) return { problem: 'input required' };
+              if (Buffer.byteLength(JSON.stringify(result)) > answerMost) return { problem: 'too large' };
+              return { text: textOf(result as CallToolResult), failed: (result as CallToolResult).isError === true };
+            }),
+          ),
       },
     },
     refused: (error) => {
       if (error instanceof ServiceUnreachable) return 'try later';
-      if (error instanceof Unguarded) return 'refused';
+      if (error instanceof Unguarded) return error.why === 'too slow' ? 'try later' : 'refused';
       if (!(error instanceof ServiceRefused)) return undefined;
       // The person withdrew Homing's access there, the sign-in ended, the server no longer takes Homing's client document, or it names another authorization server.
       if (['oauth invalid_grant', 'oauth invalid_client', 'oauth unauthorized_client', 'another issuer'].includes(error.code)) return 'sign in again';
@@ -304,13 +340,158 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, 
 
 /** Connects to a server as an MCP client with the token, in whichever era it speaks, and closes again. */
 async function speaks(fetch: ReturnType<typeof guardedFetch>, server: string, token: string): Promise<void> {
-  const client = new Client({ name: 'Homing', version: process.env.HOMING_VERSION ?? 'dev' }, { versionNegotiation: { mode: 'auto' } });
-  const transport = new StreamableHTTPClientTransport(new URL(server), { fetch, authProvider: { token: async () => token } });
+  await session(fetch, { resource: server, token: async () => token, signal: AbortSignal.timeout(connectTime) }, async () => {});
+}
+
+/**
+ * Connects to a server as an MCP client with the place's token, in whichever era it speaks, does
+ * what's asked, and closes again. Homing declares no capabilities, so a server must not ask it for
+ * anything, and an answer that asks for input ends the call.
+ */
+async function session<T>(fetch: ReturnType<typeof guardedFetch>, access: Pick<Access, 'resource' | 'token' | 'signal'>, fn: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({ name: 'Homing', version: process.env.HOMING_VERSION ?? 'dev' }, { versionNegotiation: { mode: 'auto' }, inputRequired: { autoFulfill: false } });
+  const token = await access.token();
+  const transport = new StreamableHTTPClientTransport(new URL(access.resource), { fetch, authProvider: { token: async () => token } });
   try {
-    await client.connect(transport, { timeout: connectTime, signal: AbortSignal.timeout(connectTime) });
+    await client.connect(transport, { timeout: connectTime, signal: access.signal });
+    return await fn(client);
   } finally {
     await client.close().catch(() => {});
   }
+}
+
+/** How long Homing holds a server's list of tools, unless the server says it goes stale sooner. */
+const catalogHeld = 5 * 60_000;
+/** A list's bounds: how long it may take, every page, how many tools it may have, and how long one tool's input may be, in characters. */
+const listTime = 10_000;
+const toolsMost = 1_000;
+const inputMost = 20_000;
+/** A call's bounds: how long it may take, and the most of its answer Homing reads, in bytes. */
+export const callTime = 20_000;
+const answerMost = 1024 * 1024;
+
+/** The names Homing takes for a tool, as the MCP specification says names should be. */
+const toolName = /^[A-Za-z0-9_.-]{1,128}$/;
+
+/**
+ * The server's list of tools, every page, as Homing takes them, with how long the server says it
+ * stays fresh, if it says. Asked page by page, so nothing is left out or logged by the client.
+ */
+async function listed(client: Client, signal: AbortSignal): Promise<{ catalog: Catalog; ttl?: number }> {
+  const within = AbortSignal.any([signal, AbortSignal.timeout(listTime)]);
+  const tools: Tool[] = [];
+  let [leftOut, seen, ttl, cursor] = [0, 0, undefined as number | undefined, undefined as string | undefined];
+  for (let page = 0; page === 0 || cursor; page++) {
+    if (page >= 100) throw new ServiceRefused('too many tools');
+    const got = (await client.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } }, { signal: within, timeout: listTime })) as { tools?: unknown[]; nextCursor?: unknown; ttlMs?: unknown };
+    if (page === 0 && typeof got.ttlMs === 'number') ttl = got.ttlMs;
+    for (const raw of got.tools ?? []) {
+      if (++seen > toolsMost) throw new ServiceRefused('too many tools');
+      const tool = toolOf(raw);
+      if (tool && !tools.some((one) => one.name === tool.name)) tools.push(tool);
+      else leftOut++;
+    }
+    cursor = typeof got.nextCursor === 'string' && got.nextCursor ? got.nextCursor : undefined;
+  }
+  return { catalog: { tools, leftOut }, ttl };
+}
+
+/**
+ * A tool as the server lists it, as Homing takes it, or null for one it leaves out: a name it
+ * doesn't take, an input over 20,000 characters, or one whose headers break the specification's rules.
+ */
+export function toolOf(raw: unknown): Tool | null {
+  const { name, description, inputSchema, annotations } = (raw ?? {}) as { name?: unknown; description?: unknown; inputSchema?: unknown; annotations?: { readOnlyHint?: unknown } };
+  if (typeof name !== 'string' || !toolName.test(name)) return null;
+  const input = inputSchema ?? null;
+  if (JSON.stringify(input).length > inputMost || !headersKept(input)) return null;
+  const tool = { name, description: typeof description === 'string' ? description : null, input, onlyReads: annotations?.readOnlyHint === true };
+  return { ...tool, fingerprint: createHash('sha256').update(canonical([tool.name, tool.description, tool.input, tool.onlyReads])).digest('hex') };
+}
+
+/** JSON with every object's keys in order, so the same value always reads the same. */
+export function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value).filter(([, one]) => one !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, one]) => `${JSON.stringify(key)}:${canonical(one)}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * Whether a tool's x-mcp-header marks keep the specification's rules: each on a property reached
+ * through properties alone, a token of its own, unique whatever its case, on a string, integer or
+ * boolean. A tool that breaks them is left out, as the specification requires.
+ */
+function headersKept(input: unknown): boolean {
+  const names = new Set<string>();
+  const visit = (node: unknown, depth: number, reachable: boolean): boolean => {
+    if (node === null || typeof node !== 'object') return true;
+    const schema = node as Record<string, unknown>;
+    if ('x-mcp-header' in schema) {
+      const header = schema['x-mcp-header'];
+      if (!reachable || depth === 0 || typeof header !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(header)) return false;
+      if (!['string', 'integer', 'boolean'].includes(schema.type as string) || names.has(header.toLowerCase())) return false;
+      names.add(header.toLowerCase());
+    }
+    for (const [key, child] of Object.entries(schema)) {
+      if (key === 'properties' && child && typeof child === 'object') {
+        if (!Object.values(child).every((one) => visit(one, depth + 1, reachable))) return false;
+      } else if (child && typeof child === 'object' && !visit(child, depth + 1, false)) return false;
+    }
+    return true;
+  };
+  return visit(input, 0, true);
+}
+
+/** What an answer says, as text: its text, a link as text, never followed, and what else it holds by its kind, which Homing doesn't show. */
+function textOf(result: CallToolResult): string {
+  const parts = (result.content ?? []).map((block) => {
+    if (block.type === 'text') return block.text;
+    if (block.type === 'resource_link') return `${block.uri}`;
+    if (block.type === 'resource' && 'text' in block.resource) return block.resource.text;
+    return `(${block.type === 'image' ? 'an image' : block.type === 'audio' ? 'audio' : 'something'} Homing doesn't show)`;
+  });
+  if (parts.length === 0 && result.structuredContent !== undefined) return JSON.stringify(result.structuredContent);
+  return parts.join('\n\n');
+}
+
+/**
+ * Runs a call, saying in Homing's own words why there's no answer to show: too large, too late, not
+ * as MCP has it. Whatever needs signing in again, or didn't reach the server, it throws, as
+ * translated does.
+ */
+async function answered(signal: AbortSignal, fn: () => Promise<Answer>): Promise<Answer> {
+  try {
+    return await fn();
+  } catch (error) {
+    // An answer that isn't what MCP says one is.
+    const failed = failure(error, signal) ?? ((error as { name?: unknown } | undefined)?.name === 'ZodError' ? 'not mcp' : undefined);
+    if (failed === 'too large' || failed === 'too slow' || failed === 'not mcp' || failed === 'input required') return { problem: failed };
+    return translated(() => Promise.reject(error));
+  }
+}
+
+/**
+ * What went wrong using a server, by its causes: an answer too large or too slow, a sign-in refused,
+ * one that wasn't MCP, or that it needs input from a capability Homing doesn't declare.
+ */
+function failure(error: unknown, signal?: AbortSignal): 'too large' | 'too slow' | 'unauthorized' | 'not mcp' | 'input required' | undefined {
+  for (let at = error, depth = 0; at && depth < 10; at = (at as { cause?: unknown }).cause, depth++) {
+    if (at instanceof Unguarded) return at.why === 'too large' ? 'too large' : at.why === 'too slow' ? 'too slow' : undefined;
+    if (at instanceof ServiceRefused || at instanceof ServiceUnreachable) return undefined;
+    const { code, data, name } = at as { code?: unknown; data?: { status?: unknown }; name?: unknown };
+    if (code === 'REQUEST_TIMEOUT' || name === 'TimeoutError') return 'too slow';
+    // MCP's error for a request that needs a capability the client didn't declare, such as elicitation.
+    if (code === -32021) return 'input required';
+    const status = data?.status;
+    if (status === 401 || status === 403) return 'unauthorized';
+    if (typeof status === 'number' && status >= 400 && status < 500) return 'not mcp';
+    if (code === 'CLIENT_HTTP_UNEXPECTED_CONTENT' || code === 'INVALID_RESULT' || name === 'SyntaxError') return 'not mcp';
+  }
+  if (signal?.aborted) return 'too slow';
+  return undefined;
 }
 
 /**
@@ -338,9 +519,9 @@ async function translated<T>(fn: () => Promise<T>): Promise<T> {
     if (error instanceof IssuerMismatchError) throw new ServiceRefused('issuer');
     // The code as the RFCs define it, never other words a server put there.
     if (error instanceof OAuthError) throw new ServiceRefused(`oauth ${oauthCodes.has(error.code) ? error.code : 'other'}`);
-    const status = (error as { data?: { status?: unknown } } | undefined)?.data?.status;
-    if (status === 401 || status === 403) throw new ServiceRefused('unauthorized');
-    if (typeof status === 'number' && status >= 400 && status < 500) throw new ServiceRefused('not mcp');
+    const failed = failure(error);
+    if (failed === 'unauthorized') throw new ServiceRefused('unauthorized');
+    if (failed === 'not mcp') throw new ServiceRefused('not mcp');
     // Metadata that isn't what the specification says, such as missing endpoints, can't be used.
     if (error instanceof Error && error.name === 'ZodError') throw new ServiceRefused('no metadata');
     throw new ServiceUnreachable();
