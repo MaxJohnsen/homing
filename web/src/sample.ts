@@ -1174,16 +1174,17 @@ export const sampleServiceAdded: SpaceConnectionsData = {
   places: [...sampleConnections.places, { id: 'service-acme', kind: 'service', name: 'Acme’s Linear', addedAt: '2026-12-12T10:05:00+01:00', elsewhere: [], connection: sampleLinear, allowed: true, reading: null, neverRead: null }],
 };
 
-// What Acme's Linear can do, as its server lists it: two tools Ana accepted, one the server changed since, a comment tool she allowed, and one it leaves out.
+// What Acme's Linear can do, as its server lists it: two tools Ana accepted, one the server changed since, one that lost its only-reads mark since she accepted it, a comment tool she allowed, and one it leaves out.
 export const sampleServiceTools: ServiceToolsData = {
   tools: [
-    { name: 'get_issue', said: 'Retrieve an issue by its identifier, with its status, assignee and due date', onlyReads: true, fingerprint: 'a', runs: 'reads', changed: false },
-    { name: 'list_issues', said: 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words', onlyReads: true, fingerprint: 'b', runs: 'reads', changed: false },
-    { name: 'list_comments', said: 'List comments for a specific Linear issue', onlyReads: true, fingerprint: 'c', runs: null, changed: false },
-    { name: 'get_release', said: 'Retrieve a release by its identifier', onlyReads: true, fingerprint: 'd', runs: null, changed: true },
-    { name: 'save_comment', said: 'Create or update a comment on a Linear issue', onlyReads: false, fingerprint: 'e', runs: 'changes', changed: false },
-    { name: 'save_issue', said: 'Create or update a Linear issue. If `id` is given, the issue is updated; otherwise a new one is created', onlyReads: false, fingerprint: 'f', runs: null, changed: false },
-    { name: 'delete_attachment', said: 'Delete an attachment by its identifier', onlyReads: false, fingerprint: 'g', runs: null, changed: false },
+    { name: 'get_issue', said: 'Retrieve an issue by its identifier, with its status, assignee and due date', onlyReads: true, fingerprint: 'a', runs: 'reads', accepted: 'reads', changed: false },
+    { name: 'list_issues', said: 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words', onlyReads: true, fingerprint: 'b', runs: 'reads', accepted: 'reads', changed: false },
+    { name: 'list_comments', said: 'List comments for a specific Linear issue', onlyReads: true, fingerprint: 'c', runs: null, accepted: null, changed: false },
+    { name: 'get_release', said: 'Retrieve a release by its identifier', onlyReads: true, fingerprint: 'd', runs: null, accepted: 'reads', changed: true },
+    { name: 'save_comment', said: 'Create or update a comment on a Linear issue', onlyReads: false, fingerprint: 'e', runs: 'changes', accepted: 'changes', changed: false },
+    { name: 'list_cycles', said: 'Retrieve the cycles of a team, and mark one as current', onlyReads: false, fingerprint: 'h', runs: null, accepted: 'reads', changed: true },
+    { name: 'save_issue', said: 'Create or update a Linear issue. If `id` is given, the issue is updated; otherwise a new one is created', onlyReads: false, fingerprint: 'f', runs: null, accepted: null, changed: false },
+    { name: 'delete_attachment', said: 'Delete an attachment by its identifier', onlyReads: false, fingerprint: 'g', runs: null, accepted: null, changed: false },
   ],
   leftOut: 1,
 };

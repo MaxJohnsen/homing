@@ -280,11 +280,12 @@ export interface Catalog {
 
 /**
  * What the system answered a call: its text, as Homing reads it, and whether it said the call
- * failed, as for an input it refused; or why there's no answer to show: it's larger than Homing
- * reads, it came too late, it wasn't an answer as MCP has one, the system asked for input Homing
- * doesn't give, or the tool isn't listed, or not as runs takes it, so it wasn't run.
+ * failed; that it refused the call, in its own words, as for an input it doesn't take; or why
+ * there's no answer to show: it's larger than Homing reads, it came too late, it wasn't an answer as
+ * MCP has one, the system asked for input Homing doesn't give, or the tool isn't listed, or not as
+ * runs takes it, so it wasn't run. Whatever the system wrote is outside content.
  */
-export type Answer = { text: string; failed: boolean } | { problem: 'too large' | 'too slow' | 'not mcp' | 'input required' | 'not listed' | 'changed' };
+export type Answer = { text: string; failed: boolean } | { refused: string } | { problem: 'too large' | 'too slow' | 'not mcp' | 'input required' | 'not listed' | 'changed' };
 
 /**
  * Something Homing does in a place for its owner's assistant, besides finding and reading: the

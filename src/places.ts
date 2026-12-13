@@ -37,7 +37,7 @@ export interface Place {
   tenant: string;
   /** Its own guidance for assistants, such as a repository's AGENTS.md, by the ids of what it has, as Homing last read it. */
   guidance: string[];
-  /** For a service, the tools its owner accepted to run at once, each as it was then. */
+  /** For a service, the tools its owner accepted to run at once, each as it was then, kept with its connection, so every place of it has them. */
   accepted: Accepted[];
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
@@ -54,7 +54,7 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance, p.accepted,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance, c.accepted,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
 
@@ -631,18 +631,35 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
   return row?.neverRead ?? null;
 }
 
+/**
+ * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
+ * one person in an hour, and how long, in milliseconds, until it asks again.
+ */
+export interface Busy {
+  problem: 'busy';
+  wait: number;
+}
+
 /** What a place can do, as the system lists it, or why Homing couldn't ask. */
-export type Offered = { place: Place; catalog: Catalog } | { place: Place; problem: Problem };
+export type Offered = { place: Place; catalog: Catalog } | { place: Place; problem: Problem } | ({ place: Place } & Busy);
 
 /**
  * What one of the person's places can do, as its system lists it, held for a while unless asked
- * fresh, for them or their assistant, as its owner, recorded as a read.
+ * fresh, for them or their assistant, as its owner, recorded as a read. Each counts toward how often
+ * Homing asks services for the person, but one looked at again to explain what was just asked.
  */
-export async function catalogFor(broker: Broker, principal: AgentPrincipal | { person: string; agent?: undefined }, place: Place, fresh = false): Promise<Offered> {
+export async function catalogFor(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  { fresh = false, again = false }: { fresh?: boolean; again?: boolean } = {},
+): Promise<Offered> {
   const connector = broker.connectors.get(place.connector);
   const catalog = kindOf(connector, place.kind)?.catalog;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
   if (!connector?.ready || !catalog) return { place, problem: 'not set up' };
+  const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
+  if (wait > 0) return { place, problem: 'busy', wait };
   try {
     return { place, catalog: await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(readTimeLimit), (access) => catalog(access, fresh)) };
   } catch (error) {
@@ -654,8 +671,11 @@ export async function catalogFor(broker: Broker, principal: AgentPrincipal | { p
 /** How long asking a tool of a place may take, longer than the call itself, which the connector bounds. */
 const askTimeLimit = 30_000;
 
-/** What asking a tool gave: what the system answered, or why there's nothing to show. */
-export type Asked = { place: Place; answer: { text: string; failed: boolean } } | { place: Place; problem: Problem | Exclude<Answer, { text: string }>['problem'] };
+/** What asking a tool gave: what the system answered, or that it refused the call, or why there's nothing to show. */
+export type Asked =
+  | { place: Place; answer: { text: string; failed: boolean } | { refused: string } }
+  | { place: Place; problem: Problem | Extract<Answer, { problem: string }>['problem'] }
+  | ({ place: Place } & Busy);
 
 /**
  * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
@@ -667,6 +687,8 @@ export async function askTool(broker: Broker, principal: AgentPrincipal, place: 
   const call = kindOf(connector, place.kind)?.call;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
   if (!connector?.ready || !call) return { place, problem: 'not set up' };
+  const wait = broker.asks?.(principal.person) ?? 0;
+  if (wait > 0) return { place, problem: 'busy', wait };
   try {
     const answer = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(askTimeLimit), (access) => call(access, name, args, (tool) => runsAtOnce(place, tool)));
     return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };

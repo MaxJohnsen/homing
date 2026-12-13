@@ -4,17 +4,18 @@
 -- fingerprint of the tool as the person saw it, so a tool the server changed
 -- since doesn't run at once until they accept it again. Only names and
 -- digests, never a description or an input, so nothing a server wrote is kept.
+-- Kept with the connection, which is the service, so every place of it, in
+-- every space, has them, one added later or again included.
 
-alter table places
+alter table connections
   add column accepted jsonb not null default '[]'
   check (jsonb_typeof(accepted) = 'array' and jsonb_array_length(accepted) <= 1000);
 
 -- Accepts or allows one tool of one of the person's own services, as it is
 -- now, or takes it back with runs null. Only the person, in Homing itself,
--- never an assistant: on each of their places that reaches the same server
--- through the same connection, in every space, since it's the same service.
--- In use, in a space they can open, through a live connection of theirs. The
--- same refusal whether the place doesn't exist or isn't theirs.
+-- never an assistant, through a place of theirs in use, in a space they can
+-- open, of a live connection of theirs. The same refusal whether the place
+-- doesn't exist or isn't theirs.
 create function accept_tool(place uuid, tool text, fingerprint text, runs text) returns void
 language plpgsql security definer set search_path = public, pg_temp
 as $$
@@ -33,11 +34,10 @@ begin
   if named.id is null then
     raise exception 'there is no such place' using errcode = 'insufficient_privilege';
   end if;
-  update places p set accepted = (
-    select coalesce(jsonb_agg(entry), '[]') from jsonb_array_elements(p.accepted) entry where entry->>'name' <> accept_tool.tool
+  update connections c set accepted = (
+    select coalesce(jsonb_agg(entry), '[]') from jsonb_array_elements(c.accepted) entry where entry->>'name' <> accept_tool.tool
   ) || case when runs is null then '[]'::jsonb else jsonb_build_array(jsonb_build_object('name', tool, 'fingerprint', fingerprint, 'runs', runs)) end
-  where p.connection_id = named.connection_id and p.kind = named.kind and p.resource = named.resource
-    and p.private_to = named.private_to and p.removed_at is null;
+  where c.id = named.connection_id and c.person_id = current_person_id();
 end
 $$;
 

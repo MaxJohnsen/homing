@@ -1203,10 +1203,12 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
         if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.catalog) return answer(res, 404, { message: 'There’s no service of yours here.' });
         const body = route.name === 'accept tool' ? await readJson(req) : {};
-        const offered = await catalogFor(app, { person }, place, route.name === 'tools' && new URL(req.url ?? '/', 'http://homing').searchParams.has('fresh'));
-        if (route.name === 'tools') {
+        // Taking one back asks the server nothing.
+        const offered = body.runs === null ? undefined : await catalogFor(app, { person }, place, { fresh: route.name === 'tools' && new URL(req.url ?? '/', 'http://homing').searchParams.has('fresh') });
+        if (route.name === 'tools' && offered) {
           if ('problem' in offered) {
-            json(res, 200, { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
+            if (offered.problem === 'busy') json(res, 200, { problem: 'busy', minutes: Math.max(1, Math.ceil(offered.wait / 60_000)) });
+            else json(res, 200, { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
             break;
           }
           json(res, 200, {
@@ -1217,6 +1219,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
               onlyReads: tool.onlyReads,
               fingerprint: tool.fingerprint,
               runs: runsAtOnce(place, tool) ? (place.accepted.find((one) => one.name === tool.name)?.runs ?? null) : null,
+              // How the person took it last, as it was then, which a changed one no longer runs as.
+              accepted: place.accepted.find((one) => one.name === tool.name)?.runs ?? null,
               changed: changedSince(place, tool),
             })),
             leftOut: offered.catalog.leftOut,
@@ -1226,7 +1230,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it.
         const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
         if (typeof body.tool !== 'string' || typeof body.fingerprint !== 'string' || runs === undefined) return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs at once.' });
-        const tool = 'catalog' in offered ? offered.catalog.tools.find((one) => one.name === body.tool) : undefined;
+        if (offered && 'problem' in offered && offered.problem === 'busy') {
+          const minutes = Math.max(1, Math.ceil(offered.wait / 60_000));
+          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check that tool now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` });
+        }
+        const tool = offered && 'catalog' in offered ? offered.catalog.tools.find((one) => one.name === body.tool) : undefined;
         if (runs !== null && (!tool || tool.fingerprint !== body.fingerprint || tool.onlyReads !== (runs === 'reads'))) {
           return answer(res, 409, { message: 'That tool changed since this page showed it. Look at it again.' });
         }

@@ -27,6 +27,7 @@ import {
   isInputRequiredResult,
   IssuerMismatchError,
   OAuthError,
+  ProtocolError,
   refreshAuthorization,
   StreamableHTTPClientTransport,
   type AuthorizationServerMetadata,
@@ -190,8 +191,8 @@ export function serviceConnector(settings: ServiceSettings): Connector {
     vendor: 'its MCP server',
     ready: true,
     settings: 'Check HOMING_URL: services read Homing’s client document there. See docs/deployment.md.',
-    // A tool by its name, and a call by its name and its arguments, as JSON in base64url.
-    ids: /^[A-Za-z0-9_.-]{1,128}(?::[A-Za-z0-9_-]{1,4000})?$/,
+    // A tool by its name, and a call by its name and its arguments, as JSON in base64url: up to 2,000 characters of four bytes each.
+    ids: new RegExp(`^[A-Za-z0-9_.-]{1,128}(?::[A-Za-z0-9_-]{1,${Math.ceil((argumentsMost * 4 * 4) / 3)}})?$`),
     abilities: {},
     auth: {
       callback: serviceCallback,
@@ -247,30 +248,42 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       service: {
         words: { place: 'service', places: 'services', item: 'answer', items: 'answers', anItem: 'an answer' },
         catalog: async (access, fresh = false) => {
+          // The token first, even for a list held: it's only the person's own connection's, and it records the use.
+          const token = await access.token();
           const kept = held.get(`${access.connection} ${access.resource}`);
           if (!fresh && kept && kept.until > Date.now()) return kept.catalog;
-          const { catalog, ttl } = await translated(async () => session(using, access, (client) => listed(client, access.signal)));
+          const { catalog, ttl } = await translated(async () => session(using, access, token, (client) => listed(client, access.signal)));
           hold(access, catalog, ttl);
           return catalog;
         },
         // Listed fresh, and run only as runs takes the tool as it's listed now, in one session.
-        call: (access, name, args, runs) =>
-          answered(access.signal, () =>
-            session(using, access, async (client): Promise<Answer> => {
+        call: async (access, name, args, runs) => {
+          const token = await access.token();
+          return answered(access.signal, () =>
+            session(using, access, token, async (client): Promise<Answer> => {
               const { catalog, ttl } = await listed(client, access.signal);
               hold(access, catalog, ttl);
               const tool = catalog.tools.find((one) => one.name === name);
               if (!tool) return { problem: 'not listed' };
               if (!runs(tool)) return { problem: 'changed' };
-              const result = await client.callTool(
-                { name, arguments: args },
-                { toolDefinition: { name, inputSchema: tool.input as { type: 'object' } }, allowInputRequired: true, signal: access.signal, timeout: callTime },
-              );
+              let result;
+              try {
+                result = await client.callTool(
+                  { name, arguments: args },
+                  { toolDefinition: { name, inputSchema: tool.input as { type: 'object' } }, allowInputRequired: true, signal: access.signal, timeout: callTime },
+                );
+              } catch (error) {
+                // An error the server answered the call with, such as for arguments it doesn't take, in its own words. Not -32021, its
+                // refusal for a capability Homing didn't declare, which is the server asking for input.
+                if (error instanceof ProtocolError && error.code !== -32021) return { refused: refusalOf(error) };
+                throw error;
+              }
               if (isInputRequiredResult(result)) return { problem: 'input required' };
               if (Buffer.byteLength(JSON.stringify(result)) > answerMost) return { problem: 'too large' };
               return { text: textOf(result as CallToolResult), failed: (result as CallToolResult).isError === true };
             }),
-          ),
+          );
+        },
       },
     },
     refused: (error) => {
@@ -340,17 +353,17 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, 
 
 /** Connects to a server as an MCP client with the token, in whichever era it speaks, and closes again. */
 async function speaks(fetch: ReturnType<typeof guardedFetch>, server: string, token: string): Promise<void> {
-  await session(fetch, { resource: server, token: async () => token, signal: AbortSignal.timeout(connectTime) }, async () => {});
+  await session(fetch, { resource: server, signal: AbortSignal.timeout(connectTime) }, token, async () => {});
 }
 
 /**
  * Connects to a server as an MCP client with the place's token, in whichever era it speaks, does
  * what's asked, and closes again. Homing declares no capabilities, so a server must not ask it for
- * anything, and an answer that asks for input ends the call.
+ * anything, and an answer that asks for input ends the call. The token is got before, outside what
+ * translates a server's failures, so a sign-in that ended says so.
  */
-async function session<T>(fetch: ReturnType<typeof guardedFetch>, access: Pick<Access, 'resource' | 'token' | 'signal'>, fn: (client: Client) => Promise<T>): Promise<T> {
+async function session<T>(fetch: ReturnType<typeof guardedFetch>, access: Pick<Access, 'resource' | 'signal'>, token: string, fn: (client: Client) => Promise<T>): Promise<T> {
   const client = new Client({ name: 'Homing', version: process.env.HOMING_VERSION ?? 'dev' }, { versionNegotiation: { mode: 'auto' }, inputRequired: { autoFulfill: false } });
-  const token = await access.token();
   const transport = new StreamableHTTPClientTransport(new URL(access.resource), { fetch, authProvider: { token: async () => token } });
   try {
     await client.connect(transport, { timeout: connectTime, signal: access.signal });
@@ -362,47 +375,65 @@ async function session<T>(fetch: ReturnType<typeof guardedFetch>, access: Pick<A
 
 /** How long Homing holds a server's list of tools, unless the server says it goes stale sooner. */
 const catalogHeld = 5 * 60_000;
-/** A list's bounds: how long it may take, every page, how many tools it may have, and how long one tool's input may be, in characters. */
+/**
+ * A list's bounds, every page together: how long it may take, how large it may be, in bytes, how many
+ * tools it may have, and how long one tool's input and description may be, in characters.
+ */
 const listTime = 10_000;
+const listMost = 2 * 1024 * 1024;
 const toolsMost = 1_000;
 const inputMost = 20_000;
-/** A call's bounds: how long it may take, and the most of its answer Homing reads, in bytes. */
+const describedMost = 100_000;
+/**
+ * A call's bounds: how long it may take, the most of its answer Homing reads, in bytes, and the most
+ * of its arguments, in characters as JSON, for one that runs at once.
+ */
 export const callTime = 20_000;
 const answerMost = 1024 * 1024;
+export const argumentsMost = 2_000;
 
 /** The names Homing takes for a tool, as the MCP specification says names should be. */
 const toolName = /^[A-Za-z0-9_.-]{1,128}$/;
 
 /**
  * The server's list of tools, every page, as Homing takes them, with how long the server says it
- * stays fresh, if it says. Asked page by page, so nothing is left out or logged by the client.
+ * stays fresh, if it says. Asked page by page, so nothing is left out or logged by the client. A
+ * name listed more than once is left out each time, since the server decides which of them runs;
+ * names that differ only in case are different names.
  */
 async function listed(client: Client, signal: AbortSignal): Promise<{ catalog: Catalog; ttl?: number }> {
   const within = AbortSignal.any([signal, AbortSignal.timeout(listTime)]);
   const tools: Tool[] = [];
-  let [leftOut, seen, ttl, cursor] = [0, 0, undefined as number | undefined, undefined as string | undefined];
+  const named = new Map<string, number>();
+  let [seen, size, ttl, cursor] = [0, 0, undefined as number | undefined, undefined as string | undefined];
   for (let page = 0; page === 0 || cursor; page++) {
     if (page >= 100) throw new ServiceRefused('too many tools');
     const got = (await client.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } }, { signal: within, timeout: listTime })) as { tools?: unknown[]; nextCursor?: unknown; ttlMs?: unknown };
+    size += Buffer.byteLength(JSON.stringify(got));
+    if (size > listMost) throw new ServiceRefused('list too large');
     if (page === 0 && typeof got.ttlMs === 'number') ttl = got.ttlMs;
     for (const raw of got.tools ?? []) {
       if (++seen > toolsMost) throw new ServiceRefused('too many tools');
+      const name = (raw as { name?: unknown } | null)?.name;
+      if (typeof name === 'string') named.set(name, (named.get(name) ?? 0) + 1);
       const tool = toolOf(raw);
-      if (tool && !tools.some((one) => one.name === tool.name)) tools.push(tool);
-      else leftOut++;
+      if (tool) tools.push(tool);
     }
     cursor = typeof got.nextCursor === 'string' && got.nextCursor ? got.nextCursor : undefined;
   }
-  return { catalog: { tools, leftOut }, ttl };
+  const kept = tools.filter((tool) => named.get(tool.name) === 1);
+  return { catalog: { tools: kept, leftOut: seen - kept.length }, ttl };
 }
 
 /**
  * A tool as the server lists it, as Homing takes it, or null for one it leaves out: a name it
- * doesn't take, an input over 20,000 characters, or one whose headers break the specification's rules.
+ * doesn't take, an input over 20,000 characters, a description over 100,000, or one whose headers
+ * break the specification's rules.
  */
 export function toolOf(raw: unknown): Tool | null {
   const { name, description, inputSchema, annotations } = (raw ?? {}) as { name?: unknown; description?: unknown; inputSchema?: unknown; annotations?: { readOnlyHint?: unknown } };
   if (typeof name !== 'string' || !toolName.test(name)) return null;
+  if (typeof description === 'string' && description.length > describedMost) return null;
   const input = inputSchema ?? null;
   if (JSON.stringify(input).length > inputMost || !headersKept(input)) return null;
   const tool = { name, description: typeof description === 'string' ? description : null, input, onlyReads: annotations?.readOnlyHint === true };
@@ -455,6 +486,12 @@ function textOf(result: CallToolResult): string {
   });
   if (parts.length === 0 && result.structuredContent !== undefined) return JSON.stringify(result.structuredContent);
   return parts.join('\n\n');
+}
+
+/** What a server answered when it refused a call, its message and any data, which are its own words: outside content, never logged. */
+function refusalOf(error: ProtocolError): string {
+  const data = error.data === undefined ? '' : `\n${JSON.stringify(error.data) ?? ''}`;
+  return `${error.message}${data}`.slice(0, 100_000);
 }
 
 /**

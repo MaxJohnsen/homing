@@ -629,6 +629,8 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
   const service = place.name ?? place.connection.address;
   const row = (tool: ServiceToolData) => {
     const runs = tool.runs !== null;
+    // Changed since you took it as it's marked now: Accept again or Allow again. One that lost its mark since you accepted it is Allow, which asks first.
+    const again = tool.changed && tool.accepted === (tool.onlyReads ? 'reads' : 'changes');
     return (
       <li key={tool.name} className="flex flex-col gap-2 rounded-lg bg-card p-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -636,7 +638,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
             <span className="font-semibold [overflow-wrap:anywhere]">{tool.name}</span>
             {tool.said && <span className="text-pretty text-muted-foreground [overflow-wrap:anywhere]">“{tool.said}”</span>}
             {runs && <span>Runs at once{tool.onlyReads ? '' : ', without asking you'}.</span>}
-            {tool.changed && <span className="text-destructive">The server changed it since you {tool.onlyReads ? 'accepted' : 'allowed'} it, so it waits for you.</span>}
+            {tool.changed && <span className="text-destructive">The server changed it since you {tool.accepted === 'changes' ? 'allowed' : 'accepted'} it, so it waits for you.</span>}
           </div>
           <Button
             variant="outline"
@@ -646,7 +648,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
             aria-label={`${runs ? 'Take back' : tool.onlyReads ? 'Accept' : 'Allow'} ${tool.name}`}
             onClick={() => (runs ? take(tool, null) : tool.onlyReads ? take(tool, 'reads') : setAllowing(tool))}
           >
-            {runs ? 'Take back' : `${tool.onlyReads ? 'Accept' : 'Allow'}${tool.changed ? ' again' : ''}`}
+            {runs ? 'Take back' : `${tool.onlyReads ? 'Accept' : 'Allow'}${again ? ' again' : ''}`}
           </Button>
         </div>
         {allowing?.name === tool.name && (
@@ -692,7 +694,13 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
         <p className="text-sm text-muted-foreground">Asking its server what it can do…</p>
       ) : 'problem' in shown ? (
         <div className="flex flex-col items-start gap-2">
-          <p className="text-sm">{shown.problem === 'sign in' ? 'Homing needs you to sign in to it again before it can ask.' : 'Homing couldn’t reach its server just now.'}</p>
+          <p className="text-sm">
+            {shown.problem === 'sign in'
+              ? 'Homing needs you to sign in to it again before it can ask.'
+              : shown.problem === 'busy'
+                ? `Homing asked your services as often as it does in an hour. Try again in ${shown.minutes} ${shown.minutes === 1 ? 'minute' : 'minutes'}.`
+                : 'Homing couldn’t reach its server just now.'}
+          </p>
           {shown.problem === 'unreachable' && <Button variant="outline" size="sm" onClick={look}>Try again</Button>}
         </div>
       ) : shown.tools.length === 0 && !shown.leftOut ? (
@@ -701,7 +709,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
         <>
           {group('reads', 'Only read', 'The server marks these as only reading, which is its word for them. Accept those your assistant may use without asking.', shown.tools.filter((tool) => tool.onlyReads))}
           {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant can’t use them through Homing yet, unless you allow one.', shown.tools.filter((tool) => !tool.onlyReads))}
-          {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names or inputs aren’t ones Homing takes.</p>}
+          {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
         </>
       )}
       {problem && <FieldError>{problem}</FieldError>}
