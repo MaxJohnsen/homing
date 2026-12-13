@@ -334,18 +334,22 @@ export interface Marks {
 }
 
 /**
- * Plain text as HTML that shows exactly that text: every character that means something in HTML
- * escaped, a blank line between paragraphs and a line break as one, for where a system takes only
- * HTML, such as the comment above a reply's quoted thread.
+ * Plain text as HTML that shows exactly that text, as Outlook itself writes it: every character that
+ * means something in HTML escaped, each line a paragraph of its own without a margin, and each empty
+ * line one holding a no-break space, since Outlook drops margins and empty paragraphs, so every
+ * blank line stays. For where a system takes only HTML, such as the comment above a reply's quoted thread.
  */
 export function htmlOfText(text: string): string {
   const escaped = (line: string) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   return text
     .replace(/\r\n?/g, '\n')
-    .split(/\n{2,}/)
-    .map((paragraph) => `<p>${paragraph.split('\n').map(escaped).join('<br>')}</p>`)
+    .split('\n')
+    .map((line) => (line.trim() ? `<p style="margin: 0">${escaped(line)}</p>` : emptyLine))
     .join('');
 }
+
+/** An empty line in the HTML Homing writes. */
+const emptyLine = '<p style="margin: 0">&nbsp;</p>';
 
 /** The fonts every email Homing writes is in: Outlook's own default, Aptos, then its default before it, Calibri, and common fallbacks. */
 const mailFonts = ['Aptos', 'Calibri', 'Arial', 'Helvetica', 'sans-serif'];
@@ -410,11 +414,14 @@ export const imageTypeOf = (bytes: Uint8Array) => imageTypes.find(([, start]) =>
 
 /**
  * The text Homing writes in an email, as HTML in its one font, never what it quotes below it, with
- * the mailbox's signature below it, as HTML, or its text as HTML when it's plain text.
+ * the mailbox's signature below it after one empty line, as HTML, or its text as HTML when it's
+ * plain text: what the card shows, line for line (`signed`).
  */
 export function mailOfText(text: string, signature: Signature | null = null): string {
+  const above = signature ? aboveSignature(text, signature.text) : text;
+  const lines = above ? htmlOfText(above) : '';
   const below = signature ? (signature.html ?? htmlOfText(signature.text)) : '';
-  return `${wordFont}<div class="homing-text" style="${mailFont}">${text || !below ? htmlOfText(text) : ''}${below}</div>`;
+  return `${wordFont}<div class="homing-text" style="${mailFont}">${lines}${lines && below ? emptyLine : ''}${below}</div>`;
 }
 
 /** Text's lines as written, without the spaces that end them, and without empty lines around them. Line breaks as \n. */
@@ -438,10 +445,25 @@ export function endsWithSignature(text: string, signature: string): boolean {
   return at >= 0 && words.filter((word) => following.has(word)).length * 2 > words.length;
 }
 
+/**
+ * The text above the signature Homing adds: without the empty lines that end it, and without a last
+ * line that's only the start of the signature's first line, such as the person's first name below a
+ * sign-off, so "Best regards" and "Ana" above "Ana Berg" end with "Best regards", and the name is
+ * there once. Line breaks as \n.
+ */
+export function aboveSignature(text: string, signature: string): string {
+  const written = text.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+  const at = written.lastIndexOf('\n');
+  const last = wordsOf(written.slice(at + 1));
+  const first = wordsOf(linesOf(signature).split('\n')[0]);
+  const name = last.length > 0 && last.every((word, index) => word === first[index]);
+  return name ? written.slice(0, at + 1).replace(/\s+$/, '') : written;
+}
+
 /** The text Homing writes with the signature's text below it after one empty line, as it shows the email. Line breaks as \n. */
 export function signed(text: string, signature: string): string {
-  const written = linesOf(text);
-  return written ? `${text.replace(/\s+$/, '')}\n\n${linesOf(signature)}` : linesOf(signature);
+  const above = aboveSignature(text, signature);
+  return above ? `${above}\n\n${linesOf(signature)}` : linesOf(signature);
 }
 
 /** One plain address, nothing a mail program could read as a name and another address. */

@@ -371,6 +371,8 @@ const recipientsOf = (who: string) => recipients().describe(`${who}, each by ema
 /** What the user writes, as plain text, which goes exactly as written. */
 const mailText = () => text().max(50_000);
 const emailRef = () => text().describe('The email, by its reference, as `search` gives it');
+/** What an email's text says of the signature Homing adds below it, which has the user's name, so the name isn't there twice. */
+const signedBelow = `Homing adds the user's signature if they set one, so end with the sign-off alone, such as "Best regards", without their name`;
 
 const mailSendInput = z.strictObject({
   mailbox: mailboxName(),
@@ -378,7 +380,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature if they set one"),
+  text: mailText().describe(`What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. ${signedBelow}`),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -386,7 +388,7 @@ const mailSendInput = z.strictObject({
 const mailReplyInput = z.strictObject({
   email: emailRef(),
   all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
-  text: mailText().describe("Homing adds the user's signature if they set one"),
+  text: mailText().describe(signedBelow),
   cc: recipients().optional(),
   bcc: recipients().optional(),
   draft: z.boolean().optional(),
@@ -397,7 +399,7 @@ const mailForwardInput = z.strictObject({
   to: recipients().min(1),
   cc: recipients().optional(),
   bcc: recipients().optional(),
-  text: mailText().optional().describe("Homing adds the user's signature if they set one"),
+  text: mailText().optional().describe(signedBelow),
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
