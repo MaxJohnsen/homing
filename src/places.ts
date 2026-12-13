@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Value, Waits, Words } from './connectors.ts';
+import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -37,6 +37,8 @@ export interface Place {
   tenant: string;
   /** Its own guidance for assistants, such as a repository's AGENTS.md, by the ids of what it has, as Homing last read it. */
   guidance: string[];
+  /** For a service, the tools its owner accepted to run at once, each as it was then, kept with its connection, so every place of it has them. */
+  accepted: Accepted[];
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
    * null before it begins; the stretch handed out now, its token, end and when the hand-out lapses;
@@ -52,9 +54,26 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance, c.accepted,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
+
+/**
+ * A tool of a service its owner accepted to run at once, by its name and its fingerprint as they saw
+ * it: because the server marks it as only reading, or, for one that changes something, because they
+ * allowed it.
+ */
+export interface Accepted {
+  name: string;
+  fingerprint: string;
+  runs: 'reads' | 'changes';
+}
+
+/** Whether a tool runs at once in a place: its owner accepted it exactly as the system lists it now. */
+export const runsAtOnce = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint);
+
+/** Whether its owner accepted a tool once, as it was then, which the system has changed since. */
+export const changedSince = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint !== tool.fingerprint);
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
@@ -610,6 +629,73 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
     where c.id = ${place.connection}::uuid and r.private_to = ${personOf(s.principal) ?? null}::uuid and r.kind = ${kind} and r.resource = ${place.resource}
   `;
   return row?.neverRead ?? null;
+}
+
+/**
+ * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
+ * one person in an hour, and how long, in milliseconds, until it asks again.
+ */
+export interface Busy {
+  problem: 'busy';
+  wait: number;
+}
+
+/** What a place can do, as the system lists it, or why Homing couldn't ask. */
+export type Offered = { place: Place; catalog: Catalog } | { place: Place; problem: Problem } | ({ place: Place } & Busy);
+
+/**
+ * What one of the person's places can do, as its system lists it, held for a while unless asked
+ * fresh, for them or their assistant, as its owner, recorded as a read. Each counts toward how often
+ * Homing asks services for the person, but one looked at again to explain what was just asked.
+ */
+export async function catalogFor(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  { fresh = false, again = false }: { fresh?: boolean; again?: boolean } = {},
+): Promise<Offered> {
+  const connector = broker.connectors.get(place.connector);
+  const catalog = kindOf(connector, place.kind)?.catalog;
+  if (place.status === 'needs attention') return { place, problem: 'needs attention' };
+  if (!connector?.ready || !catalog) return { place, problem: 'not set up' };
+  const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
+  if (wait > 0) return { place, problem: 'busy', wait };
+  try {
+    return { place, catalog: await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(readTimeLimit), (access) => catalog(access, fresh)) };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'failed' : problem };
+  }
+}
+
+/** How long asking a tool of a place may take, longer than the call itself, which the connector bounds. */
+const askTimeLimit = 30_000;
+
+/** What asking a tool gave: what the system answered, or that it refused the call, or why there's nothing to show. */
+export type Asked =
+  | { place: Place; answer: { text: string; failed: boolean } | { refused: string } }
+  | { place: Place; problem: Problem | Extract<Answer, { problem: string }>['problem'] }
+  | ({ place: Place } & Busy);
+
+/**
+ * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
+ * arguments, once: only a tool the system lists now exactly as its owner accepted it, which the
+ * system is asked for fresh first, in the same session.
+ */
+export async function askTool(broker: Broker, principal: AgentPrincipal, place: Place, name: string, args: Record<string, unknown>): Promise<Asked> {
+  const connector = broker.connectors.get(place.connector);
+  const call = kindOf(connector, place.kind)?.call;
+  if (place.status === 'needs attention') return { place, problem: 'needs attention' };
+  if (!connector?.ready || !call) return { place, problem: 'not set up' };
+  const wait = broker.asks?.(principal.person) ?? 0;
+  if (wait > 0) return { place, problem: 'busy', wait };
+  try {
+    const answer = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(askTimeLimit), (access) => call(access, name, args, (tool) => runsAtOnce(place, tool)));
+    return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'failed' : problem };
+  }
 }
 
 /** How long listing one stretch of a place in order, or searching it to follow a subject, may take, and how long either keeps asking the system for more. */

@@ -16,7 +16,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
+import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, withoutHidden } from './places.ts';
 import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
@@ -1197,6 +1197,52 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
+      case 'tools':
+      case 'accept tool': {
+        // One of the person's own services, in use, and what it can do as its server lists it now, as they look at it or accept a tool.
+        const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
+        if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.catalog) return answer(res, 404, { message: 'There’s no service of yours here.' });
+        const body = route.name === 'accept tool' ? await readJson(req) : {};
+        // Taking one back asks the server nothing.
+        const offered = body.runs === null ? undefined : await catalogFor(app, { person }, place, { fresh: route.name === 'tools' && new URL(req.url ?? '/', 'http://homing').searchParams.has('fresh') });
+        if (route.name === 'tools' && offered) {
+          if ('problem' in offered) {
+            if (offered.problem === 'busy') json(res, 200, { problem: 'busy', minutes: Math.max(1, Math.ceil(offered.wait / 60_000)) });
+            else json(res, 200, { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
+            break;
+          }
+          json(res, 200, {
+            // Each tool as its server lists it, its description's start on one line, and how the person took it: accepted, allowed, changed since, or not yet.
+            tools: offered.catalog.tools.map((tool) => ({
+              name: tool.name,
+              said: Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join(''),
+              onlyReads: tool.onlyReads,
+              fingerprint: tool.fingerprint,
+              runs: runsAtOnce(place, tool) ? (place.accepted.find((one) => one.name === tool.name)?.runs ?? null) : null,
+              // How the person took it last, as it was then, which a changed one no longer runs as.
+              accepted: place.accepted.find((one) => one.name === tool.name)?.runs ?? null,
+              changed: changedSince(place, tool),
+            })),
+            leftOut: offered.catalog.leftOut,
+          });
+          break;
+        }
+        // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it.
+        const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
+        if (typeof body.tool !== 'string' || typeof body.fingerprint !== 'string' || runs === undefined) return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs at once.' });
+        if (offered && 'problem' in offered && offered.problem === 'busy') {
+          const minutes = Math.max(1, Math.ceil(offered.wait / 60_000));
+          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check that tool now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` });
+        }
+        const tool = offered && 'catalog' in offered ? offered.catalog.tools.find((one) => one.name === body.tool) : undefined;
+        if (runs !== null && (!tool || tool.fingerprint !== body.fingerprint || tool.onlyReads !== (runs === 'reads'))) {
+          return answer(res, 409, { message: 'That tool changed since this page showed it. Look at it again.' });
+        }
+        await write((s) => s.tx`select accept_tool(${place.place}::uuid, ${body.tool as string}, ${body.fingerprint as string}, ${runs})`);
+        json(res, 200, {});
+        break;
+      }
+
       case 'connect': {
         // A system this Homing has a connector for, such as Microsoft 365, set up or not.
         const connector = app.connectors.get(route.connector);
@@ -1488,7 +1534,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1524,6 +1570,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['skill', `/api/skills/${uuid}`],
       ['connections', `/api/spaces/${uuid}/connections`],
       ['signature', `/api/places/${uuid}/signature`],
+      ['tools', `/api/places/${uuid}/tools`],
     ] as const) {
       const id = match(pattern);
       if (id) return { name, id };
@@ -1568,6 +1615,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['remove place', `/api/places/${uuid}/remove`],
       ['never read', `/api/places/${uuid}/never-read`],
       ['set signature', `/api/places/${uuid}/signature`],
+      ['accept tool', `/api/places/${uuid}/tools`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
       ['document link', `/api/spaces/${uuid}/documents/link`],
       ['remove document', `/api/sources/${uuid}/remove`],

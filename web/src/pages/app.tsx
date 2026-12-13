@@ -29,7 +29,7 @@ import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
-import { connectionNotices, type NoSignature, type PlaceToChooseData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
+import { connectionNotices, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
 
@@ -346,6 +346,20 @@ function connectionActions(spaceId: string): ConnectionActions {
         return suggestion ?? { none: none ?? 'none shared' };
       } catch {
         return { none: 'unreachable' };
+      }
+    },
+    tools: async (placeId) => {
+      try {
+        return await api<ServiceToolsData>(`/api/places/${placeId}/tools`);
+      } catch {
+        return { problem: 'unreachable' };
+      }
+    },
+    acceptTool: async (placeId, tool, runs) => {
+      try {
+        await api(`/api/places/${placeId}/tools`, { tool: tool.name, fingerprint: tool.fingerprint, runs });
+      } catch (error) {
+        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },
     signature: async (placeId, saved) => {

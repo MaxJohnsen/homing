@@ -65,6 +65,8 @@ export interface ServerOptions {
   connectors?: Connector[];
   /** How requests to a service's MCP server, and the addresses it names, are checked. By default only public addresses, which tests widen to their stand-in. */
   guard?: Guard;
+  /** How many times an hour Homing asks a person's services for them, lists and calls together: 120, fewer in tests. */
+  serviceAsks?: number;
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
   model?: ModelSettings | null;
 }
@@ -174,7 +176,9 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
-  const broker = { sql, vault: sealing, connectors };
+  // Each person's lists and calls of services, across all of them, counted in the process.
+  const asks = waiting(options.serviceAsks ?? 120, 60 * 60_000);
+  const broker = { sql, vault: sealing, connectors, asks };
   // Links to send a document's file to, kept in sign-in's own store.
   const links = uploads({ authPool: pool, url });
   const handler = createMcpHandler(({ authInfo }) => {
@@ -208,6 +212,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
     uploads: links, uploadLimit: rateLimit ? limiter(200, 10 * 60_000) : () => true,
     // On every Homing, local ones too, since it limits what Homing asks other servers, not sign-in.
     serviceLimit: limiter(10, 60 * 60_000),
+    asks,
   };
   // What imports left on the way, when Homing stopped during one, goes, and keeps going.
   const stopTidying = keepTidy(sql);
@@ -382,14 +387,20 @@ if (import.meta.main) {
  * invite link can't be used to check many email addresses for accounts, or sending files to links.
  */
 function limiter(tries: number, windowMs: number): (address: string) => boolean {
+  const wait = waiting(tries, windowMs);
+  return (address) => wait(address) === 0;
+}
+
+/** How long one waits before trying once more, in milliseconds, at most so many tries in the window, or 0 for now, which counts the try. */
+function waiting(tries: number, windowMs: number): (key: string) => number {
   const seen = new Map<string, number[]>();
-  return (address) => {
+  return (key) => {
     const now = Date.now();
-    const recent = (seen.get(address) ?? []).filter((at) => now - at < windowMs);
-    if (recent.length >= tries) return false;
+    const recent = (seen.get(key) ?? []).filter((at) => now - at < windowMs);
+    if (recent.length >= tries) return recent[0] + windowMs - now;
     recent.push(now);
-    seen.set(address, recent);
+    seen.set(key, recent);
     if (seen.size > 10_000) seen.delete(seen.keys().next().value!);
-    return true;
+    return 0;
   };
 }

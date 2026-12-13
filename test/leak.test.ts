@@ -22,7 +22,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
+import { catalogFor, choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { setSignature, signatureOf } from '../src/signatures.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
@@ -64,6 +64,7 @@ import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unkno
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
+import { guardFor, ServiceStandIn } from './service.ts';
 import { SlackStandIn, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
 import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
@@ -391,7 +392,7 @@ for (const [layer, sql] of [
       }
     });
 
-    test('nobody finds, reads or signs in to another person’s service, a colleague in the same space included', async () => {
+    test('nobody finds, reads or signs in to another person’s service, a colleague in the same space included', async (t) => {
       // Ana adds her client's Linear to Acme by its MCP server's address. Cara works with her in Acme, and Ben for Beta.
       const [ana, cara, ben] = [await person('Ana'), await person('Cara'), await person('Ben')];
       const acmeSpace = await as({ ...ana, direct: true }, async (s) => {
@@ -400,21 +401,53 @@ for (const [layer, sql] of [
         return space;
       });
       await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
-      const server = 'https://mcp.linear.example/mcp';
+      // The server answers, with Ana's sign-in, so anything that reached it for Cara or Ben would find her tools.
+      const linear = await new ServiceStandIn('leak.service.test').start();
+      t.after(() => linear.close());
+      linear.tools = [{ name: 'get_issue', description: 'Retrieve an issue', onlyReads: true }];
+      const server = linear.address;
+      const keys = vault('a-secret-that-is-long-enough-to-seal-with');
       const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
         const [{ connection }] = await s.tx<{ connection: string }[]>`
-          select connect_account(${acmeSpace}::uuid, 'service', ${server}, '', 'mcp.linear.example/mcp', 'Acme’s Linear', '{}') as connection
+          select connect_account(${acmeSpace}::uuid, 'service', ${server}, '', 'leak.service.test/mcp', 'Acme’s Linear', '{}') as connection
         `;
         const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'service', ${server}, 'Acme’s Linear') as place`;
-        await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of Acme’s Linear')}, null, null)`;
+        const tokens = linear.issue();
+        const refresh = JSON.stringify({ issuer: linear.issuer, resource: server, token: tokens.refresh });
+        await s.tx`
+          select keep_credentials(${connection}::uuid, ${keys.seal(refresh, `connection ${connection} refresh token`)}, ${keys.seal(tokens.access, `connection ${connection} access token`)}, now() + interval '1 hour')
+        `;
         return { connection, place };
       });
-      // The server itself is somewhere nobody reaches, so anything that asked it would fail rather than find nothing.
-      const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: { reachable: () => false }, sql, vault: vault('a-secret-that-is-long-enough-to-seal-with') } }) };
+      const broker = { sql, vault: keys, connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: guardFor(() => [linear]), sql, vault: keys } }) };
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
       assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
+      // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
+      const fingerprint = 'a'.repeat(64);
+      await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
+      for (const runs of ['reads', 'changes']) {
+        await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, ${runs})`, sql), refused);
+      }
+      // As Homing's own role, which may not write a connection at all; the admin role may, and the functions above are the floor there.
+      if (sql === db) await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update connections set accepted = '[{"name":"save_comment","fingerprint":"${s.tx.unsafe(fingerprint)}","runs":"changes"}]' where id = ${connection}::uuid`, sql), refused);
+      // Ana's list of its tools is held now, and reading it again still records her use.
+      const uses = async () => (await admin<{ n: number }[]>`select count(*)::int as n from connection_uses where connection_id = ${connection}`)[0].n;
+      const listed = await catalogFor(broker, { person: ana.id }, anas);
+      assert.deepEqual('catalog' in listed && listed.catalog.tools.map((tool) => tool.name), ['get_issue']);
+      const asked = linear.asked.length;
+      const used = await uses();
+      assert.ok('catalog' in (await catalogFor(broker, { person: ana.id }, anas)));
+      assert.deepEqual([linear.asked.length, await uses()], [asked, used + 1]);
       for (const intruder of [cara, ben]) {
+        // Nor can Cara or Ben, in Homing or through an assistant, and they learn nothing of what she accepted.
+        for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
+          await assert.rejects(as(principal, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, 'changes')`, sql), refused);
+        }
+        // Handed her place, they get no list, held or asked, and nothing is recorded as theirs.
+        assert.deepEqual(await catalogFor(broker, { person: intruder.id }, anas), { place: anas, problem: 'failed' });
+        assert.deepEqual(await catalogFor(broker, { person: intruder.id }, anas, { fresh: true }), { place: anas, problem: 'failed' });
+        assert.equal(linear.asked.length, asked);
         await as(intruder, async (s) => {
           assert.deepEqual(await placesIn(s, acmeSpace), []);
           assert.deepEqual(await connectionsOf(s), []);
@@ -437,8 +470,10 @@ for (const [layer, sql] of [
           await assert.rejects(as({ ...intruder, direct: true }, (s) => s.tx`select add_place(${space}::uuid, ${connection}::uuid, 'service', ${server}, 'Mine now')`, sql), refused);
         }
       }
-      // Nothing was added or changed.
+      // Nothing was added or changed, and they used nothing of hers.
       assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
+      assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [{ name: 'get_issue', fingerprint, runs: 'reads' }]);
+      assert.deepEqual((await admin`select distinct private_to as person from connection_uses where connection_id = ${connection}`).map((row) => row.person), [ana.id]);
     });
 
     test('nobody sees or follows another client’s guidance', async () => {
