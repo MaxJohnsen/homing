@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -337,6 +337,8 @@ const sampleConnectionActions: ConnectionActions = {
   neverRead: async () => 'Samples don’t save anything.',
   suggestSignature: () => new Promise((resolve) => setTimeout(() => resolve(sampleSignature), 600)),
   signature: async () => 'Samples don’t save anything.',
+  tools: () => new Promise((resolve) => setTimeout(() => resolve(sampleServiceTools), 400)),
+  acceptTool: async () => 'Samples don’t save anything.',
   toChoose: async () => ({ places: sampleRepositories }),
   choose: async () => 'Samples don’t save anything.',
   // Linear's address is one Ana connected already; any other signs in at its own page.

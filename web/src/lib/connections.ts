@@ -52,6 +52,24 @@ export interface SignatureData {
   images: { id: string; type: string; data: string }[];
 }
 
+/**
+ * A tool of a service, as its MCP server lists it now: its name, the start of its description on one
+ * line, the server's own mark that it only reads, what stands for it as it is now, whether it runs at
+ * once because you accepted it as only reading or allowed it though it changes something, and whether
+ * it changed since you did.
+ */
+export interface ServiceToolData {
+  name: string;
+  said: string;
+  onlyReads: boolean;
+  fingerprint: string;
+  runs: 'reads' | 'changes' | null;
+  changed: boolean;
+}
+
+/** What a service can do, and how many tools its server lists that Homing leaves out, or why Homing couldn't ask it. */
+export type ServiceToolsData = { tools: ServiceToolData[]; leftOut: number } | { problem: 'sign in' | 'unreachable' };
+
 /** A signature Homing found in the emails you sent, and how many of its images it left out, by why: larger than 200 KB, past five, or not found in the email. */
 export type SuggestedSignature = SignatureData & { left: { large: number; many: number; missing: number } };
 
