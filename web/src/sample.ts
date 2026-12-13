@@ -1188,3 +1188,12 @@ export const sampleServiceTools: ServiceToolsData = {
   ],
   leftOut: 1,
 };
+
+// A service with hundreds of tools, as an accounting system's server lists them: 120 it marks as only reading, 33 of which Ana accepted, and 243 that change something.
+export const manyServiceTools: ServiceToolsData = {
+  tools: [
+    ...Array.from({ length: 120 }, (_, n) => ({ name: `get_record_${n + 1}`, said: 'Retrieve a record by its identifier', onlyReads: true, fingerprint: `r${n}`, runs: n < 33 ? ('reads' as const) : null, accepted: n < 33 ? ('reads' as const) : null, changed: false })),
+    ...Array.from({ length: 243 }, (_, n) => ({ name: `update_record_${n + 1}`, said: 'Create or update a record', onlyReads: false, fingerprint: `c${n}`, runs: null, accepted: null, changed: false })),
+  ],
+  leftOut: 0,
+};

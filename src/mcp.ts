@@ -63,7 +63,7 @@ import { kindOf, type Broker } from './connections.ts';
 import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Tool, Value, Waits, Words } from './connectors.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
-import { endsWithSignature, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -368,9 +368,11 @@ const daysAtMost = 62;
 /** Recipients by address alone, since a name can say anything: the user sees each address. */
 const recipients = () => z.array(text().max(254)).max(50);
 const recipientsOf = (who: string) => recipients().describe(`${who}, each by email address alone, such as ben@beta.test`);
-/** What the user writes, as plain text, which goes exactly as written. */
+/** What the user writes, as plain text, HTML or Markdown shown as typed. */
 const mailText = () => text().max(50_000);
 const emailRef = () => text().describe('The email, by its reference, as `search` gives it');
+/** What an email's text says of the signature Homing adds below it, or the user's name, so the name isn't there twice. */
+const signedBelow = `Homing adds the user's signature, or their name if they set none, so end with the sign-off alone, such as "Best regards"`;
 
 const mailSendInput = z.strictObject({
   mailbox: mailboxName(),
@@ -378,7 +380,7 @@ const mailSendInput = z.strictObject({
   cc: recipientsOf('Who gets a copy').optional(),
   bcc: recipientsOf('Who gets a copy unseen').optional(),
   subject: text().max(255).describe('Its subject, as plain text'),
-  text: mailText().describe("What it says, as plain text, which goes exactly as written: HTML or Markdown shows as typed. Homing adds the user's signature if they set one"),
+  text: mailText().describe(`What it says, as plain text, HTML or Markdown shown as typed. ${signedBelow}`),
   draft: z.boolean().optional().describe("True to leave it in the user's Drafts in their own mail program for them to finish and send there; Homing never sends such a draft. Otherwise it waits for the user to approve sending it"),
 }).describe("For mail.send: a new email, written at once as a draft in the user's mailbox. Only the user sends it, on a card, never you. To change an email that waits for the user, withdraw it and write it again");
 
@@ -386,7 +388,7 @@ const mailSendInput = z.strictObject({
 const mailReplyInput = z.strictObject({
   email: emailRef(),
   all: z.boolean().optional().describe('True to reply to everyone on it, not only its sender'),
-  text: mailText().describe("Homing adds the user's signature if they set one"),
+  text: mailText().describe(signedBelow),
   cc: recipients().optional(),
   bcc: recipients().optional(),
   draft: z.boolean().optional(),
@@ -397,7 +399,7 @@ const mailForwardInput = z.strictObject({
   to: recipients().min(1),
   cc: recipients().optional(),
   bcc: recipients().optional(),
-  text: mailText().optional().describe("Homing adds the user's signature if they set one"),
+  text: mailText().optional().describe(signedBelow),
   draft: z.boolean().optional(),
 }).describe('For mail.forward: the email with its attachments, written at once as a draft, its other fields as mail.send. Only the user sends it, on a card');
 
@@ -4354,8 +4356,13 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       ({ place, id: email } = await mailboxOfEmail(broker, principal, asked.email));
     }
     // The mailbox's signature below the text, once, which Homing reads for the user, never giving it to the assistant.
-    const saved = await withPrincipal(broker.sql, { person: principal.person }, (s) => signatureOf(s, place.place));
-    const signature = saved && !endsWithSignature(own, saved.text) ? saved : null;
+    // With none saved, their name in Homing on one line, unless the text's last line already is it or starts it, such as their first name, or it ends with it and more, such as their company.
+    const { saved, ownName } = await withPrincipal(broker.sql, { person: principal.person }, async (s) => ({
+      saved: await signatureOf(s, place.place),
+      ownName: plainLine((await s.tx<{ name: string }[]>`select name from people where id = ${principal.person}::uuid`)[0]?.name ?? ''),
+    }));
+    const signature = saved ? (endsWithSignature(own, saved.text) ? null : saved)
+      : ownName && !endsWithStartOf(own, ownName) && !endsWithSignature(own, ownName) ? { text: ownName, html: null, images: [] } : null;
     // The text as the card shows it, the signature's text below it.
     const text = signature ? signed(own, signature.text) : own;
     const compose: Compose = asked.kind === 'new'

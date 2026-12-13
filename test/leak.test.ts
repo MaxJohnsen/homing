@@ -426,8 +426,10 @@ for (const [layer, sql] of [
       // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
       const fingerprint = 'a'.repeat(64);
       await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
-      for (const runs of ['reads', 'changes']) {
+      for (const runs of ['reads', 'changes', null]) {
         await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, ${runs})`, sql), refused);
+        // Nor all at once.
+        await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], ${runs})`, sql), refused);
       }
       // As Homing's own role, which may not write a connection at all; the admin role may, and the functions above are the floor there.
       if (sql === db) await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update connections set accepted = '[{"name":"save_comment","fingerprint":"${s.tx.unsafe(fingerprint)}","runs":"changes"}]' where id = ${connection}::uuid`, sql), refused);
@@ -443,6 +445,7 @@ for (const [layer, sql] of [
         // Nor can Cara or Ben, in Homing or through an assistant, and they learn nothing of what she accepted.
         for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
           await assert.rejects(as(principal, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, 'changes')`, sql), refused);
+          await assert.rejects(as(principal, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], 'reads')`, sql), refused);
         }
         // Handed her place, they get no list, held or asked, and nothing is recorded as theirs.
         assert.deepEqual(await catalogFor(broker, { person: intruder.id }, anas), { place: anas, problem: 'failed' });

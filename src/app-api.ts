@@ -1202,7 +1202,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // One of the person's own services, in use, and what it can do as its server lists it now, as they look at it or accept a tool.
         const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
         if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.catalog) return answer(res, 404, { message: 'There’s no service of yours here.' });
-        const body = route.name === 'accept tool' ? await readJson(req) : {};
+        // Accepting all a service's reading tools names each, which for hundreds is more than most requests.
+        const body = route.name === 'accept tool' ? await readJson(req, 256 * 1024) : {};
         // Taking one back asks the server nothing.
         const offered = body.runs === null ? undefined : await catalogFor(app, { person }, place, { fresh: route.name === 'tools' && new URL(req.url ?? '/', 'http://homing').searchParams.has('fresh') });
         if (route.name === 'tools' && offered) {
@@ -1227,18 +1228,34 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           });
           break;
         }
-        // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it.
+        // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it;
+        // or accepting several that only read, or taking several back, at once, each as shown.
         const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
-        if (typeof body.tool !== 'string' || typeof body.fingerprint !== 'string' || runs === undefined) return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs at once.' });
+        const several = Array.isArray(body.tools);
+        const named = (several ? (body.tools as unknown[]) : [body]).map((one) => (one && typeof one === 'object' ? (one as Record<string, unknown>) : {}));
+        const names = named.map((one) => one.tool);
+        const fingerprints = named.map((one) => one.fingerprint);
+        if (runs === undefined || named.length === 0 || named.length > 1000 || !names.every((name) => typeof name === 'string') || !fingerprints.every((fingerprint) => typeof fingerprint === 'string') || new Set(names).size < names.length) {
+          return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs at once.' });
+        }
+        if (runs === 'changes' && named.length > 1) return answer(res, 400, { message: 'Allow a tool that changes something one at a time.' });
         if (offered && 'problem' in offered && offered.problem === 'busy') {
           const minutes = Math.max(1, Math.ceil(offered.wait / 60_000));
-          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check that tool now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` });
+          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` });
         }
-        const tool = offered && 'catalog' in offered ? offered.catalog.tools.find((one) => one.name === body.tool) : undefined;
-        if (runs !== null && (!tool || tool.fingerprint !== body.fingerprint || tool.onlyReads !== (runs === 'reads'))) {
-          return answer(res, 409, { message: 'That tool changed since this page showed it. Look at it again.' });
+        const listed = offered && 'catalog' in offered ? offered.catalog.tools : [];
+        const changed = runs !== null && named.some(({ tool: name, fingerprint }) => {
+          const tool = listed.find((one) => one.name === name);
+          return !tool || tool.fingerprint !== fingerprint || tool.onlyReads !== (runs === 'reads');
+        });
+        if (changed) {
+          return answer(res, 409, { message: named.length === 1 ? 'That tool changed since this page showed it. Look at it again.' : 'Some of those tools changed since this page showed them. Look at them again.' });
         }
-        await write((s) => s.tx`select accept_tool(${place.place}::uuid, ${body.tool as string}, ${body.fingerprint as string}, ${runs})`);
+        // One the server changed since the person accepted it is accepted again only on its own, as they read what it says now.
+        if (several && runs !== null && named.some(({ tool: name, fingerprint }) => place.accepted.some((one) => one.name === name && one.fingerprint !== fingerprint))) {
+          return answer(res, 409, { message: 'Some of those tools changed since you accepted them. Accept each of those on its own, once you’ve read what it says now.' });
+        }
+        await write((s) => s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(names as string[])}::text[], ${s.tx.array(fingerprints as string[])}::text[], ${runs})`);
         json(res, 200, {});
         break;
       }
