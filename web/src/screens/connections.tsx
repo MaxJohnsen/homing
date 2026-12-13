@@ -32,7 +32,7 @@ export interface ConnectionActions {
   signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
   /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
   tools: (placeId: string) => Promise<ServiceToolsData>;
-  /** Accepts a tool that only reads, allows one that changes something, or takes either back, as it was shown, or says why not. */
+  /** Accepts tools that only read, allows one that changes something, or takes them back, each as it was shown, or says why not. */
   acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
