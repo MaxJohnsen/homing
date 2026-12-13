@@ -17,12 +17,13 @@
 //
 // It can let clients register themselves (RFC 7591): as public clients, or with a secret it insists
 // on, by client_secret_post or client_secret_basic, which may run out, or by refusing public clients.
-// Where it registers can be named on another host. It can forget every client it registered, and
-// then refuses them at its token endpoint as invalid_client. It keeps every request made to it but
-// to its MCP server, so a test can look for a secret where it must never be.
+// Where it registers can be named on another host, and what it answers changed. It can forget every
+// client it registered, and then refuses them at its token endpoint as invalid_client. It can list
+// scopes, and ways for clients to prove themselves, of its own. It keeps every request made to it
+// but to its MCP server, so a test can look for a secret where it must never be.
 //
-// It serves https with a certificate for service.test and its subdomains, from a test-only
-// authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
+// It serves https with a certificate for service.test, elsewhere.test and their subdomains, two
+// sites, from a test-only authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
 // those, and it listens on a port of its own on 127.0.0.1, which Homing reaches only because a
 // test's guard finds it there and lets it.
 
@@ -117,6 +118,13 @@ export class ServiceStandIn {
   issuesSecret?: 'client_secret_post' | 'client_secret_basic';
   secretLifetime?: number;
   refusesPublic = false;
+  /** What its registration answers with instead of what it registered, and the scopes and ways to prove a client its metadata lists. */
+  registrationAnswer?: Record<string, unknown>;
+  scopesListed?: string[];
+  authMethodsListed?: string[];
+  /** How many clients asking to register it holds until all have asked, and those it holds. */
+  registersTogether = 1;
+  private together: (() => void)[] = [];
 
   constructor(host: string, { era = 'modern' }: { era?: 'modern' | 'legacy' } = {}) {
     this.host = host;
@@ -187,7 +195,8 @@ export class ServiceStandIn {
    */
   async signIn(page: string, { code, iss }: { code?: string; iss?: string } = {}): Promise<string> {
     const url = new URL(page);
-    if (url.origin !== this.issuer || url.pathname !== '/authorize') throw new Error(`Not this stand-in's sign-in page: ${page}`);
+    const own = new URL(this.signInPage ?? `${this.issuer}/authorize`);
+    if (url.origin !== own.origin || url.pathname !== own.pathname) throw new Error(`Not this stand-in's sign-in page: ${page}`);
     const asked = url.searchParams;
     this.lastSignIn = asked;
     const client = asked.get('client_id') ?? '';
@@ -245,13 +254,24 @@ export class ServiceStandIn {
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
-        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+        token_endpoint_auth_methods_supported: this.authMethodsListed ?? ['none', 'client_secret_post', 'client_secret_basic'],
+        ...(this.scopesListed && { scopes_supported: this.scopesListed }),
         client_id_metadata_document_supported: !this.registeredOnly,
         authorization_response_iss_parameter_supported: this.sendsIssuer,
         ...(this.registers && { registration_endpoint: this.registrationEndpoint ?? `${this.issuer}/register` }),
       });
     }
-    if (req.method === 'POST' && url.pathname === '/register' && this.registers) return this.register(text, json);
+    if (req.method === 'POST' && url.pathname === '/register' && this.registers) {
+      // Held until as many clients as a test waits for asked, so they register at the same time.
+      if (this.registersTogether > 1) {
+        const all = this.together.length + 1 === this.registersTogether;
+        await new Promise<void>((resolve) => {
+          this.together.push(resolve);
+          if (all) for (const release of this.together.splice(0)) release();
+        });
+      }
+      return this.register(text, json);
+    }
     if (req.method === 'POST' && url.pathname === '/token') {
       const form = new URLSearchParams(text);
       if (form.has('code')) this.codesSent.push(form.get('code')!);
@@ -318,6 +338,7 @@ export class ServiceStandIn {
       grant_types: asked.grant_types,
       response_types: asked.response_types,
       token_endpoint_auth_method: method,
+      ...this.registrationAnswer,
     });
   }
 
@@ -367,7 +388,7 @@ async function bodyOf(req: IncomingMessage): Promise<string> {
 }
 
 /**
- * A guard for tests: every name under service.test resolves to 127.0.0.1, but private.service.test,
+ * A guard for tests: every name under service.test and elsewhere.test resolves to 127.0.0.1, but private.service.test,
  * which resolves to a private address, each stand-in's host is found on its own port, and Homing
  * reaches only the stand-ins it's given, trusting their authority.
  */
@@ -375,7 +396,7 @@ export function guardFor(reachable: () => ServiceStandIn[]): Guard {
   return {
     lookup: async (host) => {
       if (host === 'private.service.test') return [{ address: '10.0.0.7', family: 4 }];
-      if (host === 'service.test' || host.endsWith('.service.test')) return [{ address: '127.0.0.1', family: 4 }];
+      if (['service.test', 'elsewhere.test'].some((site) => host === site || host.endsWith(`.${site}`))) return [{ address: '127.0.0.1', family: 4 }];
       throw new Error(`No such host in tests: ${host}`);
     },
     port: (host) => listening.get(host) ?? 443,

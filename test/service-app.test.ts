@@ -4,7 +4,8 @@
 // Ben, at Beta, learn nothing of it. Signing in keeps the other side's rules: a code works once, comes
 // back from its own issuer, for its own resource, and a refresh token works once. A code and a
 // refresh token go only to the authorization server Ana signed in at, never to one the server names
-// meanwhile, nor to a token endpoint on another host than the sign-in page Ana was shown. Homing
+// meanwhile, nor to a token endpoint on another host than its own, nor from a sign-in page on another
+// site than its own, which Ana is shown: one of its own site's other hosts is fine. Homing
 // asks only public https addresses on their usual port, follows no redirect, never asks the stand-in
 // that sits on a private address, and asks servers at most ten times an hour for a person. Ana has
 // one connection to each server, however its address is spelled, which she adds to another space
@@ -18,6 +19,7 @@ import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
+import { sameSite } from '../src/service.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
@@ -27,7 +29,7 @@ import { guardFor, ServiceStandIn } from './service.ts';
 let linear: ServiceStandIn;
 let older: ServiceStandIn;
 let inside: ServiceStandIn;
-/** Another authorization server, which Linear's metadata can come to name. */
+/** Another authorization server, on another site, which Linear's metadata can come to name. */
 let other: ServiceStandIn;
 let homing: Homing;
 /** The stand-ins Homing may reach. The one inside isn't among them: it stands for a server on a private address. */
@@ -42,7 +44,7 @@ before(async () => {
   linear = await new ServiceStandIn('linear.service.test').start();
   older = await new ServiceStandIn('older.service.test', { era: 'legacy' }).start();
   inside = await new ServiceStandIn('inside.service.test').start();
-  other = await new ServiceStandIn('other.service.test').start();
+  other = await new ServiceStandIn('other.elsewhere.test').start();
   reachable = [linear, older, other];
   homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, ...testAssistants, logRequests: true });
   for (const level of ['log', 'error', 'warn'] as const) console[level] = (...said: unknown[]) => void logged.push(said.map(String).join(' '));
@@ -282,6 +284,49 @@ test('a server whose metadata names another server’s sign-in page as its own n
   linear.tokenEndpoint = `${other.issuer}/token`;
   assert.deepEqual([(await add(linear.address)).body], [{ field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }]);
   assert.deepEqual(await servicesOf(ana), []);
+});
+
+test('a sign-in page on another host of the server’s own site connects, as Figma’s does, and Ana is shown that host; one on another site, or a token endpoint on another host, is refused', async () => {
+  const { ana, acme } = await world();
+  // Like Figma, whose authorization server is api.figma.com and whose sign-in page is on www.figma.com.
+  const figma = await new ServiceStandIn('api.elsewhere.test').start();
+  reachable.push(figma);
+  try {
+    const add = () => ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: figma.address, name: 'Acme’s Figma' });
+    // A page on another site, even Linear's, and a token endpoint on another host of its own site, are refused.
+    const unusable = [409, { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }];
+    for (const page of [`${linear.issuer}/authorize`, 'https://www.elsewhere.example/authorize']) {
+      figma.signInPage = page;
+      const refused = await add();
+      assert.deepEqual([refused.status, refused.body], unusable, page);
+    }
+    figma.signInPage = 'https://www.elsewhere.test/authorize';
+    figma.tokenEndpoint = 'https://www.elsewhere.test/token';
+    const refused = await add();
+    assert.deepEqual([refused.status, refused.body], unusable);
+    assert.deepEqual(await servicesOf(ana), []);
+
+    // Its own token endpoint, and its sign-in page on www: Ana is shown that host, signs in there, and it's connected.
+    figma.tokenEndpoint = undefined;
+    const started = await add();
+    assert.deepEqual([started.status, started.body.signInAt], [200, 'www.elsewhere.test']);
+    const callback = new URL(await figma.signIn(started.body.url as string));
+    assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+  } finally {
+    reachable = reachable.filter((standIn) => standIn !== figma);
+    await figma.close();
+  }
+});
+
+test('a sign-in page’s site is its host’s registrable domain, so one customer’s host on a shared domain is never another’s site', () => {
+  assert.ok(sameSite('www.figma.com', 'api.figma.com'));
+  assert.ok(sameSite('login.example.co.uk', 'api.example.co.uk'));
+  assert.ok(sameSite('203.0.113.7', '203.0.113.7'));
+  assert.ok(!sameSite('linear.app', 'mcp.evil.com'));
+  assert.ok(!sameSite('example.co.uk', 'other.co.uk'));
+  assert.ok(!sameSite('linear.vercel.app', 'evil.vercel.app'));
+  assert.ok(!sameSite('linear.github.io', 'evil.github.io'));
+  assert.ok(!sameSite('203.0.113.8', '203.0.113.7'));
 });
 
 test('a server that names another resource between sign-in and coming back gets no code: nothing is connected', async () => {

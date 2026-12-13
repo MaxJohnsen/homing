@@ -609,7 +609,7 @@ describe('straight against the database', () => {
     }
     // Only Homing itself uses them, never while an assistant acts: to read one, keep one or forget one.
     for (const query of [
-      (s: Session) => s.tx`select * from service_registration(${issuer})`,
+      (s: Session) => s.tx`select * from service_registration(${issuer}, null)`,
       (s: Session) => s.tx`select keep_service_registration(${issuer}, 'mine', 'none', null, null, 'homing-at-leak')`,
       (s: Session) => s.tx`select forget_service_registration(${issuer}, 'homing-at-leak')`,
     ]) {
