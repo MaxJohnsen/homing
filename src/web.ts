@@ -48,6 +48,8 @@ export interface App {
   uploadLimit: (address: string) => boolean;
   /** Whether a person may have Homing ask a service's server once more, adding it or signing in to it, which Homing limits to ten times an hour. */
   serviceLimit: (person: string) => boolean;
+  /** How long a person waits before Homing asks one of their services once more, lists and calls, 120 an hour, or 0 for now. */
+  asks: (person: string) => number;
 }
 
 // One plain address, nothing a mail program could read as a name and another address.

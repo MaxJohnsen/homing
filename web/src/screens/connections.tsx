@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceStep, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
+import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceStep, ServiceToolData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -30,6 +30,10 @@ export interface ConnectionActions {
   suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
   /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
   signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
+  /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
+  tools: (placeId: string) => Promise<ServiceToolsData>;
+  /** Accepts a tool that only reads, allows one that changes something, or takes either back, as it was shown, or says why not. */
+  acceptTool: (placeId: string, tool: ServiceToolData, runs: ServiceToolData['runs']) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
@@ -199,6 +203,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
         </div>
       )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
+      {place.kind === 'service' && connection.status === 'connected' && actions && <ServiceTools place={place} actions={actions} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
       {/* Only once you let Homing act for you there, since before that it writes no mail there. */}
       {place.signature !== undefined && connection.status === 'connected' && connection.acting === true && <Signature place={place} actions={actions} />}
@@ -582,6 +587,135 @@ const doneSaid: Record<string, string> = {
   'calendar.cancel': 'deleted an event',
   'calendar.respond': 'answered an invitation',
 };
+
+/** How many tools of each kind a service shows before Show all. */
+const toolsAtFirst = 20;
+
+/**
+ * What a service can do, as its MCP server lists it now, asked when the card shows: its tools that
+ * only read, as the server marks them, and those that change something, each with the start of what
+ * the server says it does, quoted. You accept one that only reads, and allow one that changes
+ * something, which asks first, since it then runs without asking you. A tool the server changed since
+ * waits again until you accept it as it is now.
+ */
+function ServiceTools({ place, actions }: { place: PlaceData; actions: ConnectionActions }) {
+  const [shown, setShown] = useState<ServiceToolsData>();
+  const [allowing, setAllowing] = useState<ServiceToolData>();
+  const [all, setAll] = useState<Record<string, boolean>>({});
+  const [problem, setProblem] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const look = async () => {
+    setShown(undefined);
+    setShown(await actions.tools(place.id));
+  };
+  useEffect(() => {
+    let current = true;
+    void actions.tools(place.id).then((found) => current && setShown(found));
+    return () => {
+      current = false;
+    };
+  }, [actions, place.id]);
+  const take = async (tool: ServiceToolData, runs: ServiceToolData['runs']) => {
+    setBusy(true);
+    const answer = await actions.acceptTool(place.id, tool, runs);
+    setProblem(answer);
+    if (!answer) {
+      setAllowing(undefined);
+      setShown(await actions.tools(place.id));
+    }
+    setBusy(false);
+  };
+  const id = `tools-${place.id}`;
+  const service = place.name ?? place.connection.address;
+  const row = (tool: ServiceToolData) => {
+    const runs = tool.runs !== null;
+    // Changed since you took it as it's marked now: Accept again or Allow again. One that lost its mark since you accepted it is Allow, which asks first.
+    const again = tool.changed && tool.accepted === (tool.onlyReads ? 'reads' : 'changes');
+    return (
+      <li key={tool.name} className="flex flex-col gap-2 rounded-lg bg-card p-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex min-w-0 flex-col gap-0.5 text-sm">
+            <span className="font-semibold [overflow-wrap:anywhere]">{tool.name}</span>
+            {tool.said && <span className="text-pretty text-muted-foreground [overflow-wrap:anywhere]">“{tool.said}”</span>}
+            {runs && <span>Runs at once{tool.onlyReads ? '' : ', without asking you'}.</span>}
+            {tool.changed && <span className="text-destructive">The server changed it since you {tool.accepted === 'changes' ? 'allowed' : 'accepted'} it, so it waits for you.</span>}
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0 self-start"
+            disabled={busy}
+            aria-label={`${runs ? 'Take back' : tool.onlyReads ? 'Accept' : 'Allow'} ${tool.name}`}
+            onClick={() => (runs ? take(tool, null) : tool.onlyReads ? take(tool, 'reads') : setAllowing(tool))}
+          >
+            {runs ? 'Take back' : `${tool.onlyReads ? 'Accept' : 'Allow'}${again ? ' again' : ''}`}
+          </Button>
+        </div>
+        {allowing?.name === tool.name && (
+          <div role="alertdialog" aria-label={`Let ${tool.name} run without asking you?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
+            <p>
+              <span className="font-semibold">Let {tool.name} run without asking you?</span>{' '}
+              It changes something in {service}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep it waiting</Button>
+              <Button variant="destructive" size="sm" disabled={busy} onClick={() => take(tool, 'changes')}>Allow it</Button>
+            </div>
+          </div>
+        )}
+      </li>
+    );
+  };
+  const group = (key: string, title: string, said: string, tools: ServiceToolData[]) => {
+    if (tools.length === 0) return null;
+    const listed = all[key] ? tools : tools.slice(0, toolsAtFirst);
+    return (
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-0.5 text-sm">
+          <span className="font-semibold">{title}, {tools.length}</span>
+          <span className="text-pretty text-muted-foreground">{said}</span>
+        </div>
+        <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>
+        {listed.length < tools.length && (
+          <Button variant="ghost" size="sm" className="self-start" onClick={() => setAll({ ...all, [key]: true })}>Show all {tools.length}</Button>
+        )}
+      </div>
+    );
+  };
+  return (
+    <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
+      <div className="flex flex-col gap-0.5">
+        <span id={`${id}-title`} className="text-sm font-semibold">What it can do</span>
+        <span className="text-sm text-pretty text-muted-foreground">
+          Its server lists these tools, in its own words. Your assistant runs one at once only once you accept it here, and only while the server lists it as it is now. Anything else waits for you.
+        </span>
+      </div>
+      {!shown ? (
+        <p className="text-sm text-muted-foreground">Asking its server what it can do…</p>
+      ) : 'problem' in shown ? (
+        <div className="flex flex-col items-start gap-2">
+          <p className="text-sm">
+            {shown.problem === 'sign in'
+              ? 'Homing needs you to sign in to it again before it can ask.'
+              : shown.problem === 'busy'
+                ? `Homing asked your services as often as it does in an hour. Try again in ${shown.minutes} ${shown.minutes === 1 ? 'minute' : 'minutes'}.`
+                : 'Homing couldn’t reach its server just now.'}
+          </p>
+          {shown.problem === 'unreachable' && <Button variant="outline" size="sm" onClick={look}>Try again</Button>}
+        </div>
+      ) : shown.tools.length === 0 && !shown.leftOut ? (
+        <p className="text-sm">Its server lists no tools.</p>
+      ) : (
+        <>
+          {group('reads', 'Only read', 'The server marks these as only reading, which is its word for them. Accept those your assistant may use without asking.', shown.tools.filter((tool) => tool.onlyReads))}
+          {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant can’t use them through Homing yet, unless you allow one.', shown.tools.filter((tool) => !tool.onlyReads))}
+          {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
+        </>
+      )}
+      {problem && <FieldError>{problem}</FieldError>}
+    </div>
+  );
+}
 
 /**
  * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
