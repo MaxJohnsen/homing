@@ -33,7 +33,7 @@ export interface ConnectionActions {
   /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
   tools: (placeId: string) => Promise<ServiceToolsData>;
   /** Accepts a tool that only reads, allows one that changes something, or takes either back, as it was shown, or says why not. */
-  acceptTool: (placeId: string, tool: ServiceToolData, runs: ServiceToolData['runs']) => Promise<string | undefined>;
+  acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
@@ -594,9 +594,9 @@ const toolsAtFirst = 20;
 /**
  * What a service can do, as its MCP server lists it now, asked when the card shows: its tools that
  * only read, as the server marks them, and those that change something, each with the start of what
- * the server says it does, quoted. You accept one that only reads, and allow one that changes
- * something, which asks first, since it then runs without asking you. A tool the server changed since
- * waits again until you accept it as it is now.
+ * the server says it does, quoted. You accept one that only reads, or all of them at once, and allow
+ * one that changes something, one at a time, which asks first, since it then runs without asking you.
+ * A tool the server changed since waits again until you accept it as it is now.
  */
 function ServiceTools({ place, actions }: { place: PlaceData; actions: ConnectionActions }) {
   const [shown, setShown] = useState<ServiceToolsData>();
@@ -615,9 +615,9 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
       current = false;
     };
   }, [actions, place.id]);
-  const take = async (tool: ServiceToolData, runs: ServiceToolData['runs']) => {
+  const take = async (tools: ServiceToolData[], runs: ServiceToolData['runs']) => {
     setBusy(true);
-    const answer = await actions.acceptTool(place.id, tool, runs);
+    const answer = await actions.acceptTools(place.id, tools, runs);
     setProblem(answer);
     if (!answer) {
       setAllowing(undefined);
@@ -627,6 +627,10 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
   };
   const id = `tools-${place.id}`;
   const service = place.name ?? place.connection.address;
+  // Those the server marks as only reading: those that wait for you, which you can accept all at once, and those that run at once.
+  const reads = shown && 'tools' in shown ? shown.tools.filter((tool) => tool.onlyReads) : [];
+  const waiting = reads.filter((tool) => tool.runs === null);
+  const running = reads.filter((tool) => tool.runs !== null);
   const row = (tool: ServiceToolData) => {
     const runs = tool.runs !== null;
     // Changed since you took it as it's marked now: Accept again or Allow again. One that lost its mark since you accepted it is Allow, which asks first.
@@ -646,7 +650,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
             className="shrink-0 self-start"
             disabled={busy}
             aria-label={`${runs ? 'Take back' : tool.onlyReads ? 'Accept' : 'Allow'} ${tool.name}`}
-            onClick={() => (runs ? take(tool, null) : tool.onlyReads ? take(tool, 'reads') : setAllowing(tool))}
+            onClick={() => (runs ? take([tool], null) : tool.onlyReads ? take([tool], 'reads') : setAllowing(tool))}
           >
             {runs ? 'Take back' : `${tool.onlyReads ? 'Accept' : 'Allow'}${again ? ' again' : ''}`}
           </Button>
@@ -659,14 +663,14 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
             </p>
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep it waiting</Button>
-              <Button variant="destructive" size="sm" disabled={busy} onClick={() => take(tool, 'changes')}>Allow it</Button>
+              <Button variant="destructive" size="sm" disabled={busy} onClick={() => take([tool], 'changes')}>Allow it</Button>
             </div>
           </div>
         )}
       </li>
     );
   };
-  const group = (key: string, title: string, said: string, tools: ServiceToolData[]) => {
+  const group = (key: string, title: string, said: string, tools: ServiceToolData[], controls?: ReactNode) => {
     if (tools.length === 0) return null;
     const listed = all[key] ? tools : tools.slice(0, toolsAtFirst);
     return (
@@ -675,6 +679,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
           <span className="font-semibold">{title}, {tools.length}</span>
           <span className="text-pretty text-muted-foreground">{said}</span>
         </div>
+        {controls}
         <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>
         {listed.length < tools.length && (
           <Button variant="ghost" size="sm" className="self-start" onClick={() => setAll({ ...all, [key]: true })}>Show all {tools.length}</Button>
@@ -707,7 +712,12 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
         <p className="text-sm">Its server lists no tools.</p>
       ) : (
         <>
-          {group('reads', 'Only read', 'The server marks these as only reading, which is its word for them. Accept those your assistant may use without asking.', shown.tools.filter((tool) => tool.onlyReads))}
+          {group('reads', 'Only read', `The server marks ${reads.length} of its ${shown.tools.length} tools as only reading, which is its word for them. Accept those your assistant may use without asking.`, reads, (waiting.length > 1 || running.length > 1) && (
+            <div className="flex flex-wrap gap-2">
+              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>Accept all {waiting.length} that only read</Button>}
+              {running.length > 1 && <Button variant="ghost" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
+            </div>
+          ))}
           {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant can’t use them through Homing yet, unless you allow one.', shown.tools.filter((tool) => !tool.onlyReads))}
           {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
         </>

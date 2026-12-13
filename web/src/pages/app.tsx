@@ -355,9 +355,9 @@ function connectionActions(spaceId: string): ConnectionActions {
         return { problem: 'unreachable' };
       }
     },
-    acceptTool: async (placeId, tool, runs) => {
+    acceptTools: async (placeId, tools, runs) => {
       try {
-        await api(`/api/places/${placeId}/tools`, { tool: tool.name, fingerprint: tool.fingerprint, runs });
+        await api(`/api/places/${placeId}/tools`, { tools: tools.map((tool) => ({ tool: tool.name, fingerprint: tool.fingerprint })), runs });
       } catch (error) {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
