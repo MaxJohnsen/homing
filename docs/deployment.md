@@ -203,6 +203,15 @@ GitHub allows each person 5,000 requests an hour, shared with their other tools.
 
 To search, Homing holds a repository's text in memory for ten minutes after its last use, once for each person who connected it, never on disk: at most 8 MB of text a repository, and 48 MB in all as it costs in memory, where a file with a character outside Latin-1 takes two bytes a character. A full memory takes about 50 MB of heap. A load also holds the repository's archive, up to 32 MB, until it's read, and four at most run at once, so loading can add up to 130 MB for a moment. Plan for about 180 MB beside the rest of Homing. A repository with more text, an archive over 32 MB, counting files Homing never reads such as images, or more than 200,000 files says which to the assistant, and its files are still read.
 
+## Other services
+
+People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from a space's Connections, by the server's address. Nothing needs setting up, and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
+
+- **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT.
+- **A server that takes only apps registered with it in advance,** such as Asana's or Slack's, can't be connected: Homing says so when someone tries.
+- **A server whose organization approves clients,** such as [Atlassian's](https://support.atlassian.com/security-and-access-policies/docs/available-atlassian-rovo-mcp-server-domains/), needs its admin to add your `HOMING_URL` to the domains allowed there.
+- **Your network.** Homing asks only public HTTPS addresses on the usual port, 443, for the server itself and every address it names for signing in, never one inside your network, and follows no redirect. A server on your own network, or on another port, can't be connected. Each person can have Homing ask servers ten times an hour, adding services or signing in to them again.
+
 ## A model
 
 Homing works without a model: people's assistants keep its knowledge up to date, and learn from a connected mailbox by reading it in order. A model of its own is for work Homing does by itself, such as upkeep, which isn't built yet. You bring the key, and pay the provider for what Homing uses, within a monthly limit you set. Homing speaks the OpenAI-compatible API that OpenRouter, OpenAI and local servers such as Ollama offer.

@@ -403,6 +403,14 @@ test('signing in again with another account fixes nothing, and says so', async (
   microsoft.allow(account);
 });
 
+test('an error Microsoft’s page sends back is logged by its code, so whoever runs Homing sees a mistake in setting it up', async () => {
+  const state = new URL(await start(ana, acme)).searchParams.get('state')!;
+  const callback = new URL(`/connections/microsoft/callback?${new URLSearchParams({ error: 'invalid_resource', error_description: 'AADSTS500011: The resource principal was not found.', state })}`, homing.url);
+  assert.equal(await back(ana, callback.toString()), `/spaces/${acme}/connections?connection=failed`);
+  assert.ok(logged.some((line) => line.includes('didn’t sign in (invalid_resource)')), logged.join('\n'));
+  assert.ok(!logged.some((line) => line.includes('AADSTS500011')), logged.join('\n'));
+});
+
 describe('when Microsoft refuses a refresh', () => {
   const refreshRefused = async (error: string, number: number) => {
     const account = work('Ana');
@@ -546,8 +554,9 @@ test('without Microsoft set up, whoever looks after Homing is told, and nobody i
     await admin`update people set instance_admin = true where id = ${dan.id}`;
     const forDan = await dan.browser.json(`/api/spaces/${dan.personalSpaceId}/connections`);
     const forEve = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections`);
-    assert.deepEqual(forDan.body, { microsoft: false, slack: false, connectors: [], looksAfter: true, places: [], choosing: [] });
-    assert.deepEqual(forEve.body, { microsoft: false, slack: false, connectors: [], looksAfter: false, places: [], choosing: [] });
+    // Only a service, by its MCP server's address, which needs nothing set up.
+    assert.deepEqual(forDan.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: true, places: [], choosing: [] });
+    assert.deepEqual(forEve.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: false, places: [], choosing: [] });
     const started = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections/microsoft`, {});
     assert.equal(started.status, 409);
     assert.equal((await eve.browser.fetch('/connections/microsoft/callback?code=x&state=y')).status, 404);

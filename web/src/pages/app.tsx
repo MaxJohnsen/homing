@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Shell } from '@/components/app-shell';
 import { failed, LoadFailed, ScreenHeader } from '@/components/screen';
 import { api, ApiError } from '@/lib/api';
+import { askService } from '@/lib/connections';
 import type { IncludableData, IncludeSummary, WaitingSkill, RuleActions, RuleData, SkillData, SkillSummary } from '@/lib/guidance';
 import type { ChangeData, NewPage, OverviewData, PageActions, PageData, PageOrder, PagesData, SourceData, SourcesData, WriteOverview } from '@/lib/knowledge';
 import { reload, useLoad } from '@/lib/load';
@@ -315,6 +316,11 @@ function connectionActions(spaceId: string): ConnectionActions {
       } catch (error) {
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
+    },
+    service: async (ask) => {
+      const step = await askService(spaceId, ask);
+      if ('added' in step) await reload(`/api/spaces/${spaceId}/connections`);
+      return step;
     },
     remove: async (placeId) => {
       try {

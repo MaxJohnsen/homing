@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
-import { accessToken, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
+import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
@@ -389,6 +389,56 @@ for (const [layer, sql] of [
           assert.deepEqual((await search(s, 'Cara sends the test plan')).filter((hit) => hit.id === source.id || hit.spaceId === acmeSpace), []);
         }, sql);
       }
+    });
+
+    test('nobody finds, reads or signs in to another person’s service, a colleague in the same space included', async () => {
+      // Ana adds her client's Linear to Acme by its MCP server's address. Cara works with her in Acme, and Ben for Beta.
+      const [ana, cara, ben] = [await person('Ana'), await person('Cara'), await person('Ben')];
+      const acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+        const space = await createSpace(s, { name: 'Acme' });
+        await addMember(s, space, cara.id);
+        return space;
+      });
+      await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+      const server = 'https://mcp.linear.example/mcp';
+      const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
+        const [{ connection }] = await s.tx<{ connection: string }[]>`
+          select connect_account(${acmeSpace}::uuid, 'service', ${server}, '', 'mcp.linear.example/mcp', 'Acme’s Linear', '{}') as connection
+        `;
+        const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'service', ${server}, 'Acme’s Linear') as place`;
+        await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of Acme’s Linear')}, null, null)`;
+        return { connection, place };
+      });
+      // The server itself is somewhere nobody reaches, so anything that asked it would fail rather than find nothing.
+      const broker = { sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: { reachable: () => false } } }) };
+      const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
+      assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
+      assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
+      for (const intruder of [cara, ben]) {
+        await as(intruder, async (s) => {
+          assert.deepEqual(await placesIn(s, acmeSpace), []);
+          assert.deepEqual(await connectionsOf(s), []);
+          // So adding the same server's address offers them nothing of hers.
+          assert.deepEqual(await addressedConnections(s, 'service'), []);
+        }, sql);
+        await as({ ...intruder, direct: true }, async (s) => {
+          assert.equal(await removePlace(s, place), false);
+          assert.equal(await revokeConnection(s, connection), false);
+        }, sql);
+        await as({ ...intruder, agent: 'Claude' }, async (s) => {
+          assert.deepEqual(await placesFor(s), []);
+          assert.deepEqual(await placesFor(s, acmeSpace), []);
+        }, sql);
+        // Nor searches it, even handed her place itself, nor uses her sign-in there.
+        assert.deepEqual(await searchPlaces(broker, { person: intruder.id, agent: 'Claude', clientId: 'claude' }, [anas], 'B2'), []);
+        await assert.rejects(accessToken(broker, intruder.id, connection), (error) => error instanceof ConnectionUnusable && error.reason === 'gone');
+        // Nor adds the same server to a space under Ana's connection.
+        for (const space of [acmeSpace, intruder.personalSpaceId]) {
+          await assert.rejects(as({ ...intruder, direct: true }, (s) => s.tx`select add_place(${space}::uuid, ${connection}::uuid, 'service', ${server}, 'Mine now')`, sql), refused);
+        }
+      }
+      // Nothing was added or changed.
+      assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
     });
 
     test('nobody sees or follows another client’s guidance', async () => {

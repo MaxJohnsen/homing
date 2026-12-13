@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -109,6 +109,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/spaces/connections': { label: 'A space’s connections: your mailbox, only for you', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleConnections} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/reading': { label: 'A mailbox your assistant reads in order, with more that’s never read', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleReading} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/connected': { label: 'A space’s connections, just after connecting', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: sampleConnections.places.map((place) => ({ ...place, elsewhere: [] })) }} notice="connected" actions={sampleConnectionActions} /></Space></InApp> },
+  '/spaces/connections/services': { label: 'Connecting a service by its MCP server’s address', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleServices} actions={sampleConnectionActions} /></Space></InApp> },
+  '/spaces/connections/service': { label: 'A service of yours, added by its MCP server’s address', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleServiceAdded} notice="connected" from="service" actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/empty': { label: 'A space with nothing connected yet', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/personal': { label: 'Your personal space’s connections', render: () => <InApp spaceId="personal"><Space space={sampleSpace.personal} view="connections"><Connections space={sampleSpace.personal} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
   '/spaces/connections/needs-you': { label: 'A connection that needs you to sign in again', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [{ ...sampleConnections.places[0], connection: { ...sampleConnection, status: 'needs attention' } }] }} actions={sampleConnectionActions} /></Space></InApp> },
@@ -337,6 +339,11 @@ const sampleConnectionActions: ConnectionActions = {
   signature: async () => 'Samples don’t save anything.',
   toChoose: async () => ({ places: sampleRepositories }),
   choose: async () => 'Samples don’t save anything.',
+  // Linear's address is one Ana connected already; any other signs in at its own page.
+  service: async (ask) =>
+    'address' in ask && ask.address.includes('mcp.linear.app')
+      ? { existing: { id: 'service-linear', name: 'Acme’s Linear', address: 'mcp.linear.app/mcp' } }
+      : { signIn: { at: 'auth.notion.com', server: 'mcp.notion.com/mcp', go: () => {} } },
 };
 
 /** The same, with what a service answers when asked for the places an account reaches, a moment later, as it would. */
@@ -348,6 +355,7 @@ const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | {
 const sampleAccountConnections: AccountConnectionActions = {
   revoke: async () => 'Samples don’t save anything.',
   signInAgain: async () => 'Samples don’t connect anything.',
+  serviceAgain: async () => ({ problem: { message: 'Samples don’t connect anything.' } }),
 };
 
 function InApp({ children, route = { name: 'home' }, spaceId, waiting = 2, spaces = sampleSpaces, recent = [], looksAfterHoming = false }: {

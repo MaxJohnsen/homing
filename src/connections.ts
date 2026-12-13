@@ -171,6 +171,20 @@ export async function connectionsOf(s: Session): Promise<(Connection & { places:
   }));
 }
 
+/**
+ * The person's own connections to a system they name by its address, such as a service's MCP
+ * server: each with its address, which is its tenant, and their name for it.
+ */
+export async function addressedConnections(s: Session, provider: string): Promise<{ id: string; tenant: string; name: string | null }[]> {
+  const person = personOf(s.principal);
+  if (!person) return [];
+  return [...await s.tx<{ id: string; tenant: string; name: string | null }[]>`
+    select id, tenant, name from connections
+    where person_id = ${person}::uuid and provider = ${provider} and revoked_at is null
+    order by connected_at, id
+  `];
+}
+
 /** Stops using a place in its space. The account stays connected. Whether there was one of the person's to remove. */
 export async function removePlace(s: Session, placeId: string): Promise<boolean> {
   const [{ removed }] = await s.tx<{ removed: boolean }[]>`select remove_place(${placeId}::uuid) as removed`;
@@ -268,10 +282,10 @@ export async function accessToken(
   use?: Use,
   { renew = false, signal }: { renew?: boolean; signal?: AbortSignal } = {},
 ): Promise<string> {
-  const held = await withPrincipal(broker.sql, { person }, async (s): Promise<Outcome | { refresh: Uint8Array; provider: string; scopes: string[] }> => {
+  const held = await withPrincipal(broker.sql, { person }, async (s): Promise<Outcome | { refresh: Uint8Array; provider: string; tenant: string; scopes: string[] }> => {
     // Its connector and what it granted only from a connection of theirs, which credentials_of hands out nothing for otherwise.
-    const [held] = await s.tx<{ status: Connection['status']; refreshToken: Uint8Array; accessToken: Uint8Array | null; accessExpiresAt: Date | null; provider: string; scopes: string[] }[]>`
-      select k.*, c.provider, c.scopes from credentials_of(${connectionId}::uuid) k join connections c on c.id = ${connectionId}::uuid
+    const [held] = await s.tx<{ status: Connection['status']; refreshToken: Uint8Array; accessToken: Uint8Array | null; accessExpiresAt: Date | null; provider: string; tenant: string; scopes: string[] }[]>`
+      select k.*, c.provider, c.tenant, c.scopes from credentials_of(${connectionId}::uuid) k join connections c on c.id = ${connectionId}::uuid
     `;
     if (!held) return { unusable: 'gone' };
     if (held.status === 'needs attention') return { unusable: 'needs attention' };
@@ -285,7 +299,7 @@ export async function accessToken(
         if (!(error instanceof SealBroken)) throw error;
       }
     }
-    return { refresh: held.refreshToken, provider: held.provider, scopes: held.scopes };
+    return { refresh: held.refreshToken, provider: held.provider, tenant: held.tenant, scopes: held.scopes };
   });
   if ('token' in held) return held.token;
   if ('unusable' in held) throw new ConnectionUnusable(held.unusable);
@@ -355,7 +369,7 @@ function sharedRefresh(connectionId: string, start: () => Promise<Outcome>, sign
  * marks the connection as needing attention on the same condition, so it never blames a sign-in that
  * came after.
  */
-async function refreshed(broker: Broker, person: string, connectionId: string, { provider, scopes }: { provider: string; scopes: string[] }, used: Uint8Array): Promise<Outcome> {
+async function refreshed(broker: Broker, person: string, connectionId: string, { provider, tenant, scopes }: { provider: string; tenant: string; scopes: string[] }, used: Uint8Array): Promise<Outcome> {
   const needsAttention = async (log: string): Promise<Outcome> => {
     let marked: boolean;
     try {
@@ -383,7 +397,7 @@ async function refreshed(broker: Broker, person: string, connectionId: string, {
   if (!connector?.ready) return { unusable: 'not set up' };
   let fresh: Tokens;
   try {
-    fresh = await connector.auth.refresh(kept, scopes);
+    fresh = await connector.auth.refresh(kept, scopes, connector.auth.addressed ? tenant : undefined);
   } catch (error) {
     const meaning = connector.refused(error);
     if (meaning === 'sign in again') {
@@ -476,6 +490,13 @@ interface Attempt {
   nonce: string;
   /** Signing in again for one of their connections, which the same account has to come back for. */
   again?: { connection: string; tenant: string; account: string };
+  /**
+   * For a system the person names by its address, such as a service: the address, the name they
+   * gave it, and what finding its sign-in page kept, which redeeming the code holds to.
+   */
+  at?: string;
+  name?: string;
+  kept?: string;
   /** The permissions it asked the system for, and of them, those that let Homing act. */
   scopes: string[];
   acting: string[];
@@ -489,31 +510,42 @@ interface Attempt {
 const attemptKey = (state: string) => `homing-connect:${state}`;
 const attemptMinutes = 10;
 
+/** The errors a sign-in page sends back, as OAuth (RFC 6749) and OpenID Connect define them, which Homing logs as they are. */
+const signInErrors = new Set([
+  'invalid_request', 'unauthorized_client', 'unsupported_response_type', 'invalid_scope', 'server_error', 'temporarily_unavailable',
+  'login_required', 'account_selection_required', 'invalid_request_uri', 'invalid_request_object', 'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
+]);
+
 /**
  * Starts connecting an account in a space, such as a Microsoft 365 mailbox: the address of the
  * system's sign-in page, for this attempt only, or undefined when the person can't open the space.
  * Signing in again for a connection of theirs suggests its account. It asks for what connecting
  * asks for, and for what lets Homing act too when the person asks for that, or signs in again for a
- * connection that has it, so signing in again keeps it wherever the system still grants it.
+ * connection that has it, so signing in again keeps it wherever the system still grants it. For a
+ * system the person names by its address, such as a service, they give the address and their name
+ * for it, and signing in again keeps both; finding its sign-in page asks the system, which may refuse
+ * with a reason to show them.
  */
 export async function startConnecting(
   app: App,
   who: { person: string; session: string },
   spaceId: string,
   connector: Connector,
-  { again, act = false }: { again?: string; act?: boolean } = {},
+  { again, act = false, at, name }: { again?: string; act?: boolean; at?: string; name?: string } = {},
 ): Promise<URL | undefined> {
   const found = await withPrincipal(app.sql, { person: who.person }, async (s) => {
     if (!(await spaceView(s, spaceId))) return undefined;
     if (!again) return {};
-    const [connection] = await s.tx<{ id: string; tenant: string; account: string; address: string; scopes: string[] }[]>`
-      select id, tenant, account, address, scopes from connections
+    const [connection] = await s.tx<{ id: string; tenant: string; account: string; address: string; name: string | null; scopes: string[] }[]>`
+      select id, tenant, account, address, name, scopes from connections
       where id = ${again}::uuid and person_id = ${who.person}::uuid and provider = ${connector.id} and revoked_at is null
     `;
     return connection ? { again: connection } : {};
   });
   if (!found) return undefined;
   if (!connector.ready) throw new ConnectRefused(`${connector.name} isn’t set up on this Homing.`);
+  const addressed = connector.auth.addressed ? (found.again ? { at: found.again.tenant, name: found.again.name ?? undefined } : { at, name }) : {};
+  if (connector.auth.addressed && (!addressed.at || !addressed.name)) throw new ConnectRefused('Give the server’s address and a name for it.');
   const acting = act || connector.acting?.some((scope) => found.again?.scopes.includes(scope)) ? (connector.acting ?? []) : [];
   const scopes = [...new Set([...connector.auth.scopes, ...acting])];
   const insists = act && acting.length > 0 && !acting.every((scope) => found.again?.scopes.includes(scope));
@@ -529,19 +561,32 @@ export async function startConnecting(
     verifier,
     nonce,
     again: found.again && { connection: found.again.id, tenant: found.again.tenant, account: found.again.account },
+    ...addressed,
     scopes,
     acting,
     insists,
   };
+  let page: URL;
+  try {
+    const signIn = await connector.auth.signIn({
+      redirectUri: callbackAddress(app, connector),
+      state,
+      challenge: createHash('sha256').update(verifier).digest('base64url'),
+      nonce,
+      loginHint: connector.auth.addressed ? undefined : found.again?.address,
+      scopes,
+      at: addressed.at,
+    });
+    page = signIn instanceof URL ? signIn : signIn.page;
+    if (!(signIn instanceof URL)) attempt.kept = signIn.kept;
+  } catch (error) {
+    const why = connector.auth.why?.(error);
+    if (why === undefined) throw error;
+    if (connector.refused(error) !== 'try later') console.error(`connections: ${connector.vendor} can’t be connected (${messageOf(error)})`);
+    throw new ConnectRefused(why);
+  }
   await keep(app, attemptKey(state), attempt, attemptMinutes);
-  return connector.auth.signIn({
-    redirectUri: callbackAddress(app, connector),
-    state,
-    challenge: createHash('sha256').update(verifier).digest('base64url'),
-    nonce,
-    loginHint: found.again?.address,
-    scopes,
-  });
+  return page;
 }
 
 /** Where the system sends the person back to this Homing, as its app registration has it. */
@@ -574,8 +619,10 @@ async function take<T extends Attempt | Trip>(app: App, key: (state: string) => 
  * letting Homing act for a connection that doesn't yet changes nothing. Otherwise Homing keeps the
  * connection, its places by what it keeps, and the sealed sign-in, in one transaction: the places in
  * the attempt's space, and a place of a kind the connection didn't reach yet, such as the calendar
- * once acting is allowed, also in every other space where the connection is used. The person lands
- * back on the space's Connections, with what happened; nothing the system said goes into the address.
+ * once acting is allowed, also in every other space where the connection is used. For a system the
+ * person named by its address, such as a service, the connection is the one the attempt stands for,
+ * by that address and the person's name for it, which its place takes too. The person lands back on
+ * the space's Connections, with what happened; nothing the system said goes into the address.
  */
 export async function finishConnecting(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const go = (to: string) => {
@@ -598,14 +645,25 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   if (error) {
     // The person said no on the system's page, or their organization hasn't allowed Homing, or not to act.
     const declined = ['access_denied', 'consent_required', 'interaction_required'].includes(error);
-    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${error.replace(/[^\w.-]/g, '').slice(0, 60)})`);
+    // Its code, so whoever runs Homing sees a mistake in setting it up, such as redirect_uri_mismatch. From a system at an address
+    // someone else chose, only a code OAuth and OpenID Connect define, never other words the system put there.
+    const said = connector.auth.addressed ? (signInErrors.has(error) ? error : 'other') : error.replace(/[^\w.-]/g, '').slice(0, 60);
+    if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${said})`);
     return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
   }
   const code = query.get('code');
   if (!code) return back('failed');
 
   try {
-    const grant = await connector.auth.redeem({ code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes });
+    // For a system the person named by its address, the addresses of their other connections to it.
+    const taken = connector.auth.addressed
+      ? (await withPrincipal(app.sql, { person: attempt.person }, (s) => addressedConnections(s, connector.id))).map((one) => one.tenant).filter((tenant) => tenant !== attempt.at)
+      : undefined;
+    const redeemed = await connector.auth.redeem({
+      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept, taken,
+    });
+    // A system that doesn't say which account signed in: the one the person added, by its address.
+    const grant = connector.auth.addressed ? { ...redeemed, tenant: attempt.at ?? '' } : redeemed;
     // Signing in again with another account fixes nothing, and connects nothing new either.
     if (attempt.again && (grant.tenant !== attempt.again.tenant || grant.account !== attempt.again.account)) return back('another-account');
     // Only what this attempt asked for, and what the account's connection holds already, as when it's connected in
@@ -625,7 +683,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     await withPrincipal(app.sql, { person: attempt.person, direct: true }, async (s) => {
       const [{ id }] = await s.tx<{ id: string }[]>`
         select connect_account(
-          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${account.name}, ${s.tx.array(scopes)}::text[]
+          ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${attempt.name ?? account.name}, ${s.tx.array(scopes)}::text[]
         ) as id
       `;
       // Where the connection is used, in spaces the person can open, and the kinds it reaches already.
@@ -636,7 +694,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
       const elsewhere = [...new Set(used.map((place) => place.spaceId))].filter((space) => space !== attempt.space);
       for (const place of account.places) {
         for (const space of [attempt.space, ...(reached.has(place.kind) ? [] : elsewhere)]) {
-          await s.tx`select add_place(${space}::uuid, ${id}::uuid, ${place.kind}, ${place.resource}, null)`;
+          await s.tx`select add_place(${space}::uuid, ${id}::uuid, ${place.kind}, ${place.resource}, ${attempt.name ?? null})`;
         }
       }
       await keepTokens(s, app.vault, id, grant.tokens);

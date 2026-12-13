@@ -321,11 +321,13 @@ test("the next meeting today comes before what's already on and all-day events, 
   const today = wallTime(new Date(now), oslo).slice(0, 10);
   const tomorrow = new Date(Date.parse(today) + 86_400_000).toISOString().slice(0, 10);
   // A conference from yesterday until tomorrow, an offsite all day today, lunch on now, and a call with Ben still to come today.
-  const call = new Date(now + (midnightIn(tomorrow, oslo).getTime() - now) / 2);
+  // Lunch and the call stay within today, whatever the time, so the test means the same just before midnight.
+  const [dayStarts, dayEnds] = [midnightIn(today, oslo).getTime(), midnightIn(tomorrow, oslo).getTime()];
+  const call = now + (dayEnds - now) / 2;
   microsoft.schedule(account, { subject: 'Conference', start: new Date(now - minutes(26 * 60)), end: new Date(now + minutes(26 * 60)), organizer: me });
   microsoft.schedule(account, { subject: 'Offsite', start: new Date(`${today}T00:00:00Z`), end: new Date(`${tomorrow}T00:00:00Z`), allDay: true, organizer: me });
-  microsoft.schedule(account, { subject: 'Lunch', start: new Date(now - minutes(10)), end: new Date(now + minutes(20)), organizer: me });
-  microsoft.schedule(account, { subject: 'Call with Ben', start: call, end: new Date(call.getTime() + minutes(30)), organizer: ben, attendees: [{ ...me, answer: 'accepted' }], answer: 'accepted' });
+  microsoft.schedule(account, { subject: 'Lunch', start: new Date(Math.max(now - minutes(10), dayStarts)), end: new Date(Math.min(now + minutes(20), call)), organizer: me });
+  microsoft.schedule(account, { subject: 'Call with Ben', start: new Date(call), end: new Date(call + (dayEnds - call) / 2), organizer: ben, attendees: [{ ...me, answer: 'accepted' }], answer: 'accepted' });
   const claude = await assistantOf(ana);
   const section = waitingIn((await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` })).text);
   assert.match(section, /\n- Calendar .+ in Acme: 4 events left today\. The first 3: \d\d:\d\d to \d\d:\d\d "Call with Ben", organized by "Ben Moe" <ben@beta\.test>; [^;]+"Conference", nobody invited; \d\d:\d\d to \d\d:\d\d "Lunch", nobody invited\. /);

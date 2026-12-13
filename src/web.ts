@@ -46,6 +46,8 @@ export interface App {
    * for a folder of transcripts, so an office's uploads never keep anyone from joining.
    */
   uploadLimit: (address: string) => boolean;
+  /** Whether a person may have Homing ask a service's server once more, adding it or signing in to it, which Homing limits to ten times an hour. */
+  serviceLimit: (person: string) => boolean;
 }
 
 // One plain address, nothing a mail program could read as a name and another address.

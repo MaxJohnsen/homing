@@ -3801,6 +3801,11 @@ const actionsSaid: Record<string, string> = {
     'which the user sends only by approving it on a card, or leave it in their Drafts',
 };
 
+/** What a kind of place is reached through, as context says it after the place's name, where that's more than its connection. */
+const throughSaid: Record<string, (place: Place) => string> = {
+  service: (place) => `, through its own MCP server at ${oneLine(place.address)},`,
+};
+
 /** What `search` looks in, in a kind of place, as context says it, where that's more than the place itself: one place's, or several's. */
 const searchSaid: Record<string, (one: boolean) => string> = {
   repository: (one) => `${one ? 'its' : 'their'} files live`,
@@ -3829,7 +3834,14 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const needs = Object.values(placeKind?.actions ?? {}).flatMap((action) => action.needs);
     const actions = Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : [];
     const one = working.length === 1;
-    if (working.length) {
+    if (working.length && !placeKind?.read) {
+      // A kind with nothing Homing reaches through it yet, such as a service: only that it's connected, and through what.
+      const spaces = await listSpaces(s);
+      said.push(
+        `The user's ${one ? words.place : words.places} ${working.map((place) => placeName(place) + connectedIn(spaces, place) + (throughSaid[place.kind]?.(place) ?? '')).join(' and ')} ` +
+          `${one ? 'is' : 'are'} connected to Homing, but nothing in ${one ? 'it' : 'them'} can be reached through Homing yet.`,
+      );
+    } else if (working.length) {
       // Where each is connected, for a kind read in order, acted in or chosen; how far reading in order has come; and how to learn from it, as it applies where it's connected.
       const spaces = inOrder || actions.length || placeKind?.agenda || placeKind?.discover ? await listSpaces(s) : [];
       const reading = working
