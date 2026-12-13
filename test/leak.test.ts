@@ -419,7 +419,7 @@ for (const [layer, sql] of [
         `;
         return { connection, place };
       });
-      const broker = { sql, vault: keys, connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: guardFor(() => [linear]) } }) };
+      const broker = { sql, vault: keys, connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: guardFor(() => [linear]), sql, vault: keys } }) };
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
       assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
@@ -630,6 +630,27 @@ describe('straight against the database', () => {
       }
     }
     assert.deepEqual([await zoneOf(ana), await zoneOf(cara)], ['Europe/Oslo', 'America/New_York']);
+  });
+
+  test('Homing’s registrations with servers are nobody’s: no person reads or writes them, and an assistant can’t use them at all', async () => {
+    const ana = await person('Ana');
+    const issuer = 'https://leak-registration.service.test';
+    await admin`select keep_service_registration(${issuer}, 'homing-at-leak', 'client_secret_post', ${Buffer.from('sealed secret of homing-at-leak')}, null, null)`;
+    const claude: Principal = { person: ana.id, agent: 'Claude' };
+    for (const who of [ana, { ...ana, direct: true as const }, claude]) {
+      await assert.rejects(as(who, (s) => s.tx`select * from service_registrations`), refused);
+      await assert.rejects(as(who, (s) => s.tx`insert into service_registrations (issuer, client_id, auth_method) values ('https://elsewhere.test', 'mine', 'none')`), refused);
+      await assert.rejects(as(who, (s) => s.tx`update service_registrations set client_id = 'mine'`), refused);
+    }
+    // Only Homing itself uses them, never while an assistant acts: to read one, keep one or forget one.
+    for (const query of [
+      (s: Session) => s.tx`select * from service_registration(${issuer}, null)`,
+      (s: Session) => s.tx`select keep_service_registration(${issuer}, 'mine', 'none', null, null, 'homing-at-leak')`,
+      (s: Session) => s.tx`select forget_service_registration(${issuer}, 'homing-at-leak')`,
+    ]) {
+      await assert.rejects(as(claude, query), refused);
+    }
+    assert.deepEqual([...await admin<{ clientId: string; forgottenAt: Date | null }[]>`select client_id, forgotten_at from service_registrations where issuer = ${issuer}`], [{ clientId: 'homing-at-leak', forgottenAt: null }]);
   });
 
   test('nobody writes to another client’s space', async () => {
