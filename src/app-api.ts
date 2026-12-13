@@ -17,7 +17,7 @@ import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
 import { choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, withoutHidden } from './places.ts';
-import { sameServer, serviceAddress, shownAddress } from './service.ts';
+import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
@@ -1238,7 +1238,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           }
           // Each time asks the server, and every address it names, so nobody can use Homing to look around many of them.
           if (!app.serviceLimit(person)) {
-            return answer(res, 429, { ...(!again && { field: 'address' }), message: 'You tried to connect a service ten times in the last hour, which is as often as Homing asks servers for you. Try again later.' });
+            return answer(res, 429, { ...(!again && { field: 'address' }), message: tooOften });
           }
         }
         try {

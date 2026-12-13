@@ -92,8 +92,10 @@ export interface OAuth {
   /**
    * The system's sign-in page, for this attempt only, asking for these permissions, and for one found
    * by asking it, what redeeming the code must hold to, such as where the page is, kept with the attempt.
+   * For one the person names by its address, whether Homing may ask it once more for them, beyond
+   * finding its page, as when it registers with the system first.
    */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string }): URL | Promise<URL | { page: URL; kept: string }>;
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string; askAgain?: () => boolean }): URL | Promise<URL | { page: URL; kept: string }>;
   /**
    * The account behind the code that came back, and its sign-in, for the permissions the attempt
    * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207),

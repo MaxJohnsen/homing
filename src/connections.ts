@@ -576,6 +576,7 @@ export async function startConnecting(
       loginHint: connector.auth.addressed ? undefined : found.again?.address,
       scopes,
       at: addressed.at,
+      ...(connector.auth.addressed && { askAgain: () => app.serviceLimit(who.person) }),
     });
     page = signIn instanceof URL ? signIn : signIn.page;
     if (!(signIn instanceof URL)) attempt.kept = signIn.kept;

@@ -183,7 +183,7 @@ test('a refresh token used twice never marks the connection, and no token is in 
   const { ana, acme } = await world();
   assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
   const [{ id }] = await servicesOf(ana);
-  const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard } }) };
+  const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard, sql: db, vault: vault(developmentSecret) } }) };
 
   // Its token runs out: two uses at once share one refresh, and the next uses the refresh token that one gave.
   for (const uses of [2, 1]) {
@@ -299,7 +299,7 @@ test('a server that names another authorization server once connected gets no re
   const { ana, acme } = await world();
   assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
   const [{ id }] = await servicesOf(ana);
-  const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard } }) };
+  const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard, sql: db, vault: vault(developmentSecret) } }) };
   linear.reset();
   linear.authorizationServer = other.issuer;
   await admin`update credentials set access_expires_at = now() - interval '1 minute' where connection_id = ${id}`;

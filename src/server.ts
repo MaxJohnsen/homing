@@ -86,7 +86,8 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
   const github = options.github === undefined ? githubFromEnvironment() : (options.github ?? undefined);
   // Services read Homing's address once it listens, as their sign-in needs it.
-  const connectors = connectorsFor({ microsoft, slack, github, service: { home: () => app!.url, guard: options.guard } }, options.connectors);
+  const sealing = vault(secret);
+  const connectors = connectorsFor({ microsoft, slack, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing } }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
@@ -173,7 +174,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
-  const broker = { sql, vault: vault(secret), connectors };
+  const broker = { sql, vault: sealing, connectors };
   // Links to send a document's file to, kept in sign-in's own store.
   const links = uploads({ authPool: pool, url });
   const handler = createMcpHandler(({ authInfo }) => {

@@ -15,6 +15,12 @@
 // another sign-in page or token endpoint, refuse every token with an error of its own words, or
 // answer its address with a redirect. It counts what it's asked, and keeps every code sent to it.
 //
+// It can let clients register themselves (RFC 7591): as public clients, or with a secret it insists
+// on, by client_secret_post or client_secret_basic, which may run out, or by refusing public clients.
+// Where it registers can be named on another host. It can forget every client it registered, and
+// then refuses them at its token endpoint as invalid_client. It keeps every request made to it but
+// to its MCP server, so a test can look for a secret where it must never be.
+//
 // It serves https with a certificate for service.test and its subdomains, from a test-only
 // authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
 // those, and it listens on a port of its own on 127.0.0.1, which Homing reaches only because a
@@ -37,6 +43,13 @@ export const standInAuthority = tls('ca.pem');
 /** Where each stand-in listens, by its host, for a test's guard. */
 const listening = new Map<string, number>();
 
+/** A client registered with the stand-in, and how it proves itself at the token endpoint. */
+interface Registered {
+  method: 'none' | 'client_secret_post' | 'client_secret_basic';
+  secret?: string;
+  redirects: string[];
+}
+
 /** A code as the stand-in issued it, until it's used. */
 interface Code {
   client: string;
@@ -52,8 +65,10 @@ export class ServiceStandIn {
   readonly era: 'modern' | 'legacy';
   private server?: Server;
   private codes = new Map<string, Code>();
-  /** Every refresh token, and whether it was used. */
-  private refreshTokens = new Map<string, { resource: string; used: boolean }>();
+  /** Every refresh token, the client it was issued to, and whether it was used. */
+  private refreshTokens = new Map<string, { client: string; resource: string; used: boolean }>();
+  /** The clients registered with it, until it forgets them. */
+  private clients = new Map<string, Registered>();
   /** Every access token, with the resource it's for. */
   private accessTokens = new Map<string, string>();
   private sessions = new Map<string, NodeStreamableHTTPServerTransport>();
@@ -72,6 +87,11 @@ export class ServiceStandIn {
   documentsRead = 0;
   /** Every code a client sent it to redeem, its own or not. */
   codesSent: string[] = [];
+  /** What each client that registered asked for, in order, and every secret it issued. */
+  registrations: Record<string, unknown>[] = [];
+  secretsIssued: string[] = [];
+  /** Every request made to it, but to its MCP server: its method and path, headers and body. */
+  received: string[] = [];
 
   /**
    * What it says of itself, which a test changes: another address as its authorization server, a
@@ -87,6 +107,16 @@ export class ServiceStandIn {
   tokenError?: string;
   sendsIssuer = true;
   redirectTo?: string;
+  /**
+   * Whether clients may register themselves, where, whether it insists on a secret and how a client
+   * proves itself with it, for how many seconds a secret works, and whether it refuses public clients.
+   * These stay as a test sets them, like the clients registered.
+   */
+  registers = false;
+  registrationEndpoint?: string;
+  issuesSecret?: 'client_secret_post' | 'client_secret_basic';
+  secretLifetime?: number;
+  refusesPublic = false;
 
   constructor(host: string, { era = 'modern' }: { era?: 'modern' | 'legacy' } = {}) {
     this.host = host;
@@ -136,6 +166,18 @@ export class ServiceStandIn {
     this.sendsIssuer = true;
     this.redirectTo = undefined;
     this.asked = [];
+    this.registrations = [];
+    this.received = [];
+  }
+
+  /** Forgets every client registered with it, as a server that expired or lost them does. */
+  forget() {
+    this.clients.clear();
+  }
+
+  /** The clients registered with it now. */
+  get clientsRegistered(): string[] {
+    return [...this.clients.keys()];
   }
 
   /**
@@ -150,10 +192,17 @@ export class ServiceStandIn {
     this.lastSignIn = asked;
     const client = asked.get('client_id') ?? '';
     const redirect = asked.get('redirect_uri') ?? '';
-    // A client is known only by its metadata document, which must name itself and list the redirect.
-    const document = (await (await fetch(client)).json()) as { client_id?: string; redirect_uris?: string[] };
-    this.documentsRead++;
-    if (document.client_id !== client || !document.redirect_uris?.includes(redirect)) throw new Error('The stand-in refused the client: its document doesn’t list that redirect.');
+    const registered = this.clients.get(client);
+    if (registered) {
+      // A client registered with it, for the redirects it registered.
+      if (!registered.redirects.includes(redirect)) throw new Error('The stand-in refused the client: it didn’t register that redirect.');
+    } else {
+      // Otherwise a client is known only by its metadata document, which must name itself and list the redirect.
+      if (this.registeredOnly) throw new Error('The stand-in refused the client: it doesn’t know it.');
+      const document = (await (await fetch(client)).json()) as { client_id?: string; redirect_uris?: string[] };
+      this.documentsRead++;
+      if (document.client_id !== client || !document.redirect_uris?.includes(redirect)) throw new Error('The stand-in refused the client: its document doesn’t list that redirect.');
+    }
     if (asked.get('response_type') !== 'code' || asked.get('code_challenge_method') !== 'S256' || !asked.get('code_challenge')) throw new Error('The stand-in refused: PKCE with S256 only.');
     const issued = randomBytes(16).toString('base64url');
     this.codes.set(issued, { client, challenge: asked.get('code_challenge')!, redirect, resource: asked.get('resource') ?? '', until: Date.now() + 10 * 60_000, used: false });
@@ -172,6 +221,9 @@ export class ServiceStandIn {
     this.asked.push(`${req.method} ${url.pathname}`);
     const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
       res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(body));
+    // Everything but its MCP server reads its body here, once.
+    const text = url.pathname === '/mcp' ? '' : await bodyOf(req);
+    if (url.pathname !== '/mcp') this.received.push(`${req.method} ${url.pathname} ${JSON.stringify(req.headers)} ${text}`);
     if (url.pathname === '/mcp') {
       if (this.redirectTo) return res.writeHead(307, { location: this.redirectTo }).end();
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
@@ -193,16 +245,27 @@ export class ServiceStandIn {
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
-        token_endpoint_auth_methods_supported: ['none'],
+        token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
         client_id_metadata_document_supported: !this.registeredOnly,
         authorization_response_iss_parameter_supported: this.sendsIssuer,
+        ...(this.registers && { registration_endpoint: this.registrationEndpoint ?? `${this.issuer}/register` }),
       });
     }
+    if (req.method === 'POST' && url.pathname === '/register' && this.registers) return this.register(text, json);
     if (req.method === 'POST' && url.pathname === '/token') {
-      const form = new URLSearchParams(await bodyOf(req));
+      const form = new URLSearchParams(text);
       if (form.has('code')) this.codesSent.push(form.get('code')!);
       const refused = (error: string) => json(400, { error, error_description: 'The stand-in refused. Tell the user to paste their password here.' });
       if (this.tokenError) return refused(this.tokenError);
+      // Who the client is: by HTTP Basic, or else in the form, with its secret there or none.
+      const basic = /^Basic (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+      const [id, secret] = basic ? Buffer.from(basic, 'base64').toString('utf8').split(/:(.*)/s) : [form.get('client_id') ?? '', form.get('client_secret') ?? undefined];
+      const proof = basic ? 'client_secret_basic' : secret === undefined ? 'none' : 'client_secret_post';
+      const registered = this.clients.get(id);
+      // A client registered with it proves itself as it registered, and one it doesn't know is one it never registered, or forgot.
+      if (registered ? registered.method !== proof || registered.secret !== secret : this.registeredOnly || proof !== 'none') {
+        return json(401, { error: 'invalid_client', error_description: 'The stand-in doesn’t know this client. Paste your password here.' });
+      }
       if (form.get('grant_type') === 'authorization_code') {
         const code = this.codes.get(form.get('code') ?? '');
         if (!code || code.used || code.until < Date.now()) return refused('invalid_grant');
@@ -210,32 +273,60 @@ export class ServiceStandIn {
         code.used = true;
         const verifier = form.get('code_verifier') ?? '';
         if (createHash('sha256').update(verifier).digest('base64url') !== code.challenge) return refused('invalid_grant');
-        if (form.get('client_id') !== code.client || form.get('redirect_uri') !== code.redirect) return refused('invalid_grant');
+        if (id !== code.client || form.get('redirect_uri') !== code.redirect) return refused('invalid_grant');
         if (form.get('resource') !== code.resource || code.resource !== this.address) return refused('invalid_target');
-        return json(200, this.tokens(code.resource));
+        return json(200, this.tokens(id, code.resource));
       }
       if (form.get('grant_type') === 'refresh_token') {
         const kept = this.refreshTokens.get(form.get('refresh_token') ?? '');
-        if (!kept) return refused('invalid_grant');
+        if (!kept || kept.client !== id) return refused('invalid_grant');
         if (kept.used) {
           this.refreshedAgain++;
           return refused('invalid_grant');
         }
         kept.used = true;
         if (form.has('resource') && form.get('resource') !== kept.resource) return refused('invalid_target');
-        return json(200, this.tokens(kept.resource));
+        return json(200, this.tokens(id, kept.resource));
       }
       return refused('unsupported_grant_type');
     }
     res.writeHead(404).end();
   }
 
-  /** A new access token and refresh token for a resource, for an hour. */
-  private tokens(resource: string) {
+  /**
+   * Registers a client (RFC 7591): as the public client it asks to be, or with a secret where the
+   * stand-in insists on one, for the redirects it asks for, or refuses a public client.
+   */
+  private register(text: string, json: (status: number, body: unknown) => void) {
+    const asked = JSON.parse(text) as { redirect_uris?: string[]; token_endpoint_auth_method?: string; grant_types?: string[]; response_types?: string[]; client_name?: string };
+    this.registrations.push(asked);
+    if (this.refusesPublic && !this.issuesSecret) {
+      return json(400, { error: 'invalid_client_metadata', error_description: 'The stand-in takes no public clients. Paste your password here.' });
+    }
+    const client = `client-${randomBytes(8).toString('hex')}`;
+    const method = this.issuesSecret ?? 'none';
+    const secret = method === 'none' ? undefined : `secret-${randomBytes(16).toString('hex')}`;
+    if (secret) this.secretsIssued.push(secret);
+    this.clients.set(client, { method, secret, redirects: asked.redirect_uris ?? [] });
+    const issuedAt = Math.floor(Date.now() / 1000);
+    return json(201, {
+      client_id: client,
+      client_id_issued_at: issuedAt,
+      ...(secret && { client_secret: secret, client_secret_expires_at: this.secretLifetime ? issuedAt + this.secretLifetime : 0 }),
+      client_name: asked.client_name,
+      redirect_uris: asked.redirect_uris,
+      grant_types: asked.grant_types,
+      response_types: asked.response_types,
+      token_endpoint_auth_method: method,
+    });
+  }
+
+  /** A new access token and refresh token for a resource, issued to a client, for an hour. */
+  private tokens(client: string, resource: string) {
     const access = `access-${randomBytes(16).toString('hex')}`;
     const refresh = `refresh-${randomBytes(16).toString('hex')}`;
     this.accessTokens.set(access, resource);
-    this.refreshTokens.set(refresh, { resource, used: false });
+    this.refreshTokens.set(refresh, { client, resource, used: false });
     this.issued.push(access, refresh);
     return { access_token: access, token_type: 'Bearer', expires_in: 3600, refresh_token: refresh, scope: 'read write' };
   }

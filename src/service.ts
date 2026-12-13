@@ -5,16 +5,18 @@
 // says: the 401 that names its protected resource metadata (RFC 9728), the authorization server's
 // metadata (RFC 8414 or OpenID Connect discovery), then the authorization code flow with PKCE, the
 // resource it's for (RFC 8707) and the issuer it comes back from (RFC 9207). Homing introduces itself
-// with a client metadata document at HOMING_URL/oauth/client.json, as a public client, so a server
-// that takes only clients registered with it in advance can't be connected. Every request goes
-// through the guarded fetch (guard.ts), the server's own and those to every address its metadata
-// names. An MCP server doesn't say which account signed in, so the person names what they add, and
-// has one connection to each server, however its address is written. Its sign-in page and its token
+// with a client metadata document at HOMING_URL/oauth/client.json, as a public client. A server that
+// takes only clients registered with it, and lets Homing register itself (RFC 7591), gets one
+// registration from this Homing, kept for everyone who connects there; one that offers neither
+// can't be connected. Every request goes through the guarded fetch (guard.ts), the server's own and
+// those to every address its metadata names. An MCP server doesn't say which account signed in, so
+// the person names what they add, and has one connection to each server, however its address is
+// written. Its sign-in page and its token
 // endpoint must be on its authorization server's own host, which the person is shown, so a code goes
 // only where they signed in. The authorization server a person signed in at is kept, with the
 // attempt and then sealed with the tokens: a code is redeemed, and a refresh token used, only while
 // the server still names that one, so a server that names another meanwhile gets neither, as in a
-// mix-up.
+// mix-up. So is the client Homing signed in as there, its registration where it has one.
 
 import {
   checkResourceAllowed,
@@ -31,12 +33,20 @@ import {
   type OAuthTokens,
 } from '@modelcontextprotocol/client';
 import type { Connector, Grant, Tokens } from './connectors.ts';
+import type { Sql } from './db.ts';
 import { guardedFetch, Unguarded, type Guard } from './guard.ts';
+import { SealBroken, type Vault } from './vault.ts';
 
-/** How this Homing reaches services: its own address, which servers send people back to, and how the guarded fetch checks addresses. */
+/**
+ * How this Homing reaches services: its own address, which servers send people back to, how the
+ * guarded fetch checks addresses, and where it keeps its registrations with servers, their secrets
+ * sealed.
+ */
 export interface ServiceSettings {
   home: () => URL;
   guard?: Guard;
+  sql: Sql;
+  vault: Vault;
 }
 
 /** Where a service's sign-in page sends the person back to, and where Homing's client metadata document is, on every Homing. */
@@ -58,6 +68,9 @@ export function clientDocument(home: URL) {
     token_endpoint_auth_method: 'none',
   };
 }
+
+/** What the person is told when Homing asked servers for them as often as it does in an hour. */
+export const tooOften = 'You tried to connect a service ten times in the last hour, which is as often as Homing asks servers for you. Try again later.';
 
 /**
  * A server's address as a person gave it, made plain: https, with no account in it, no fragment and
@@ -99,12 +112,13 @@ export const shownAddress = (address: string) => {
 /**
  * A server refused, or isn't one Homing can sign in to, by Homing's own word for why: it asks no
  * sign-in, isn't an MCP server, names a resource other than its own address, has no metadata Homing
- * can use, takes only registered clients, offers no PKCE with S256, has its sign-in page on Homing
- * itself, or it or its token endpoint elsewhere than its issuer's host, gives no refresh token, came
- * back from another issuer, now names another authorization server than the one the person signed in
- * at, is one the person connected already at another address, refused a token, or refused with an
- * OAuth error, by its code as RFC 6749 and RFC 6750 define them, or other. Never with anything the
- * server wrote.
+ * can use, takes only clients registered in advance, offers no PKCE with S256, has its sign-in page
+ * on Homing itself, or it, its token endpoint or where Homing registers elsewhere than its issuer's
+ * host, gives no refresh token, came back from another issuer, now names another authorization server
+ * than the one the person signed in at, is one the person connected already at another address,
+ * would be asked more often than Homing asks servers for the person, refused a token, or refused with
+ * an OAuth error, by its code as RFC 6749 and RFC 6750 define them, or other. Never with anything
+ * the server wrote.
  */
 export class ServiceRefused extends Error {
   override name = 'ServiceRefused';
@@ -132,13 +146,36 @@ interface Found {
   metadata: AuthorizationServerMetadata;
   /** What to ask for: the scopes its challenge names, or else those the resource lists. */
   scope?: string;
+  /** Where Homing registers itself, for an authorization server that doesn't take its client metadata document. */
+  registration?: string;
 }
 
-/** The authorization server a person signed in at, for the resource, kept with the attempt and then with the tokens. */
+/**
+ * The authorization server a person signed in at, for the resource, kept with the attempt and then
+ * with the tokens, and the client Homing signed in as there, where it's its registration rather
+ * than its client metadata document.
+ */
 interface SignedInAt {
   issuer: string;
   resource: string;
+  client?: string;
 }
+
+/** How Homing proves it's the client it registered as, at the token endpoint, as the server registered it. */
+const authMethods = ['none', 'client_secret_post', 'client_secret_basic'] as const;
+type AuthMethod = (typeof authMethods)[number];
+
+/** Homing's registration with an authorization server, as it made it. */
+interface Registration {
+  client: string;
+  method: AuthMethod;
+  secret?: string;
+  /** When its secret runs out, where it does. */
+  until?: Date;
+}
+
+/** Where a registration's client secret is sealed, which it's bound to: the issuer and the client. */
+const sealedFor = (issuer: string, client: string) => `service registration ${issuer} client ${client} secret`;
 
 /** How long connecting to a server may take, from asking it to sign in to what it answers with the token. */
 const connectTime = 10_000;
@@ -157,7 +194,7 @@ const oauthCodes = new Set([
  */
 export function serviceConnector(settings: ServiceSettings): Connector {
   const fetch = guardedFetch(settings.guard);
-  const client = () => ({ client_id: new URL(clientDocumentPath, settings.home()).toString() });
+  const document = () => new URL(clientDocumentPath, settings.home()).toString();
 
   /** What a server's metadata says, asked anew each time, so nobody else's sign-in changes what anyone's uses. */
   const found = (server: string) => translated(() => discover(fetch, server, settings.home()));
@@ -173,6 +210,68 @@ export function serviceConnector(settings: ServiceSettings): Connector {
     return now;
   };
 
+  /** Homing's registration with an issuer, as it's kept, or none. */
+  const heldAt = async (issuer: string) => {
+    const [held] = await settings.sql<{ clientId: string; authMethod: AuthMethod; clientSecret: Uint8Array | null; secretExpiresAt: Date | null; forgotten: boolean }[]>`
+      select * from service_registration(${issuer})
+    `;
+    return held;
+  };
+
+  /**
+   * The client Homing signs in as at a server that doesn't take its client metadata document: its
+   * registration there, which everyone who connects there uses. Without one, or with one the server
+   * forgot, or whose secret runs out within the ten minutes an attempt takes, Homing registers once,
+   * which counts as asking the server once more for the person.
+   */
+  const registered = async (now: Found, askAgain?: () => boolean): Promise<string> => {
+    const held = await heldAt(now.issuer);
+    if (held && !held.forgotten && !(held.secretExpiresAt && held.secretExpiresAt.getTime() < Date.now() + 10 * 60_000)) return held.clientId;
+    if (askAgain?.() === false) throw new ServiceRefused('too often');
+    const made = await register(fetch, now, settings.home());
+    const secret = made.secret === undefined ? null : settings.vault.seal(made.secret, sealedFor(now.issuer, made.client));
+    const [kept] = await settings.sql<{ clientId: string }[]>`
+      select keep_service_registration(${now.issuer}, ${made.client}, ${made.method}, ${secret}, ${made.until ?? null}, ${held?.clientId ?? null}) as client_id
+    `;
+    const host = new URL(now.issuer).host;
+    console.log(held ? `connections: registered with ${host} again, since ${held.forgotten ? 'it no longer knew Homing' : 'Homing’s secret there runs out'}` : `connections: registered with ${host}, which takes only registered clients`);
+    return kept.clientId;
+  };
+
+  /**
+   * Who Homing is to the issuer, for its token endpoint: the client the person signed in as, with the
+   * secret of Homing's registration there where it has one, for the issuer's token endpoint only, or
+   * its client metadata document.
+   */
+  const clientAt = async (issuer: string, client: string | undefined) => {
+    if (!client) return { client_id: document() };
+    const held = await heldAt(issuer);
+    if (!held || held.clientId !== client || held.authMethod === 'none' || !held.clientSecret) return { client_id: client };
+    try {
+      return { client_id: client, client_secret: settings.vault.open(held.clientSecret, sealedFor(issuer, client)), token_endpoint_auth_method: held.authMethod, redirect_uris: [] };
+    } catch (error) {
+      // One that doesn't open is refused by the server, which registers Homing again at the next sign-in.
+      if (!(error instanceof SealBroken)) throw error;
+      return { client_id: client };
+    }
+  };
+
+  /**
+   * Runs fn at the token endpoint, and when the server answers that it doesn't know the client Homing
+   * registered as there, forgets that registration, so the next sign-in there registers again.
+   */
+  const knownAt = async <T>(at: SignedInAt, fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (at.client && error instanceof ServiceRefused && error.code === 'oauth invalid_client') {
+        const [{ forgot }] = await settings.sql<{ forgot: boolean }[]>`select forget_service_registration(${at.issuer}, ${at.client}) as forgot`;
+        if (forgot) console.error(`connections: ${new URL(at.issuer).host} no longer knows Homing’s registration there, so the next sign-in there registers again`);
+      }
+      throw error;
+    }
+  };
+
   return {
     id: 'service',
     name: 'MCP server',
@@ -186,14 +285,17 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       callback: serviceCallback,
       scopes: [],
       addressed: true,
-      signIn: async ({ redirectUri, state, challenge, at }) => {
+      signIn: async ({ redirectUri, state, challenge, at, askAgain }) => {
         if (!at) throw new ServiceRefused('no address');
-        const { metadata, resource, issuer, scope } = await found(at);
+        const now = await found(at);
+        const { metadata, resource, issuer, scope } = now;
+        // Homing's client metadata document, or its registration where the server takes only those.
+        const client = now.registration ? await registered(now, askAgain) : undefined;
         const page = new URL(metadata.authorization_endpoint);
         page.search = new URLSearchParams({
           ...Object.fromEntries(page.searchParams),
           response_type: 'code',
-          client_id: client().client_id,
+          client_id: client ?? document(),
           redirect_uri: redirectUri,
           state,
           code_challenge: challenge,
@@ -201,19 +303,24 @@ export function serviceConnector(settings: ServiceSettings): Connector {
           resource,
           ...(scope && { scope }),
         }).toString();
-        const signedIn: SignedInAt = { issuer, resource };
+        const signedIn: SignedInAt = { issuer, resource, ...(client && { client }) };
         return { page, kept: JSON.stringify(signedIn) };
       },
       redeem: async ({ code, verifier, redirectUri, at, issuer, kept, taken = [] }): Promise<Grant> => {
         if (!at) throw new ServiceRefused('no address');
-        const now = await stillAt(at, keptAt(kept));
+        const held = keptAt(kept);
+        const now = await stillAt(at, held);
         // One connection to each server: none for a resource the person has under another spelling of its address, such as with a query.
         if (taken.some((address) => checkResourceAllowed({ requestedResource: address, configuredResource: now.resource }))) throw new ServiceRefused('connected already');
-        const tokens = await translated(() =>
-          exchangeAuthorization(now.issuer, { metadata: now.metadata, clientInformation: client(), authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource: now.resource, fetchFn: fetch }),
+        const signedIn: SignedInAt = { issuer: now.issuer, resource: now.resource, ...(held?.client && { client: held.client }) };
+        const clientInformation = await clientAt(now.issuer, signedIn.client);
+        const tokens = await knownAt(signedIn, () =>
+          translated(() =>
+            exchangeAuthorization(now.issuer, { metadata: now.metadata, clientInformation, authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource: now.resource, fetchFn: fetch }),
+          ),
         );
         // The server doesn't say which account signed in: the person has one connection to each server's address.
-        return { tenant: at, account: '', username: null, scopes: [], tokens: tokensOf(tokens, now) };
+        return { tenant: at, account: '', username: null, scopes: [], tokens: tokensOf(tokens, signedIn) };
       },
       account: async (grant) => {
         // Speaking MCP to it with the token, in either era, shows it's the server it says.
@@ -222,11 +329,16 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       },
       refresh: async (kept, _scopes, at) => {
         if (!at) throw new ServiceRefused('no address');
-        // The refresh token, and the authorization server it's for, which it goes only to.
+        // The refresh token, the authorization server it's for, which it goes only to, and the client it was issued to.
         const held = keptAt(kept);
         const refreshToken = held?.token ?? '';
         const now = await stillAt(at, refreshToken ? held : undefined);
-        return tokensOf(await translated(() => refreshAuthorization(now.issuer, { metadata: now.metadata, clientInformation: client(), refreshToken, resource: now.resource, fetchFn: fetch })), now);
+        const signedIn: SignedInAt = { issuer: now.issuer, resource: now.resource, ...(held?.client && { client: held.client }) };
+        const clientInformation = await clientAt(now.issuer, signedIn.client);
+        return tokensOf(
+          await knownAt(signedIn, () => translated(() => refreshAuthorization(now.issuer, { metadata: now.metadata, clientInformation, refreshToken, resource: now.resource, fetchFn: fetch }))),
+          signedIn,
+        );
       },
       // A code used before, or one that expired, as when the page is opened again.
       notice: (error) => (error instanceof ServiceRefused && error.code === 'oauth invalid_grant' ? 'expired' : undefined),
@@ -241,7 +353,7 @@ export function serviceConnector(settings: ServiceSettings): Connector {
       if (error instanceof ServiceUnreachable) return 'try later';
       if (error instanceof Unguarded) return 'refused';
       if (!(error instanceof ServiceRefused)) return undefined;
-      // The person withdrew Homing's access there, the sign-in ended, the server no longer takes Homing's client document, or it names another authorization server.
+      // The person withdrew Homing's access there, the sign-in ended, the server no longer takes Homing's client document or registration, or it names another authorization server.
       if (['oauth invalid_grant', 'oauth invalid_client', 'oauth unauthorized_client', 'another issuer'].includes(error.code)) return 'sign in again';
       if (error.code === 'unauthorized' || error.code === 'oauth invalid_token') return 'renew';
       return 'refused';
@@ -252,9 +364,14 @@ export function serviceConnector(settings: ServiceSettings): Connector {
 /** What was kept of where the person signed in, with the attempt or sealed with the tokens, or undefined for nothing Homing can read. */
 function keptAt(kept: string | undefined): (SignedInAt & { token?: string }) | undefined {
   try {
-    const held = JSON.parse(kept ?? '') as Partial<SignedInAt> & { token?: unknown };
+    const held = JSON.parse(kept ?? '') as { issuer?: unknown; resource?: unknown; client?: unknown; token?: unknown };
     if (typeof held.issuer !== 'string' || typeof held.resource !== 'string') return undefined;
-    return { issuer: held.issuer, resource: held.resource, ...(typeof held.token === 'string' && { token: held.token }) };
+    return {
+      issuer: held.issuer,
+      resource: held.resource,
+      ...(typeof held.client === 'string' && { client: held.client }),
+      ...(typeof held.token === 'string' && { token: held.token }),
+    };
   } catch {
     return undefined;
   }
@@ -270,8 +387,9 @@ const httpsOnly = (address: string) => {
  * Asks a server, without a token, as an MCP client starts, and follows what its 401 names: its
  * protected resource metadata, which must name its own address as the resource, and the first
  * authorization server it trusts, whose metadata must offer PKCE with S256, take Homing's client
- * metadata document, and name its sign-in page and token endpoint as https addresses on their usual
- * port, on its own host, the page not on Homing.
+ * metadata document or else let Homing register itself, and name its sign-in page, its token
+ * endpoint and where Homing registers as https addresses on their usual port, on its own host, the
+ * page not on Homing.
  */
 async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, home: URL): Promise<Found> {
   const asked = await fetch(server, {
@@ -291,15 +409,66 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, 
   const metadata = await discoverAuthorizationServerMetadata(issuer, { fetchFn: fetch });
   if (!metadata) throw new ServiceRefused('no metadata');
   if (!metadata.code_challenge_methods_supported?.includes('S256')) throw new ServiceRefused('no pkce');
-  if (metadata.client_id_metadata_document_supported !== true) throw new ServiceRefused('registered clients only');
-  if (![metadata.authorization_endpoint, metadata.token_endpoint].every(httpsOnly)) throw new Unguarded('not https');
+  // Homing's client metadata document where the server takes it, and only otherwise a registration (RFC 7591), as the MCP specification orders them.
+  const registration = metadata.client_id_metadata_document_supported === true ? undefined : metadata.registration_endpoint;
+  if (metadata.client_id_metadata_document_supported !== true && !registration) throw new ServiceRefused('registered clients only');
+  const named = [metadata.authorization_endpoint, metadata.token_endpoint, ...(registration ? [registration] : [])];
+  if (!named.every(httpsOnly)) throw new Unguarded('not https');
   // A sign-in page on Homing itself would have the person act in Homing while they think they're signing in elsewhere.
   if (new URL(metadata.authorization_endpoint).hostname === home.hostname) throw new ServiceRefused('sign-in on homing');
   // The sign-in page, whose host the person is shown, and the token endpoint, where the code goes, both on the issuer's own
-  // host: so a code goes only where they signed in, even from a server whose metadata names another's page as its own.
+  // host: so a code goes only where they signed in, even from a server whose metadata names another's page as its own. Where
+  // Homing registers too, so a registration, and the secret it may bring, is only ever the issuer's.
   const host = new URL(issuer).host;
-  if (![metadata.authorization_endpoint, metadata.token_endpoint].every((address) => new URL(address).host === host)) throw new ServiceRefused('elsewhere');
-  return { resource: resource.resource, issuer, metadata, scope: scope ?? resource.scopes_supported?.join(' ') };
+  if (!named.every((address) => new URL(address).host === host)) throw new ServiceRefused('elsewhere');
+  return { resource: resource.resource, issuer, metadata, scope: scope ?? resource.scopes_supported?.join(' '), ...(registration && { registration }) };
+}
+
+/**
+ * Registers Homing with an authorization server (RFC 7591), as what its client metadata document
+ * says: a public client, for the web, with its one redirect, its name and site, signing in with a
+ * code and keeping access with a refresh token, for the scopes Homing asks for there. A server that
+ * refuses that, or registers something else, such as another redirect or a way to prove itself
+ * Homing doesn't have, takes only clients registered in advance. A secret the server insists on is
+ * used as it says, at its token endpoint.
+ */
+async function register(fetch: ReturnType<typeof guardedFetch>, now: Found, home: URL): Promise<Registration> {
+  const { client_id: _, ...asked } = clientDocument(home);
+  const answer = await translated(() =>
+    fetch(now.registration!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ ...asked, application_type: 'web', ...(now.scope && { scope: now.scope }) }),
+      signal: AbortSignal.timeout(connectTime),
+    }),
+  );
+  if (answer.status >= 500 || answer.status === 429) {
+    await answer.body?.cancel();
+    throw new ServiceUnreachable();
+  }
+  if (!answer.ok) {
+    await answer.body?.cancel();
+    throw new ServiceRefused('registered clients only');
+  }
+  let made: Record<string, unknown> | null;
+  try {
+    made = (await answer.json()) as Record<string, unknown> | null;
+  } catch (error) {
+    // Too large, or too slow, as the guard says, or else not JSON.
+    if (error instanceof Unguarded) throw error;
+    throw new ServiceRefused('no metadata');
+  }
+  if (typeof made !== 'object' || made === null) throw new ServiceRefused('no metadata');
+  const { client_id: client, client_secret: secret, client_secret_expires_at: until, redirect_uris: redirects, grant_types: grants } = made;
+  if (typeof client !== 'string' || client.length < 1 || client.length > 1000) throw new ServiceRefused('no metadata');
+  // A server that leaves out how Homing proves itself, while issuing a secret, means HTTP Basic, as RFC 7591 says.
+  const method = made.token_endpoint_auth_method ?? (secret === undefined ? 'none' : 'client_secret_basic');
+  if (!authMethods.includes(method as AuthMethod)) throw new ServiceRefused('registered clients only');
+  if (method !== 'none' && (typeof secret !== 'string' || secret.length < 1 || secret.length > 1000)) throw new ServiceRefused('registered clients only');
+  if (redirects !== undefined && !(Array.isArray(redirects) && redirects.includes(asked.redirect_uris[0]))) throw new ServiceRefused('registered clients only');
+  if (grants !== undefined && !(Array.isArray(grants) && grants.includes('authorization_code'))) throw new ServiceRefused('registered clients only');
+  if (method === 'none') return { client, method };
+  return { client, method: method as AuthMethod, secret: secret as string, ...(typeof until === 'number' && until > 0 && { until: new Date(until * 1000) }) };
 }
 
 /** Connects to a server as an MCP client with the token, in whichever era it speaks, and closes again. */
@@ -322,7 +491,7 @@ function tokensOf(tokens: OAuthTokens, at: SignedInAt): Tokens {
   if (!tokens.access_token) throw new ServiceUnreachable();
   if (!tokens.refresh_token) throw new ServiceRefused('no refresh token');
   const seconds = typeof tokens.expires_in === 'number' && tokens.expires_in > 0 ? tokens.expires_in : 3600;
-  const refresh = JSON.stringify({ issuer: at.issuer, resource: at.resource, token: tokens.refresh_token });
+  const refresh = JSON.stringify({ issuer: at.issuer, resource: at.resource, ...(at.client && { client: at.client }), token: tokens.refresh_token });
   return { access: tokens.access_token, refresh, expiresAt: new Date(Date.now() + seconds * 1000) };
 }
 
@@ -360,6 +529,7 @@ function whyNot(error: unknown): string | undefined {
   if (error.code === 'not mcp') return unreached;
   if (error.code === 'no sign-in') return 'That server doesn’t ask you to sign in, and Homing connects only a server you sign in to.';
   if (error.code === 'registered clients only') return 'That server takes only apps registered with it in advance, so Homing can’t connect to it.';
+  if (error.code === 'too often') return tooOften;
   if (error.code === 'sign-in on homing') return 'That server names a page on Homing itself as its sign-in, so nothing was connected.';
   return 'That server’s sign-in isn’t one Homing can use, so nothing was connected.';
 }
