@@ -359,7 +359,7 @@ describe('writing and sending', () => {
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(sent.body.proposal.send.outcome, 'sent');
     const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.subject === 'RE: Northwind budget 2027');
-    assert.ok(toGunnar.html.startsWith(`${inFont}${lines('Hi Gunnar,', '', 'Friday works.')}</div><hr><div><b>From:</b> Gunnar Lie &lt;gunnar@northwind.test&gt;`), toGunnar.html);
+    assert.ok(toGunnar.html.startsWith(`${inFont}${lines('Hi Gunnar,', '', 'Friday works.', '', 'Ana')}</div><hr><div><b>From:</b> Gunnar Lie &lt;gunnar@northwind.test&gt;`), toGunnar.html);
     assert.match(toGunnar.html, /The budget for 2027 is attached/);
 
     // Reply all reaches Gunnar and Ben, with Cara on copy as before, and Jonas added.
@@ -370,10 +370,10 @@ describe('writing and sending', () => {
     const before = microsoft.deliveredTo('ben@beta.test').length;
     assert.equal((await sendOnPage(ana, all)).body.proposal.send.outcome, 'sent');
     for (const address of ['gunnar@northwind.test', 'cara@acme.test', 'jonas@acme.test']) {
-      assert.equal(microsoft.deliveredTo(address).filter((one) => one.html.startsWith(`${inFont}${lines('Agreed.')}</div>`)).length, 1, address);
+      assert.equal(microsoft.deliveredTo(address).filter((one) => one.html.startsWith(`${inFont}${lines('Agreed.', '', 'Ana')}</div>`)).length, 1, address);
     }
     assert.equal(microsoft.deliveredTo('ben@beta.test').length, before + 1);
-    assert.equal(microsoft.deliveredTo(account.address).filter((one) => one.html.startsWith(`${inFont}${lines('Agreed.')}</div>`)).length, 0, 'never to herself');
+    assert.equal(microsoft.deliveredTo(account.address).filter((one) => one.html.startsWith(`${inFont}${lines('Agreed.', '', 'Ana')}</div>`)).length, 0, 'never to herself');
     await close(w);
   });
 
@@ -448,15 +448,15 @@ describe('writing and sending', () => {
     const ben = `ben.${++n}@beta.test`;
     const html = '<b>Bold?</b> & <a href="https://evil.test">click</a>';
     const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'As typed', text: html })).text)!;
-    assert.equal((await page(ana, id)).body.proposal.send.text, html);
+    assert.equal((await page(ana, id)).body.proposal.send.text, `${html}\n\nAna`);
     await sendOnPage(ana, id);
     const [got] = microsoft.deliveredTo(ben);
-    assert.equal(got.html, `${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;')}</div>`);
+    assert.equal(got.html, `${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;', '', 'Ana')}</div>`);
     // A reply's text, which Exchange takes as HTML, goes escaped too.
     const reply = proposalIn((await claude.act('mail.reply', { email: ref(budget), text: html })).text)!;
     await sendOnPage(ana, reply);
     const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.html.includes('Bold?'));
-    assert.ok(toGunnar.html.startsWith(`${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;')}</div><hr>`), toGunnar.html);
+    assert.ok(toGunnar.html.startsWith(`${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;', '', 'Ana')}</div><hr>`), toGunnar.html);
     await close(w);
   });
 
@@ -1232,9 +1232,9 @@ describe('one font for the mail Homing writes', () => {
       proposalIn((await claude.act('mail.forward', { email: ref(budget), to: [ben], text: 'For your review.' })).text)!,
     ];
     const [html, reply, forward] = await Promise.all(ids.map(async (id) => microsoft.email(account, await draftOf(id))!.html));
-    assert.equal(html, `${inFont}${lines('Hi Ben,', '', 'Lunch on Friday?', 'At noon.')}</div>`);
-    assert.ok(reply.startsWith(`${inFont}${lines('Friday works.')}</div><hr>`), reply);
-    assert.ok(forward.startsWith(`${inFont}${lines('For your review.')}</div><hr>`), forward);
+    assert.equal(html, `${inFont}${lines('Hi Ben,', '', 'Lunch on Friday?', 'At noon.', '', 'Ana')}</div>`);
+    assert.ok(reply.startsWith(`${inFont}${lines('Friday works.', '', 'Ana')}</div><hr>`), reply);
+    assert.ok(forward.startsWith(`${inFont}${lines('For your review.', '', 'Ana')}</div><hr>`), forward);
     // What it quotes keeps its own.
     assert.equal(reply.split(mailFont).length, 2);
     for (const id of ids) assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
@@ -1661,10 +1661,10 @@ describe('a signature for each mailbox, kept in Homing', () => {
     for (const id of [fresh, reply, forward, signed]) assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
     assert.equal(microsoft.deliveredTo(ben).filter((one) => one.html.split('Project manager, Acme AS').length === 2).length, 3);
 
-    // Saved empty, there's none.
+    // Saved empty, there's none, so her name goes below the text instead.
     assert.deepEqual((await saveSignature(ana, place, '  \n')).body, { signature: null });
     const plain = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Plain', text: 'Hi' })).text)!;
-    assert.equal(microsoft.email(account, await draftOf(plain))!.html, `${inFont}${lines('Hi')}</div>`);
+    assert.equal(microsoft.email(account, await draftOf(plain))!.html, `${inFont}${lines('Hi', '', 'Ana')}</div>`);
     await close(w);
   });
 
@@ -1686,7 +1686,7 @@ describe('a signature for each mailbox, kept in Homing', () => {
     await close(w);
   });
 
-  test('a signature the text already ends with, near enough, isn’t added again, and with none saved, the assistant is told it’s added only if one is set', async () => {
+  test('a signature the text already ends with, near enough, isn’t added again, and the assistant is told Homing adds her signature, or her name with none saved', async () => {
     const w = await world();
     const { account, claude, ana, place } = w;
     const ben = `ben.${++n}@beta.test`;
@@ -1699,7 +1699,7 @@ describe('a signature for each mailbox, kept in Homing', () => {
     assert.equal(await text('Thanks!\n\nAna'), `${inFont}${lines('Thanks!', '', 'Ana Berg', 'Acme')}</div>`);
     const { tools } = await claude.client.listTools();
     const schema = JSON.stringify(tools.find((tool) => tool.name === 'act')!.inputSchema);
-    assert.equal(schema.split("Homing adds the user's signature if they set one").length - 1, 3);
+    assert.equal(schema.split("Homing adds the user's signature, or their name if they set none, so end with the sign-off alone").length - 1, 3);
     assert.doesNotMatch(schema, /Homing adds the user's signature"/);
     await close(w);
   });
@@ -1736,6 +1736,21 @@ describe('a signature for each mailbox, kept in Homing', () => {
     // What the card shows is what goes.
     const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: 'Friday works.\n\nMvh\nAna' })).text)!;
     assert.equal(microsoft.email(account, await draftOf(id))!.html, `${inFont}${lines('Friday works.', '', 'Mvh', '', 'Ana Berg', 'Project manager, Acme AS')}</div>`);
+    await close(w);
+  });
+
+  test('with no signature saved, her name in Homing goes below the text after one blank line, unless the text already ends with it or her first name', async () => {
+    const w = await world();
+    const { account, claude, ana } = w;
+    const ben = `ben.${++n}@beta.test`;
+    await admin`update people set name = ${'Ana  Berg\n'} where id = ${ana.id}`;
+    const card = async (written: string) => (await claude.card('approval', { proposal: proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: written })).text)! })).proposal!.send.text;
+    assert.equal(await card('Friday works.\n\nMvh'), 'Friday works.\n\nMvh\n\nAna Berg');
+    for (const written of ['Friday works.\n\nMvh\nAna Berg', 'Friday works.\n\nMvh\nAna', 'Friday works.\n\nBest,\nana berg']) assert.equal(await card(written), written, written);
+    assert.equal(await card('Friday works.\n\nMvh\nAnna'), 'Friday works.\n\nMvh\nAnna\n\nAna Berg');
+    // What the card shows is what goes.
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Hi', text: 'Friday works.\n\nMvh' })).text)!;
+    assert.equal(microsoft.email(account, await draftOf(id))!.html, `${inFont}${lines('Friday works.', '', 'Mvh', '', 'Ana Berg')}</div>`);
     await close(w);
   });
 

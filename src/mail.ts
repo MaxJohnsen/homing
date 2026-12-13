@@ -445,6 +445,14 @@ export function endsWithSignature(text: string, signature: string): boolean {
   return at >= 0 && words.filter((word) => following.has(word)).length * 2 > words.length;
 }
 
+/** Whether text's last line is only the first words of a line, such as the person's first name or whole name before "Ana Berg". */
+export function endsWithStartOf(text: string, line: string): boolean {
+  const written = text.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+  const last = wordsOf(written.slice(written.lastIndexOf('\n') + 1));
+  const first = wordsOf(line);
+  return last.length > 0 && last.every((word, index) => word === first[index]);
+}
+
 /**
  * The text above the signature Homing adds: without the empty lines that end it, and without a last
  * line that's only the start of the signature's first line, such as the person's first name below a
@@ -453,11 +461,7 @@ export function endsWithSignature(text: string, signature: string): boolean {
  */
 export function aboveSignature(text: string, signature: string): string {
   const written = text.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
-  const at = written.lastIndexOf('\n');
-  const last = wordsOf(written.slice(at + 1));
-  const first = wordsOf(linesOf(signature).split('\n')[0]);
-  const name = last.length > 0 && last.every((word, index) => word === first[index]);
-  return name ? written.slice(0, at + 1).replace(/\s+$/, '') : written;
+  return endsWithStartOf(written, linesOf(signature).split('\n')[0]) ? written.slice(0, written.lastIndexOf('\n') + 1).replace(/\s+$/, '') : written;
 }
 
 /** The text Homing writes with the signature's text below it after one empty line, as it shows the email. Line breaks as \n. */
