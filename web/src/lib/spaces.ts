@@ -47,6 +47,21 @@ export interface SpaceData extends SpaceSummary {
   model?: ModelStatement | null;
 }
 
+/** What deleting a space takes with it, as you see it, or why it can't be deleted. */
+export interface DeletionData {
+  /** Why it can't be deleted, such as others being able to open it, or null when it can. */
+  refused: string | null;
+  /** How many spaces in it, pages, documents and tasks go with it. */
+  spaces: number;
+  pages: number;
+  documents: number;
+  tasks: number;
+  /** The spaces you can open whose guidance includes its rules or one of its skills. */
+  includedIn: { id: string; name: string }[];
+  /** How many items you see elsewhere cite a source kept in it, and stay without it. */
+  citedElsewhere: number;
+}
+
 /** Your personal space first, then the others in the order they were made. */
 export function inOrder<T extends Pick<SpaceSummary, 'personal'>>(spaces: T[]): T[] {
   return [...spaces].sort((a, b) => Number(b.personal) - Number(a.personal));

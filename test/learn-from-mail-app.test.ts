@@ -402,7 +402,7 @@ test('Ana’s page moves to the space it belongs in, with its items, sources, ci
   assert.doesNotMatch((await claude.call('context', { request: 'Gunnar', space: `space:${minus1}` })).text, new RegExp(`page:${page}`));
   const shown = await ana.browser.json(`/api/pages/${page}`);
   assert.equal(shown.body.space.id, acme);
-  assert.deepEqual({ ...shown.body.moved, at: undefined }, { from: { id: minus1, name: 'Minus 1', personal: false }, agent: 'Claude', at: undefined });
+  assert.deepEqual({ ...shown.body.moved, at: undefined }, { from: { id: minus1, name: 'Minus 1', personal: false }, deleted: false, agent: 'Claude', at: undefined });
   // What changed lately shows what was learned, once, not the move: nothing on the page changed.
   const changes = await ana.browser.json('/api/changes');
   assert.equal(changes.body.changes.filter((change: { pageId: string }) => change.pageId === page).length, 1);

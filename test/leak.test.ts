@@ -540,7 +540,7 @@ for (const [layer, sql] of [
           assert.deepEqual((await skillsFor(s, intruder.space)).map((skill) => skill.pageId), [intruder.skill.pageId]);
           assert.equal(await readPage(s, target.skill.pageId), undefined);
           // Nor as a skill of their assistant's own: theirs, Homing's for their mailbox, and Homing's that everyone gets.
-          assert.deepEqual((await offeredSkills(s)).map((skill) => skill.name), [intruder.skill.name, 'learn-from-a-mailbox', 'onboard-a-project']);
+          assert.deepEqual((await offeredSkills(s)).map((skill) => skill.name), [intruder.skill.name, 'learn-from-a-mailbox', 'onboard-a-project', 'organize-a-space']);
           assert.equal(await offeredSkill(s, target.skill.pageId), undefined);
           const found = await search(s, target.skill.name.replaceAll('-', ' '));
           assert.ok(found.every((hit) => hit.spaceId === intruder.space || hit.spaceId === intruder.person.personalSpaceId));
@@ -1064,6 +1064,26 @@ describe('straight against the database', () => {
     }
   });
 
+  test('nobody deletes another client’s space, nor learns from trying whether it’s there', async () => {
+    const nowhere = crypto.randomUUID();
+    const tries = {
+      delete: (s: Session, space: string) => s.tx`select delete_space(${space}::uuid)`,
+      others: (s: Session, space: string) => s.tx`select space_others(${space}::uuid)`,
+    };
+    for (const { intruder, target } of attempts()) {
+      for (const principal of [{ ...intruder.person, direct: true as const }, { person: intruder.person.id, agent: 'Claude' }]) {
+        for (const [name, attempt] of Object.entries(tries)) {
+          const outcome = (space: string) => as(principal, (s) => attempt(s, space)).then(() => 'done', (error: { code?: string; message: string }) => [error.code, error.message]);
+          const theirs = await outcome(target.space);
+          assert.deepEqual(theirs, await outcome(nowhere), `${intruder.name}: ${name}`);
+          assert.equal(theirs[0], '42501', `${intruder.name}: ${name}`);
+        }
+      }
+      assert.equal((await admin`select count(*)::int from spaces where id = ${target.space}`)[0].count, 1);
+    }
+    await assertUntouched();
+  });
+
   test('nobody can put their own table in place of Homing’s', async () => {
     await assert.rejects(
       as(acme.person, (s) => s.tx`create temp table space_access (person_id uuid, space_id uuid, admin boolean)`),
@@ -1446,6 +1466,18 @@ describe('through the app’s endpoints', () => {
     ]);
   });
 
+  test('nobody deletes another client’s space, nor learns from what deleting it would take whether it’s there', async () => {
+    const nowhere = crypto.randomUUID();
+    for (const [intruder, target] of [[ben, ana], [ana, ben]]) {
+      for (const [path, body] of [['deletion', undefined], ['delete', {}]] as const) {
+        const theirs = await intruder.browser.json(`/api/spaces/${target.space}/${path}`, body);
+        assert.equal(theirs.status, 404, `${intruder.name}: ${path}`);
+        assert.deepEqual(theirs.body, (await intruder.browser.json(`/api/spaces/${nowhere}/${path}`, body)).body, `${intruder.name}: ${path}`);
+      }
+      assert.equal((await target.browser.json(`/api/spaces/${target.space}`)).status, 200);
+    }
+  });
+
   test('nobody finds, renames, uses, removes or disconnects another client’s connection, nor uses their own where they can’t open, and Homing’s list and what waits hold only their own', async () => {
     // Each one's mailbox needs them, so what waits has one to show.
     const both = [ana.connection.id, ben.connection.id];
@@ -1682,7 +1714,7 @@ describe('through an include', () => {
     const [anas, bens] = [await withSkills(homing, ana), await withSkills(homing, ben, assistants.chatgpt)];
     // Ana gets Acme's skill once, though it applies in Acme and in the lounge, and each gets Homing's that everyone gets.
     const homings = (await bens.skills.list()).skills.map((skill) => skill.uri);
-    assert.deepEqual(homings.map((address) => address.split('/')[3]), ['onboard-a-project']);
+    assert.deepEqual(homings.map((address) => address.split('/')[3]), ['onboard-a-project', 'organize-a-space']);
     assert.deepEqual((await anas.skills.list()).skills.map((skill) => skill.uri), [`skill://${invoice}/acme-invoice/SKILL.md`, ...homings]);
     const seen: unknown[] = [await bens.skills.list()];
     const address = `skill://${invoice}/acme-invoice/SKILL.md`;
@@ -1794,11 +1826,10 @@ describe('through the skills an assistant gets', () => {
     const learning = listings[2].skills.find((skill) => skill.frontmatter.name === 'learn-from-a-mailbox')!;
     const learn = { pageId: pageOf(learning.uri), name: 'learn-from-a-mailbox' };
     sessions[2].theirs.push(learn);
-    // And Homing's skill for onboarding a project, which everyone gets.
-    const onboarding = listings[0].skills.find((skill) => skill.frontmatter.name === 'onboard-a-project')!;
-    const onboard = { pageId: pageOf(onboarding.uri), name: 'onboard-a-project' };
-    for (const session of sessions) session.theirs.push(onboard);
-    const all = [status, pricing, diary, minutes, budget, learn, onboard];
+    // And Homing's skills for onboarding a project and organizing a space, which everyone gets.
+    const everyone = ['onboard-a-project', 'organize-a-space'].map((name) => ({ pageId: pageOf(listings[0].skills.find((skill) => skill.frontmatter.name === name)!.uri), name }));
+    for (const session of sessions) session.theirs.push(...everyone);
+    const all = [status, pricing, diary, minutes, budget, learn, ...everyone];
 
     for (const [n, { who, chat, theirs }] of sessions.entries()) {
       assert.deepEqual(listings[n].skills.map((skill) => skill.uri).sort(), theirs.map((skill) => `skill://${skill.pageId}/${skill.name}/SKILL.md`).sort(), who.name);

@@ -152,6 +152,96 @@ export async function archiveSpace(s: Session, spaceId: string, archived: boolea
   return { ...(await listSpaces(s)).find((candidate) => candidate.id === spaceId)!, changed };
 }
 
+/**
+ * Deletes an archived space for good, with everything in it and in the spaces in it (spec §1). Only
+ * its admin, directly, and only once nobody else can open it or a space in it. Says which space it
+ * was in, when the person can open that one.
+ */
+export async function deleteSpace(s: Session, spaceId: string): Promise<{ parentId: string | null }> {
+  // Held to the end, so who can open what holds from the checks to the delete.
+  await s.tx`select pg_advisory_xact_lock(hashtext('homing.space_access'))`;
+  const spaces = await listSpaces(s);
+  await deletable(s, spaces, spaceId);
+  const [{ parentId }] = await s.tx<{ parentId: string | null }[]>`select delete_space(${spaceId}::uuid) as parent_id`;
+  return { parentId: parentId && spaces.some((space) => space.id === parentId) ? parentId : null };
+}
+
+/** What deleting a space takes, as the person sees it, or why it can't be deleted. */
+export interface Deletion {
+  /** Why it can't be deleted, in words for the person, or null when it can. */
+  refused: string | null;
+  /** How many spaces in it, pages, documents and tasks go with it. */
+  spaces: number;
+  pages: number;
+  documents: number;
+  tasks: number;
+  /** The spaces outside it, that the person can open, whose guidance includes its rules or one of its skills. */
+  includedIn: { id: string; name: string }[];
+  /** How many items outside it, that the person sees, cite a source kept in it, and stay without it. */
+  citedElsewhere: number;
+}
+
+/** What deleting a space the person can open would take with it, or undefined when they can't open it. */
+export async function deletionOf(s: Session, spaceId: string): Promise<Deletion | undefined> {
+  const spaces = await listSpaces(s);
+  if (!spaces.some((space) => space.id === spaceId)) return undefined;
+  let refused: string | null = null;
+  try {
+    await deletable(s, spaces, spaceId);
+  } catch (error) {
+    if (!(error instanceof SpaceRefused)) throw error;
+    refused = error.message;
+  }
+  const me = personOf(s.principal) ?? null;
+  // It and the spaces in it, and of those, the ones the person can open.
+  const gone = () => s.tx`select space_subtree(${spaceId}::uuid)`;
+  const seen = () => s.tx`select id from spaces where id in (${gone()}) and id in (${accessibleSpaces(s)})`;
+  const [counts] = await s.tx<{ spaces: number; pages: number; documents: number; tasks: number }[]>`
+    select
+      (select count(*)::int from (${seen()}) x where x.id <> ${spaceId}::uuid) as spaces,
+      (select count(distinct c.page_id)::int from content c join pages p on p.id = c.page_id
+       where c.space_id in (${seen()}) and (c.private_to is null or c.private_to = ${me}::uuid)
+         and coalesce(p.type, '') not in ('guidance', 'skill', 'overview')) as pages,
+      (select count(*)::int from sources d
+       where d.space_id in (${seen()}) and d.name is not null and (d.private_to is null or d.private_to = ${me}::uuid) and document_current(d.id)) as documents,
+      (select count(*)::int from tasks t where t.space_id in (${seen()}) and (t.private_to is null or t.private_to = ${me}::uuid)) as tasks
+  `;
+  const includedIn = await s.tx<{ id: string; name: string; personal: boolean }[]>`
+    select distinct x.id, x.name, x.private_to is not null and x.parent_id is null as personal
+    from includes i join spaces x on x.id = i.space_id
+    where i.removed_at is null and i.space_id not in (${gone()}) and x.id in (${accessibleSpaces(s)})
+      and (i.private_to is null or i.private_to = ${me}::uuid)
+      and (i.space_included in (${gone()}) or i.skill_included in (select g.id from pages g where g.space_id in (${gone()})))
+    order by x.name
+  `;
+  // What's known elsewhere now, by the person, that rests on a source kept here, such as a page moved out.
+  const [{ citedElsewhere }] = await s.tx<{ citedElsewhere: number }[]>`
+    select count(distinct c.id)::int as cited_elsewhere
+    from citations n join content c on c.id = n.content_id join sources x on x.id = n.source_id
+    where x.space_id in (${gone()}) and c.space_id not in (${gone()}) and c.space_id in (${accessibleSpaces(s)})
+      and (c.private_to is null or c.private_to = ${me}::uuid)
+      and not exists (select from content newer where newer.supersedes = c.id and (newer.private_to is null or newer.private_to = ${me}::uuid))
+  `;
+  return { refused, ...counts, includedIn: includedIn.map(({ id, name, personal }) => ({ id, name: personal ? 'your personal space' : name })), citedElsewhere };
+}
+
+/** The space, if the person may delete it as the database checks it, or why not, in their words. */
+async function deletable(s: Session, spaces: Space[], spaceId: string): Promise<Space> {
+  const space = spaces.find((candidate) => candidate.id === spaceId);
+  if (!space) throw new SpaceRefused('missing', 'There’s no space there that you can open.');
+  if (space.privateTo !== null && space.parentId === null) throw new SpaceRefused('admin', 'Your personal space can’t be deleted.');
+  if (!space.admin) throw new SpaceRefused('admin', `Only ${space.name}’s admins delete it.`);
+  if (!space.archivedAt) {
+    const above = spaces.find((candidate) => candidate.id === space.archivedIn)?.name ?? 'the space above it';
+    throw new SpaceRefused('where', space.archived
+      ? `It’s archived with ${above}. To delete it on its own, reopen ${above} and archive ${space.name} itself.`
+      : `Archive ${space.name} before deleting it.`);
+  }
+  const [{ others }] = await s.tx<{ others: boolean }[]>`select space_others(${spaceId}::uuid) as others`;
+  if (others) throw new SpaceRefused('admin', `Others can open ${space.name} or a space in it, and have their own private side there, so it can’t be deleted.`);
+  return space;
+}
+
 /** "in Acme", "in your personal space" or "on its own": where a space sits. */
 function placeName(parent: Space | undefined, personal: Space | undefined): string {
   return parent ? `in ${parent === personal ? 'your personal space' : parent.name}` : 'on its own';

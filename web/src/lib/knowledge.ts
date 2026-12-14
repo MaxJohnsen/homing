@@ -91,8 +91,11 @@ export interface PageData {
   mentionedOn: { id: string; title: string }[];
   /** When it was archived and by whom, if it is. Archived by someone else before you could see the page, since then, by nobody named. */
   archived?: { at: string; by: Author; since: boolean } | null;
-  /** Where you last moved it from, by which assistant and when, if you did. Null for a space you can no longer open. */
-  moved?: { from: { id: string; name: string; personal: boolean } | null; agent: string | null; at: string } | null;
+  /**
+   * Where you last moved it from, by which assistant and when, if you did. Null for a space you can no
+   * longer open, and deleted when that space has since been deleted.
+   */
+  moved?: { from: { id: string; name: string; personal: boolean } | null; deleted?: boolean; agent: string | null; at: string } | null;
   /** Where it is, and how many people see what's shared there now. */
   space: { id: string; name: string; personal: boolean; private: boolean; people: number; above: boolean };
   items: ItemData[];
