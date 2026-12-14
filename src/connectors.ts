@@ -401,6 +401,12 @@ export interface InOrder {
    * still read in order.
    */
   search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date; where?: string }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean; where?: string } | Nowhere>;
+  /**
+   * Where each of these conversations stands now (`Standing`), by its id, for those it could tell
+   * within the bounds of one use: a conversation it couldn't, such as one with an item it couldn't
+   * place, is left out, and so are those it didn't get to.
+   */
+  standing?(access: Access, conversations: string[]): Promise<Map<string, Standing>>;
 }
 
 /** What a list by days gives of a kind whose items each have a moment, as `between` says. */
@@ -431,14 +437,23 @@ export type Waits = {
 } & ({ listed: Listed[] } | { events: ShownEvent[] });
 
 /**
- * An item as a list in order gives it: its envelope, its first words, and where it is there, such
- * as an email's folder by name, and whether its owner sent it, as the system keeps what they sent,
- * never by who it says it's from, which anyone can write. Listed by where, how the system itself
+ * An item as a list in order gives it: its envelope, with what it is for its owner, its first words,
+ * and where it is there, such as an email's folder by name. Listed by where, how the system itself
  * marks it for its owner, such as unread, flagged or replied to, which Homing shows as given and
  * never reads anything into. A mark is one of the connector's own fixed words, never text from the
  * system.
  */
-export type Listed = Found & { where: string | null; sent?: boolean; marks?: string[] };
+export type Listed = Found & { where: string | null; marks?: string[] };
+
+/**
+ * Where a conversation stands for the place's owner now, from its newest items anywhere in the
+ * place, drafts too, without what's never read: the newest that isn't a draft, which says whether
+ * they sent it, and their newest draft in it, not sent. Either may be missing, not both.
+ */
+export interface Standing {
+  newest?: Found;
+  draft?: Found;
+}
 
 /**
  * What's never read in a place, whoever asks, until its owner takes it off: senders by an address
@@ -520,6 +535,11 @@ export interface Envelope {
   audience: Audience;
   /** What it belongs with there, such as an email's conversation, by the system's id, where the kind has that. */
   conversation?: string | null;
+  /**
+   * What it is for the place's owner, where the system tells: sent by them, as the system keeps what
+   * they sent, never by who it says it's from, which anyone can write, or their draft, not sent.
+   */
+  own?: 'sent' | 'draft';
   /** How Homing words it, for a kind with more than one sort of item, such as a folder beside files. */
   words?: Pick<Words, 'item' | 'items' | 'anItem' | 'title' | 'author' | 'by' | 'keeps'>;
 }
@@ -565,6 +585,8 @@ export interface Item {
   files?: string[];
   /** Whether there's more of what it belongs with than Homing read, before what it read and after. Nothing goes on from those just before it. */
   moreRelated: { earlier: boolean; later: boolean };
+  /** Where what it belongs with stands now, for a kind that tells, such as an email's conversation (`Standing`). */
+  standing?: Standing;
   /**
    * What Homing says of it before anything from it, in Homing's own words: what it leaves out and why,
    * such as that it's private, so only when it is shows, or that what it says isn't its author's own.

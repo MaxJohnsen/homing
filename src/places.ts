@@ -11,7 +11,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
+import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Standing, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -716,6 +716,28 @@ export type SearchedIn = { listed: Listed[]; capped?: number; stopped?: boolean 
 /** Everything the system's own search finds for some words in one of the person's places, as listing it in order gives it, for their assistant. */
 export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: Place, words: string): Promise<SearchedIn> {
   return inOrder(broker, principal, place, 'search', ({ search }) => search && (async (access) => everywhere(await search(access, words, { asking: listAsking }))));
+}
+
+/** How long Homing looks at where a list's conversations stand, so it never holds up the list for long. */
+const standingTimeLimit = 3_000;
+
+/**
+ * Where each of these conversations in one of the person's places read in order stands now
+ * (InOrder.standing), for their assistant, as a use of its own, recorded as the list it's for, within
+ * a few seconds: those it could tell by then, by conversation. Never throws: a place that can't tell,
+ * or doesn't in time, tells nothing, and the list goes on without it.
+ */
+export async function standingsIn(broker: Broker, principal: AgentPrincipal, place: Place, conversations: string[], operation: Use['operation']): Promise<Map<string, Standing>> {
+  const connector = broker.connectors.get(place.connector);
+  const standing = kindOf(connector, place.kind)?.inOrder?.standing;
+  if (!connector?.ready || !standing || !conversations.length || place.status === 'needs attention' || !grants(place, kindOf(connector, place.kind)?.needs)) return new Map();
+  try {
+    return await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(standingTimeLimit), (access) => standing(access, [...new Set(conversations)]));
+  } catch (error) {
+    // Logged as any use's would be, where it's something to look into.
+    problemOf(connector, place, error);
+    return new Map();
+  }
 }
 
 /** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */

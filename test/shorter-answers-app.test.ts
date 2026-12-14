@@ -210,7 +210,7 @@ test('a list from a mailbox opens in under 700 characters, and still says it’s
   const { tools } = await claude.client.listTools();
   const act = tools.find((tool) => tool.name === 'act')!;
   const inputs = (act.inputSchema.properties as { input: { anyOf: { description?: string }[] } }).input.anyOf;
-  assert.match(inputs.find((one) => one.description?.startsWith('For mailbox.list: '))?.description ?? '', /\. Each line of a list of mail, .+ is one conversation: one email shows whether the user sent it or it arrived/);
+  assert.match(inputs.find((one) => one.description?.startsWith('For mailbox.list: '))?.description ?? '', /\. Each line of a list of mail, .+ is one conversation: one email shows whether the user sent it, it's their draft, not sent, or it arrived/);
   await claude.close();
 });
 

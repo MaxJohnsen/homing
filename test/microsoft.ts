@@ -34,7 +34,10 @@
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
 // documents. It counts every change it's asked for: translating ids and
-// searching change nothing.
+// searching change nothing. It takes a batch of up to 20 reads of a mailbox's
+// emails, each with its own headers, as Graph's JSON batching does, answers
+// them in an order of its own, and counts a batch as four requests under way
+// at once, as Graph sends a mailbox four of a batch's at a time.
 //
 // A mailbox can be written to, with Mail.ReadWrite: a draft, made as plain
 // text or HTML, with attachments or without, which a draft also takes one by
@@ -357,6 +360,16 @@ function textOf(html: string): string {
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&')
     .trim();
+}
+
+/** A JSON object, as a request's body holds one, or undefined for anything else. */
+function objectOf(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export class MicrosoftStandIn {
@@ -769,6 +782,8 @@ export class MicrosoftStandIn {
   readonly foldersListed: string[] = [];
   /** Every request to Graph, by the token it came with, as each arrived. */
   readonly requested: { token: string; method: string; path: string }[] = [];
+  /** Every request a batch held, by its URL within version 1.0, as each arrived. */
+  readonly batched: string[] = [];
   /** The paths of the requests to Graph made for an account, as each arrived. */
   requestsOf(account: Account): string[] {
     return this.requested.filter((one) => this.accessTokens.get(one.token)?.account.oid === account.oid).map((one) => `${one.method} ${one.path}`);
@@ -887,16 +902,17 @@ export class MicrosoftStandIn {
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Translating ids, searching and asking for free and busy times change nothing; any other post, a patch or a delete changes a mailbox or a calendar, and is counted.
+    // Translating ids, searching, asking for free and busy times and a batch of reads change nothing; any other post, a patch or a delete changes a mailbox or a calendar, and is counted.
     const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
     const searching = method === 'POST' && url.pathname === '/v1.0/search/query';
     const scheduling = method === 'POST' && url.pathname === '/v1.0/me/calendar/getSchedule';
-    const writing = (method === 'POST' || method === 'PATCH' || method === 'DELETE') && !translating && !searching && !scheduling;
-    if (method !== 'GET' && !translating && !searching && !scheduling && !writing && url.pathname.startsWith('/v1.0/')) {
+    const batching = method === 'POST' && url.pathname === '/v1.0/$batch';
+    const writing = (method === 'POST' || method === 'PATCH' || method === 'DELETE') && !translating && !searching && !scheduling && !batching;
+    if (method !== 'GET' && !translating && !searching && !scheduling && !batching && !writing && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
       return { status: 405, body: { error: { code: 'ErrorInvalidRequest' } } };
     }
-    if ((method === 'GET' || translating || searching || scheduling || writing) && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating || searching || scheduling || batching || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
       this.requested.push({ token: String(req.headers.authorization ?? '').replace(/^Bearer /, ''), method, path: url.pathname });
       if (writing) this.asked.changes++;
@@ -941,21 +957,28 @@ export class MicrosoftStandIn {
       }
       // A folder's own emails are listed as the mailbox's are; anything else under a folder is the folder.
       const folders = url.pathname.startsWith('/v1.0/me/mailFolders/') && !/^\/v1\.0\/me\/mailFolders\/[^/]+\/messages$/.test(url.pathname);
-      if (folders || translating || url.pathname.startsWith('/v1.0/me/messages') || url.pathname.startsWith('/v1.0/me/mailFolders/')) {
+      if (folders || translating || batching || url.pathname.startsWith('/v1.0/me/messages') || url.pathname.startsWith('/v1.0/me/mailFolders/')) {
         if ((folders || translating) && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
         const { oid } = held.account;
-        this.underWay.set(oid, (this.underWay.get(oid) ?? 0) + 1);
+        let text = '';
+        if (translating || batching || writing) for await (const chunk of req) text += chunk;
+        // As Graph, which sends a mailbox four of a batch's requests at once.
+        const weight = batching ? Math.min(4, Math.max(1, (objectOf(text)?.requests as unknown[] | undefined)?.length ?? 1)) : 1;
+        this.underWay.set(oid, (this.underWay.get(oid) ?? 0) + weight);
         this.atOnce.set(oid, Math.max(this.atOnce.get(oid) ?? 0, this.underWay.get(oid)!));
         this.answering++;
         // Under way while it's slow; it answers at once after that.
         const delay = this.slowness.get(oid) ?? 0;
         if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-        this.underWay.set(oid, this.underWay.get(oid)! - 1);
+        this.underWay.set(oid, this.underWay.get(oid)! - weight);
         this.answering--;
-        let text = '';
-        if (translating || writing) for await (const chunk of req) text += chunk;
         const prefer = [req.headers.prefer ?? ''].flat().join(', ');
         if (writing) return this.write(held.account, method, url, text, prefer);
+        if (batching) {
+          const answer = this.batch(held.account, text);
+          const bad = this.badly.get(held.account.oid);
+          return answer.status === 200 && bad?.only.test(url.pathname) ? { ...answer, badly: bad.how } : answer;
+        }
         if (this.onFetch && /^\/v1\.0\/me\/messages\/[^/]+\/attachments\/[^/]+$/.test(url.pathname)) {
           const what = this.onFetch;
           this.onFetch = undefined;
@@ -1033,6 +1056,29 @@ export class MicrosoftStandIn {
           .reverse(),
       },
     };
+  }
+
+  /**
+   * A batch of requests, as Graph's JSON batching takes one: 1 to 20, each with an id of its own, a
+   * method, a URL within version 1.0 and its own headers, answered in an order of Graph's, each by its
+   * id with its status and body. Homing asks only to read its mailbox's emails this way.
+   */
+  private batch(account: Account, text: string): { status: number; body: unknown } {
+    const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
+    const requests = objectOf(text)?.requests;
+    if (!Array.isArray(requests) || requests.length < 1 || requests.length > 20) return bad;
+    const ids = new Set<string>();
+    const responses: { id: string; status: number; headers: Record<string, string>; body: unknown }[] = [];
+    for (const request of requests as ({ id?: unknown; method?: unknown; url?: unknown; headers?: Record<string, unknown> } | null)[]) {
+      if (typeof request?.id !== 'string' || ids.has(request.id) || typeof request.url !== 'string' || !request.url.startsWith('/')) return bad;
+      ids.add(request.id);
+      this.batched.push(request.url);
+      const answer = request.method === 'GET' && request.url.startsWith('/me/messages')
+        ? this.mail(account, new URL(`/v1.0${request.url}`, this.url), String(request.headers?.Prefer ?? request.headers?.prefer ?? ''))
+        : bad;
+      responses.push({ id: request.id, status: answer.status, headers: { 'content-type': 'application/json' }, body: answer.body });
+    }
+    return { status: 200, body: { responses: responses.reverse() } };
   }
 
   /** Graph's messages, as far as Homing uses them: search, one email, its thread, its attachments' names, and the mailbox by when its emails arrived. */
