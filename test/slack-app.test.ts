@@ -1195,23 +1195,23 @@ describe('setting up Slack for a workspace from Connections', () => {
     const page = (await ask(`/api/spaces/${space}/connections`)).connectors.find((connector: { id: string }) => connector.id === 'slack').byPerson.setUp.page as string;
     const app = slack.createApp(workspace, page);
     const secrets = [app.clientSecret];
-    const started = await ask(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: app.clientSecret });
-    // The attempt keeps which app, never its secret.
+    // Each attempt keeps which app, never its secret, while she's on Slack's page.
+    const attempted: string[] = [];
     const attempts = async () => (await authDb<{ value: string }[]>`select value from auth.verification where identifier like 'homing-connect:%'`).map((row) => row.value);
+    const signIn = async (started: { url: string }, options: { expired?: boolean } = {}) => {
+      attempted.push(...await attempts());
+      const callback = new URL(slack.signIn(started.url, person, options));
+      answers.push((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location') ?? '');
+    };
+    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: app.clientSecret }));
     const [registration] = await registrationsOf(ana);
-    assert.ok((await attempts()).some((value) => JSON.parse(value).registration === registration));
-    const callback = new URL(slack.signIn(started.url, person));
-    answers.push((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location') ?? '');
-
-    // Slack refuses the old one once she regenerates it there, and a sign-in that expired fails.
+    assert.ok(attempted.some((value) => JSON.parse(value).registration === registration));
+    // A sign-in that expired fails, and once she regenerates the secret in Slack, Slack refuses the old one.
+    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { registration }), { expired: true });
     secrets.push(slack.regenerate(app));
-    for (const options of [{}, { expired: true }]) {
-      const again = await ask(`/api/spaces/${space}/connections/slack`, { registration });
-      const backAgain = new URL(slack.signIn(again.url, person, options));
-      answers.push((await ana.browser.fetch(backAgain.pathname + backAgain.search)).headers.get('location') ?? '');
-    }
+    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { registration }));
+    assert.deepEqual(answers.filter((answer) => answer.startsWith('/spaces/')), ['connected', 'expired', 'app'].map((outcome) => `/spaces/${space}/connections?connection=${outcome}`));
     for (const path of [`/api/spaces/${space}/connections`, '/api/connections']) await ask(path);
-    const attempted = await attempts();
     // In the database, the one column it's in is the sealed one, where it doesn't open without Homing's secret.
     const columns = await admin<{ schema: string; table: string; column: string; type: string }[]>`
       select c.table_schema as schema, c.table_name as table, c.column_name as column, c.data_type as type
