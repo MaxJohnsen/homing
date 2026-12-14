@@ -16,7 +16,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { removeSkill, saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, createSpace } from '../src/spaces.ts';
 import { Assistant, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -235,7 +235,7 @@ test('a skill opens only at the address its entry gives, and one near it answers
 /** Someone connects their work mailbox in a space, all the way through Microsoft's page. */
 async function connectMailbox(who: Member, space: string) {
   const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.name.toLowerCase()}.${crypto.randomUUID()}@acme.test`, name: `${who.name} Berg` };
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
 }

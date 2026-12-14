@@ -14,7 +14,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, until, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, until, type Member, startConnecting, placesOf } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn, type StandInTool } from './service.ts';
 
@@ -66,15 +66,15 @@ async function connected(tools = linearTools()) {
     await addMember(s, acme, cara.id);
     return acme;
   });
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
   const callback = new URL(await linear.signIn(started.body.url as string));
   assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
-  const [place] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { id: string }[];
+  const [place] = await placesOf(ana, acme);
   const claude = await assistantOf(ana);
   const carasClaude = await assistantOf(cara);
   linear.reset();
   linear.tools = tools;
-  return { ana, cara, acme, place: place.id, claude, carasClaude };
+  return { ana, cara, acme, place: place.id, connection: place.connection.id, claude, carasClaude };
 }
 
 /** Someone's Claude, which shows the approval card, and calls the card's own tools as the card does when they press a button. */
@@ -154,13 +154,13 @@ test('a tool that changes something, asked before Ana allowed it, waits for her 
 
 test('read runs only what Ana lets run at once: for any other tool it proposes nothing, asks Linear nothing, and says service.run asks her', async () => {
   const w = await connected();
-  const { ana, acme, place, claude } = w;
+  const { ana, acme, place, connection, claude } = w;
   const read = await claude.client.callTool({ name: 'read', arguments: { ref: `service:${place}:save_issue`, input: issue } });
   const text = read.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
   assert.deepEqual([read.isError, read.structuredContent], [true, undefined]);
   assert.equal(
     text,
-    `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing, at ${new URL(`/spaces/${acme}/connections`, homing.url)}. ` +
+    `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing, at ${new URL(`/connections/${connection}`, homing.url)}. ` +
       `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card or at the link it gives.`,
   );
   // A reference that carries its arguments names them, for service.run to take.

@@ -17,7 +17,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, connectedIn } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -43,10 +43,10 @@ const work = (who: string): Account => ({ tenant: '7d2b1c9e-0000-4000-8000-00000
 /** Someone connects an account in a space through Microsoft's page, then lets Homing act for them, which brings its calendar. */
 async function connect(who: Member, space: string, account: Account): Promise<string> {
   const back = async (body: Record<string, unknown>) => {
-    const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+    const started = await startConnecting(who, 'microsoft-365', space, body);
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
-    assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), connectedIn(space, body));
   };
   await back({});
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.oid} and revoked_at is null`;
@@ -807,7 +807,7 @@ test('days that aren’t days, until before from, more than 62 days, and neither
 
 test('a place that needs attention, or doesn’t answer in time, says so in one line, and the rest still answers', async () => {
   const { ana, acme, account, connection, events, claude, carasClaude } = await world();
-  const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+  const link = new URL(`/connections/${connection}`, homing.url).toString();
   await as({ person: ana.id, direct: true }, (s) => addTask(s, { spaceId: acme, title: 'Send Gunnar the signed budget', due: '2027-01-05' }));
 
   // Slow mail: a search by words waits 2.5 seconds for it, and one by days, which may take a few requests in turn, 10.

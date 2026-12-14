@@ -12,7 +12,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, placesOf } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn, type StandInTool } from './service.ts';
 import { readingMarked, readingTools } from '../web/src/lib/service-tools.ts';
@@ -68,10 +68,10 @@ async function connected(tools = linearTools(), on = homing) {
   linear.tools = tools;
   const ana = await member(on.url, 'Ana');
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
   const callback = new URL(await linear.signIn(started.body.url as string));
   assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
-  const [place] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { id: string }[];
+  const [place] = (await placesOf(ana, acme)) as { id: string }[];
   const assistant = new Assistant(on.url);
   await assistant.connect(ana.browser);
   const claude = await assistant.open();
@@ -354,7 +354,7 @@ test('Homing’s tools/list is the same size whatever is connected', async () =>
   const before = await size();
   linear.tools = Array.from({ length: 400 }, (_, n) => ({ name: `tool_${n}`, description: 'A tool', onlyReads: true }));
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
   const callback = new URL(await linear.signIn(started.body.url as string));
   await ana.browser.fetch(callback.pathname + callback.search);
   assert.equal(await size(), before);
@@ -466,7 +466,7 @@ test('a sign-in that ended says the user must sign in again, not that the servic
     const said = await claude.call('read', asked);
     assert.equal(said.failed, true);
     assert.ok(said.text.includes('needs them to sign in to'), said.text);
-    assert.ok(said.text.includes(`/spaces/${acme}/connections`), said.text);
+    assert.ok(said.text.includes(`/connections/${connection}`), said.text);
   }
   assert.deepEqual((await ana.browser.json(`/api/places/${place}/tools`)).body, { problem: 'sign in' });
   assert.deepEqual(linear.called, []);
@@ -507,15 +507,15 @@ test('what Ana accepted holds in every place of the same service: one added here
 
   // Added to Beta later, through Add it here: it runs at once there too.
   const beta = await as(ana, (s) => createSpace(s, { name: 'Beta' }));
-  assert.equal((await ana.browser.json(`/api/spaces/${beta}/connections/service`, { use: connection })).status, 200);
-  const [{ id: there }] = (await ana.browser.json(`/api/spaces/${beta}/connections`)).body.places as { id: string }[];
+  assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces`, { spaces: [beta] })).status, 200);
+  const [{ id: there }] = (await placesOf(ana, beta)) as { id: string }[];
   assert.notEqual(there, place);
   assert.equal((await ask(there)).failed, false);
 
   // Removed from Acme and added again: still accepted.
   assert.equal((await ana.browser.json(`/api/places/${place}/remove`, {})).status, 200);
-  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/service`, { use: connection })).status, 200);
-  const [{ id: again }] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { id: string }[];
+  assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces`, { spaces: [acme] })).status, 200);
+  const [{ id: again }] = (await placesOf(ana, acme)) as { id: string }[];
   assert.notEqual(again, place);
   assert.equal((await ask(again)).failed, false);
   assert.deepEqual(linear.called, ['get_issue', 'get_issue']);

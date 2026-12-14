@@ -14,7 +14,7 @@ import { createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, listingWith } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -23,7 +23,7 @@ let homing: Homing;
 
 before(async () => {
   ledger = new Ledger({ waiting: true });
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), connectors: [ledger.connector], ...testAssistants });
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), connectors: [ledger.connector], catalog: listingWith({ id: 'ledger', name: 'Ledger' }), ...testAssistants });
 });
 
 after(() => homing.close());
@@ -42,7 +42,7 @@ async function world(companies: string[]) {
 
 /** Someone connects their Ledger account in a space and chooses each company it reaches there. Their places, in the companies' order. */
 async function connectLedger(who: Member, space: string, account: ReturnType<Ledger['account']>): Promise<string[]> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/ledger`, {});
+  const started = await startConnecting(who, 'ledger', space);
   const callback = new URL(ledger.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.id} and revoked_at is null`;

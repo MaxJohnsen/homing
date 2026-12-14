@@ -2,12 +2,14 @@ import { ChevronRight } from 'lucide-react';
 import { cn } from 'cn';
 import welcome from '@/assets/illustrations/welcome.png';
 import { ago, capitalize, count, focusRing, ScreenHeader } from '@/components/screen';
+import type { YoursData } from '@/lib/connections';
 import type { ChangeData } from '@/lib/knowledge';
 import { eitherOf, placeOf, requestedChange, wantsTo, type RequestData, type WaitingData } from '@/lib/proposals';
 import { Link } from '@/lib/router';
 import type { SpaceSummary } from '@/lib/spaces';
 import { CopyAddress } from '@/screens/account';
 import { ArchivedNote, ChangeList, IncludeArchived, onlyArchived, useArchivedToggle, type ArchivedChanges } from '@/screens/changes';
+import { NeedsYouRow, type SignInAgain } from '@/screens/your-connections';
 
 /** What Home needs: what waits for you, and whether an assistant is connected yet. */
 export interface HomeData {
@@ -25,6 +27,8 @@ export interface HomeData {
   archivedChanges?: boolean;
   /** What changed in archived spaces and pages shows too. */
   withArchived?: boolean;
+  /** Your connections that need you, such as to sign in again. */
+  connections?: YoursData[];
 }
 
 const shown = 3;
@@ -34,21 +38,24 @@ const shown = 3;
  * who has just joined is helped to connect their assistant. The sidebar is the way to your spaces,
  * so Home doesn't list them.
  */
-export function Home({ data, recent = [], now, onArchived, updating = false }: {
+export function Home({ data, recent = [], now, onArchived, updating = false, signInAgain }: {
   data: HomeData;
   recent?: SpaceSummary[];
   now?: Date;
   onArchived?: (include: boolean) => void;
   /** The changes shown are the last ones, while the next are on their way. */
   updating?: boolean;
+  signInAgain?: SignInAgain;
 }) {
   const { waiting } = data;
   const archived = useArchivedToggle({ archived: data.archivedChanges, withArchived: data.withArchived, onArchived }, updating);
+  const needing = <ConnectionsNeedingYou connections={data.connections ?? []} signInAgain={signInAgain} />;
   if (waiting.length > 0) {
     return (
       <>
         <ScreenHeader title={waiting.length === 1 ? 'One change is waiting for you' : `${count(waiting.length, 'change', 'changes')} are waiting for you`} />
         <WaitingList waiting={waiting} now={now} />
+        {needing}
         <RecentSpaces spaces={recent} />
         <WhatChanged changes={data.changes ?? []} more={data.moreChanges} now={now} {...archived} />
         <YourRequests requests={data.requests ?? []} now={now} />
@@ -61,6 +68,7 @@ export function Home({ data, recent = [], now, onArchived, updating = false }: {
     return (
       <>
         <ScreenHeader title="What changed" meta="Nothing is waiting for you. This is what’s new in your spaces." below={<ArchivedNote {...archived} />} />
+        {needing}
         <RecentSpaces spaces={recent} />
         <WhatChanged changes={data.changes} more={data.moreChanges} now={now} heading={false} {...archived} />
         <YourRequests requests={data.requests ?? []} now={now} />
@@ -74,6 +82,7 @@ export function Home({ data, recent = [], now, onArchived, updating = false }: {
         meta="When your assistant proposes a change that needs your approval, it waits here."
         below={<IncludeArchived {...archived} />}
       />
+      {needing}
       <RecentSpaces spaces={recent} />
       <YourRequests requests={data.requests ?? []} now={now} />
     </>
@@ -101,6 +110,25 @@ function WhatChanged({ changes, more, now, heading = true, ...archived }: { chan
           )}
           <IncludeArchived {...archived} />
         </div>
+      )}
+    </section>
+  );
+}
+
+/** Your connections that need you, after what waits: at most three, and how many more, in Connections. */
+function ConnectionsNeedingYou({ connections, signInAgain }: { connections: YoursData[]; signInAgain?: SignInAgain }) {
+  if (connections.length === 0) return null;
+  const more = connections.length - shown;
+  return (
+    <section aria-label="Connections that need you" className="-mt-4 flex flex-col gap-2">
+      <ul className="flex flex-col gap-2">
+        {connections.slice(0, shown).map((connection) => <NeedsYouRow key={connection.id} connection={connection} signInAgain={signInAgain} />)}
+      </ul>
+      {more > 0 && (
+        <p className="px-1 text-base">
+          And {more} more in{' '}
+          <Link href="/connections" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>Connections</Link>.
+        </p>
       )}
     </section>
   );

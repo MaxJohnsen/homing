@@ -16,7 +16,7 @@ import { addSource, createPage, foldItems, search, supersedeItem, writeItem } fr
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, importAgain, importInto, member, refused, share, until, type Member } from './helpers.ts';
+import { admin, as, db, importAgain, importInto, member, refused, share, until, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -52,7 +52,7 @@ async function world() {
   });
   const beta = await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
   const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${++n}@acme.test`, name: 'Ana Berg' };
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/microsoft`, {});
+  const started = await startConnecting(ana, 'microsoft-365', acme);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await ana.browser.fetch(callback.pathname + callback.search);
   const [{ place }] = await admin<{ place: string }[]>`select p.id as place from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id}`;

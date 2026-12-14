@@ -13,7 +13,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, until } from './helpers.ts';
+import { admin, as, db, member, until, startConnecting, listingWith } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -43,7 +43,7 @@ const chat: Connector = {
 let homing: Homing;
 
 before(async () => {
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, connectors: [chat], ...testAssistants });
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, connectors: [chat], catalog: listingWith({ id: 'ledger', name: 'Ledger' }), ...testAssistants });
 });
 
 after(async () => {
@@ -54,7 +54,7 @@ test('a kind whose items have no title lists each by its first words, says where
   const ana = await member(homing.url, 'Ana');
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
   const account = ledger.account('Ana', ['Acme team']);
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/ledger`, {});
+  const started = await startConnecting(ana, 'ledger', acme);
   const callback = new URL(ledger.signIn(started.body.url as string, account));
   await ana.browser.fetch(callback.pathname + callback.search);
   const [{ id: connection }] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and account = ${account.id} and revoked_at is null`;

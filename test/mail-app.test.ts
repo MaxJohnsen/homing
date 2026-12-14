@@ -19,7 +19,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { vault } from '../src/vault.ts';
 import { addMember, createSpace, removeMember } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, share, until, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, share, until, type Member, startConnecting, connectionPage } from './helpers.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -49,7 +49,7 @@ const work = (who: string): Account => ({
 
 /** Someone connects an account in a space, all the way through Microsoft's page. Returns the connection's id. */
 async function connect(who: Member, space: string, account: Account): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
@@ -414,7 +414,7 @@ describe('a mailbox Homing can’t use gives no mail, and says so to its owner o
     const { acme, account, place, gunnar, claude, carasClaude } = await world();
     microsoft.refuse(account);
     microsoft.expireAccess();
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = await connectionPage(homing.url, place);
     const found = (await claude.call('search', { query: 'Gunnar' })).text;
     assert.equal(found, `Nothing in Homing matches.\n\nThe user's mailbox ${account.address} needs them to sign in to Microsoft again in Homing, at ${signIn}, before Homing can search it.`);
     // From then on Homing doesn't try, and context says what it needs.

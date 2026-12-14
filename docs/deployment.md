@@ -77,7 +77,7 @@ A record keeps at most 16 KB of the shape of what was asked; a larger one is kep
 
 ## Microsoft 365
 
-People connect their mailbox from a space's Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
+People connect their mailbox from Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
 
 That approval is enforced by Homing, not by Microsoft: once someone lets Homing act, Microsoft lets Homing's app registration organize, send and delete in their mailbox and change their calendar. Whoever controls your Homing's server, its secrets or its database could therefore send mail and invitations, or delete, as them. Keep operator access as tight as the mail itself. In Claude.ai, Send on the card rests, as every decision there does, on Claude keeping the card's buttons from the model; other assistants give the person a link to Homing's own page instead. Homing sends a draft or an invitation once and never repeats a send, except once after Microsoft refused the request's token as invalid (`401 InvalidAuthenticationToken`), which it renews first; Microsoft didn't take that request, so nothing goes twice.
 
@@ -112,7 +112,7 @@ That approval is enforced by Homing, not by Microsoft: once someone lets Homing 
 
    Then `docker compose up -d`. Homing won't start with a Microsoft setting it can't use, and says which.
 
-Without these settings, a space's Connections tells whoever looks after Homing how to set it up, and everyone else that nothing can be connected yet.
+Without these settings, Microsoft 365 isn't in Homing's list of services, and whoever looks after Homing is told at its end that it shows once Homing is set up for it.
 
 ### For an organization
 
@@ -127,7 +127,7 @@ Revoking an account in Homing deletes Homing's sign-in for it. Someone who also 
 
 ## Slack
 
-People connect their Slack account from a space's Connections. For that, your Homing needs a Slack app of its own, created inside the workspace it serves. Homing uses it as the person who connected: it reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events.
+People connect their Slack account from Connections. For that, your Homing needs a Slack app of its own, created inside the workspace it serves. Homing uses it as the person who connected: it reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events.
 
 1. Open [api.slack.com/apps?new_app=1](https://api.slack.com/apps?new_app=1), choose "From a manifest", pick your workspace, and paste this with your own address:
 
@@ -177,7 +177,7 @@ Slack's terms count an app that connects to a paid product as commercially distr
 
 ## GitHub
 
-People connect a GitHub account from a space's Connections and add a repository to the space. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files, beyond holding their text in memory for a while to search them (below).
+People connect a GitHub account from Connections and add repositories to the spaces they're for. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files, beyond holding their text in memory for a while to search them (below).
 
 1. On GitHub, under Settings, Developer settings, GitHub Apps, choose New GitHub App.
    - **Name:** Homing, or what people know your Homing as.
@@ -211,8 +211,9 @@ To search, Homing holds a repository's text in memory for ten minutes after its 
 
 ## Other services
 
-People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from a space's Connections, by the server's address. Nothing needs setting up, and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
+People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from Connections: from Homing's list of services, or by the server's address. Nothing needs setting up, and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
 
+- **The list of services.** Microsoft 365, Slack and GitHub show in it only once this Homing is set up for them, above. The others need nothing.
 - **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT. Each request Homing makes to a service's server says it comes from Homing, with `User-Agent: Homing (+https://homing.place)`, and nothing about the person or your Homing.
 - **A server that takes only apps registered with it,** and lets apps register themselves, gets one registration from your Homing, made when the first person connects to it and used by everyone after. A server that takes only apps registered in advance, such as Asana's or Slack's, can't be connected: Homing says so when someone tries.
 - **A server that forgets your Homing's registration,** and says so only on its own sign-in page, keeps sending people to an error there. Delete the rows in `registrations` whose `tenant` is its issuer, such as with `docker compose exec db psql -U homing`, and the next person who signs in there registers Homing again.

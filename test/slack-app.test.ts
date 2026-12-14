@@ -16,7 +16,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { slackConnector } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, member, db, until, type Member } from './helpers.ts';
+import { admin, as, member, db, until, type Member, startConnecting, placesOf, listingWith } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { SlackStandIn, type Person } from './slack.ts';
 
@@ -34,6 +34,7 @@ before(async () => {
     authDatabase: inTestDatabase(authDatabaseUrl),
     slack: slack.settings(),
     connectors: [slackConnector(rotating.settings(), 'rotating')],
+    catalog: listingWith({ id: 'rotating', name: 'Slack' }),
     ...testAssistants,
   });
 });
@@ -57,7 +58,7 @@ type Session = Awaited<ReturnType<Assistant['open']>>;
 
 /** Someone connects their Slack account in a space, all the way through Slack's page. Returns the connection's id. */
 async function connect(who: Member, space: string, person: Person): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
+  const started = await startConnecting(who, 'slack', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(slack.signIn(started.body.url as string, person));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
@@ -123,9 +124,8 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   // Connecting adds her chat, on her private side of Acme, and the account is her workspace and her id there.
   const [stored] = await admin`select c.provider, c.tenant, c.account, c.address, c.name, p.kind, p.resource, p.private_to from connections c join places p on p.connection_id = c.id where c.id = ${connection}`;
   assert.deepEqual(stored, { provider: 'slack', tenant: w.workspace.id, account: people.ana.id, address, name: 'Ana Berg', kind: 'chat', resource: people.ana.id, privateTo: ana.id });
-  const [shown] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places;
+  const [shown] = (await placesOf(ana, acme));
   assert.deepEqual([shown.kind, shown.connection.service, shown.connection.provider, shown.connection.address, shown.connection.can], ['chat', 'Slack', 'slack', address, ['read messages']]);
-  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.slack, true);
 
   // Context says what Homing reaches there, and only that: reading by reference.
   const context = (await claude.call('context', { request: 'What happened to the review?', space: `space:${acme}` })).text;
@@ -174,7 +174,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
     const theirs = (await someone.call('context', { request: 'What happened to the review?', space: `space:${space}` })).text;
     assert.doesNotMatch(theirs, new RegExp(`slack|chat|${address}`, 'i'));
   }
-  assert.deepEqual((await cara.browser.json(`/api/spaces/${acme}/connections`)).body.places, []);
+  assert.deepEqual((await placesOf(cara, acme)), []);
 
   // Each read was recorded, as reading, for Ana's assistant; nothing Slack or Homing holds of the sign-in went anywhere.
   const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection}`;
@@ -941,7 +941,7 @@ describe('each way Slack refuses or answers badly gives Ana one sentence, and ne
     const w = await world();
     const { acme, place, channel, review, connection, claude, address } = w;
     slack.revoke(w.people.ana);
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = new URL(`/connections/${connection}`, homing.url).toString();
     const needsHer = { failed: true, text: `The user's chat ${address} needs them to sign in to Slack again in Homing, at ${signIn}, before Homing can read it.` };
     const checks = slack.asked['auth.test'] ?? 0;
     assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` }), needsHer);
@@ -1032,7 +1032,7 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     const workspace = slack.workspace('nordic');
     const person = slack.person(workspace, 'Ana Berg');
     const start = async (connector = 'slack') => {
-      const started = await ana.browser.json(`/api/spaces/${space}/connections/${connector}`, {});
+      const started = await startConnecting(ana, connector, space);
       assert.equal(started.status, 200, JSON.stringify(started.body));
       return started.body.url as string;
     };
@@ -1048,29 +1048,29 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     assert.equal(address.searchParams.get('user_scope'), 'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read');
     assert.equal(address.searchParams.get('redirect_uri'), new URL('/connections/slack/callback', homing.url).toString());
 
-    assert.equal(await back(slack.decline(await start())), `/spaces/${space}/connections?connection=declined`);
+    assert.equal(await back(slack.decline(await start())), `/connections/add/slack?connection=declined&space=${space}`);
     assert.equal(await count(), 0);
 
     const first = slack.signIn(await start(), person);
     const again = new URL(slack.signIn(await start(), person));
     assert.equal(await back(first), `/spaces/${space}/connections?connection=connected`);
     again.searchParams.set('code', new URL(first).searchParams.get('code')!);
-    assert.equal(await back(again.toString()), `/spaces/${space}/connections?connection=expired`);
+    assert.equal(await back(again.toString()), `/connections/add/slack?connection=expired&space=${space}`);
     assert.equal(await count(), 1);
 
     // An app whose token rotation was turned on: Homing's settings to fix, and its token isn't kept.
     const elsewhere = rotating.workspace('rotating');
-    assert.equal(await back(rotating.signIn(await start('rotating'), rotating.person(elsewhere, 'Ana Berg'))), `/spaces/${space}/connections?connection=failed`);
+    assert.equal(await back(rotating.signIn(await start('rotating'), rotating.person(elsewhere, 'Ana Berg'))), `/connections/add/rotating?connection=failed&space=${space}`);
     assert.match(logged.join('\n'), /connections: Slack refused this Homing itself \(Slack refused oauth\.v2\.access: token_rotation\)\. Check SLACK_CLIENT_ID and SLACK_CLIENT_SECRET, and that the Slack app has token rotation off/);
     assert.equal(await count(), 1);
 
     // Slack granting less than Homing asked for connects nothing it couldn't use.
-    assert.equal(await back(slack.signIn(await start(), person, { without: ['users:read'] })), `/spaces/${space}/connections?connection=failed`);
+    assert.equal(await back(slack.signIn(await start(), person, { without: ['users:read'] })), `/connections/add/slack?connection=failed&space=${space}`);
     assert.match(logged.join('\n'), /connections: connecting a Slack account failed \(Slack refused oauth\.v2\.access: scopes_not_granted\)/);
     assert.equal(await count(), 1);
 
     const enterprise = slack.person(slack.workspace('grid'), 'Ana Berg');
-    assert.equal(await back(slack.signIn(await start(), enterprise, { enterprise: true })), `/spaces/${space}/connections?connection=organization`);
+    assert.equal(await back(slack.signIn(await start(), enterprise, { enterprise: true })), `/connections/add/slack?connection=organization&space=${space}`);
     assert.equal(await count(), 1);
     for (const secret of [...slack.issued, ...rotating.issued]) for (const text of logged) assert.ok(!text.includes(secret));
   });

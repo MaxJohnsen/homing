@@ -127,7 +127,7 @@ function notRun(service: string, asked: Asked): string {
     const minutes = Math.max(1, Math.ceil(asked.wait / 60_000));
     return `Homing asked your services as often as it does in an hour, so it didn’t ask ${service} now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. Nothing ran.`;
   }
-  if (asked.problem === 'needs attention' || asked.problem === 'withdrawn') return `Sign in to ${service} again in the space’s Connections first. Nothing ran.`;
+  if (asked.problem === 'needs attention' || asked.problem === 'withdrawn') return `Sign in to ${service} again in Connections, in Homing, first. Nothing ran.`;
   if (asked.problem === 'not set up') return `This Homing isn’t set up to reach ${service} any more, so nothing ran.`;
   return `${service} didn’t answer, so nothing ran. Try again in a moment.`;
 }
