@@ -11,7 +11,7 @@ import { RuleReach } from '@/components/rule-reach';
 import { parentOf, SpaceFields, type SpaceDraft } from '@/components/space-fields';
 import { Avatar, dateOf, focusRing } from '@/components/screen';
 import { restsOn } from '@/lib/knowledge';
-import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type RunData, type SendData, type TaskShareData } from '@/lib/proposals';
+import { placeOf, precedenceOf, type IncludeData, type MoveData, type MovedRule, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type RunData, type SendData, type TaskShareData } from '@/lib/proposals';
 
 /**
  * The exact change an assistant proposed, as the decision page and the card show it: a new rule
@@ -52,6 +52,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
   if (action === 'task') return proposal.task ? <TaskShareDetails place={placeOf(proposal)} task={proposal.task} /> : null;
   if (action === 'archive') return proposal.archive ? <ArchiveDetails proposal={proposal} archive={proposal.archive} /> : null;
+  if (action === 'move') return proposal.move ? <MoveDetails proposal={proposal} move={proposal.move} /> : null;
   if (action === 'archive page' || action === 'reopen page') return proposal.page?.title ? <PageArchiveDetails proposal={proposal} title={proposal.page.title} shared={proposal.page.shared} /> : null;
   if (action === 'include' || action === 'exclude') return proposal.include ? <IncludeDetails proposal={proposal} include={proposal.include} /> : null;
   if (action === 'space') {
@@ -112,6 +113,7 @@ export function SettledChange({ proposal }: { proposal: ProposalData }) {
   if (action === 'publish') return proposal.publication && <ProposedChange kind="preference" label={`On ${proposal.publication.page}`} text={proposal.publication.text} settled />;
   if (action === 'task') return proposal.task && <ProposedChange kind="preference" label="Task" text={proposal.task.title} settled />;
   if (action === 'archive' || action === 'convert') return <ProposedChange kind="preference" label="Space" text={proposal.space} settled />;
+  if (action === 'move') return proposal.move && <MoveShown move={proposal.move} settled />;
   if (action === 'archive page' || action === 'reopen page') return proposal.page?.title && <ProposedChange kind="preference" label="Page" text={proposal.page.title} settled />;
   if (action === 'include' || action === 'exclude') {
     const { include } = proposal;
@@ -391,6 +393,104 @@ function ArchiveDetails({ proposal, archive }: { proposal: ProposalData; archive
     </>
   );
 }
+
+/**
+ * Moving a space: from where to where, set apart, then what it changes, each said once: who gains
+ * or loses it, by name and counted past a few, who becomes or stops being an admin of it through
+ * where it goes, the rules and skills that start or stop applying there, by where they're set, and
+ * whether it's archived or kept from Homing's model. One that changed since it was proposed says
+ * what changed, and can only be kept where it is.
+ */
+function MoveDetails({ proposal, move }: { proposal: ProposalData; move: MoveData }) {
+  const { effects } = move;
+  const into = move.into.name;
+  const reach = effects.inside ? ` and ${effects.inside === 1 ? 'a space' : `${effects.inside} spaces`} in it` : '';
+  const above = (where: string) => `people in a space above ${where} that you can’t open`;
+  const people = [
+    (effects.gain.length > 0 || effects.gainAbove) && `${named(effects.gain, effects.gainAbove && above(into))} ${several(effects.gain, effects.gainAbove) ? 'gain' : 'gains'} access to it${reach}.`,
+    (effects.lose.length > 0 || effects.loseAbove) && `${named(effects.lose, effects.loseAbove && above(move.from?.name ?? 'it'))} ${several(effects.lose, effects.loseAbove) ? 'lose' : 'loses'} access to it${reach}.`,
+    effects.admins.length > 0 && `${named(effects.admins)} ${effects.admins.length > 1 ? 'become admins' : 'becomes an admin'} of it, through ${into}.`,
+    effects.notAdmins.length > 0 && `${named(effects.notAdmins)} ${effects.notAdmins.length > 1 ? 'keep' : 'keeps'} access, but no longer as an admin.`,
+  ].filter((line): line is string => Boolean(line));
+  return (
+    <>
+      <p className="text-base">{proposal.assistant} proposed moving it, with everything in it.</p>
+      <MoveShown move={move} />
+      <ul className="flex flex-col gap-2 text-base">
+        {people.length ? people.map((line) => <li key={line}>{line}</li>) : <li>Everyone who has it now keeps it, and nobody else gets it.</li>}
+      </ul>
+      <MovedRules title="These rules start applying in it and the spaces in it:" rules={effects.rulesStart} />
+      <MovedRules title="These rules stop applying there:" rules={effects.rulesStop} />
+      {effects.skillsStart.length > 0 && <p className="text-base">{skillsSaid(effects.skillsStart, 'start')}</p>}
+      {effects.skillsStop.length > 0 && <p className="text-base">{skillsSaid(effects.skillsStop, 'stop')}</p>}
+      {effects.archived.now && !effects.archived.after && (
+        <p className="text-base">It’s archived with {effects.archived.with ?? 'the space above it'} now. In {into} it isn’t, so it comes back into everyday context.</p>
+      )}
+      {effects.modelOff.now ? (
+        <p className="text-base">Model processing stays off in it.</p>
+      ) : (
+        effects.modelOff.after && <p className="text-base">Model processing is off in {into}, so it’s off in it too.</p>
+      )}
+      {move.problem && <p className="rounded-xl bg-muted px-4 py-3 text-base">{move.problem} It can only stay where it is now: ask {proposal.assistant} to propose it again if you still want it moved.</p>}
+    </>
+  );
+}
+
+/** Where a space moves from and to, each where it sits from the top, set apart as the change being decided, greyed once it's decided. */
+function MoveShown({ move, settled = false }: { move: MoveData; settled?: boolean }) {
+  const row = (label: string, value: string) => (
+    <div className="flex gap-3">
+      <dt className="w-10 shrink-0 pt-0.5 text-sm text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-lg leading-snug break-words">{value}</dd>
+    </div>
+  );
+  return (
+    <dl className={cn('flex flex-col gap-2 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
+      {row('From', move.from?.path ?? 'A space of its own')}
+      {row('To', move.into.path)}
+    </dl>
+  );
+}
+
+/** Rules that start or stop applying where a space moves, each as written, with its kind and where it's set. */
+function MovedRules({ title, rules }: { title: string; rules: MovedRule[] }) {
+  if (!rules.length) return null;
+  return (
+    <div className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
+      <p className="text-base">{title}</p>
+      <ul className="flex flex-col gap-3">
+        {rules.map((rule, index) => (
+          <li key={index} className="flex flex-col gap-0.5">
+            <span className="text-base whitespace-pre-line">{rule.text}</span>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
+              {rule.kind === 'requirement' ? 'Requirement' : 'Preference'}, from {rule.personal ? 'your personal space' : (rule.from ?? 'a space above')}
+              {rule.included && `, included in ${rule.included}`}
+              {!rule.shared && <OnlyYou />}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** "The skill invoice, from Standards, starts applying there." */
+function skillsSaid(skills: MoveData['effects']['skillsStart'], change: 'start' | 'stop'): string {
+  const each = skills.map((skill) => `${skill.name}, from ${skill.from ?? 'a space above'}${skill.included ? `, included in ${skill.included}` : ''}`);
+  return skills.length === 1
+    ? `The skill ${each[0]}, ${change}s applying there.`
+    : `The skills ${each.slice(0, -1).join('; ')} and ${each.at(-1)} ${change} applying there.`;
+}
+
+/** "Cara Lund", "Cara Lund and Jonas Berg", or past a few, "Cara Lund, Jonas Berg, Tore Vik and 4 others", with someone unnamed last. */
+function named(people: { name: string }[], unnamed: string | false = false): string {
+  const names = people.map((one) => one.name);
+  const parts = [...(names.length > 4 ? [...names.slice(0, 3), `${names.length - 3} others`] : names), ...(unnamed ? [unnamed] : [])];
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+}
+
+/** Whether a list of people, and those unnamed above, is more than one. */
+const several = (people: unknown[], unnamed: boolean) => people.length + (unnamed ? 1 : 0) > 1;
 
 /**
  * Archiving or reopening a page in a space others can open: which, and what it does. A page with

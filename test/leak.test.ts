@@ -14,7 +14,8 @@
 // filters bypassed. So each layer is shown to refuse on its own. Then two
 // people signed in to the app try the same through its endpoints, and a
 // colleague in the same space looks for what's private to someone else,
-// including what someone did with a page while it was theirs alone.
+// including what someone did with a page while it was theirs alone, and
+// what was in a space moved away from her.
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -54,7 +55,7 @@ import {
   type Item,
   type Source,
 } from '../src/knowledge.ts';
-import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView } from '../src/proposals.ts';
+import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, proposeMove } from '../src/proposals.ts';
 import { approveRun, settleRun } from '../src/running.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks, tasksWaiting } from '../src/tasks.ts';
@@ -1037,6 +1038,10 @@ describe('straight against the database', () => {
       await assert.rejects(as(me, (s) => s.tx`
         update spaces set parent_id = ${intruder.space} where id = ${target.space}
       `), refused);
+      // Nor by moving one client's space into the other's, either way, even editing directly.
+      for (const [space, into] of [[target.space, intruder.space], [intruder.space, target.space]]) {
+        await assert.rejects(as({ ...me, direct: true }, (s) => s.tx`select move_space(${space}::uuid, ${into}::uuid)`), refused);
+      }
     }
   });
 
@@ -1897,6 +1902,90 @@ describe('through a page archived while it was someone’s own', () => {
       (await as(who, (s) => s.tx`select archived, person_id from page_archives where page_id = ${notes.page}::uuid order by at`)).map((row) => [row.archived, row.personId]);
     assert.deepEqual(await seen(ana), [[false, ana.id]]);
     assert.deepEqual(await seen(cara), [[true, cara.id], [false, ana.id]]);
+  });
+});
+
+describe('through a space moved away from someone', () => {
+  // Ana, an admin of Acme, moves Iben from Acme into its board, which Cara isn't in. Before it moved,
+  // Cara had it through Acme, with its shared page and task, a space in it, and her own note and task
+  // there. Once Ana approves the move, none of it is Cara's to see, nor where it went. Ben, at Beta,
+  // never had any of it.
+  let ana: Person, cara: Person, ben: Person;
+  let acme: string, board: string, iben: string, notes: string;
+  let pages: string[], items: string[], tasks: string[];
+
+  before(async () => {
+    [ana, cara, ben] = [await person('Ana'), await person('Cara'), await person('Ben')];
+    await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    ({ acme, board, iben, notes } = await as({ ...ana, direct: true }, async (s) => {
+      const acme = await createSpace(s, { name: 'Acme' });
+      await addMember(s, acme, cara.id);
+      const board = await createSpace(s, { name: 'Board', parentId: acme, closed: true });
+      const iben = await createSpace(s, { name: 'Iben', parentId: acme });
+      const notes = await createSpace(s, { name: 'Iben notes', parentId: iben });
+      return { acme, board, iben, notes };
+    }));
+    const shared = await as({ ...ana, direct: true }, async (s) => {
+      const plan = await createPage(s, { spaceId: iben, title: 'Iben plan', shared: true });
+      const start = await writeItem(s, { pageId: plan, body: 'Iben starts in March', shared: true });
+      const day = await createPage(s, { spaceId: notes, title: 'Day one', shared: true });
+      const meets = await writeItem(s, { pageId: day, body: 'Iben meets the team on day one', shared: true });
+      const laptop = await addTask(s, { spaceId: iben, title: 'Order Iben a laptop', shared: true });
+      return { pages: [plan, day], items: [start.id, meets.id], task: laptop.id };
+    });
+    const own = await as(cara, async (s) => ({
+      item: await writeItem(s, { pageId: shared.pages[0], body: 'Cara would mentor Iben' }),
+      task: await addTask(s, { spaceId: notes, title: 'Cara: lunch with Iben' }),
+    }));
+    [pages, items, tasks] = [shared.pages, [...shared.items, own.item.id], [shared.task, own.task.id]];
+    assert.ok(await as(cara, (s) => readPage(s, pages[1])), 'Cara has it until it moves');
+    const proposal = await as({ person: ana.id, agent: 'Claude' }, (s) => proposeMove(s, { spaceId: iben, intoId: board }));
+    await as({ ...ana, direct: true }, async (s) => decide(s, proposal.id, { approve: true, shown: (await readProposal(s, proposal.id))!.move!.shown }));
+  });
+
+  for (const [layer, sql] of [
+    ['through Homing', db],
+    ['through Homing, with row-level security off', admin],
+  ] as const) {
+    test(`Cara, who had it until it moved, and Ben, who never did, see nothing of it or below it, ${layer}`, async () => {
+      for (const who of [cara, ben]) {
+        await as(who, async (s) => {
+          assert.ok(!(await listSpaces(s)).some((space) => [iben, notes, board].includes(space.id)), who.name);
+          for (const space of [iben, notes]) assert.equal((await listPages(s, space)).length, 0, who.name);
+          for (const page of pages) assert.equal(await readPage(s, page), undefined, who.name);
+          for (const item of items) assert.equal(await readItem(s, item), undefined, who.name);
+          for (const task of tasks) assert.equal(await readTask(s, task), undefined, who.name);
+          for (const words of ['Iben starts in March', 'Iben meets the team', 'Cara would mentor Iben']) assert.equal((await search(s, words)).length, 0, who.name);
+          for (const words of ['laptop', 'lunch']) assert.equal((await searchTasks(s, words)).length, 0, who.name);
+        }, sql);
+      }
+      // Ana still has all of it, below the board.
+      await as(ana, async (s) => {
+        assert.equal((await listSpaces(s)).find((space) => space.id === iben)?.parentId, board);
+        assert.ok(await readPage(s, pages[1]));
+        assert.ok((await search(s, 'Iben starts in March')).length > 0);
+        assert.ok((await searchTasks(s, 'laptop')).length > 0);
+      }, sql);
+    });
+  }
+
+  test('nor straight against the database, nor where it went, and nobody moves it back to themselves', async () => {
+    for (const who of [cara, ben]) {
+      await as(who, async (s) => {
+        for (const table of ['spaces', 'content', 'tasks', 'pages']) {
+          const column = table === 'spaces' ? 'id' : 'space_id';
+          assert.deepEqual([...(await s.tx`select id from ${s.tx(table)} where ${s.tx(column)} in ${s.tx([iben, notes, board])}`)], [], `${who.name}: ${table}`);
+        }
+        assert.deepEqual([...(await s.tx`select space_id from space_moves where space_id in ${s.tx([iben, notes])} or moved_to = ${board}::uuid or moved_from = ${acme}::uuid`)], []);
+      });
+      await assert.rejects(as(who, (s) => s.tx`select seen_by from space_moves`), refused);
+      for (const principal of [{ ...who, direct: true as const }, { person: who.id, agent: 'Claude' }]) {
+        await assert.rejects(as(principal, (s) => s.tx`select move_space(${iben}::uuid, ${acme}::uuid)`), refused, who.name);
+      }
+    }
+    // Cara still opens Acme, but isn't an admin of it, so she can't move it either, not even into her own space.
+    await assert.rejects(as({ ...cara, direct: true }, (s) => s.tx`select move_space(${acme}::uuid, ${cara.personalSpaceId}::uuid)`), refused);
+    assert.equal((await admin`select parent_id from spaces where id = ${iben}`)[0].parentId, board);
   });
 });
 

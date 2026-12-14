@@ -52,8 +52,9 @@ import {
   type Page,
 } from './knowledge.ts';
 import { modelProcessingOf, setModelProcessing } from './model.ts';
+import { moveOf, moveSpace, spaceMoved, type Move, type MoveEffects, type MovedRule, type MovedSkill } from './move-space.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
+import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
 import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, tasksWaiting, type Task } from './tasks.ts';
@@ -296,6 +297,15 @@ const pageMoveInput = z.strictObject({
   to: text().describe('The space it belongs in, such as space:…'),
 }).describe("For page.move: moves a page that is wholly the user's own to another space they can open, where it belongs, with everything on it and its history");
 
+const moveSpaceInput = z.strictObject({
+  space: text().describe('The space to move, such as space:…, or its name'),
+  to: text().describe('The space it goes in, such as space:…, or its name'),
+  why: text().max(500).optional().describe("Why, in the user's words, shown when they decide"),
+}).describe(
+  "For space.move: moves a space, with everything in it, into another, when the user asks: within their personal space, or from a shared space they're an admin of into another they're an admin of. " +
+    "One only the user has, before and after, moves at once; one that changes who has it or the rules anyone else gets waits for the user's approval, which shows them what changes",
+);
+
 const withdrawInput = z.strictObject({
   proposal: text().describe('The proposal or request to withdraw, such as proposal:…'),
 }).describe("For proposal.withdraw: withdraws a proposal or request of the user's that still waits, when they no longer want it; it never decides it");
@@ -507,7 +517,7 @@ const serviceRunInput = z.strictObject({
 
 /** What `act` offers. */
 const actions = [
-  'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
+  'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.move', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
   'mailbox.list', 'mailbox.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
   'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'service.run', 'document.add', 'document.keep',
 ] as const;
@@ -525,6 +535,7 @@ const actionInputs: Record<(typeof actions)[number], z.ZodType> = {
   'page.archive': pageArchiveInput,
   'page.move': pageMoveInput,
   'space.share': shareSpaceInput,
+  'space.move': moveSpaceInput,
   'space.export': exportInput,
   'space.model_off': modelOffInput,
   'proposal.withdraw': withdrawInput,
@@ -660,7 +671,7 @@ const actInput = z.object({
   action: z.enum([...actions, 'calendar.list']).meta({ enum: [...actions] }),
   // Anything else goes on to the action's own check, which says exactly what doesn't fit.
   input: z.union([
-    guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
+    guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, moveSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
     mailboxListInput, neverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput,
     calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, serviceRunInput, documentAddInput, documentKeepInput, z.record(z.string(), z.unknown()),
   ]),
@@ -935,7 +946,7 @@ export function mcpServer(
         '- Sharing: knowledge.publish and task.share propose sharing a private item or task with everyone in its space, and the user approves exactly what is shared. ' +
         'Everyone who can open its space sees it, which takes in the spaces above it up to the first closed one, so share an item where it is.\n' +
         '- People and spaces: members.change proposes adding or removing someone, or making them an admin or a member; ' +
-        'space.create, space.suggest, space.rename, space.share, space.archive and space.export create, suggest, rename, share, archive and export a space; ' +
+        'space.create, space.suggest, space.rename, space.share, space.move, space.archive and space.export create, suggest, rename, share, move, archive and export a space; ' +
         "space.model_off keeps one from Homing's own model; page.archive and page.move archive or move a page.\n" +
         '- Several at once: plan.propose proposes changes in one space as one decision; proposal.withdraw withdraws a proposal that still waits.',
       inputSchema: actInput,
@@ -983,6 +994,8 @@ export function mcpServer(
             return movePageFor(s, links, inputFor(action, pageMoveInput, input), card);
           case 'space.share':
             return proposeSpaceSharing(s, links, inputFor(action, shareSpaceInput, input), card);
+          case 'space.move':
+            return moveSpaceFor(s, links, inputFor(action, moveSpaceInput, input), card);
           case 'space.export':
             return exportLink(s, links, inputFor(action, exportInput, input));
           case 'space.model_off':
@@ -1507,6 +1520,9 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
   // Of the user's documents, only how many: their text never comes with context.
   const documents = await documentsIn(s, spaceId);
   const archivedWith = space.archived && !space.archivedAt ? spaces.find((above) => above.id === space.archivedIn) : undefined;
+  const moved = await spaceMoved(s, spaceId);
+  const mover = moved && (moved.by === me ? 'the user' : ((await peopleNames(s, [moved.by])).get(moved.by) ?? 'someone'));
+  const movedFrom = moved?.from ? spaces.find((above) => above.id === moved.from) : undefined;
   // By id, so what waits for the user counts again only what this doesn't show.
   holds('tasks', tasks.slice(0, 30).map((task) => task.id));
   holds('proposals', [...waiting, ...ended, ...sent, ...toDecide].map((proposal) => proposal.id));
@@ -1525,6 +1541,12 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
       ? [
           `It's archived${space.archivedAt ? '' : ` with ${archivedWith?.name ?? 'the space above it'}`}: finished work, out of everyday context. ` +
             'Work here when the user asks about it. Reopen it with `act` and space.archive if they ask.',
+        ]
+      : []),
+    ...(moved
+      ? [
+          `Moved here from ${movedFrom ? `${spaceLabel(movedFrom)} (${ref('space', movedFrom.id)})` : moved.from ? "a space the user can't open" : 'being a space of its own'} ` +
+            `by ${mover}${moved.agent ? ` through ${moved.agent}` : ''} on ${when(moved.at, 'day')}.`,
         ]
       : []),
     ...(overview.length
@@ -1868,6 +1890,7 @@ function decisionSaid(one: Waiting): string {
     'share task': 'share a task with everyone in its space',
     'archive space': 'archive the space',
     'share space': 'share the space with others',
+    'move space': 'move the space',
     'archive page': 'archive a page',
     'reopen page': 'reopen a page',
     plan: `make ${counted(one.changes ?? 0, 'change', 'changes')} as one decision${named && `, creating a space called ${named}`}`,
@@ -2918,6 +2941,97 @@ async function proposeSpaceSharing(s: Session, links: Links, input: z.infer<type
 }
 
 /**
+ * Moves a space into another, with everything in it: at once when only the user has it, before and
+ * after, as renaming one is; otherwise it waits for them, with what moving it changes.
+ */
+async function moveSpaceFor(s: Session, links: Links, input: z.infer<typeof moveSpaceInput>, card: boolean): Promise<string | Answer> {
+  const spaceId = await spaceIdOf(s, input.space, onTheSpace);
+  const intoId = await spaceIdOf(s, input.to, onTheSpace);
+  let move: Move;
+  try {
+    move = await moveOf(s, spaceId, intoId);
+  } catch (error) {
+    if (!(error instanceof SpaceRefused)) throw error;
+    const spaces = await listSpaces(s);
+    const [space, into] = [spaceId, intoId].map((id) => spaces.find((candidate) => candidate.id === id));
+    const hint =
+      error.reason === 'admin' ? ' The user can ask one of them.'
+      : error.existing ? ` It's ${ref('space', error.existing.id)}.`
+      : space?.privateTo && space.parentId && into && !into.privateTo ? ' Propose it with space.share if the user wants it shared.'
+      : into?.archived && error.message.startsWith(`${into.name} is archived`) ? ' Ask the user whether to reopen it first.'
+      : '';
+    throw new Refused(`${error.message} Nothing moved.${hint}`, refusalOf(error));
+  }
+  const named = (space: Space | null) => (space ? `${spaceLabel(space)} (${ref('space', space.id)})` : move.space.parentId ? "a space the user can't open" : 'being a space of its own');
+  const effects = effectsSaid(move.effects, move.from?.name ?? 'it', move.into.name);
+  // Only the user has it, before and after, so it moves at once; the database says when anyone else has, or would have, any of it.
+  try {
+    await s.tx.savepoint((sp) => moveSpace({ ...s, tx: sp }, spaceId, intoId));
+  } catch (error) {
+    if (!(error instanceof postgres.PostgresError)) throw error;
+    if (error.message === 'others can open that space, or would, so a person moves it') return proposeMoving(s, links, move, input, card);
+    if (error.code === '42501' || error.code === '23514') throw new Refused(`${capitalize(error.message)}. Nothing moved.`, refusalOf(error));
+    throw error;
+  }
+  const text = `Moved ${move.space.name} (${ref('space', spaceId)}) from ${named(move.from)} into ${named(move.into)}, with everything in it. Only the user has it.${effects ? ` ${effects}` : ''}`;
+  const done = { heading: 'Space moved', name: move.space.name, detail: `It’s in ${personalRoot(move.into) ? 'your personal space' : move.into.name} now, with everything in it.`, link: links.space(spaceId) };
+  return card ? { text, structuredContent: { done, note: text } } : text;
+}
+
+/** Proposes moving a space others have, or would have, for the user to decide, with what moving it changes. */
+async function proposeMoving(s: Session, links: Links, move: Move, input: z.infer<typeof moveSpaceInput>, card: boolean): Promise<string | Answer> {
+  let proposal: Proposal;
+  try {
+    proposal = await proposeMove(s, { spaceId: move.space.id, intoId: move.into.id, why: input.why });
+  } catch (error) {
+    if (error instanceof SpaceRefused) throw new Refused(error.message, refusalOf(error));
+    throw error;
+  }
+  const where = card
+    ? `Homing shows them where it goes and what changes in a card here, to move it or keep it where it is. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
+    : `Give them this link to see where it goes and what changes, and decide: ${links.proposal(proposal.id)}`;
+  const text =
+    `Waiting for the user's approval (${ref('proposal', proposal.id)}), since moving ${move.space.name} into ${move.into.name} changes it for others too. Nothing has moved yet. ` +
+    `${effectsSaid(proposal.change.effects!, move.from?.name ?? 'it', move.into.name) || 'Nobody gains or loses access.'} ${where}\n\n` +
+    'Only they can decide, so never say it has moved until `read` shows it is approved.';
+  return card ? { text, structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: text } } : text;
+}
+
+/**
+ * What moving a space does, for an agent: who gains or loses it, counted past a few, who becomes or
+ * stops being an admin of it, the rules and skills that start or stop applying there, by where
+ * they're set, and whether it's archived or kept from Homing's model. Empty when nothing changes.
+ */
+function effectsSaid(effects: MoveEffects, from: string, into: string): string {
+  const people = (list: { name: string }[], above: string | null) => {
+    const names = list.map((one) => one.name);
+    const parts = [...(names.length > 4 ? [...names.slice(0, 3), `${names.length - 3} others`] : names), ...(above ? [above] : [])];
+    return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+  };
+  const many = (list: unknown[], above: boolean) => list.length + (above ? 1 : 0) > 1;
+  const reach = `to it${effects.inside ? ` and ${effects.inside === 1 ? 'a space' : `${effects.inside} spaces`} in it` : ''}`;
+  const hidden = (above: boolean, where: string) => (above ? `people in a space above ${where} that the user can't open` : null);
+  const rule = (one: MovedRule) =>
+    `${capitalize(one.kind)}, from ${one.personal ? 'your personal space' : (one.from ?? 'a space above')}${one.included ? `, included in ${one.included}` : ''}${one.shared ? '' : ', private'}: ${quote(one.text)}`;
+  const skill = (one: MovedSkill) => `${one.name}, from ${one.from ?? 'a space above'}${one.included ? `, included in ${one.included}` : ''}`;
+  return [
+    (effects.gain.length || effects.gainAbove) &&
+      `${people(effects.gain, hidden(effects.gainAbove, into))} ${many(effects.gain, effects.gainAbove) ? 'gain' : 'gains'} access ${reach}.`,
+    (effects.lose.length || effects.loseAbove) &&
+      `${people(effects.lose, hidden(effects.loseAbove, from))} ${many(effects.lose, effects.loseAbove) ? 'lose' : 'loses'} access ${reach}.`,
+    effects.admins.length && `${people(effects.admins, null)} ${effects.admins.length > 1 ? 'become admins' : 'becomes an admin'} of it, through ${into}.`,
+    effects.notAdmins.length && `${people(effects.notAdmins, null)} ${effects.notAdmins.length > 1 ? 'keep' : 'keeps'} access, but no longer as an admin.`,
+    // A rule's quoted text ends the sentence.
+    effects.rulesStart.length && `These rules start applying in it and the spaces in it: ${effects.rulesStart.map(rule).join('; ')}`,
+    effects.rulesStop.length && `These rules stop applying there: ${effects.rulesStop.map(rule).join('; ')}`,
+    effects.skillsStart.length && `These skills start applying there: ${effects.skillsStart.map(skill).join('; ')}.`,
+    effects.skillsStop.length && `These skills stop applying there: ${effects.skillsStop.map(skill).join('; ')}.`,
+    effects.archived.now && !effects.archived.after && `It's archived with ${effects.archived.with ?? 'the space above it'} now, and won't be once it's moved: it comes back into everyday context.`,
+    effects.modelOff.now ? 'Model processing stays off in it.' : effects.modelOff.after && `Model processing is off in ${into}, so it will be off in it too.`,
+  ].filter(Boolean).join(' ');
+}
+
+/**
  * Where the user downloads a space's export (spec §3): everything they see in it, which only they
  * can download, signed in to Homing. The assistant never gets the export itself.
  */
@@ -3010,6 +3124,13 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
   if (proposal.action === 'archive page') return `Archive the page ${ref('page', proposal.pageId!)}`;
   if (proposal.action === 'reopen page') return `Reopen the page ${ref('page', proposal.pageId!)}`;
   if (proposal.action === 'share space') return 'Share the space from the user’s personal space with others';
+  if (proposal.action === 'move space') {
+    // Whole, with what it does, where the proposal is read; in a list, where it goes.
+    const move = (proposal as Partial<ProposalView>).move;
+    if (!move) return `Move the space into ${ref('space', change.into!)}`;
+    const from = move.from?.path ?? 'being a space of its own';
+    return `Move the space from ${from} into ${move.into.path} (${ref('space', change.into!)}). ${effectsSaid(move.effects, move.from?.name ?? 'it', move.into.name) || 'Nobody gains or loses access, and the rules that apply there stay the same.'}`;
+  }
   if (proposal.action === 'change members') {
     const who = change.personName ?? change.email!;
     return { add: `Add ${who} to the space`, 'make admin': `Make ${who} an admin of the space`, 'make member': `Make ${who} a member of the space, not an admin`, remove: `Remove ${who} from the space` }[change.member!];
@@ -3111,6 +3232,11 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     if (!page.stands) return 'It no longer stands: the page was archived or reopened since it was proposed, so there is nothing to decide.';
   }
   if (proposal.state === 'open' && proposal.action === 'share space' && 'conversion' in proposal && !proposal.conversion) return 'The space was shared or archived since, so there is nothing to decide.';
+  // A move that can't be made as it was proposed can only be declined.
+  if (proposal.state === 'open' && 'move' in proposal && proposal.move?.problem) {
+    return `It waits for the user until ${when(proposal.expiresAt, 'day')}, but it can't be approved as it is: ${proposal.move.problem} ` +
+      'Nothing has moved. If the user still wants it moved, withdraw it with proposal.withdraw and propose it again.';
+  }
   // What can't go or run any more, such as an event changed in Outlook, an email Homing can't check or a tool changed since, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : proposal.action === 'run tool' && proposal.state === 'open' ? proposal.result : null;
   if (cant && proposal.action === 'run tool') {
@@ -3138,6 +3264,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       if (proposal.action === 'change members') return `The user approved it on ${when(proposal.decidedAt!, 'day')}, and it applies now.`;
       if (proposal.action === 'publish' || proposal.action === 'share task') return `The user shared it on ${when(proposal.decidedAt!, 'day')}. Everyone in the space sees it now.`;
       if (proposal.action === 'share space') return `The user shared it on ${when(proposal.decidedAt!, 'day')}. It's out of their personal space now; add people with members.change.`;
+      if (proposal.action === 'move space') return `The user moved it on ${when(proposal.decidedAt!, 'day')}, with everything in it. Call \`context\` for the space as it is now.`;
       if (proposal.action === 'archive space') {
         return 'archive' in proposal && proposal.archive && !proposal.archive.archived
           ? `The user archived it on ${when(proposal.decidedAt!, 'day')}, and it was reopened since. Don't suggest archiving it again unless they ask.`
@@ -3177,6 +3304,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       }
       if (proposal.action === 'reopen page') return `The user kept it archived, on ${when(proposal.decidedAt!, 'day')}. Nothing changed.`;
       if (proposal.action === 'share space') return `The user kept it in their personal space, on ${when(proposal.decidedAt!, 'day')}. Nothing changed. Don't propose sharing it again unless they ask.`;
+      if (proposal.action === 'move space') return `The user kept it where it is, on ${when(proposal.decidedAt!, 'day')}. Nothing moved. Don't propose moving it there again unless they ask.`;
       if (proposal.action === 'add space') return `The user declined it on ${when(proposal.decidedAt!, 'day')}, so nothing was created.${proposal.change.asked ? '' : " Don't suggest it again."}`;
       if (proposal.action === 'plan') return `The user declined it on ${when(proposal.decidedAt!, 'day')}, so nothing changed. If they want part of it, ask them what, and propose that.`;
       return proposal.request && !proposal.requestedAt

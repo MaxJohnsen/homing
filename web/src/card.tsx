@@ -57,7 +57,7 @@ function Card() {
         decide={async (approve, onlyHere, space, share, always) => {
           if (!proposal) return;
           const result = await app
-            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }) } })
+            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.move?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }) } })
             .catch(() => undefined);
           if (!result) return 'Homing couldn’t be reached. Try again.';
           const decided = (result.structuredContent as Shown | undefined)?.proposal;

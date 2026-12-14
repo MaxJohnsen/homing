@@ -16,9 +16,9 @@ export interface ProposalData {
   /**
    * A rule to add, change or remove, a space an assistant suggests, a change of who is in a space,
    * sharing an item or a task, archiving or reopening a page, including another space's rules or
-   * a skill, or no longer, or running a tool of one of your services.
+   * a skill, or no longer, running a tool of one of your services, or moving a space.
    */
-  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan' | 'send' | 'run';
+  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan' | 'send' | 'run' | 'move';
   kind: RuleKind;
   /** The new rule, or the rule's new wording. */
   text: string | null;
@@ -96,6 +96,64 @@ export interface ProposalData {
   send?: SendData | null;
   /** A call to one of your services: exactly what runs, and once you ran it, how that ended. */
   run?: RunData | null;
+  /** Moving a space into another: from where to where, what it changes, and while it waits, why it can only be declined, if it can. */
+  move?: MoveData | null;
+}
+
+/** A space by its name, and where it sits from the top: "Acme › Website". */
+export interface SpaceAt {
+  name: string;
+  path: string;
+}
+
+/**
+ * Moving a space, as the decision page and the card show it: from where to where, or from being a
+ * space of its own, and what it changes, as you can see it. While it waits, what it changes now, and
+ * why it can only be declined, if it changed since it was proposed or can't move there any more.
+ */
+export interface MoveData {
+  from: SpaceAt | null;
+  into: SpaceAt;
+  effects: {
+    /** How many of the spaces in it go along with it to whoever it goes to. */
+    inside: number;
+    gain: { name: string }[];
+    lose: { name: string }[];
+    /** Whether people in a space above, which you can't open, gain it where it goes, or lose it where it was. */
+    gainAbove: boolean;
+    loseAbove: boolean;
+    /** Who becomes an admin of it through the space it goes in, and who stops being one but keeps it. */
+    admins: { name: string }[];
+    notAdmins: { name: string }[];
+    rulesStart: MovedRule[];
+    rulesStop: MovedRule[];
+    skillsStart: MovedSkill[];
+    skillsStop: MovedSkill[];
+    archived: { now: boolean; after: boolean; with: string | null };
+    modelOff: { now: boolean; after: boolean };
+  };
+  problem: string | null;
+  /** What approving sends back, so it moves only as shown. */
+  shown: string;
+  why: string | null;
+}
+
+/** A rule that starts or stops applying where a space moves: where it's set, by name when you can open it, and the space that includes it, if one does. */
+export interface MovedRule {
+  kind: RuleKind;
+  text: string;
+  from: string | null;
+  personal: boolean;
+  included: string | null;
+  shared: boolean;
+}
+
+/** A skill that starts or stops applying where a space moves, with where it's set. */
+export interface MovedSkill {
+  name: string;
+  from: string | null;
+  included: string | null;
+  shared: boolean;
 }
 
 /**
@@ -392,6 +450,7 @@ export function wantsTo(
   }
   if (action === 'publish') return withPlace ? `${assistant} wants to share this with ${placeOf(proposal)}` : `${assistant} wants to share this`;
   if (action === 'convert') return `${assistant} wants to share ${proposal.space} with others`;
+  if (action === 'move') return `${assistant} wants to move ${withPlace ? placeOf(proposal) : 'it'}`;
   if (action === 'task') return withPlace ? `${assistant} wants to share a task with ${placeOf(proposal)}` : `${assistant} wants to share a task`;
   // Whether the user asked is only the assistant's word, so it's said as the assistant's wish.
   if (action === 'archive') {
@@ -472,9 +531,10 @@ export function isGone(proposal: Pick<ProposalData, 'action' | 'rule' | 'publica
   return (proposal.action === 'change' || proposal.action === 'remove') && !proposal.rule?.current;
 }
 
-/** Whether the reader can only decline it: an email nobody uses Homing with, or including what they can't open. */
-export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send' | 'run'>): boolean {
+/** Whether the reader can only decline it: an email nobody uses Homing with, including what they can't open, or a move that changed since. */
+export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send' | 'run' | 'move'>): boolean {
   if (proposal.member?.found === false) return true;
+  if (proposal.move?.problem) return true;
   // What can't go any more, such as an event changed in Outlook since, is never sent from here, and a tool changed since, or of a service removed, never runs.
   if (proposal.send?.problem) return true;
   if (proposal.run && (proposal.run.result || proposal.run.removed)) return true;
@@ -503,6 +563,7 @@ export function buttonsOf(action: ProposalData['action'], sending = false, membe
   if (action === 'archive' || action === 'archive page') return { approve: 'Archive', reject: 'Keep it open' };
   if (action === 'reopen page') return { approve: 'Reopen', reject: 'Keep it archived' };
   if (action === 'convert') return { approve: 'Share', reject: 'Keep it only mine' };
+  if (action === 'move') return { approve: 'Move', reject: 'Keep it where it is' };
   if (action === 'include') return { approve: 'Include', reject: 'Don’t include' };
   if (action === 'exclude') return { approve: 'Stop including', reject: 'Keep it' };
   return action === 'add'
@@ -616,6 +677,13 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
     if (state === 'rejected') return { kind: 'rejected', heading: 'Kept only yours', detail: 'It stays in your personal space.' };
     if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: `Nothing was shared. Ask ${assistant} again if you still want to share it.` };
     if (isGone(proposal)) return { kind: 'gone', heading: 'Nothing to decide', detail: 'It was shared or archived since.' };
+    return undefined;
+  }
+  if (action === 'move') {
+    const into = proposal.move?.into.name ?? 'the space it went in';
+    if (state === 'approved') return { kind: 'approved', heading: `Moved ${proposal.space}`, detail: `It’s in ${into} now, with everything in it.` };
+    if (state === 'rejected') return { kind: 'rejected', heading: 'Kept where it is', detail: 'Nothing moved.' };
+    if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: `Nothing moved. Ask ${assistant} again if you still want it moved.` };
     return undefined;
   }
   if (action === 'archive') {
