@@ -12,7 +12,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace, removeMember } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, connectionPage } from './helpers.ts';
 import { MicrosoftStandIn, type Account, type Attachment } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -33,9 +33,9 @@ after(async () => {
 /** A work account, a new one each time so tests don't share connections. */
 const work = (who: string, domain = 'acme.test'): Account => ({ tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.toLowerCase()}.${++n}@${domain}`, name: `${who} Berg` });
 
-/** Signs in on Microsoft's page from a space's Connections, as the app does, and comes back. */
+/** Signs in on Microsoft's page starting in a space, as the app does, and comes back. */
 async function signIn(who: Member, space: string, account: Account) {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const back = new URL(microsoft.signIn(started.body.url as string, account));
   assert.equal((await who.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
@@ -474,10 +474,10 @@ describe('what Homing doesn’t keep', () => {
 
   test('a connection that needs Ana to sign in again says so, to her assistant', async () => {
     const w = await world();
-    const { acme, account, website, ref, meeting, claude } = w;
+    const { acme, account, website, ref, meeting, claude, place } = w;
     microsoft.refuse(account);
     microsoft.expireAccess();
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = await connectionPage(homing.url, place);
     for (let tries = 0; tries < 2; tries++) {
       assert.deepEqual(await claude.keep({ email: ref(meeting), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' }), {
         failed: true,

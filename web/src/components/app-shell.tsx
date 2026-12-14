@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Home, Lock, Menu, Plus, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Home, Lock, Menu, Plug, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
 import { Avatar, focusRing } from '@/components/screen';
@@ -14,6 +14,8 @@ export interface ShellProps {
   spaces: SpaceSummary[];
   /** How many changes wait for the person. */
   waiting: number;
+  /** How many of their connections need them, such as to sign in again. */
+  needs?: number;
   /** The spaces they opened lately, newest first. */
   recent: string[];
   /** The screen being shown, and the space it belongs to, if any. */
@@ -70,7 +72,7 @@ export function Shell({ children, route, ...sidebar }: ShellProps) {
   );
 }
 
-function Sidebar({ person, spaces, waiting, recent, route, spaceId, onSignOut, onClose }: Omit<ShellProps, 'children'> & { onClose?: () => void }) {
+function Sidebar({ person, spaces, waiting, needs = 0, recent, route, spaceId, onSignOut, onClose }: Omit<ShellProps, 'children'> & { onClose?: () => void }) {
   return (
     <div className="flex h-full flex-col gap-6 overflow-y-auto px-4 pt-6 pb-4">
       <div className="flex items-center justify-between px-2">
@@ -87,16 +89,29 @@ function Sidebar({ person, spaces, waiting, recent, route, spaceId, onSignOut, o
       <SearchField key={addressOf(route)} onSearched={onClose} />
 
       <nav aria-label="Homing" className="flex flex-col gap-6">
-        <NavLink href="/" active={route.name === 'home'}>
-          <Home aria-hidden="true" className="size-[18px]" />
-          <span className="flex-1">Home</span>
-          {waiting > 0 && (
-            <span className="min-w-6 rounded-full bg-primary px-1.5 text-center text-xs leading-5 font-semibold text-primary-foreground">
-              {waiting}
-              <span className="sr-only"> waiting for you</span>
-            </span>
-          )}
-        </NavLink>
+        <div className="flex flex-col gap-0.5">
+          <NavLink href="/" active={route.name === 'home'}>
+            <Home aria-hidden="true" className="size-[18px]" />
+            <span className="flex-1">Home</span>
+            {waiting > 0 && (
+              <span className="min-w-6 rounded-full bg-primary px-1.5 text-center text-xs leading-5 font-semibold text-primary-foreground">
+                {waiting}
+                <span className="sr-only"> waiting for you</span>
+              </span>
+            )}
+          </NavLink>
+          {/* Everything Homing reaches for you, with how many of them need you. */}
+          <NavLink href="/connections" active={['connections', 'connection', 'catalog', 'add connection', 'where'].includes(route.name)}>
+            <Plug aria-hidden="true" className="size-[18px]" />
+            <span className="flex-1">Connections</span>
+            {needs > 0 && (
+              <span className="min-w-6 rounded-full bg-card px-1.5 text-center text-xs leading-5 font-semibold text-destructive">
+                {needs}
+                <span className="sr-only"> {needs === 1 ? 'needs' : 'need'} you</span>
+              </span>
+            )}
+          </NavLink>
+        </div>
 
         <Spaces spaces={spaces} recent={recent} current={spaceId} address={addressOf(route)} />
       </nav>

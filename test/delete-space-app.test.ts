@@ -75,7 +75,7 @@ test('deleting an archived space takes it and everything in it, for good', async
     // Her mailbox, used there once.
     const account = crypto.randomUUID();
     const [{ connection }] = await s.tx<{ connection: string }[]>`
-      select connect_account(${rebrand}::uuid, 'microsoft', ${crypto.randomUUID()}, ${account}, 'ana@rebrand.test', null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as connection
+      select connect_account('microsoft', ${crypto.randomUUID()}, ${account}, 'ana@rebrand.test', null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as connection
     `;
     const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${rebrand}::uuid, ${connection}::uuid, 'mailbox', ${account}) as place`;
     await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token')}, null, null)`;

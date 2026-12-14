@@ -3,26 +3,23 @@ import { WebAuthnError } from '@simplewebauthn/browser';
 import { api, ApiError } from '@/lib/api';
 import { reload, useLoad } from '@/lib/load';
 import { cancelled, createPasskey } from '@/lib/passkeys';
-import { askService, type ConnectedAccountsData } from '@/lib/connections';
 import type { ModelUseData } from '@/lib/model';
 import { Account, signInAgainMessage, type AccountData, type AccountNotice } from '@/screens/account';
 
 /** Your account, inside the app. */
 export function AccountPage() {
   const account = useLoad<AccountData>('/api/me').data;
-  const connections = useLoad<ConnectedAccountsData>('/api/connections').data;
   const model = useLoad<ModelUseData>('/api/model').data;
-  // Shown once, after recovering or verifying an email, or a Microsoft sign-in that didn't finish, and not again after a reload.
+  // Shown once, after recovering or verifying an email, and not again after a reload.
   const [notice] = useState<AccountNotice | undefined>(() => {
     const params = new URLSearchParams(location.search);
     return (['recovered', 'verified'] as const).find((name) => params.has(name));
   });
-  const [notConnected] = useState(() => new URLSearchParams(location.search).has('connection'));
   const load = () => reload('/api/me');
 
   useEffect(() => {
-    if (notice || notConnected) history.replaceState(null, '', '/account');
-  }, [notice, notConnected]);
+    if (notice) history.replaceState(null, '', '/account');
+  }, [notice]);
 
   if (!account) return null;
 
@@ -30,34 +27,6 @@ export function AccountPage() {
     <Account
       account={account}
       notice={notice}
-      connections={connections}
-      model={model}
-      notConnected={notConnected}
-      connectionActions={{
-        async revoke(id) {
-          try {
-            await api(`/api/connections/${id}/revoke`, {});
-            await reload('/api/connections');
-          } catch (error) {
-            if (error instanceof ApiError && error.status === 404) await reload('/api/connections');
-            return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-          }
-        },
-        serviceAgain: (spaceId, id) => askService(spaceId, { again: id }),
-        async signInAgain(spaceId, id, service = 'microsoft') {
-          try {
-            const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, { again: id });
-            try {
-              sessionStorage.setItem('homing-connecting', service);
-            } catch {
-              // Without it, what happened is said in Microsoft's words.
-            }
-            location.assign(url);
-          } catch (error) {
-            return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-          }
-        },
-      }}
       actions={{
         async disconnect(clientId) {
           try {

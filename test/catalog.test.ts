@@ -1,10 +1,10 @@
 // The catalog (src/catalog.json): the services Homing offers by name. `npm run catalog:probe` asks
 // their servers with Homing's own checks, by hand; here, without asking anyone, every entry has a
-// kind, a line, and an address Homing takes or a connector in Homing's code, under an id no other
-// entry or address of Connections has. On a given Homing an entry resolves to Homing's own
-// connector only where this Homing is set up for it, to its MCP server otherwise, and isn't listed
-// with neither, or while it's held back. Ledger, the test connector, stands for a connector Homing
-// gains for a service it already lists.
+// kind, a line, a mark the app has or none, and an address Homing takes or a connector in Homing's
+// code, under an id no other entry or address of Connections has. On a given Homing an entry
+// resolves to Homing's own connector only where this Homing is set up for it, to its MCP server
+// otherwise, and isn't listed with neither, or while it's held back. Ledger, the test connector,
+// stands for a connector Homing gains for a service it already lists.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ import { connectorsFor } from '../src/connectors.ts';
 import { developmentSecret } from '../src/server.ts';
 import { serviceAddress } from '../src/service.ts';
 import { vault } from '../src/vault.ts';
+import { marks, ownMarks } from '../web/src/lib/marks.ts';
 import { db } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 
@@ -49,7 +50,8 @@ test('every service in the catalog has a kind, a line and an address Homing take
     for (const said of [one.name, one.what, one.does ?? 'none']) assert.match(said, line, one.id);
     assert.ok(!one.what.endsWith('.') && !one.does?.endsWith('.'), one.id);
     assert.ok(one.note === undefined || one.note.endsWith('.'), one.id);
-    assert.ok(one.mark === null || /^[a-z0-9]+$/.test(one.mark), one.id);
+    // A mark the app has: one Homing ships itself, or one npm run marks wrote from Simple Icons.
+    assert.ok(one.mark === null || ownMarks.includes(one.mark) || Object.hasOwn(marks, one.mark), `${one.id}: no mark ${one.mark}`);
     assert.ok(one.docs === null || new URL(one.docs).protocol === 'https:', one.id);
     if (one.native) assert.ok(setUp.has(one.native), `${one.id}: no connector ${one.native}`);
     const servers = serversOf(one);

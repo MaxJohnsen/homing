@@ -22,7 +22,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { provedAs, ServiceRefused } from '../src/service.ts';
 import { vault } from '../src/vault.ts';
 import { testAssistants } from './assistant.ts';
-import { admin, db, member, type Member } from './helpers.ts';
+import { admin, db, member, type Member, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
 
@@ -75,7 +75,7 @@ const callback = () => new URL('/connections/service/callback', homing.url).toSt
 const broker = () => ({ sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard, sql: db, vault: vault(developmentSecret) } }) });
 
 /** Asks to add a service by its address, as the screen does. */
-const ask = (who: Member, standIn: ServiceStandIn, name: string) => who.browser.json(`/api/spaces/${who.personalSpaceId}/connections/service`, { address: standIn.address, name });
+const ask = (who: Member, standIn: ServiceStandIn, name: string) => startConnecting(who, '', who.personalSpaceId, { address: standIn.address, name });
 
 /** Where the person lands back in Homing, after adding a service and signing in on its page, as the stand-in sends them back. */
 async function addService(who: Member, standIn: ServiceStandIn, name: string): Promise<string | null> {
@@ -150,9 +150,9 @@ test('a server that forgot Homing’s registration needs Ana to sign in again, a
   assert.ok(logged.some((line) => line.includes('forgetful.service.test no longer knows one of Homing’s registrations there')), logged.join('\n'));
 
   // Signing in again registers once more, and says so.
-  const again = await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/service`, { again: id });
+  const again = await startConnecting(ana, '', ana.personalSpaceId, { again: id });
   const back = new URL(await forgetful.signIn(again.body.url as string));
-  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), connected(ana));
+  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/${id}?connection=connected`);
   assert.equal(forgetful.registrations.length, 2);
   const [second] = forgetful.clientsRegistered;
   assert.notEqual(second, first);
@@ -307,7 +307,7 @@ test('with a registered client, a server that names another authorization server
   const asked = await ask(ana, mixed, 'Acme’s tracker');
   const back = new URL(await mixed.signIn(asked.body.url as string));
   mixed.authorizationServer = elsewhere.issuer;
-  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${ana.personalSpaceId}/connections?connection=failed`);
+  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/add/address?connection=failed&space=${ana.personalSpaceId}`);
   assert.deepEqual([...mixed.asked, ...elsewhere.asked].filter((one) => one === 'POST /token'), []);
   assert.deepEqual(await servicesOf(ana), []);
 
@@ -360,7 +360,7 @@ test('a registration that changes the redirect, drops a grant, proves the client
   // Each tries once, within the ten times an hour Homing asks servers for a person.
   const ask = async (standIn: ServiceStandIn) => {
     const ana = await member(homing.url, 'Ana');
-    return { ana, asked: await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/service`, { address: standIn.address, name: 'Acme’s tracker' }) };
+    return { ana, asked: await startConnecting(ana, '', ana.personalSpaceId, { address: standIn.address, name: 'Acme’s tracker' }) };
   };
   for (const answer of [
     { redirect_uris: ['https://elsewhere.test/callback'] },
@@ -418,9 +418,9 @@ test('when the server refuses Ben’s client as unknown, his new sign-in registe
   fickle.tokenError = 'invalid_client';
   await assert.rejects(refreshed(ben, bens.id), (error) => error instanceof ConnectionUnusable && error.reason === 'needs attention');
   fickle.tokenError = undefined;
-  const again = await ben.browser.json(`/api/spaces/${ben.personalSpaceId}/connections/service`, { again: bens.id });
+  const again = await startConnecting(ben, '', ben.personalSpaceId, { again: bens.id });
   const back = new URL(await fickle.signIn(again.body.url as string));
-  assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), connected(ben));
+  assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/${bens.id}?connection=connected`);
   const second = fickle.clientsRegistered.find((client) => client !== first)!;
   assert.equal(fickle.lastSignIn!.get('client_id'), second);
 

@@ -96,8 +96,9 @@ export class Ledger {
         },
         account: async (grant) => {
           const account = this.accountOf(grant.tokens.access);
-          return { address: account.address, name: account.name, places: [] };
+          return { address: account.address, name: account.name };
         },
+        own: () => [],
         refresh: async (kept) => {
           this.asked.refreshes++;
           if (this.refusing.down) throw new LedgerDown('Ledger didn’t answer.');

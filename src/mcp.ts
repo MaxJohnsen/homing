@@ -768,7 +768,7 @@ export function mcpServer(
     settings: (id) => new URL(`/spaces/${id}/settings`, url).toString(),
     page: (id) => new URL(`/pages/${id}`, url).toString(),
     export: (id) => new URL(`/api/spaces/${id}/export`, url).toString(),
-    connections: (id) => new URL(`/spaces/${id}/connections`, url).toString(),
+    connection: (id) => new URL(`/connections/${id}`, url).toString(),
     connectors: broker.connectors,
   };
   // Every answer tells time in the user's own time zone, named once at its top when it has times.
@@ -1173,7 +1173,8 @@ interface Links {
   settings(id: string): string;
   page(id: string): string;
   export(id: string): string;
-  connections(id: string): string;
+  /** One of the user's connections, on its own page in Connections. */
+  connection(id: string): string;
   connectors: Connectors;
 }
 
@@ -1780,7 +1781,7 @@ function placeWaiting(links: Links, one: WaitingIn, space: string, today: string
   const words = wordsOf(connector, place.kind);
   const named = `${capitalize(words.place)} ${placeName(place)} in ${space}`;
   if ('problem' in one) {
-    if (one.problem !== 'slow') return { line: `- ${capitalize(problemText(links.connectors, place, one.problem, 'searching', links.connections(place.space)))}`, shown: 0, waits: false };
+    if (one.problem !== 'slow') return { line: `- ${capitalize(problemText(links.connectors, place, one.problem, 'searching', links.connection(place.connection)))}`, shown: 0, waits: false };
     // What its lists come from, as far as the kind says without asking: a part of it, or its days.
     const kind = kindOf(connector, place.kind);
     const by = kind?.waitsIn ? `\`in\` set to ${plainLine(kind.waitsIn)} and ` : kind?.agenda ? `\`from\` set to ${today} and ` : '';
@@ -2830,7 +2831,7 @@ async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: 
       ? ''
       : left.problem === 'slow'
         ? ` Homing couldn't move its draft to Deleted Items within ${discardWait / 1000} seconds, so it's still in their Drafts for now.`
-        : ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connections(left.place.space))}`;
+        : ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connection(left.place.connection))}`;
     const text = `Withdrawn: ${describeProposal(now)} (${ref('proposal', proposalId)}). ${outcome(now, links)}${unmoved}`;
     const done = { heading: 'Withdrawn', detail: 'It ended, and nothing changed.' };
     return { content: [{ type: 'text', text }], ...(card && { structuredContent: { done, note: text } }) };
@@ -3702,7 +3703,7 @@ async function withDays(broker: Broker, principal: AgentPrincipal, own: { due: s
       const said = one.problem === 'slow'
         ? `The user's ${wordsOf(links.connectors.get(one.place.connector), one.place.kind).place} ${placeName(one.place)} didn't answer within ${readTimeLimit / 1000} seconds, so this leaves it out. ` +
           (span.first === span.last ? 'Try again in a moment.' : 'Ask for fewer days at a time.')
-        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connections(one.place.space))) + waitSaid(links, one.place, one.retryAfter);
+        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connection(one.place.connection))) + waitSaid(links, one.place, one.retryAfter);
       return { whole: 0, text: () => said };
     }),
   );
@@ -3720,7 +3721,7 @@ async function withDays(broker: Broker, principal: AgentPrincipal, own: { due: s
     const place = places.find((one) => one.connection === connection)!;
     const missing = kinds(links.connectors.get(place.connector)).filter((kind) => kind.needs && !grants(place, kind.needs) && !places.some((one) => one.connection === connection && kindOf(links.connectors.get(one.connector), one.kind) === kind));
     return place.status === 'connected' && missing.length
-      ? [`Homing can't reach the ${listed(missing.map((kind) => kind.words.place))} of ${plainLine(place.address)} yet: the user allows that in Homing, at ${links.connections(place.space)}, with Let Homing act for you.`]
+      ? [`Homing can't reach the ${listed(missing.map((kind) => kind.words.place))} of ${plainLine(place.address)} yet: the user allows that in Homing, at ${links.connection(place.connection)}, with Let Homing act for you.`]
       : [];
   });
   const none = sections.length || unreached.length || !dated || only
@@ -3754,7 +3755,7 @@ function withFound(own: string, found: FoundIn[], links: Links, only = false): s
 
 function describeFound(one: FoundIn, links: Links): string {
   const { place } = one;
-  if ('problem' in one) return capitalize(problemText(links.connectors, place, one.problem, 'searching', links.connections(place.space), undefined, one.tooMuch));
+  if ('problem' in one) return capitalize(problemText(links.connectors, place, one.problem, 'searching', links.connection(place.connection), undefined, one.tooMuch));
   const section = sectionOf(place);
   if (section) holds(section, one.found.length);
   const words = wordsOf(links.connectors.get(place.connector), place.kind);
@@ -3869,7 +3870,7 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
     `${counting(tools.length)} ${tools.length === 1 ? 'tool' : 'tools'}, as ${serverSaid(place)} lists them now. ${serversOwn}`,
     ...(leftOut ? [`It lists ${counting(leftOut)} more that Homing leaves out, by a name Homing doesn't take or that two tools share, or an input or a description too large.`] : []),
     `To ask one that runs at once, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
-    `The user accepts a tool that only reads, or allows one that changes something to run at once, in Homing, at ${links.connections(place.space)}. ` +
+    `The user accepts a tool that only reads, or allows one that changes something to run at once, in Homing, at ${links.connection(place.connection)}. ` +
       'Until then, `act` service.run with the tool and its arguments asks them to run that one call or not.',
   ];
   const groups = (line: (tool: Tool) => string, join: string) => [
@@ -4092,7 +4093,7 @@ function notAsked(broker: Broker, links: Links, { place, ...why }: { place: Plac
     const minutes = Math.max(1, Math.ceil(why.wait / 60_000));
     return refusedWith(`Homing asked the user's services as often as it does for one person in an hour, so it didn't ask ${serviceSaid(place)} now: try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`, 'too much');
   }
-  return refusedWith(capitalize(problemText(broker.connectors, place, why.problem, doing, links.connections(place.space))), problemRefusal(why.problem));
+  return refusedWith(capitalize(problemText(broker.connectors, place, why.problem, doing, links.connection(place.connection))), problemRefusal(why.problem));
 }
 
 /** A tool's input as the server lists it, fenced, from the list Homing holds, or nothing when it isn't there. */
@@ -4104,7 +4105,7 @@ async function inputOf(broker: Broker, principal: AgentPrincipal, place: Place, 
 
 /** Why a tool the server lists doesn't run at once, in a sentence: it changed since the user accepted it, they haven't accepted it, or it changes something, and where they let it. */
 function whyItWaits(place: Place, tool: Tool, links: Links): string {
-  const at = `in Homing, at ${links.connections(place.space)}`;
+  const at = `in Homing, at ${links.connection(place.connection)}`;
   const service = serviceSaid(place);
   if (changedSince(place, tool)) return `${tool.name} changed in ${service} since the user accepted it, so it doesn't run at once until they accept it again ${at}.`;
   if (tool.onlyReads) return `${tool.name} isn't one the user accepted to run at once in ${service}. They accept it ${at}.`;
@@ -4199,7 +4200,7 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
     return wrong();
   }
   if (!read) return refusedWith(noItem(words), 'not found');
-  if ('problem' in read) return refusedWith(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connections(read.place.space), ref.id)) + waitSaid(links, read.place, read.retryAfter), problemRefusal(read.problem));
+  if ('problem' in read) return refusedWith(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connection(read.place.connection), ref.id)) + waitSaid(links, read.place, read.retryAfter), problemRefusal(read.problem));
   // Its text is read from the place the reference names, as a document's is, and never past its end.
   const { place, item } = read;
   const stretch = stretchOf(item.text ?? '', ref.at ?? 0);
@@ -4573,10 +4574,10 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
       );
     }
     for (const place of these.filter((place) => place.status !== 'connected')) {
-      said.push(capitalize(problemText(links.connectors, place, 'needs attention', searchable(placeKind, place) ? 'searching' : 'reading', links.connections(place.space))));
+      said.push(capitalize(problemText(links.connectors, place, 'needs attention', searchable(placeKind, place) ? 'searching' : 'reading', links.connection(place.connection))));
     }
     for (const place of these.filter((place) => place.status === 'connected' && !grants(place, placeKind?.needs))) {
-      said.push(capitalize(problemText(links.connectors, place, 'not allowed', 'reading', links.connections(place.space))));
+      said.push(capitalize(problemText(links.connectors, place, 'not allowed', 'reading', links.connection(place.connection))));
     }
   }
   // Each account Homing doesn't act for yet, once, with the places only acting reaches, such as its calendar.
@@ -4587,7 +4588,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const reached = Object.values(connector.kinds).filter((kind) => !kind.discover && kind.needs && !grants(place, kind.needs)).map((kind) => `its ${kind.words.place}`);
     said.push(
       `Homing can't act for the user with ${plainLine(place.address)} yet${reached.length ? `, or reach ${reached.join(' or ')}` : ''}: ` +
-        `they allow that in Homing, at ${links.connections(place.space)}, with Let Homing act for you.`,
+        `they allow that in Homing, at ${links.connection(place.connection)}, with Let Homing act for you.`,
     );
   }
   return said.join(' ');
@@ -4649,7 +4650,7 @@ async function mailboxAction(broker: Broker, principal: AgentPrincipal, links: L
         text:
           `${changed ? `Added ${name} to` : `Already there: ${name} on`} the never-read list of the user's mailbox ${placeName(place)}. ` +
           `Homing withholds ${what} wherever it reads the mailbox, for anyone: in mailbox.list, \`search\` and \`read\`. ${which}It can't recognize a sender quoted inside someone else's email. ` +
-          `Only the user takes something off the list, in Homing, at ${links.connections(place.space)}.`,
+          `Only the user takes something off the list, in Homing, at ${links.connection(place.connection)}.`,
       }],
     };
   } catch (error) {
@@ -4701,7 +4702,7 @@ const mailboxOfEmail = (broker: Broker, principal: AgentPrincipal, value: string
 /** Why acting in a place didn't happen, in a sentence for the assistant, with how long to wait when the system said. */
 function actingProblem(links: Links, place: Place, problem: Problem | 'never read' | 'not there', retryAfter?: number): string {
   const never = problem === 'never read' ? ' Homing doesn’t reply to, forward, move or mark it. Nothing changed.' : '';
-  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connections(place.space)))}${never}${waitSaid(links, place, retryAfter)}`;
+  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connection(place.connection)))}${never}${waitSaid(links, place, retryAfter)}`;
 }
 
 /** How long the system asked Homing to wait before asking a place again, after a sentence of its own, when it said. */
@@ -4982,7 +4983,7 @@ async function keepAction(broker: Broker, principal: AgentPrincipal, links: Link
     const fetched = await fileFor(broker, principal, ref, attachment, documentBytes);
     if (!fetched) throw nothing(noItem(mailbox), 'not found');
     const { place } = fetched;
-    if ('problem' in fetched) throw nothing(capitalize(problemText(broker.connectors, place, fetched.problem, 'reading', links.connections(place.space))), problemRefusal(fetched.problem));
+    if ('problem' in fetched) throw nothing(capitalize(problemText(broker.connectors, place, fetched.problem, 'reading', links.connection(place.connection))), problemRefusal(fetched.problem));
     const { file } = fetched;
     const it = quoted(attachment);
     if ('none' in file) {
@@ -5059,7 +5060,7 @@ async function calendarToAct(broker: Broker, principal: AgentPrincipal, links: L
   if ('refused' in place) {
     throw new Refused(
       place.allowIn
-        ? `${place.refused} Homing reaches it once the user lets Homing act for them: in Homing, at ${links.connections(place.allowIn.space)}, with Let Homing act for you. Nothing changed.`
+        ? `${place.refused} Homing reaches it once the user lets Homing act for them: in Homing, at ${links.connection(place.allowIn.connection)}, with Let Homing act for you. Nothing changed.`
         : place.refused,
       place.refusal,
     );
@@ -5814,7 +5815,7 @@ async function listWhere(
       if ('between' in one) return wherePart(broker, principal, links, one.place, found.spaces, reach, where, one, Boolean(only));
       const said = 'nowhere' in one ? nowhereSaid(links, one.place, where, one.nowhere) : one.problem === 'slow'
         ? `The user's ${wordsOf(links.connectors.get(one.place.connector), one.place.kind).place} ${placeName(one.place)} didn't answer within ${readTimeLimit / 1000} seconds, so this leaves it out. Try again in a moment.`
-        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connections(one.place.space)));
+        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connection(one.place.connection)));
       if ('nowhere' in one) holds('emails', 0);
       return { whole: 0, text: () => said };
     }),
@@ -6063,7 +6064,7 @@ function describeListing(
   if (listing.outcome === 'problem') {
     const wait = listing.retryAfter ? ` Microsoft asked Homing to wait ${listing.retryAfter} ${listing.retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
     const still = listing.reached ? ` Nothing moved: reading ${box} has reached ${at(listing.reached)}.` : ' Nothing changed.';
-    return `${capitalize(problemText(links.connectors, place, listing.problem, 'listing', links.connections(place.space)))}${wait}${still}`;
+    return `${capitalize(problemText(links.connectors, place, listing.problem, 'listing', links.connection(place.connection)))}${wait}${still}`;
   }
   if (listing.outcome === 'look') {
     const about = quoted(listing.about);

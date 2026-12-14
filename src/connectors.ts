@@ -85,8 +85,8 @@ export interface OAuth {
   /**
    * For a system the person names by its address, such as a service's MCP server: its sign-in page is
    * found by asking it there, the address is its connection's tenant, and since it doesn't say which
-   * account signed in, the person has one connection to each address, by the name they give it.
-   * Every use of its sign-in gets the address as at.
+   * account signed in, each connection to it goes by the name the person gives it, and one more to
+   * the same address is another account there. Every use of its sign-in gets the address as at.
    */
   addressed?: boolean;
   /**
@@ -104,12 +104,18 @@ export interface OAuth {
    */
   redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string; taken?: string[] }): Promise<Grant>;
   /**
-   * Who the account is, as the system names it, and the places connecting adds at once: the
-   * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.
-   * And whether it reaches none of the places a person chooses there yet, such as no repository the
-   * app was installed on, so connecting goes on to where they let Homing reach some.
+   * Who the account is, as the system names it, and whether it reaches none of the places a person
+   * chooses there yet, such as no repository the app was installed on, so connecting goes on to where
+   * they let Homing reach some.
    */
-  account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[]; reachesNone?: boolean }>;
+  account(grant: Grant): Promise<{ address: string; name: string | null; reachesNone?: boolean }>;
+  /**
+   * The account's own places, by what the system granted, which Homing adds wherever the connection is
+   * used: such as its mailbox, and its calendar once acting is allowed. Asks the system nothing, so
+   * using a connection in another space needs no signing in. None for a system whose places are all
+   * chosen, such as repositories.
+   */
+  own(connection: { tenant: string; account: string; scopes: string[] }): { kind: string; resource: string }[];
   /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
   refresh(kept: string, scopes: string[], at?: string): Promise<Tokens>;
   /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
@@ -146,7 +152,7 @@ export interface PlaceKind {
    * The places of this kind the account reaches, in any order, for the person to choose from, which
    * the app lists by name, and whether there are more than one use lists. With a resource, only that
    * one, if the account reaches it, which a system may tell without listing them all. A kind without
-   * it is the account's own, which connecting adds.
+   * it is the account's own (`own`).
    */
   discover?(access: Access, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean }>;
   /**
@@ -630,8 +636,11 @@ export type Value = { text: string | null } | { texts: string[]; more?: number; 
 /** The connectors this Homing has, by id. */
 export type Connectors = ReadonlyMap<string, Connector>;
 
-/** Homing's own reference words, and email's before connectors had their own, which no connector's id may be. */
-const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'connection', 'place', 'mail']);
+/**
+ * Homing's own reference words, email's before connectors had their own, and add, Connections' page
+ * for adding one beside each connector's own addresses there, none of which a connector's id may be.
+ */
+const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'connection', 'place', 'mail', 'add']);
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as

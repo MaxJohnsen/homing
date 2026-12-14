@@ -18,7 +18,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, share, until, type Member } from './helpers.ts';
+import { admin, as, db, member, share, until, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -51,7 +51,7 @@ type Claude = Awaited<ReturnType<typeof assistantOf>>;
 /** Someone connects a work account in a space through Microsoft's page, then lets Homing act for them, which brings its calendar. */
 async function connect(who: Member, space: string, account: Account): Promise<Record<string, string>> {
   const back = async (body: Record<string, unknown>) => {
-    const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+    const started = await startConnecting(who, 'microsoft-365', space, body);
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
     await who.browser.fetch(callback.pathname + callback.search);

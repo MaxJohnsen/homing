@@ -1,6 +1,6 @@
 // Issue #173, piece 1: letting Homing act, and reading the calendar (spec §7, §10, guarantees 3
 // and 5). Ana connected her work mailbox in Acme, only for her, which lets Homing read her mail.
-// From Acme's Connections she lets Homing act for her, which asks Microsoft once more, on its own
+// From her mailbox's page in Connections she lets Homing act for her, which asks Microsoft once more, on its own
 // page, for the same account. Her calendar then appears wherever her mailbox is: her assistant
 // searches it, reads an event and gets a week's agenda by searching those days, while a private event and one with someone
 // she never wants read show only when they are. An assistant that tries before she allows it is
@@ -17,7 +17,7 @@ import { vault } from '../src/vault.ts';
 import { accessToken } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, placesOf, connectionOf } from './helpers.ts';
 import { MicrosoftStandIn, type Account, type CalendarEntry } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -51,9 +51,9 @@ const personal = (who: string): Account => ({ tenant: '9188040d-6c67-4c5b-b112-3
 const reading = scopes.join(' ');
 const everything = [...scopes, ...acting].join(' ');
 
-/** Starts signing in from a space's Connections, as the app does: Microsoft's page, for this attempt. */
+/** Starts signing in starting in a space, as the app does: Microsoft's page, for this attempt. */
 async function start(who: Member, space: string, body: Record<string, unknown> = {}): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+  const started = await startConnecting(who, 'microsoft-365', space, body);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   return started.body.url as string;
 }
@@ -73,15 +73,19 @@ async function connect(who: Member, space: string, account: Account): Promise<st
   return id;
 }
 
-/** Someone lets Homing act for them with a connection, from a space's Connections, and allows it on Microsoft's page. */
+/** Someone lets Homing act for them with a connection, from its page, and allows it on Microsoft's page. */
 async function letAct(who: Member, space: string, connection: string, account: Account) {
-  assert.equal(await back(who, microsoft.signIn(await start(who, space, { again: connection, act: true }), account)), `/spaces/${space}/connections?connection=connected`);
+  assert.equal(await back(who, microsoft.signIn(await start(who, space, { again: connection, act: true }), account)), `/connections/${connection}?connection=connected`);
 }
 
-/** What someone's space's Connections lists, as the app gets it. */
+/** What someone's space's Connections lists, as the app gets it, each with whether Microsoft grants what it needs, as its connection's page says. */
 async function listed(who: Member, space: string) {
-  const answer = await who.browser.json(`/api/spaces/${space}/connections`);
-  return answer.body.places as { id: string; kind: string; allowed: boolean; connection: { id: string; can: string[]; acting: boolean | null } }[];
+  const places = await placesOf(who, space);
+  const allowed = new Map<string, boolean>();
+  for (const id of new Set(places.map((place) => place.connection.id))) {
+    for (const part of (await connectionOf(who, id)).parts) allowed.set(`${id} ${part.kind}`, part.allowed);
+  }
+  return places.map((place) => ({ ...place, allowed: allowed.get(`${place.connection.id} ${place.kind}`) }));
 }
 
 async function assistantOf(who: Member): Promise<Session> {
@@ -173,14 +177,14 @@ describe('letting Homing act for you', () => {
     assert.equal(address.searchParams.get('scope'), everything);
     assert.equal(address.searchParams.get('login_hint'), account.address);
     // Saying no on Microsoft's page, or an organization that allows only reading, changes nothing.
-    assert.equal(await back(ana, microsoft.decline(address.toString())), `/spaces/${acme}/connections?connection=not-allowed`);
+    assert.equal(await back(ana, microsoft.decline(address.toString())), `/connections/${connection}?connection=not-allowed`);
     const allowsLess = await start(ana, acme, { again: connection, act: true });
-    assert.equal(await back(ana, microsoft.signIn(allowsLess, account, { only: scopes })), `/spaces/${acme}/connections?connection=not-allowed`);
+    assert.equal(await back(ana, microsoft.signIn(allowsLess, account, { only: scopes })), `/connections/${connection}?connection=not-allowed`);
     const [{ scopes: kept }] = await admin<{ scopes: string[] }[]>`select scopes from connections where id = ${connection}`;
     assert.ok(!kept.includes('Calendars.ReadWrite'));
     assert.deepEqual((await listed(ana, acme)).map((place) => place.kind), ['mailbox']);
     // Another account coming back connects nothing either.
-    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: connection, act: true }), work('Ana'))), `/spaces/${acme}/connections?connection=another-account`);
+    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: connection, act: true }), work('Ana'))), `/connections/${connection}?connection=another-account`);
 
     // Allowed, the account's calendar comes too, and the connection says what Homing may do.
     await letAct(ana, acme, connection, account);
@@ -211,7 +215,7 @@ describe('letting Homing act for you', () => {
     const { ana, acme, account, connection, claude, carasClaude } = await world();
     const again = await start(ana, acme, { again: connection });
     assert.equal(new URL(again).searchParams.get('scope'), everything);
-    assert.equal(await back(ana, microsoft.signIn(again, account)), `/spaces/${acme}/connections?connection=connected`);
+    assert.equal(await back(ana, microsoft.signIn(again, account)), `/connections/${connection}?connection=connected`);
     assert.deepEqual((await listed(ana, acme)).map((place) => [place.kind, place.connection.acting]), [['mailbox', true], ['calendar', true]]);
     await Promise.all([claude.close(), carasClaude.close()]);
   });
@@ -246,7 +250,7 @@ describe('letting Homing act for you', () => {
     assert.deepEqual(inKitchen.map((place) => place.kind), ['mailbox', 'calendar']);
     assert.equal((await ana.browser.json(`/api/places/${inKitchen[1].id}/remove`, {})).status, 200);
 
-    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: connection }), account)), `/spaces/${acme}/connections?connection=connected`);
+    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: connection }), account)), `/connections/${connection}?connection=connected`);
     assert.deepEqual((await listed(ana, kitchen)).map((place) => place.kind), ['mailbox']);
     assert.deepEqual((await listed(ana, acme)).map((place) => place.kind), ['mailbox', 'calendar']);
   });
@@ -274,7 +278,7 @@ describe('letting Homing act for you', () => {
 
   test('signing in again after Microsoft stopped letting Homing act keeps reading, and her calendar waits until she allows acting again', async () => {
     const { ana, acme, account, connection, claude, carasClaude } = await world();
-    const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const link = new URL(`/connections/${connection}`, homing.url).toString();
     const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ microsoft: microsoft.settings() }) };
     // Her organization withdraws sending; the next refresh asks for it, so the connection needs her.
     microsoft.withdraw(account, ['Mail.Send']);
@@ -284,7 +288,7 @@ describe('letting Homing act for you', () => {
     // Signing in again asks for acting too, and Microsoft gives only reading: she's connected again, reading only.
     const again = await start(ana, acme, { again: connection });
     assert.equal(new URL(again).searchParams.get('scope'), everything);
-    assert.equal(await back(ana, microsoft.signIn(again, account, { only: scopes })), `/spaces/${acme}/connections?connection=connected`);
+    assert.equal(await back(ana, microsoft.signIn(again, account, { only: scopes })), `/connections/${connection}?connection=connected`);
     const [kept] = await admin<{ status: string; scopes: string[] }[]>`select status, scopes from connections where id = ${connection}`;
     assert.equal(kept.status, 'connected');
     assert.deepEqual([...kept.scopes].sort(), scopes.filter((scope) => scope !== 'offline_access').sort());
@@ -483,7 +487,7 @@ test('remember citing an event keeps who was invited as its audience, and the wo
 describe('what context says Homing can do in each place, and where Ana allows acting', () => {
   test('before Ana allows acting, it says where, and an assistant that tries is told so', async () => {
     const { acme, account, connection, claude, carasClaude } = await world({ act: false });
-    const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const link = new URL(`/connections/${connection}`, homing.url).toString();
     const context = (await claude.call('context', { request: 'My week', space: `space:${acme}` })).text;
     assert.ok(context.includes(`Homing can't act for the user with ${account.address} yet, or reach its calendar: they allow that in Homing, at ${link}, with Let Homing act for you.`), context);
     assert.doesNotMatch(context, /The user's calendar/);
@@ -517,7 +521,7 @@ describe('what context says Homing can do in each place, and where Ana allows ac
 
   test('a calendar Microsoft no longer lets Homing read says the permission may have been withdrawn, and where to allow it again', async () => {
     const { acme, account, calendar, connection, claude, carasClaude } = await world();
-    const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const link = new URL(`/connections/${connection}`, homing.url).toString();
     microsoft.withdraw(account, ['Calendars.ReadWrite']);
     const tried = await claude.call('search', week);
     assert.ok(
@@ -539,7 +543,7 @@ describe('what context says Homing can do in each place, and where Ana allows ac
 
 test('a search leaves out a calendar before Microsoft is asked when the connection lacks the permission it needs, and says so in one line', async () => {
   const { acme, account, connection, claude, carasClaude } = await world();
-  const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+  const link = new URL(`/connections/${connection}`, homing.url).toString();
   await admin`update connections set scopes = array_remove(scopes, 'Calendars.ReadWrite') where id = ${connection}`;
   const views = microsoft.asked.calendarViews;
   const tried = await claude.call('search', week);

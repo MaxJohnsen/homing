@@ -75,8 +75,8 @@ function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sen
     problem: {
       removed: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or do it yourself.`,
       'not set up': `This Homing isn’t set up to reach ${connector?.name ?? place.connector} any more, so nothing was sent.`,
-      'needs attention': `Sign in to ${vendor} again in the space’s Connections first. Nothing was sent.`,
-      'not allowed': `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in the space’s Connections, then send it. Nothing was sent.`,
+      'needs attention': `Sign in to ${vendor} again in Connections, in Homing, first. Nothing was sent.`,
+      'not allowed': `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in Connections, in Homing, then send it. Nothing was sent.`,
     }[from.unusable],
   };
 }
@@ -90,8 +90,8 @@ async function looking<T>(broker: Broker, person: string, place: Place & { remov
     return await asOwner(broker, connector, { person }, place, 'read', timeLimit(checkTimeLimit), (access) => fn(from.sends, access));
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    if (problem === 'withdrawn') return { problem: `${connector.vendor} no longer lets Homing send from ${place.address}. Let Homing act for you again in the space’s Connections. Nothing was sent.` };
-    if (problem === 'needs attention') return { problem: `Sign in to ${connector.vendor} again in the space’s Connections first. Nothing was sent.` };
+    if (problem === 'withdrawn') return { problem: `${connector.vendor} no longer lets Homing send from ${place.address}. Let Homing act for you again in Connections, in Homing. Nothing was sent.` };
+    if (problem === 'needs attention') return { problem: `Sign in to ${connector.vendor} again in Connections, in Homing, first. Nothing was sent.` };
     return { problem: `${connector.vendor} didn’t answer, so nothing was sent. Try again in a moment.` };
   }
 }

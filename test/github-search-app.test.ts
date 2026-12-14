@@ -16,7 +16,7 @@ import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { GitHubStandIn, type GitHubAccount } from './github.ts';
-import { admin, as, db, member, until, type Member } from './helpers.ts';
+import { admin, as, db, member, until, type Member, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 
 let github: GitHubStandIn;
@@ -50,7 +50,7 @@ const tasks = `# Tasks\n\n${Array.from({ length: 60 }, (_, n) => `- Task ${n + 1
 
 /** Someone connects their GitHub account in a space, all the way through GitHub's page. Returns the connection's id. */
 async function connect(who: Member, space: string, account: GitHubAccount): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/github`, {});
+  const started = await startConnecting(who, 'github', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(github.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);

@@ -569,7 +569,7 @@
       "signIn": "api.semrush.com",
       "client": "registration",
       "docs": "https://developer.semrush.com/api/basics/semrush-mcp/",
-      "mark": null
+      "mark": "semrush"
     },
     {
       "id": "ahrefs",
@@ -762,7 +762,7 @@
       "signIn": "app.datadoghq.com",
       "client": "registration",
       "docs": "https://docs.datadoghq.com/mcp_server/setup/",
-      "mark": null
+      "mark": "datadog"
     },
     {
       "id": "new-relic",
@@ -774,7 +774,7 @@
       "signIn": "oauth2.service.newrelic.com",
       "client": "registration",
       "docs": "https://docs.newrelic.com/docs/agentic-ai/mcp/setup/",
-      "mark": null
+      "mark": "newrelic"
     },
     {
       "id": "honeycomb",
@@ -923,7 +923,7 @@
       "signIn": "mixpanel.com",
       "client": "registration",
       "docs": "https://docs.mixpanel.com/docs/mcp",
-      "mark": null
+      "mark": "mixpanel"
     },
     {
       "id": "pendo",
@@ -994,7 +994,7 @@
       "signIn": "mcp-oauth.egnyte.com",
       "client": "metadata-document",
       "docs": "https://developers.egnyte.com/docs/read/Remote_MCP_Server",
-      "mark": "egnyte",
+      "mark": null,
       "note": "Only on some Egnyte plans. An admin can check under Settings, AI, MCP Server."
     },
     {
@@ -1019,7 +1019,7 @@
       "signIn": "mcp.cal.com",
       "client": "metadata-document",
       "docs": "https://cal.com/docs/mcp-server",
-      "mark": "caldotcom"
+      "mark": null
     },
     {
       "id": "fireflies",

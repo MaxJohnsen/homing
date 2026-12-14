@@ -164,8 +164,8 @@ export class MicrosoftUnreachable extends Error {
 }
 
 /**
- * Microsoft 365 as a connector: the account's own mailbox, which connecting adds, and, once this
- * Homing is set up for it, the sign-in and Graph. Its account is the directory (tenant) and the
+ * Microsoft 365 as a connector: the account's own mailbox, wherever the connection is used, and,
+ * once this Homing is set up for it, the sign-in and Graph. Its account is the directory (tenant) and the
  * object id there.
  */
 export function microsoftConnector(settings?: MicrosoftSettings): Connector {
@@ -217,10 +217,10 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         const account = await whoIs(set(), grant.tokens.access);
         const address = account.address ?? grant.username;
         if (!address) throw new MicrosoftRefused('no_address');
-        // The account's calendar, once the person let Homing act for them, which is what reaches it.
-        const calendarToo = grant.scopes.includes('Calendars.ReadWrite') ? [{ kind: 'calendar', resource: grant.account }] : [];
-        return { address, name: account.name, places: [{ kind: 'mailbox', resource: grant.account }, ...calendarToo] };
+        return { address, name: account.name };
       },
+      // The account's mailbox, and its calendar once the person let Homing act for them, which is what reaches it.
+      own: ({ account, scopes }) => [{ kind: 'mailbox', resource: account }, ...(scopes.includes('Calendars.ReadWrite') ? [{ kind: 'calendar', resource: account }] : [])],
       refresh: (kept, granted) => refresh(set(), kept, granted),
       notice: (error) => {
         if (!(error instanceof MicrosoftRefused)) return undefined;

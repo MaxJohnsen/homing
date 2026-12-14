@@ -12,7 +12,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -37,9 +37,9 @@ const hour = 60 * 60_000;
 const dayOf = (moment: Date) => moment.toISOString().slice(0, 10);
 const minute = (moment: Date) => moment.toISOString().slice(0, 16).replace('T', ' ');
 
-/** Signs in on Microsoft's page from a space's Connections, as the app does, and comes back. */
+/** Signs in on Microsoft's page starting in a space, as the app does, and comes back. */
 async function signIn(who: Member, space: string, account: Account, body: Record<string, unknown> = {}) {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+  const started = await startConnecting(who, 'microsoft-365', space, body);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const back = new URL(microsoft.signIn(started.body.url as string, account));
   await who.browser.fetch(back.pathname + back.search);

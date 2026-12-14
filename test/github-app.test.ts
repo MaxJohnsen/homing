@@ -16,7 +16,7 @@ import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { GitHubStandIn, type GitHubAccount } from './github.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 
 // The secret a local Homing uses, as every test server does.
@@ -49,12 +49,13 @@ const b2Before = '# B2 Integration\n\nStatus: at risk. The test plan is late.\n'
 
 /** Someone connects their GitHub account in a space, all the way through GitHub's page. Returns the connection's id. */
 async function connect(who: Member, space: string, account: GitHubAccount): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/github`, {});
+  const started = await startConnecting(who, 'github', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(github.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
-  assert.equal(answer.headers.get('location'), `/spaces/${space}/connections?connection=connected`);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and provider = 'github' and account = ${String(account.id)} and revoked_at is null`;
+  // Its repositories are what's used in a space, so it lands on its page, choosing them for this one.
+  assert.equal(answer.headers.get('location'), `/connections/${id}?connection=connected&choose=${space}`);
   return id;
 }
 
@@ -120,17 +121,16 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
   assert.equal(github.lastSignIn?.get('redirect_uri'), new URL('/connections/github/callback', homing.url).toString());
   assert.equal(github.lastSignIn?.has('scope'), false);
 
-  // The space's Connections shows the repository by its name, through her GitHub account.
-  const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
-  assert.deepEqual(listed.connectors.map((connector: { id: string; vendor: string }) => [connector.id, connector.vendor]), [['github', 'GitHub']]);
-  assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
-  assert.deepEqual(listed.places.map((shown: { kind: string; name: string; connection: { service: string; vendor: string; can: string[] } }) => [shown.kind, shown.name, shown.connection.service, shown.connection.vendor, shown.connection.can]), [
-    ['repository', `${org}/handbook`, 'GitHub', 'GitHub', ['read the repositories you add']],
-  ]);
-  assert.deepEqual(listed.choosing.map((one: { connection: { id: string }; kinds: string[] }) => [one.connection.id, one.kinds]), [[connection, ['repository']]]);
-  // With GitHub to connect, whoever looks after this Homing isn't told how to set up something first.
+  // The space's Connections shows her GitHub account with the repository she chose there, by its name.
+  const [row] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.connections;
+  assert.deepEqual([row.id, row.service, row.vendor, row.can, row.chosen], [connection, 'GitHub', 'GitHub', ['read the repositories you add'], [{ kind: 'repository', place: 'repository', places: 'repositories' }]]);
+  assert.deepEqual(row.places.map((shown: { kind: string; name: string }) => [shown.kind, shown.name]), [['repository', `${org}/handbook`]]);
+  // Homing's list offers GitHub, with the repositories chosen there in place of spaces, and with GitHub to connect, whoever looks after this Homing isn't told how to set it up.
   await admin`update people set instance_admin = true where id = ${ana.id}`;
-  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.looksAfter, false);
+  const listing = (await ana.browser.json('/api/catalog')).body;
+  const entry = listing.entries.find((one: { id: string }) => one.id === 'github');
+  assert.deepEqual([entry.connector, entry.vendor, entry.chosen, entry.yours.map((one: { id: string }) => one.id)], ['github', 'GitHub', [{ kind: 'repository', place: 'repository', places: 'repositories' }], [connection]]);
+  assert.ok(!listing.notSetUp.includes('GitHub'));
 
   const claude = await assistantOf(ana);
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
@@ -736,7 +736,7 @@ test('a refresh token used twice never marks the connection, a refused one does,
 
     // Ana withdraws the app's authorization on GitHub: the refresh is refused, and the connection needs her.
     github.withdraw(accounts.ana);
-    const signIn = `${homing.url.origin}/spaces/${acme}/connections`;
+    const signIn = `${homing.url.origin}/connections/${connection}`;
     const needs = `The user's repository "${org}/handbook" needs them to sign in to GitHub again in Homing, at ${signIn}, before Homing can read it.`;
     assert.deepEqual(await reading(), { failed: true, text: needs });
     assert.equal(await status(), 'needs attention');
@@ -777,7 +777,7 @@ test('Cara, Ana’s colleague in Acme, and Ben, at Beta, find nothing of her rep
     await claude.close();
     // Nor in the app: not listed or counted, and not theirs to choose from or add to.
     const here = await who.browser.json(`/api/spaces/${acme}/connections`);
-    if (who === cara) assert.deepEqual([here.body.places, here.body.choosing], [[], []]);
+    if (who === cara) assert.deepEqual(here.body.connections, []);
     else assert.equal(here.status, 404);
     assert.equal((await who.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`)).status, 404);
     assert.equal((await who.browser.json(`/api/spaces/${acme}/connections/${connection}/repository`, { resource: String(handbook.id) })).status, 404);
@@ -800,10 +800,8 @@ test('without its settings, GitHub isn’t offered and nothing about it shows', 
   try {
     const ana = await member(without.url, 'Ana');
     const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
-    const listed = await ana.browser.json(`/api/spaces/${acme}/connections`);
-    assert.deepEqual([listed.body.connectors, listed.body.choosing], [[], []]);
-    assert.deepEqual((await ana.browser.json('/api/connections')).body.connectors, []);
-    assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/github`, {})).status, 404);
+    assert.ok(!(await ana.browser.json('/api/catalog')).body.entries.some((entry: { id: string }) => entry.id === 'github'));
+    assert.equal((await startConnecting(ana, 'github', acme)).status, 404);
     // Nor is there anywhere for GitHub to send anyone back to.
     assert.equal((await ana.browser.fetch('/connections/github/callback?code=x&state=y')).headers.get('location'), null);
     assert.equal((await ana.browser.fetch('/connections/github/setup?installation_id=1&setup_action=install&state=y')).headers.get('location'), null);
