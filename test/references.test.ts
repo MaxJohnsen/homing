@@ -237,6 +237,7 @@ test('an action on a space itself takes the space or its name, never a page in i
   for (const [action, input] of [
     ['space.rename', { space: `page:${tiles}`, name: 'Tiles and more' }],
     ['space.share', { space: `page:${tiles}`, asked: true }],
+    ['space.move', { space: `page:${tiles}`, to: 'Fjord Bank' }],
     ['members.change', { space: `page:${tiles}`, person: 'Cara', change: 'add' }],
   ] as const) {
     const attempt = await act(action, input);

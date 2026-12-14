@@ -15,6 +15,7 @@ const spaceStatus = { ...status, approved: 'Created', rejected: 'Not created' };
 const shareStatus = { ...status, approved: 'Shared', rejected: 'Not shared' };
 const archiveStatus = { ...status, approved: 'Archived', rejected: 'Kept open' };
 const reopenStatus = { ...status, approved: 'Reopened', rejected: 'Kept archived' };
+const moveStatus = { ...status, approved: 'Moved', rejected: 'Kept where it is' };
 const planStatus = { ...status, rejected: 'Declined' };
 
 /** Where sending an email stands, in a word or two. */
@@ -120,7 +121,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
     <section aria-label={proposal || !initialMessage ? 'Approve a change' : 'Homing'} className="flex flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground sm:p-5">
       <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
         <Wordmark className="text-sm text-foreground" />
-        {proposal && <span>{outcome ? (proposal.action === 'send' ? sendStatus(proposal) : proposal.action === 'run' ? runStatus(proposal) : proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
+        {proposal && <span>{outcome ? (proposal.action === 'send' ? sendStatus(proposal) : proposal.action === 'run' ? runStatus(proposal) : proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'move' ? moveStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
       </div>
 
       {!proposal ? (
@@ -155,6 +156,8 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
               ? `Reopen this page in ${placeOf(proposal)}?`
               : proposal.action === 'convert'
               ? `Share ${proposal.space} with others?`
+              : proposal.action === 'move' && proposal.move
+              ? `Move ${proposal.space} into ${proposal.move.into.name}?`
               : (proposal.action === 'include' || proposal.action === 'exclude') && !sending
               ? `${proposal.action === 'include' ? 'Include' : 'Stop including'} ${proposal.include?.skill ? `the skill ${proposal.include.skill.name}` : proposal.include?.space ? `the rules from ${proposal.include.space.name}` : proposal.included === 'skill' ? 'a skill' : 'rules from another space'} in ${placeOf(proposal)}?`
               : sending
@@ -165,8 +168,8 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
                   ? `Change this ${proposal.kind} in ${placeOf(proposal)}?`
                   : `Remove this ${proposal.kind} from ${placeOf(proposal)}?`}
           </p>
-          {(proposal.suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why) && (
-            <p className="text-sm text-muted-foreground">“{proposal.suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why}”</p>
+          {(proposal.suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.move?.why ?? proposal.why) && (
+            <p className="text-sm text-muted-foreground">“{proposal.suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.move?.why ?? proposal.why}”</p>
           )}
           <ProposalDetails
             proposal={proposal}

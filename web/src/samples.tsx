@@ -7,7 +7,7 @@ import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyServiceTools, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
-import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
+import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
 import { CardPreview } from '@/screens/card-preview';
@@ -226,6 +226,10 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/publish/shared': { label: 'Shared with a space', render: () => <SampleConfirm proposal={{ ...publishProposal, state: 'approved' }} /> },
   '/confirm/convert': { label: 'Confirm sharing a space from your personal space', render: () => <SampleConfirm proposal={convertProposal} /> },
   '/confirm/archive': { label: 'Confirm archiving a space Claude suggests', render: () => <SampleConfirm proposal={archiveProposal} /> },
+  '/confirm/move': { label: 'Confirm moving a space others have into another', render: () => <SampleConfirm proposal={moveProposal} /> },
+  '/confirm/move/changed': { label: 'A move that changed since it was proposed, which can only be declined', render: () => <SampleConfirm proposal={changedMoveProposal} /> },
+  '/confirm/move/done': { label: 'A space moved', render: () => <SampleConfirm proposal={{ ...moveProposal, state: 'approved' }} /> },
+  '/confirm/move/kept': { label: 'A space kept where it is', render: () => <SampleConfirm proposal={{ ...moveProposal, state: 'rejected' }} /> },
   '/confirm/archive/done': { label: 'A space archived from a suggestion', render: () => <SampleConfirm proposal={{ ...archiveProposal, spaceId: 'rebrand', state: 'approved' }} /> },
   '/confirm/page-archive': { label: 'Confirm archiving a page others see, as Claude suggests', render: () => <SampleConfirm proposal={pageArchiveProposal} /> },
   '/confirm/page-archive/asked': { label: 'Confirm archiving a page others see, as you asked', render: () => <SampleConfirm proposal={{ ...pageArchiveProposal, page: { ...pageArchiveProposal.page!, asked: true, why: null } }} /> },
@@ -261,6 +265,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/convert': { label: 'The card for sharing a space from your personal space', render: () => <CardPreview sample="convert" /> },
   '/card-preview/include': { label: 'The card for including another space’s rules', render: () => <CardPreview sample="include" /> },
   '/card-preview/archive': { label: 'The card for archiving a space', render: () => <CardPreview sample="archive" /> },
+  '/card-preview/move': { label: 'The card for moving a space', render: () => <CardPreview sample="move" /> },
+  '/card-preview/move-changed': { label: 'The card for a move that changed since it was proposed', render: () => <CardPreview sample="move-changed" /> },
   '/card-preview/page-archive': { label: 'The card for archiving a page others see', render: () => <CardPreview sample="page-archive" /> },
   '/card-preview/task': { label: 'The card for sharing a task', render: () => <CardPreview sample="task" /> },
   '/card-preview/members': { label: 'The card for adding someone to a space', render: () => <CardPreview sample="members" /> },

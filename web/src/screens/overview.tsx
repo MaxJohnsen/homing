@@ -239,6 +239,7 @@ function whoProposes(item: OverviewData['waiting'][number]): string {
     case 'change rule': return `${assistant} proposes this wording`;
     case 'remove rule': return `${assistant} proposes removing it`;
     case 'share space': return `${assistant} proposes sharing it with others`;
+    case 'move space': return `${assistant} proposes moving it`;
     case 'add space': return item.asked ? 'A new space, waiting for your approval' : `${assistant} suggests a space`;
     case 'change members': return `${assistant} proposes ${{ add: 'adding them', 'make admin': 'making them an admin', 'make member': 'making them a member, not an admin', remove: 'removing them' }[item.member ?? 'add']}`;
     case 'add include': return `${assistant} proposes including ${item.included === 'skill' ? 'this skill' : 'its rules'}`;

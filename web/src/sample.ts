@@ -862,6 +862,57 @@ export const archiveProposal: ProposalData = {
   archive: { spaces: 2, private: false, archived: false, why: 'The new brand launched on 1 October, and nothing has happened there since.' },
 };
 
+/**
+ * Claude proposes moving a client's space out of Clients into AI-transformasjon, a closer team: the
+ * people there gain it, Cara loses it, and other rules apply.
+ */
+export const moveProposal: ProposalData = {
+  ...proposal,
+  why: null,
+  id: 'move',
+  spaceId: 'iben',
+  action: 'move',
+  space: 'Iben / Storheil Agency',
+  within: 'Clients',
+  text: null,
+  alreadyApplies: [],
+  move: {
+    from: { name: 'Clients', path: 'Minus 1 › Clients' },
+    into: { name: 'AI-transformasjon', path: 'Minus 1 › AI-transformasjon' },
+    effects: {
+      inside: 2,
+      gain: [{ name: 'Jonas Berg' }, { name: 'Marte Lunde' }, { name: 'Tore Vik' }, { name: 'Ida Hansen' }, { name: 'Ola Nordmann' }, { name: 'Kari Dahl' }],
+      lose: [{ name: 'Cara Lund' }],
+      gainAbove: false,
+      loseAbove: false,
+      admins: [{ name: 'Jonas Berg' }],
+      notAdmins: [],
+      rulesStart: [
+        { kind: 'requirement', text: 'Never paste client data into a model Homing doesn’t run.', from: 'AI-transformasjon', personal: false, included: null, shared: true },
+        { kind: 'preference', text: 'Write workshop notes in Norwegian.', from: 'Standards', personal: false, included: 'AI-transformasjon', shared: true },
+      ],
+      rulesStop: [{ kind: 'preference', text: 'Log every client meeting in the CRM.', from: 'Clients', personal: false, included: null, shared: true }],
+      skillsStart: [{ name: 'workshop-report', from: 'AI-transformasjon', included: null, shared: true }],
+      skillsStop: [],
+      archived: { now: false, after: false, with: null },
+      modelOff: { now: false, after: false },
+    },
+    problem: null,
+    shown: '{}',
+    why: 'Iben is part of the AI programme now.',
+  },
+};
+
+/** The same move once Jonas left AI-transformasjon, so it can only be declined. */
+export const changedMoveProposal: ProposalData = {
+  ...moveProposal,
+  move: {
+    ...moveProposal.move!,
+    effects: { ...moveProposal.move!.effects, gain: moveProposal.move!.effects.gain.slice(1), admins: [] },
+    problem: 'Since this was proposed, who gains access and who becomes or stops being an admin of it changed.',
+  },
+};
+
 /** Claude suggests archiving a page others in Acme see, which waits for Ana. */
 export const pageArchiveProposal: ProposalData = {
   ...proposal,

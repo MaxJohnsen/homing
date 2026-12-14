@@ -69,9 +69,11 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
         {!outcome ? (
           <>
             <div className="flex flex-col gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight text-balance">{proposal.send ? <SendQuestion send={proposal.send} /> : proposal.run ? <RunQuestion run={proposal.run} /> : wantsTo(proposal)}</h1>
-              {(request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why) && (
-                <p className="text-base text-muted-foreground">“{request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why}”</p>
+              <h1 className="text-2xl font-semibold tracking-tight text-balance">
+                {proposal.send ? <SendQuestion send={proposal.send} /> : proposal.run ? <RunQuestion run={proposal.run} /> : proposal.move ? `Move ${proposal.space} into ${proposal.move.into.name}?` : wantsTo(proposal)}
+              </h1>
+              {(request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.move?.why ?? proposal.why) && (
+                <p className="text-base text-muted-foreground">“{request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.move?.why ?? proposal.why}”</p>
               )}
             </div>
             <ProposalDetails
@@ -111,8 +113,8 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
             )}
             {/* Why a send can't go is said once, above the buttons, where it stays. */}
             {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
-            {/* Someone who can't be added is only declined, so there's no approving to explain. */}
-            {!(declineOnly && action === 'members') && <p className="text-sm text-muted-foreground">
+            {/* Someone who can't be added, or a move that changed, is only declined, so there's no approving to explain. */}
+            {!(declineOnly && (action === 'members' || action === 'move')) && <p className="text-sm text-muted-foreground">
               {proposal.plan
                 ? planBlocked(proposal.plan)
                   ? `A change can’t be made now, so this can’t be approved as it is. Ask ${assistant} to revise it, or decline it.`
@@ -125,7 +127,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
                 ? declineOnly
                   ? `Homing runs only what you saw, so it can’t run this. Ask ${assistant} again if you still want it run.`
                   : `Only you can run it, and ${assistant} can’t do it for you. It runs once, exactly as shown.`
-                : action === 'members' || action === 'archive'
+                : action === 'members' || action === 'archive' || action === 'move'
                 ? `Only you can approve this. ${assistant} can’t do it for you.`
                 : action === 'convert'
                 ? `Only you can share it. ${assistant} can’t do it for you, and everything in it stays only yours until you share it.`
@@ -180,6 +182,11 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
             {proposal.action === 'convert' && proposal.state === 'approved' && proposal.spaceId && (
               <Link href={`/spaces/${proposal.spaceId}/members`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
                 Add people to {proposal.space}
+              </Link>
+            )}
+            {proposal.action === 'move' && proposal.state === 'approved' && proposal.spaceId && (
+              <Link href={`/spaces/${proposal.spaceId}`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
+                Open {proposal.space}
               </Link>
             )}
             {proposal.action === 'archive' && proposal.state === 'approved' && proposal.spaceId && (
