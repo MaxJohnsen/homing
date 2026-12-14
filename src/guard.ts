@@ -3,8 +3,9 @@
 // they reach may be inside the network it runs in. One fetch does every such request: HTTPS on its
 // usual port only, the host resolved once, refused if any address it resolves to is loopback,
 // private, link-local or otherwise not public, the connection made to the addresses that were
-// checked, and no redirect followed. It's the whole floor for these requests, so nothing reaches an outside address another
-// way.
+// checked, and no redirect followed. Each says it comes from Homing, the same from every Homing, and
+// nothing about the person or the install. It's the whole floor for these requests, so nothing
+// reaches an outside address another way.
 
 import { lookup as resolve } from 'node:dns/promises';
 import { request } from 'node:https';
@@ -68,6 +69,12 @@ export function isPublic(address: string): boolean {
   return family === 6 && globalUnicast.check(address, 'ipv6') && !notPublicWithin.check(address, 'ipv6');
 }
 
+/**
+ * What every request says it is, unless its caller says otherwise, since some servers refuse a
+ * request that names nothing: Homing, and where to read about it.
+ */
+const userAgent = 'Homing (+https://homing.place)';
+
 /** How long a request may take, answer included, unless its signal says otherwise sooner. */
 const requestTime = 10_000;
 /** The most of an answer read, in bytes. */
@@ -76,8 +83,8 @@ const answerMost = 2 * 1024 * 1024;
 /**
  * A fetch that keeps to the guard: only https on its usual port, to a host whose every address is
  * reachable, connected to those addresses, as Node picks among them, with the certificate checked
- * for the host. A redirect isn't followed: it fails, as does an answer larger than 2 MB, while it's
- * read, and a request with its answer that takes more than ten seconds.
+ * for the host, saying it's Homing. A redirect isn't followed: it fails, as does an answer larger
+ * than 2 MB, while it's read, and a request with its answer that takes more than ten seconds.
  */
 export function guardedFetch(guard: Guard = {}): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
   const lookup = guard.lookup ?? ((host: string) => resolve(host, { all: true, verbatim: true }));
@@ -106,7 +113,7 @@ export function guardedFetch(guard: Guard = {}): (input: string | URL | Request,
       else done(null, checked[0].address, checked[0].family);
     };
     const body = asked.body ? Buffer.from(await asked.arrayBuffer()) : undefined;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { 'user-agent': userAgent };
     asked.headers.forEach((value, name) => {
       headers[name] = value;
     });
