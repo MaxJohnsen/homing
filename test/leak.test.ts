@@ -641,9 +641,9 @@ describe('straight against the database', () => {
     await admin`select keep_service_registration(${issuer}, 'homing-at-leak', 'client_secret_post', ${Buffer.from('sealed secret of homing-at-leak')}, null, null)`;
     const claude: Principal = { person: ana.id, agent: 'Claude' };
     for (const who of [ana, { ...ana, direct: true as const }, claude]) {
-      await assert.rejects(as(who, (s) => s.tx`select * from service_registrations`), refused);
-      await assert.rejects(as(who, (s) => s.tx`insert into service_registrations (issuer, client_id, auth_method) values ('https://elsewhere.test', 'mine', 'none')`), refused);
-      await assert.rejects(as(who, (s) => s.tx`update service_registrations set client_id = 'mine'`), refused);
+      await assert.rejects(as(who, (s) => s.tx`select * from registrations`), refused);
+      await assert.rejects(as(who, (s) => s.tx`insert into registrations (provider, origin, tenant, client_id, auth_method) values ('service', 'homing', 'https://elsewhere.test', 'mine', 'none')`), refused);
+      await assert.rejects(as(who, (s) => s.tx`update registrations set client_id = 'mine'`), refused);
     }
     // Only Homing itself uses them, never while an assistant acts: to read one, keep one or forget one.
     for (const query of [
@@ -653,7 +653,7 @@ describe('straight against the database', () => {
     ]) {
       await assert.rejects(as(claude, query), refused);
     }
-    assert.deepEqual([...await admin<{ clientId: string; forgottenAt: Date | null }[]>`select client_id, forgotten_at from service_registrations where issuer = ${issuer}`], [{ clientId: 'homing-at-leak', forgottenAt: null }]);
+    assert.deepEqual([...await admin<{ clientId: string; forgottenAt: Date | null }[]>`select client_id, forgotten_at from registrations where tenant = ${issuer}`], [{ clientId: 'homing-at-leak', forgottenAt: null }]);
   });
 
   test('nobody writes to another client’s space', async () => {
