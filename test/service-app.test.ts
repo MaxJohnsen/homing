@@ -4,10 +4,11 @@
 // Ben, at Beta, learn nothing of it. Signing in keeps the other side's rules: a code works once, comes
 // back from its own issuer, for its own resource, and a refresh token works once. A code and a
 // refresh token go only to the authorization server Ana signed in at, never to one the server names
-// meanwhile, nor to a token endpoint on another host than its own, nor from a sign-in page on another
-// site than its own, which Ana is shown: one of its own site's other hosts is fine. Homing
-// asks only public https addresses on their usual port, follows no redirect, never asks the stand-in
-// that sits on a private address, and asks servers at most ten times an hour for a person. Ana has
+// meanwhile, nor to a token endpoint on another site than its own, nor from a sign-in page on another
+// site than its own, which Ana is shown: its own site's other hosts are fine, as Figma's sign-in page
+// and Mollie's token endpoint are. Homing asks only public https addresses on their usual port, says
+// it's Homing and nothing about Ana, follows no redirect, never asks the stand-in that sits on a
+// private address, and asks servers at most ten times an hour for a person. Ana has
 // one connection to each server, however its address is spelled, which she adds to another space
 // without signing in again. A server of the era before 2026-07-28 connects too. The servers are
 // stand-ins (test/service.ts).
@@ -280,34 +281,30 @@ test('a server whose metadata names another server’s sign-in page as its own n
   assert.ok(started.status === 409 || started.body.signInAt === other.host, JSON.stringify(started.body));
   other.reset();
 
-  // Nor is a server whose token endpoint is on another host than its issuer's, and its sign-in page.
+  // Nor is a server whose token endpoint is on another site than its issuer's, and its sign-in page.
   linear.tokenEndpoint = `${other.issuer}/token`;
   assert.deepEqual([(await add(linear.address)).body], [{ field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }]);
   assert.deepEqual(await servicesOf(ana), []);
 });
 
-test('a sign-in page on another host of the server’s own site connects, as Figma’s does, and Ana is shown that host; one on another site, or a token endpoint on another host, is refused', async () => {
+test('a sign-in page on another host of the server’s own site connects, as Figma’s does, and Ana is shown that host; one on another site is refused', async () => {
   const { ana, acme } = await world();
   // Like Figma, whose authorization server is api.figma.com and whose sign-in page is on www.figma.com.
   const figma = await new ServiceStandIn('api.elsewhere.test').start();
   reachable.push(figma);
   try {
     const add = () => ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: figma.address, name: 'Acme’s Figma' });
-    // A page on another site, even Linear's, and a token endpoint on another host of its own site, are refused.
+    // A page on another site, even Linear's, is refused.
     const unusable = [409, { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }];
     for (const page of [`${linear.issuer}/authorize`, 'https://www.elsewhere.example/authorize']) {
       figma.signInPage = page;
       const refused = await add();
       assert.deepEqual([refused.status, refused.body], unusable, page);
     }
-    figma.signInPage = 'https://www.elsewhere.test/authorize';
-    figma.tokenEndpoint = 'https://www.elsewhere.test/token';
-    const refused = await add();
-    assert.deepEqual([refused.status, refused.body], unusable);
     assert.deepEqual(await servicesOf(ana), []);
 
-    // Its own token endpoint, and its sign-in page on www: Ana is shown that host, signs in there, and it's connected.
-    figma.tokenEndpoint = undefined;
+    // Its sign-in page on www: Ana is shown that host, signs in there, and it's connected.
+    figma.signInPage = 'https://www.elsewhere.test/authorize';
     const started = await add();
     assert.deepEqual([started.status, started.body.signInAt], [200, 'www.elsewhere.test']);
     const callback = new URL(await figma.signIn(started.body.url as string));
@@ -316,6 +313,49 @@ test('a sign-in page on another host of the server’s own site connects, as Fig
     reachable = reachable.filter((standIn) => standIn !== figma);
     await figma.close();
   }
+});
+
+test('a token endpoint on another host of the server’s own site connects, as Mollie’s does, and the code and every renewal go there; one on another site connects nothing', async () => {
+  const { ana, acme } = await world();
+  // Like Mollie, whose authorization server is my.mollie.com and whose token endpoint is on api.mollie.com.
+  const mollie = await new ServiceStandIn('mollie.service.test', { also: ['api-mollie.service.test'] }).start();
+  reachable.push(mollie);
+  try {
+    // On another site, even one with a server of its own there, nothing opens.
+    mollie.tokenEndpoint = `${other.issuer}/token`;
+    const refused = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: mollie.address, name: 'Acme’s Mollie' });
+    assert.deepEqual([refused.status, refused.body], [409, { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' }]);
+    assert.deepEqual(await servicesOf(ana), []);
+
+    // On api-mollie, another host of its own site: Ana signs in at mollie.service.test, and it's connected.
+    mollie.tokenEndpoint = 'https://api-mollie.service.test/token';
+    assert.equal(await addService(ana, acme, mollie, 'Acme’s Mollie'), `/spaces/${acme}/connections?connection=connected`);
+    const [{ id }] = await servicesOf(ana);
+    const broker = { sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard, sql: db, vault: vault(developmentSecret) } }) };
+    await admin`update credentials set access_expires_at = now() - interval '1 minute' where connection_id = ${id}`;
+    assert.ok(mollie.issued.includes(await accessToken(broker, ana.id, id)));
+    // The code, then the refresh token, each to the token endpoint on api-mollie.
+    assert.deepEqual(mollie.asked.flatMap((one, at) => (one === 'POST /token' ? [mollie.hosts[at]] : [])), ['api-mollie.service.test', 'api-mollie.service.test']);
+    assert.deepEqual(other.asked, []);
+  } finally {
+    reachable = reachable.filter((standIn) => standIn !== mollie);
+    await mollie.close();
+  }
+});
+
+test('every request to a service’s server says it comes from Homing, the same from every Homing, never who Ana is or which Homing asks', async () => {
+  const { ana, acme } = await world();
+  linear.tools = [{ name: 'list_issues', onlyReads: true }];
+  try {
+    assert.equal(await addService(ana, acme, linear, 'Acme’s Linear'), `/spaces/${acme}/connections?connection=connected`);
+    const [place] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places;
+    assert.equal((await ana.browser.json(`/api/places/${place.id}/tools`)).status, 200);
+  } finally {
+    linear.tools = [];
+  }
+  // Asking for the way in, its metadata, redeeming the code, speaking MCP and listing its tools.
+  assert.ok(['GET /.well-known/oauth-authorization-server', 'POST /token', 'POST /mcp'].every((one) => linear.asked.includes(one)), linear.asked.join('\n'));
+  assert.deepEqual([...new Set(linear.agents)], ['Homing (+https://homing.place)']);
 });
 
 test('a sign-in page’s site is its host’s registrable domain, so one customer’s host on a shared domain is never another’s site', () => {

@@ -11,12 +11,13 @@
 // can't be connected. Every request goes through the guarded fetch (guard.ts), the server's own and
 // those to every address its metadata names. An MCP server doesn't say which account signed in, so
 // the person names what they add, and has one connection to each server, however its address is
-// written. Its token endpoint must be on its authorization server's own host, and its sign-in page,
-// which the person is shown, on that site, so a code goes only to whoever runs the page they signed
-// in at. The authorization server a person signed in at is kept, with the attempt and then sealed
-// with the tokens: a code is redeemed, and a refresh token used, only while the server still names
-// that one, so a server that names another meanwhile gets neither, as in a mix-up. So is the client
-// Homing signed in as there, its registration where it has one.
+// written. Its sign-in page, which the person is shown, its token endpoint and where Homing registers
+// must all be on its authorization server's own site, so a code, and a secret, go only to whoever
+// runs the site they signed in at. The authorization server a person signed in at is kept, with the
+// attempt and then sealed with the tokens: a code is redeemed, and a refresh token used, only while
+// the server still names that one, so a server that names another meanwhile gets neither, as in a
+// mix-up. So is the client Homing signed in as there, its registration where it has one. probe runs
+// the same checks for the catalog (catalog.ts), registering nowhere and signing in nowhere.
 
 import { createHash } from 'node:crypto';
 import {
@@ -119,8 +120,8 @@ export const shownAddress = (address: string) => {
  * A server refused, or isn't one Homing can sign in to, by Homing's own word for why: it asks no
  * sign-in, isn't an MCP server, names a resource other than its own address, has no metadata Homing
  * can use, takes only clients registered in advance, offers no PKCE with S256, has its sign-in page
- * on Homing itself, has it on another site than its issuer, or its token endpoint or where Homing
- * registers elsewhere than its issuer's host, gives no refresh token, came back from another issuer,
+ * on Homing itself, has it, its token endpoint or where Homing registers on another site than its
+ * issuer's, gives no refresh token, came back from another issuer,
  * now names another authorization server than the one the person signed in at, is one the person
  * connected already at another address, would be asked more often than Homing asks servers for the
  * person, refused a token, or refused with an OAuth error, by its code as RFC 6749 and RFC 6750
@@ -238,17 +239,13 @@ export function serviceConnector(settings: ServiceSettings): Connector {
    * newest registration with the issuer, which everyone who signs in there uses. Without one, or
    * with one the server refused as unknown, or whose secret runs out within the time an attempt
    * takes, Homing registers once, which counts as asking the server once more for the person. Only
-   * then does where it registers matter: it must be https on its usual port, on the issuer's own
-   * host, so a registration, and the secret it may bring, is only ever the issuer's.
+   * then does where it registers matter (registersAt).
    */
   const registered = async (metadata: AuthorizationServerMetadata, askAgain?: () => boolean): Promise<string> => {
     const { issuer } = metadata;
     const newest = await heldAt(issuer);
     if (newest && !newest.forgotten && !(newest.secretExpiresAt && newest.secretExpiresAt.getTime() < Date.now() + attemptTime)) return newest.clientId;
-    const endpoint = metadata.registration_endpoint;
-    if (!endpoint) throw new ServiceRefused('registered clients only');
-    if (!httpsOnly(endpoint)) throw new Unguarded('not https');
-    if (new URL(endpoint).host !== new URL(issuer).host) throw new ServiceRefused('elsewhere');
+    const endpoint = registersAt(metadata);
     if (askAgain?.() === false) throw new ServiceRefused('too often');
     const made = await register(fetch, endpoint, metadata, settings.home());
     const secret = made.secret === undefined ? null : settings.vault.seal(made.secret, sealedFor(issuer, made.client));
@@ -264,34 +261,23 @@ export function serviceConnector(settings: ServiceSettings): Connector {
   };
 
   /**
-   * How Homing proves who it is at the issuer's token endpoint, always as it was registered there and
-   * never by what the metadata lists: as the client the person signed in as, with the secret of that
-   * registration where it has one, or as its client metadata document. Only toward the issuer's own
-   * token endpoint.
+   * How Homing proves who it is at the issuer's token endpoint (provedAs): as the client the person
+   * signed in as, with the secret of that registration where it has one, or as its client metadata
+   * document.
    */
   const provenAt = async (metadata: AuthorizationServerMetadata, client: string | undefined) => {
     const registration = client ? await heldAt(metadata.issuer, client) : undefined;
-    let secret: string | undefined;
+    let secret: Secret | undefined;
     if (registration?.clientSecret && registration.authMethod !== 'none') {
       try {
-        secret = settings.vault.open(registration.clientSecret, sealedFor(metadata.issuer, registration.clientId));
+        secret = { secret: settings.vault.open(registration.clientSecret, sealedFor(metadata.issuer, registration.clientId)), method: registration.authMethod };
       } catch (error) {
         // One that doesn't open is refused by the server, which registers Homing again at the next sign-in.
         if (!(error instanceof SealBroken)) throw error;
       }
     }
     const id = client ?? document();
-    const addClientAuthentication: AddClientAuthentication = (headers, params, url) => {
-      const to = new URL(url);
-      if (to.href !== new URL(metadata.token_endpoint).href || to.host !== new URL(metadata.issuer).host) throw new ServiceRefused('elsewhere');
-      if (secret !== undefined && registration?.authMethod === 'client_secret_basic') {
-        headers.set('authorization', `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`);
-        return;
-      }
-      params.set('client_id', id);
-      if (secret !== undefined) params.set('client_secret', secret);
-    };
-    return { clientInformation: { client_id: id }, addClientAuthentication };
+    return { clientInformation: { client_id: id }, addClientAuthentication: provedAs(metadata, id, secret) };
   };
 
   /**
@@ -460,12 +446,49 @@ const httpsOnly = (address: string) => {
 };
 
 /**
+ * Where Homing would register with an authorization server that takes only registered clients: its
+ * registration endpoint, https on its usual port, on the issuer's own site, so a registration, and
+ * the secret it may bring, is only ever the issuer's.
+ */
+function registersAt(metadata: AuthorizationServerMetadata): string {
+  const endpoint = metadata.registration_endpoint;
+  if (!endpoint) throw new ServiceRefused('registered clients only');
+  if (!httpsOnly(endpoint)) throw new Unguarded('not https');
+  if (!sameSite(new URL(endpoint).hostname, new URL(metadata.issuer).hostname)) throw new ServiceRefused('elsewhere');
+  return endpoint;
+}
+
+/** A registration's client secret, and how the server registered Homing to prove itself with it. */
+interface Secret {
+  secret: string;
+  method: Exclude<AuthMethod, 'none'>;
+}
+
+/**
+ * How Homing proves it's a client at an authorization server's token endpoint, always as it was
+ * registered there and never by what the metadata lists: as the client, with its registration's
+ * secret where it has one, by the way the server registered it. Only toward the token endpoint the
+ * metadata names, on the issuer's own site, so a secret goes nowhere else.
+ */
+export function provedAs(metadata: Pick<AuthorizationServerMetadata, 'issuer' | 'token_endpoint'>, client: string, secret?: Secret): AddClientAuthentication {
+  return (headers, params, url) => {
+    const to = new URL(url);
+    if (to.href !== new URL(metadata.token_endpoint).href || !sameSite(to.hostname, new URL(metadata.issuer).hostname)) throw new ServiceRefused('elsewhere');
+    if (secret?.method === 'client_secret_basic') {
+      headers.set('authorization', `Basic ${Buffer.from(`${client}:${secret.secret}`).toString('base64')}`);
+      return;
+    }
+    params.set('client_id', client);
+    if (secret) params.set('client_secret', secret.secret);
+  };
+}
+
+/**
  * Asks a server, without a token, as an MCP client starts, and follows what its 401 names: its
  * protected resource metadata, which must name its own address as the resource, and the first
  * authorization server it trusts, whose metadata must offer PKCE with S256, and name its sign-in page
- * and its token endpoint as https addresses on their usual port, the token endpoint on its own host,
- * and the page on its own site, not on Homing. Whether it takes Homing as a client is for signing
- * in to find.
+ * and its token endpoint as https addresses on their usual port, both on its own site, and the page
+ * not on Homing. Whether it takes Homing as a client is for signing in to find.
  */
 async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, home: URL): Promise<Found> {
   const asked = await fetch(server, {
@@ -489,18 +512,40 @@ async function discover(fetch: ReturnType<typeof guardedFetch>, server: string, 
   const page = new URL(metadata.authorization_endpoint);
   // A sign-in page on Homing itself would have the person act in Homing while they think they're signing in elsewhere.
   if (page.hostname === home.hostname) throw new ServiceRefused('sign-in on homing');
-  // The token endpoint, where the code goes, on the issuer's own host, and the sign-in page, whose host the person is shown,
-  // on the issuer's own site: so a code goes only to whoever runs the page they signed in at, even from a server whose
-  // metadata names another's page as its own.
+  // The sign-in page, whose host the person is shown, and the token endpoint, where the code goes, both on the issuer's own
+  // site: so a code goes only to whoever runs the site they signed in at, even from a server whose metadata names another's
+  // page as its own.
   const at = new URL(issuer);
-  if (new URL(metadata.token_endpoint).host !== at.host || !sameSite(page.hostname, at.hostname)) throw new ServiceRefused('elsewhere');
+  if (!sameSite(page.hostname, at.hostname) || !sameSite(new URL(metadata.token_endpoint).hostname, at.hostname)) throw new ServiceRefused('elsewhere');
   return { resource: resource.resource, issuer, metadata, scope: scope ?? resource.scopes_supported?.join(' ') };
 }
 
+/** What probe finds of a server: its issuer and resource, the host of its sign-in page, and how Homing would be a client there. */
+export interface Probed {
+  issuer: string;
+  resource: string;
+  signIn: string;
+  client: 'metadata-document' | 'registration';
+}
+
 /**
- * Whether a sign-in page's host is the issuer's own, or another on the same site: under the same
- * registrable domain, such as www.figma.com for api.figma.com, as the public suffix list has them,
- * its private part included, so that one customer's host on a shared one, such as an app's on
+ * Homing's own checks for a server, as connecting runs them before anyone signs in: what discover
+ * asks and checks, and how Homing would be a client there, by its client metadata document, or else
+ * by registering where registersAt allows. It registers nowhere and signs in nowhere, and throws as
+ * starting to connect would.
+ */
+export async function probe(address: string, { guard, home }: { guard?: Guard; home: URL }): Promise<Probed> {
+  const { issuer, resource, metadata } = await translated(() => discover(guardedFetch(guard), address, home));
+  const takesDocument = metadata.client_id_metadata_document_supported === true;
+  if (!takesDocument) registersAt(metadata);
+  return { issuer, resource, signIn: new URL(metadata.authorization_endpoint).host, client: takesDocument ? 'metadata-document' : 'registration' };
+}
+
+/**
+ * Whether a host a server's metadata names, for its sign-in page, its token endpoint or where Homing
+ * registers, is the issuer's own, or another on the same site: under the same registrable domain,
+ * such as www.figma.com for api.figma.com, as the public suffix list has them, its
+ * private part included, so that one customer's host on a shared one, such as an app's on
  * vercel.app, is never another's site.
  */
 export function sameSite(host: string, issuerHost: string): boolean {

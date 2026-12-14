@@ -13,7 +13,10 @@
 // initialize, or the one before, with initialize and a session. It can name another address as its
 // authorization server, name a resource that isn't its own, take only registered clients, name
 // another sign-in page or token endpoint, refuse every token with an error of its own words, or
-// answer its address with a redirect. It counts what it's asked, and keeps every code sent to it.
+// answer its address with a redirect. It can answer on other hosts of its site too, as itself, so
+// its token endpoint, or where clients register, can be named on one of them. It counts what it's
+// asked, at which host, and keeps what each request said it was (its User-Agent) and every code sent
+// to it.
 //
 // It can let clients register themselves (RFC 7591): as public clients, or with a secret it insists
 // on, by client_secret_post or client_secret_basic, which may run out, or by refusing public clients.
@@ -99,8 +102,10 @@ export class ServiceStandIn {
   /** How long it says its list of tools stays fresh, in milliseconds, which a test changes. */
   ttl = 5 * 60_000;
 
-  /** What it was asked, by method and path, in order. */
+  /** What it was asked, by method and path, in order, the host each request came to, and what it said it was. */
   asked: string[] = [];
+  hosts: string[] = [];
+  agents: string[] = [];
   /** Every token it issued, access and refresh, so a test can look for them where they must never be. */
   issued: string[] = [];
   /** How many times a client used a refresh token again after it had been used, and how many legacy sessions began. */
@@ -150,9 +155,13 @@ export class ServiceStandIn {
   registersTogether = 1;
   private together: (() => void)[] = [];
 
-  constructor(host: string, { era = 'modern' }: { era?: 'modern' | 'legacy' } = {}) {
+  /** Other hosts of its site it answers on too, as itself. */
+  readonly also: string[];
+
+  constructor(host: string, { era = 'modern', also = [] }: { era?: 'modern' | 'legacy'; also?: string[] } = {}) {
     this.host = host;
     this.era = era;
+    this.also = also;
   }
 
   get port(): number {
@@ -177,7 +186,7 @@ export class ServiceStandIn {
       });
     });
     await new Promise<void>((resolve) => this.server!.listen(0, '127.0.0.1', resolve));
-    listening.set(this.host, this.port);
+    for (const host of [this.host, ...this.also]) listening.set(host, this.port);
     return this;
   }
 
@@ -199,6 +208,8 @@ export class ServiceStandIn {
     this.redirectTo = undefined;
     this.ttl = 5 * 60_000;
     this.asked = [];
+    this.hosts = [];
+    this.agents = [];
     this.registrations = [];
     this.received = [];
     this.called = [];
@@ -261,6 +272,8 @@ export class ServiceStandIn {
   private async handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', this.issuer);
     this.asked.push(`${req.method} ${url.pathname}`);
+    this.hosts.push((req.headers.host ?? '').replace(/:\d+$/, ''));
+    this.agents.push(req.headers['user-agent'] ?? '');
     const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
       res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(body));
     // Everything but its MCP server reads its body here, once.

@@ -1,0 +1,1074 @@
+{
+  "probed": "2026-12-14",
+  "kinds": [
+    {
+      "id": "mail",
+      "name": "Mail, calendar and chat"
+    },
+    {
+      "id": "projects",
+      "name": "Project tracking"
+    },
+    {
+      "id": "docs",
+      "name": "Docs and knowledge"
+    },
+    {
+      "id": "customers",
+      "name": "Customers"
+    },
+    {
+      "id": "support",
+      "name": "Support"
+    },
+    {
+      "id": "finance",
+      "name": "Finance and accounting"
+    },
+    {
+      "id": "payments",
+      "name": "Payments"
+    },
+    {
+      "id": "design",
+      "name": "Design"
+    },
+    {
+      "id": "marketing",
+      "name": "Marketing"
+    },
+    {
+      "id": "development",
+      "name": "Development and hosting"
+    },
+    {
+      "id": "analytics",
+      "name": "Analytics"
+    },
+    {
+      "id": "storage",
+      "name": "Storage"
+    },
+    {
+      "id": "meetings",
+      "name": "Meetings and scheduling"
+    },
+    {
+      "id": "more",
+      "name": "More"
+    }
+  ],
+  "starts": [
+    "microsoft-365",
+    "slack",
+    "github",
+    "linear",
+    "notion",
+    "tripletex",
+    "stripe",
+    "figma",
+    "intercom"
+  ],
+  "entries": [
+    {
+      "id": "microsoft-365",
+      "name": "Microsoft 365",
+      "kind": "mail",
+      "what": "Your mailbox and calendar",
+      "native": "microsoft",
+      "docs": null,
+      "mark": "microsoft"
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "kind": "mail",
+      "what": "Your messages and threads",
+      "native": "slack",
+      "docs": null,
+      "mark": null
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "kind": "projects",
+      "what": "Issues, projects and cycles",
+      "does": "reading and changing your issues, projects and cycles",
+      "mcp": "https://mcp.linear.app/mcp",
+      "signIn": "mcp.linear.app",
+      "client": "metadata-document",
+      "docs": "https://linear.app/docs/mcp",
+      "mark": "linear"
+    },
+    {
+      "id": "monday",
+      "name": "monday.com",
+      "kind": "projects",
+      "what": "Boards, items and updates",
+      "does": "reading and updating your boards, items and updates",
+      "mcp": "https://mcp.monday.com/mcp",
+      "signIn": "auth.monday.com",
+      "client": "metadata-document",
+      "docs": "https://developer.monday.com/api-reference/docs/mondaycom-mcp",
+      "mark": null,
+      "note": "Each call your assistant makes counts toward your account’s daily monday.com API limit."
+    },
+    {
+      "id": "clickup",
+      "name": "ClickUp",
+      "kind": "projects",
+      "what": "Tasks, lists and docs",
+      "does": "finding, creating and updating your tasks, lists and docs",
+      "mcp": "https://mcp.clickup.com/mcp",
+      "signIn": "mcp.clickup.com",
+      "client": "metadata-document",
+      "docs": "https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server",
+      "mark": "clickup",
+      "heldBack": "Its metadata lists no refresh grant, so a sign-in may not keep Homing signed in. Listed once a real sign-in shows it does."
+    },
+    {
+      "id": "todoist",
+      "name": "Todoist",
+      "kind": "projects",
+      "what": "Your tasks and projects",
+      "does": "adding, rescheduling and completing your tasks",
+      "mcp": "https://ai.todoist.net/mcp",
+      "signIn": "todoist.com",
+      "client": "metadata-document",
+      "docs": "https://www.todoist.com/help/todoist/todoist-and-ai/connect-todoist-to-an-ai-assistant-xMSzFfHng",
+      "mark": "todoist"
+    },
+    {
+      "id": "airtable",
+      "name": "Airtable",
+      "kind": "projects",
+      "what": "Bases, tables and records",
+      "does": "looking up, adding and changing records in your bases",
+      "mcp": "https://mcp.airtable.com/mcp",
+      "signIn": "airtable.com",
+      "client": "metadata-document",
+      "docs": "https://support.airtable.com/docs/using-the-airtable-mcp-server",
+      "mark": "airtable",
+      "note": "On an Enterprise plan, an admin may first need to allow Homing."
+    },
+    {
+      "id": "basecamp",
+      "name": "Basecamp",
+      "kind": "projects",
+      "what": "Projects, to-dos and message boards",
+      "does": "reading and working with your projects, to-dos, docs and chats",
+      "mcp": "https://mcp.basecamp.com/mcp",
+      "signIn": "app.basecamp.com",
+      "client": "metadata-document",
+      "docs": "https://basecamp.com/ai",
+      "mark": "basecamp"
+    },
+    {
+      "id": "shortcut",
+      "name": "Shortcut",
+      "kind": "projects",
+      "what": "Stories, epics and iterations",
+      "does": "finding, creating and updating your stories, epics and iterations",
+      "mcp": "https://mcp.shortcut.com/mcp",
+      "signIn": "api.app.shortcut.com",
+      "client": "metadata-document",
+      "docs": "https://www.shortcut.com/help/integrations/mcp-server",
+      "mark": "shortcut"
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "kind": "docs",
+      "what": "Pages and databases",
+      "does": "searching, reading and writing your pages and databases",
+      "mcp": "https://mcp.notion.com/mcp",
+      "signIn": "mcp.notion.com",
+      "client": "metadata-document",
+      "docs": "https://developers.notion.com/docs/get-started-with-mcp",
+      "mark": "notion"
+    },
+    {
+      "id": "superhuman-docs",
+      "name": "Superhuman Docs",
+      "kind": "docs",
+      "what": "Docs, pages and tables, formerly Coda",
+      "does": "reading and changing your docs, pages and tables",
+      "mcp": "https://docs.superhuman.com/apis/mcp",
+      "signIn": "id.superhuman.com",
+      "client": "registration",
+      "docs": "https://help.superhuman.com/hc/en-us/articles/46210076980365-Connect-to-the-Coda-MCP",
+      "mark": null
+    },
+    {
+      "id": "guru",
+      "name": "Guru",
+      "kind": "docs",
+      "what": "Your company’s knowledge cards",
+      "does": "searching your cards, and drafting or updating them",
+      "mcp": "https://mcp.api.getguru.com/mcp",
+      "signIn": "mcp.api.getguru.com",
+      "client": "registration",
+      "docs": "https://developer.getguru.com/docs/guru-mcp-server-overview",
+      "mark": null
+    },
+    {
+      "id": "gamma",
+      "name": "Gamma",
+      "kind": "docs",
+      "what": "Presentations, documents and web pages",
+      "does": "making presentations and documents, and finding, editing and exporting yours",
+      "mcp": "https://mcp.gamma.app/mcp",
+      "signIn": "auth.gamma.app",
+      "client": "registration",
+      "docs": "https://developers.gamma.app/mcp/gamma-mcp-server",
+      "mark": null
+    },
+    {
+      "id": "attio",
+      "name": "Attio",
+      "kind": "customers",
+      "what": "People, companies and deals",
+      "does": "searching, creating and updating people, companies and deals, and reading call notes",
+      "mcp": "https://mcp.attio.com/mcp",
+      "signIn": "app.attio.com",
+      "client": "registration",
+      "docs": "https://docs.attio.com/mcp/overview",
+      "mark": null
+    },
+    {
+      "id": "close",
+      "name": "Close",
+      "kind": "customers",
+      "what": "Leads, contacts and opportunities",
+      "does": "looking up and updating your leads, contacts, opportunities and activities",
+      "mcp": "https://mcp.close.com/mcp",
+      "signIn": "app.close.com",
+      "client": "registration",
+      "docs": "https://developer.close.com/mcp",
+      "mark": null
+    },
+    {
+      "id": "apollo",
+      "name": "Apollo.io",
+      "kind": "customers",
+      "what": "People, companies and sequences",
+      "does": "finding people and companies, enriching contacts and working with sequences",
+      "mcp": "https://mcp.apollo.io/mcp",
+      "signIn": "mcp.apollo.io",
+      "client": "metadata-document",
+      "docs": "https://docs.apollo.io/docs/apollo-mcp",
+      "mark": null
+    },
+    {
+      "id": "pipedrive",
+      "name": "Pipedrive",
+      "kind": "customers",
+      "what": "Deals, people and organizations",
+      "does": "looking up and updating your deals, people, organizations and activities",
+      "mcp": "https://mcp.pipedrive.ai/mcp",
+      "signIn": "oauth.pipedrive.com",
+      "client": "metadata-document",
+      "docs": "https://support.pipedrive.com/article/mcp-chatgpt",
+      "mark": null
+    },
+    {
+      "id": "intercom",
+      "name": "Intercom",
+      "kind": "support",
+      "what": "Conversations, contacts and help articles",
+      "does": "searching and reading conversations, contacts and companies, and editing Help Center articles",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.intercom.com/mcp",
+          "signIn": "mcp.intercom.com",
+          "client": "registration"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp.eu.intercom.com/mcp",
+          "signIn": "mcp.eu.intercom.com",
+          "client": "registration"
+        }
+      ],
+      "docs": "https://developers.intercom.com/docs/guides/mcp",
+      "mark": "intercom"
+    },
+    {
+      "id": "help-scout",
+      "name": "Help Scout",
+      "kind": "support",
+      "what": "Customer conversations and reports",
+      "does": "searching and summarizing your conversations and pulling reports",
+      "mcp": "https://mcp.helpscout.net/mcp",
+      "signIn": "mcp.helpscout.net",
+      "client": "registration",
+      "docs": "https://docs.helpscout.com/article/1779-connect-your-ai-agent-with-help-scout-to-search-conversations-and-pull-reports",
+      "mark": "helpscout"
+    },
+    {
+      "id": "plain",
+      "name": "Plain",
+      "kind": "support",
+      "what": "Support threads, customers and companies",
+      "does": "reading and working on your threads, customers and companies",
+      "mcp": "https://mcp.plain.com/mcp",
+      "signIn": "signin.auth.plain.com",
+      "client": "metadata-document",
+      "docs": "https://www.plain.com/docs/agents/mcp-server",
+      "mark": null
+    },
+    {
+      "id": "mercury",
+      "name": "Mercury",
+      "kind": "finance",
+      "what": "Balances, transactions and payments",
+      "does": "checking balances and transactions, categorizing them and preparing payments for your approval",
+      "mcp": "https://mcp.mercury.com/mcp",
+      "signIn": "mcp.mercury.com",
+      "client": "metadata-document",
+      "docs": "https://docs.mercury.com/docs/connecting-mercury-mcp",
+      "mark": null
+    },
+    {
+      "id": "tripletex",
+      "name": "Tripletex",
+      "kind": "finance",
+      "what": "Hours, orders, customers and suppliers",
+      "does": "logging hours, creating orders and finding or updating customers and suppliers",
+      "mcp": "https://mcp.tripletex.no/",
+      "signIn": "mcp.tripletex.no",
+      "client": "metadata-document",
+      "docs": "https://github.com/Tripletex/tripletex-mcp",
+      "mark": null,
+      "note": "A Tripletex administrator first turns on MCP under My subscription."
+    },
+    {
+      "id": "spiris",
+      "name": "Spiris",
+      "kind": "finance",
+      "what": "Bookkeeping and invoicing, from Visma in Sweden",
+      "does": "working with your bookkeeping and invoicing",
+      "mcp": "https://mcp.spiris.se/mcp",
+      "signIn": "identity.vismaonline.com",
+      "client": "registration",
+      "docs": "https://www.spiris.se/ekonomiplattform/bokforing-fakturering/mcp",
+      "mark": null
+    },
+    {
+      "id": "dinero",
+      "name": "Dinero",
+      "kind": "finance",
+      "what": "Bookkeeping and invoicing, from Visma in Denmark",
+      "does": "working with your bookkeeping, invoices and reports",
+      "mcp": "https://mcp.dinero.dk/",
+      "signIn": "dinero.oauth.connect.visma.com",
+      "client": "registration",
+      "docs": "https://dinero.dk/funktioner/mcp/",
+      "mark": null,
+      "note": "MCP is a Dinero Pro feature."
+    },
+    {
+      "id": "ramp",
+      "name": "Ramp",
+      "kind": "finance",
+      "what": "Spend, cards and bills",
+      "does": "looking at your spend, cards and bills",
+      "mcp": "https://mcp.ramp.com/mcp",
+      "signIn": "mcp.ramp.com",
+      "client": "metadata-document",
+      "docs": "https://support.ramp.com/hc/en-us/articles/45516494479891-Ramp-MCP",
+      "mark": null,
+      "heldBack": "Ramp lets in only the clients it allows, so it may refuse Homing. Listed once a real sign-in shows it doesn’t."
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "kind": "payments",
+      "what": "Customers, payments and invoices",
+      "does": "looking up customers, payments and subscriptions, and creating invoices, payment links and refunds",
+      "mcp": "https://mcp.stripe.com/",
+      "signIn": "access.stripe.com",
+      "client": "registration",
+      "docs": "https://docs.stripe.com/mcp",
+      "mark": "stripe",
+      "note": "Stripe ends every sign-in after 14 days, so you’ll sign in again every two weeks."
+    },
+    {
+      "id": "square",
+      "name": "Square",
+      "kind": "payments",
+      "what": "Payments, orders and inventory",
+      "does": "looking up your payments, orders, customers and inventory",
+      "mcp": "https://mcp.squareup.com/mcp",
+      "signIn": "mcp.squareup.com",
+      "client": "registration",
+      "docs": "https://developer.squareup.com/docs/mcp",
+      "mark": "square",
+      "heldBack": "Square lets in only the MCP clients on its list, so it may refuse Homing. Listed once a real sign-in shows it doesn’t."
+    },
+    {
+      "id": "mollie",
+      "name": "Mollie",
+      "kind": "payments",
+      "what": "Payments and balances",
+      "does": "looking up your payments and balances",
+      "mcp": "https://mcp.mollie.com/mcp",
+      "signIn": "my.mollie.com",
+      "client": "metadata-document",
+      "docs": "https://docs.mollie.com/docs/mollie-mcp-server",
+      "mark": null
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "kind": "design",
+      "what": "Designs, components and comments",
+      "does": "reading your designs, components and comments",
+      "mcp": "https://mcp.figma.com/mcp",
+      "signIn": "www.figma.com",
+      "client": "registration",
+      "docs": "https://developers.figma.com/docs/figma-mcp-server/remote-server-installation",
+      "mark": "figma"
+    },
+    {
+      "id": "canva",
+      "name": "Canva",
+      "kind": "design",
+      "what": "Your designs",
+      "does": "finding, creating and editing your designs",
+      "mcp": "https://mcp.canva.com/mcp",
+      "signIn": "mcp.canva.com",
+      "client": "metadata-document",
+      "docs": "https://www.canva.dev/docs/connect/canva-mcp-server-setup",
+      "mark": null,
+      "note": "For Canva Pro, Teams, Business and Nonprofit. On a team, an admin decides whether members may connect.",
+      "heldBack": "Canva allows a client’s redirect only once it applies, so it may refuse a Homing it hasn’t allowed. Listed once a real sign-in shows it doesn’t."
+    },
+    {
+      "id": "miro",
+      "name": "Miro",
+      "kind": "design",
+      "what": "Boards, diagrams and notes",
+      "does": "reading your boards and adding diagrams, notes and frames",
+      "mcp": "https://mcp.miro.com/",
+      "signIn": "mcp.miro.com",
+      "client": "registration",
+      "docs": "https://developers.miro.com/docs/miro-mcp",
+      "mark": "miro",
+      "note": "On an Enterprise plan, an admin first turns on Miro’s MCP server."
+    },
+    {
+      "id": "lucid",
+      "name": "Lucid",
+      "kind": "design",
+      "what": "Lucidchart and Lucidspark diagrams",
+      "does": "searching and reading your diagrams, and making new ones, such as flowcharts",
+      "mcp": "https://mcp.lucid.app/mcp",
+      "signIn": "mcp.lucid.app",
+      "client": "metadata-document",
+      "docs": "https://help.lucid.co/hc/en-us/articles/42578801807508",
+      "mark": "lucid",
+      "note": "On a Team or Enterprise plan, an admin first turns on MCP access."
+    },
+    {
+      "id": "klaviyo",
+      "name": "Klaviyo",
+      "kind": "marketing",
+      "what": "Campaigns, flows and lists",
+      "does": "looking at your campaigns, flows, lists and results, and drafting campaigns",
+      "mcp": "https://mcp.klaviyo.com/mcp",
+      "signIn": "mcp.klaviyo.com",
+      "client": "metadata-document",
+      "docs": "https://developers.klaviyo.com/en/docs/connect_to_the_klaviyo_mcp_server",
+      "mark": null,
+      "note": "Only for Klaviyo users with the Owner, Admin or Manager role."
+    },
+    {
+      "id": "mailchimp",
+      "name": "Mailchimp",
+      "kind": "marketing",
+      "what": "Audiences, campaigns and reports",
+      "does": "looking at your audiences, campaigns and reports, and drafting and sending campaigns",
+      "mcp": "https://mcp.mailchimp.com/mcp",
+      "signIn": "oauth.mailchimp.com",
+      "client": "metadata-document",
+      "docs": "https://mailchimp.com/developer/mcp/guides/connect",
+      "mark": "mailchimp"
+    },
+    {
+      "id": "buffer",
+      "name": "Buffer",
+      "kind": "marketing",
+      "what": "Social posts and their queue",
+      "does": "scheduling and editing your posts, and reading how they did",
+      "mcp": "https://mcp.buffer.com/mcp",
+      "signIn": "auth.buffer.com",
+      "client": "registration",
+      "docs": "https://developers.buffer.com/guides/integrations/mcp",
+      "mark": "buffer"
+    },
+    {
+      "id": "webflow",
+      "name": "Webflow",
+      "kind": "marketing",
+      "what": "Pages, CMS content and site settings",
+      "does": "updating your pages, CMS content and site settings",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.webflow.com/mcp",
+          "signIn": "mcp.webflow.com",
+          "client": "registration"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp.eu.webflow.com/mcp",
+          "signIn": "mcp.eu.webflow.com",
+          "client": "registration"
+        }
+      ],
+      "docs": "https://developers.webflow.com/mcp/reference/getting-started",
+      "mark": "webflow"
+    },
+    {
+      "id": "wix",
+      "name": "Wix",
+      "kind": "marketing",
+      "what": "Sites, products, bookings and contacts",
+      "does": "managing your sites, products, bookings and contacts",
+      "mcp": "https://mcp.wix.com/mcp",
+      "signIn": "mcp.wix.com",
+      "client": "registration",
+      "docs": "https://dev.wix.com/docs/api-reference/articles/ai-tools/wix-mcp/about-the-wix-mcp",
+      "mark": "wix"
+    },
+    {
+      "id": "framer",
+      "name": "Framer",
+      "kind": "marketing",
+      "what": "Pages and content on your sites",
+      "does": "building and updating pages and content on your sites",
+      "mcp": "https://mcp.framer.com/mcp",
+      "signIn": "api.framer.com",
+      "client": "registration",
+      "docs": "https://www.framer.com/help/articles/getting-started-with-framer-mcp/",
+      "mark": "framer"
+    },
+    {
+      "id": "semrush",
+      "name": "Semrush",
+      "kind": "marketing",
+      "what": "SEO and keyword data",
+      "does": "looking up SEO and keyword data",
+      "mcp": "https://mcp.semrush.com/v1/mcp",
+      "signIn": "api.semrush.com",
+      "client": "registration",
+      "docs": "https://developer.semrush.com/api/basics/semrush-mcp/",
+      "mark": null
+    },
+    {
+      "id": "ahrefs",
+      "name": "Ahrefs",
+      "kind": "marketing",
+      "what": "SEO data",
+      "does": "looking up SEO data",
+      "mcp": "https://api.ahrefs.com/mcp/mcp",
+      "signIn": "app.ahrefs.com",
+      "client": "registration",
+      "docs": "https://docs.ahrefs.com/mcp/docs/introduction",
+      "mark": null,
+      "heldBack": "Its metadata lists no refresh grant, so a sign-in may not keep Homing signed in. Listed once a real sign-in shows it does."
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "kind": "development",
+      "what": "Repositories, files and commits",
+      "native": "github",
+      "docs": null,
+      "mark": "github"
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "kind": "development",
+      "what": "Projects, issues and merge requests on GitLab.com",
+      "does": "looking through your projects, issues, merge requests and pipelines",
+      "mcp": "https://gitlab.com/api/v4/mcp",
+      "signIn": "gitlab.com",
+      "client": "registration",
+      "docs": "https://docs.gitlab.com/user/model_context_protocol/mcp_server/",
+      "mark": "gitlab"
+    },
+    {
+      "id": "sentry",
+      "name": "Sentry",
+      "kind": "development",
+      "what": "Errors, issues and releases",
+      "does": "looking into your errors, issues and releases",
+      "mcp": "https://mcp.sentry.dev/mcp",
+      "signIn": "mcp.sentry.dev",
+      "client": "metadata-document",
+      "docs": "https://docs.sentry.io/product/sentry-mcp/",
+      "mark": "sentry"
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel",
+      "kind": "development",
+      "what": "Projects and deployments",
+      "does": "looking at your projects and deployments",
+      "mcp": "https://mcp.vercel.com/",
+      "signIn": "vercel.com",
+      "client": "metadata-document",
+      "docs": "https://vercel.com/docs/agent-resources/vercel-mcp",
+      "mark": null,
+      "heldBack": "Vercel lets in only the clients on its list, so it may refuse Homing. Listed once a real sign-in shows it doesn’t."
+    },
+    {
+      "id": "netlify",
+      "name": "Netlify",
+      "kind": "development",
+      "what": "Sites and deploys",
+      "does": "looking at your sites and deploys, and managing their settings",
+      "mcp": "https://mcp.netlify.com/mcp",
+      "signIn": "mcp.netlify.com",
+      "client": "registration",
+      "docs": "https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/",
+      "mark": "netlify"
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare",
+      "kind": "development",
+      "what": "DNS, Workers and settings",
+      "does": "working with your DNS, Workers, storage and settings",
+      "mcp": "https://mcp.cloudflare.com/mcp",
+      "signIn": "mcp.cloudflare.com",
+      "client": "metadata-document",
+      "docs": "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/",
+      "mark": "cloudflare"
+    },
+    {
+      "id": "supabase",
+      "name": "Supabase",
+      "kind": "development",
+      "what": "Projects, tables and logs",
+      "does": "looking at and managing your projects, tables and logs",
+      "mcp": "https://mcp.supabase.com/mcp",
+      "signIn": "api.supabase.com",
+      "client": "registration",
+      "docs": "https://supabase.com/docs/guides/getting-started/mcp",
+      "mark": "supabase"
+    },
+    {
+      "id": "neon",
+      "name": "Neon",
+      "kind": "development",
+      "what": "Postgres projects and branches",
+      "does": "looking at and managing your projects, branches and queries",
+      "mcp": "https://mcp.neon.tech/mcp",
+      "signIn": "mcp.neon.tech",
+      "client": "metadata-document",
+      "docs": "https://neon.com/docs/ai/neon-mcp-server",
+      "mark": "neon"
+    },
+    {
+      "id": "prisma",
+      "name": "Prisma",
+      "kind": "development",
+      "what": "Prisma Postgres databases",
+      "does": "managing your databases, backups and deployed apps",
+      "mcp": "https://mcp.prisma.io/mcp",
+      "signIn": "auth.prisma.io",
+      "client": "registration",
+      "docs": "https://www.prisma.io/docs/ai/tools/mcp-server",
+      "mark": "prisma"
+    },
+    {
+      "id": "railway",
+      "name": "Railway",
+      "kind": "development",
+      "what": "Projects, services and deploys",
+      "does": "looking at and managing your projects, services, deploys and logs",
+      "mcp": "https://mcp.railway.com/",
+      "signIn": "backboard.railway.com",
+      "client": "metadata-document",
+      "docs": "https://docs.railway.com/ai/remote-mcp-server",
+      "mark": "railway"
+    },
+    {
+      "id": "postman",
+      "name": "Postman",
+      "kind": "development",
+      "what": "Collections, environments and APIs",
+      "does": "working with your collections, environments and APIs",
+      "mcp": "https://mcp.postman.com/mcp",
+      "signIn": "mcp.postman.com",
+      "client": "metadata-document",
+      "docs": "https://learning.postman.com/docs/developer/postman-api/postman-mcp-server/postman-mcp-remote-server/",
+      "mark": "postman"
+    },
+    {
+      "id": "buildkite",
+      "name": "Buildkite",
+      "kind": "development",
+      "what": "Pipelines and builds",
+      "does": "looking at your pipelines, builds and failing jobs",
+      "mcp": "https://mcp.buildkite.com/mcp",
+      "signIn": "mcp.buildkite.com",
+      "client": "registration",
+      "docs": "https://buildkite.com/docs/apis/mcp-server/remote/configuring-ai-tools",
+      "mark": "buildkite"
+    },
+    {
+      "id": "pagerduty",
+      "name": "PagerDuty",
+      "kind": "development",
+      "what": "Incidents, on-call schedules and services",
+      "does": "looking at and working on incidents, on-call schedules and services",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.pagerduty.com/mcp",
+          "signIn": "app.pagerduty.com",
+          "client": "metadata-document"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp.eu.pagerduty.com/mcp",
+          "signIn": "app.pagerduty.com",
+          "client": "metadata-document"
+        }
+      ],
+      "docs": "https://docs.pagerduty.com/ai-automation/advance/pagerduty-mcp-server",
+      "mark": "pagerduty",
+      "note": "A PagerDuty admin may first need to install Homing in your account."
+    },
+    {
+      "id": "datadog",
+      "name": "Datadog",
+      "kind": "development",
+      "what": "Monitoring data",
+      "does": "looking into your monitoring data",
+      "mcp": "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp",
+      "signIn": "app.datadoghq.com",
+      "client": "registration",
+      "docs": "https://docs.datadoghq.com/mcp_server/setup/",
+      "mark": null
+    },
+    {
+      "id": "new-relic",
+      "name": "New Relic",
+      "kind": "development",
+      "what": "Observability data, dashboards and alerts",
+      "does": "querying your observability data, and changing dashboards and alerts",
+      "mcp": "https://mcp.newrelic.com/mcp/",
+      "signIn": "oauth2.service.newrelic.com",
+      "client": "registration",
+      "docs": "https://docs.newrelic.com/docs/agentic-ai/mcp/setup/",
+      "mark": null
+    },
+    {
+      "id": "honeycomb",
+      "name": "Honeycomb",
+      "kind": "development",
+      "what": "Traces, triggers and SLOs",
+      "does": "querying your traces, and looking at triggers, SLOs and boards",
+      "mcp": "https://mcp.honeycomb.io/mcp",
+      "signIn": "ui.honeycomb.io",
+      "client": "metadata-document",
+      "docs": "https://docs.honeycomb.io/integrations/mcp",
+      "mark": null,
+      "note": "Your team must be enrolled in Honeycomb Intelligence."
+    },
+    {
+      "id": "axiom",
+      "name": "Axiom",
+      "kind": "development",
+      "what": "Logs, dashboards and monitors",
+      "does": "querying your logs, and managing dashboards and monitors",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.axiom.co/mcp",
+          "signIn": "authorization.axiom.co",
+          "client": "metadata-document"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp.eu.axiom.co/mcp",
+          "signIn": "authorization.axiom.co",
+          "client": "metadata-document"
+        }
+      ],
+      "docs": "https://axiom.co/docs/console/intelligence/mcp-server",
+      "mark": null
+    },
+    {
+      "id": "grafana",
+      "name": "Grafana Cloud",
+      "kind": "development",
+      "what": "Dashboards, metrics, logs and alerts",
+      "does": "looking at your dashboards, metrics, logs and alerts",
+      "mcp": "https://mcp.grafana.com/mcp",
+      "signIn": "mcp.grafana.com",
+      "client": "metadata-document",
+      "docs": "https://grafana.com/docs/grafana-cloud/ai-tools/mcp-servers/cloud-mcp/",
+      "mark": "grafana",
+      "note": "Only for Grafana Cloud. Each person who connects counts as an active Grafana Assistant user, which Grafana bills."
+    },
+    {
+      "id": "launchdarkly",
+      "name": "LaunchDarkly",
+      "kind": "development",
+      "what": "Feature flags and their targeting",
+      "does": "looking at and changing your feature flags and their targeting",
+      "mcp": "https://mcp.launchdarkly.com/mcp",
+      "signIn": "app.launchdarkly.com",
+      "client": "metadata-document",
+      "docs": "https://launchdarkly.com/docs/home/getting-started/mcp-hosted",
+      "mark": null
+    },
+    {
+      "id": "jam",
+      "name": "Jam",
+      "kind": "development",
+      "what": "Bug reports recorded with Jam",
+      "does": "reading bug reports with their steps, console logs and network requests",
+      "mcp": "https://mcp.jam.dev/mcp",
+      "signIn": "api.jam.dev",
+      "client": "registration",
+      "docs": "https://jam.dev/docs/jam-mcp",
+      "mark": null
+    },
+    {
+      "id": "devin",
+      "name": "Devin",
+      "kind": "development",
+      "what": "Repositories and Devin sessions",
+      "does": "asking about your repositories, and starting or following Devin sessions",
+      "mcp": "https://mcp.devin.ai/mcp",
+      "signIn": "app.devin.ai",
+      "client": "metadata-document",
+      "docs": "https://docs.devin.ai/work-with-devin/devin-mcp",
+      "mark": null
+    },
+    {
+      "id": "posthog",
+      "name": "PostHog",
+      "kind": "analytics",
+      "what": "Product usage, insights and feature flags",
+      "does": "asking about product usage, building insights, and checking feature flags and errors",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.posthog.com/mcp",
+          "signIn": "oauth.posthog.com",
+          "client": "metadata-document"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp-eu.posthog.com/mcp",
+          "signIn": "oauth.posthog.com",
+          "client": "metadata-document"
+        }
+      ],
+      "docs": "https://posthog.com/docs/model-context-protocol",
+      "mark": "posthog"
+    },
+    {
+      "id": "amplitude",
+      "name": "Amplitude",
+      "kind": "analytics",
+      "what": "Charts, dashboards and experiments",
+      "does": "asking about product usage, charts, dashboards and experiments",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://mcp.amplitude.com/mcp",
+          "signIn": "mcp.amplitude.com",
+          "client": "metadata-document"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://mcp.eu.amplitude.com/mcp",
+          "signIn": "mcp.eu.amplitude.com",
+          "client": "metadata-document"
+        }
+      ],
+      "docs": "https://amplitude.com/docs/amplitude-ai/amplitude-mcp",
+      "mark": null
+    },
+    {
+      "id": "mixpanel",
+      "name": "Mixpanel",
+      "kind": "analytics",
+      "what": "Events, funnels and retention",
+      "does": "asking about your events, funnels, retention and dashboards",
+      "mcp": "https://mcp.mixpanel.com/mcp",
+      "signIn": "mixpanel.com",
+      "client": "registration",
+      "docs": "https://docs.mixpanel.com/docs/mcp",
+      "mark": null
+    },
+    {
+      "id": "pendo",
+      "name": "Pendo",
+      "kind": "analytics",
+      "what": "Pages, features, guides and feedback",
+      "does": "asking how people use your product: its pages, features, guides and feedback",
+      "regions": [
+        {
+          "id": "us",
+          "name": "United States",
+          "mcp": "https://app.pendo.io/mcp/v0/shttp",
+          "signIn": "app.pendo.io",
+          "client": "metadata-document"
+        },
+        {
+          "id": "us1",
+          "name": "United States (US1)",
+          "mcp": "https://us1.app.pendo.io/mcp/v0/shttp",
+          "signIn": "us1.app.pendo.io",
+          "client": "metadata-document"
+        },
+        {
+          "id": "eu",
+          "name": "Europe",
+          "mcp": "https://app.eu.pendo.io/mcp/v0/shttp",
+          "signIn": "app.eu.pendo.io",
+          "client": "metadata-document"
+        },
+        {
+          "id": "jp",
+          "name": "Japan",
+          "mcp": "https://app.jpn.pendo.io/mcp/v0/shttp",
+          "signIn": "app.jpn.pendo.io",
+          "client": "metadata-document"
+        },
+        {
+          "id": "au",
+          "name": "Australia",
+          "mcp": "https://app.au.pendo.io/mcp/v0/shttp",
+          "signIn": "app.au.pendo.io",
+          "client": "metadata-document"
+        }
+      ],
+      "docs": "https://support.pendo.io/hc/en-us/articles/41102236924955",
+      "mark": null
+    },
+    {
+      "id": "contentsquare",
+      "name": "Contentsquare",
+      "kind": "analytics",
+      "what": "How visitors use your website",
+      "does": "asking about journeys, page performance and frustration on your website",
+      "mcp": "https://api.contentsquare.com/mcp",
+      "signIn": "app.contentsquare.com",
+      "client": "registration",
+      "docs": "https://docs.contentsquare.com/en/mcp/",
+      "mark": null,
+      "note": "A Contentsquare Customer Admin first sets up MCP."
+    },
+    {
+      "id": "egnyte",
+      "name": "Egnyte",
+      "kind": "storage",
+      "what": "Files and folders",
+      "does": "searching, reading and organizing your files and folders",
+      "mcp": "https://mcp-server.egnyte.com/mcp",
+      "signIn": "mcp-oauth.egnyte.com",
+      "client": "metadata-document",
+      "docs": "https://developers.egnyte.com/docs/read/Remote_MCP_Server",
+      "mark": "egnyte",
+      "note": "Only on some Egnyte plans. An admin can check under Settings, AI, MCP Server."
+    },
+    {
+      "id": "calendly",
+      "name": "Calendly",
+      "kind": "meetings",
+      "what": "Event types and bookings",
+      "does": "looking at your bookings, and sharing or scheduling meetings",
+      "mcp": "https://mcp.calendly.com/",
+      "signIn": "calendly.com",
+      "client": "registration",
+      "docs": "https://developer.calendly.com/calendly-mcp-server",
+      "mark": "calendly"
+    },
+    {
+      "id": "cal-com",
+      "name": "Cal.com",
+      "kind": "meetings",
+      "what": "Availability and bookings",
+      "does": "looking at availability, and booking, moving or canceling meetings",
+      "mcp": "https://mcp.cal.com/mcp",
+      "signIn": "mcp.cal.com",
+      "client": "metadata-document",
+      "docs": "https://cal.com/docs/mcp-server",
+      "mark": "caldotcom"
+    },
+    {
+      "id": "fireflies",
+      "name": "Fireflies.ai",
+      "kind": "meetings",
+      "what": "Meeting transcripts and summaries",
+      "does": "searching and reading your transcripts, summaries and action items",
+      "mcp": "https://api.fireflies.ai/mcp",
+      "signIn": "api.fireflies.ai",
+      "client": "metadata-document",
+      "docs": "https://docs.fireflies.ai/getting-started/mcp-configuration",
+      "mark": null
+    },
+    {
+      "id": "granola",
+      "name": "Granola",
+      "kind": "meetings",
+      "what": "Meeting notes and transcripts",
+      "does": "searching and reading your meeting notes and transcripts",
+      "mcp": "https://mcp.granola.ai/mcp",
+      "signIn": "mcp-auth.granola.ai",
+      "client": "metadata-document",
+      "docs": "https://docs.granola.ai/help-center/sharing/integrations/mcp",
+      "mark": null
+    },
+    {
+      "id": "otter",
+      "name": "Otter.ai",
+      "kind": "meetings",
+      "what": "Meeting transcripts",
+      "does": "searching your meetings and reading their transcripts",
+      "mcp": "https://mcp.otter.ai/mcp",
+      "signIn": "otter.ai",
+      "client": "registration",
+      "docs": "https://help.otter.ai/hc/en-us/articles/35287607569687-Otter-MCP-Server",
+      "mark": null
+    },
+    {
+      "id": "zapier",
+      "name": "Zapier",
+      "kind": "more",
+      "what": "Actions in the apps you connected to Zapier",
+      "does": "sending a message or adding a row in the apps you connected to Zapier",
+      "mcp": "https://mcp.zapier.com/api/v1/connect",
+      "signIn": "mcp.zapier.com",
+      "client": "registration",
+      "docs": "https://docs.zapier.com/mcp/get-started/authentication",
+      "mark": "zapier",
+      "heldBack": "Its sign-in asks for no offline access, so it may not keep Homing signed in. Listed once a real sign-in shows it does."
+    }
+  ]
+}
