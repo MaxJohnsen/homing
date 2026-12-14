@@ -95,7 +95,7 @@ function About({ page, now }: { page: PageData; now?: Date }) {
         ? 'Only you see it.'
         : `Everyone in ${page.space.name} sees it${mine ? `, except ${mine === 1 ? 'one item' : `${mine} items`} only you see` : ''}.`}
       {page.archived && ` Archived ${page.archived.since ? 'since' : 'on'} ${dateOf(page.archived.at)}.`}
-      {page.moved && ` Moved here from ${page.moved.from ? (page.moved.from.personal ? 'your personal space' : page.moved.from.name) : 'a space you can no longer open'} by ${page.moved.agent ?? 'you'} on ${dateOf(page.moved.at)}.`}
+      {page.moved && ` Moved here from ${page.moved.from ? (page.moved.from.personal ? 'your personal space' : page.moved.from.name) : page.moved.deleted ? 'a space that has since been deleted' : 'a space you can no longer open'} by ${page.moved.agent ?? 'you'} on ${dateOf(page.moved.at)}.`}
     </>
   );
 }

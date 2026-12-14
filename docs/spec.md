@@ -64,6 +64,8 @@ You can see a space's shared side if you have access to the space, and you alway
 - A space's admins archive and reopen it. A space only you have is archived as soon as you ask your assistant, the way renaming it is; one others have waits for an admin's approval.
 - A space in an archived one is archived with it, as far as each person can see. Archiving passes down only through spaces you can open, so the members of a closed space never learn of an archived space above it. Only the admins of the space that was archived reopen it.
 
+**Deleting a space** removes it for good, with everything in it and the spaces in it. Only its admin deletes it, in Homing itself and never through an assistant, once it is archived itself and nobody else can open it or a space in it, since they would lose their own private side there. Before it goes, you see what goes with it, the spaces whose guidance includes its rules or skills, which stop including them, how much you know elsewhere rests on a source kept there, and that it can't be undone, with its export offered first. What points to it from elsewhere never keeps it: a page or space moved out of it stays, and says the space it came from was deleted, and what cited its sources elsewhere stays without them.
+
 **Moving a space** puts it inside another, with everything in it and the spaces in it. Where a space is decides who has it and which shared rules reach it, so a move says what it changes before it happens.
 
 - Within your personal tree, any space moves into another there. Between shared spaces, someone who is an admin of both moves one into the other, in the same tree or another. A space in your personal tree leaves it only by being shared (above). A space others have never goes into a personal tree, since they would lose it and their private sides with it; one only you have, with nothing in it shared or anyone else's, can. A space never goes inside itself or a space in it, into an archived space, which is reopened first, or where a space has its name. Model processing off in it, or above it, stays off, as it does when a space is shared.
@@ -160,6 +162,7 @@ A document stays out of everyday context. `context` never brings it or anything 
 - A page can be in several collections, or in none. A collection can be gathered into another without making a hierarchy: each lists only the pages it gathers, and nothing passes down through it.
 - People and assistants add and remove pages within the rights they already have. Like an item, putting a page in a collection is shared or only yours, and assistants do it on your private side.
 - Collections follow the access rule like any page. Each person sees only the pages they can see, in lists and counts too, and gathering a page never changes who can see it.
+- Assistants see the collections as they work. A space's list of pages says which collections each page is in and how many pages each collection gathers, and the answer for a new page names the space's collections, so it goes in the one it belongs to. When twelve or more of a space's pages are in no collection and gather none, Homing says so, and the assistant offers the person, once, to organize them as a skill of Homing's own describes: a few collections, on the person's private side, with no text changed. An archived space is left as it is.
 
 **Upkeep.** Homing keeps improving how knowledge is organized and presented, while its meaning stays grounded in evidence. The agent doing the upkeep (Homing's own model, or an external agent if there is none) proposes operations from a fixed set. Homing applies them, checking permissions and protection and recording history. Every operation preserves visibility and provenance, and every operation can be undone.
 
@@ -288,7 +291,7 @@ One concept covers guidance changes, sharing suggestions, suggested spaces, publ
 - **Approving runs exactly what was shown.** If the underlying thing changes first, the proposal is shown again.
 - **Approval never grants permissions the approver doesn't have.** Every boundary a change crosses needs its own authorization, possibly from different people. Publishing your private knowledge to Acme needs your consent to disclose it and someone's right to publish in Acme. The owner approves disclosure first, so nobody else sees private content before its owner has agreed.
 - **Only the proposer and the deciders can see a proposal.**
-- **Direct edits skip proposals.** An authorized person editing in the web app simply saves. Both paths use the same checks and the same history.
+- **Direct edits skip proposals.** An authorized person editing in the web app simply saves. Both paths use the same checks and the same history. Deleting a space is only ever direct: no assistant proposes or does it (§1).
 - **An approval only counts through a channel the agent can't speak for.** An agent saying "the user approved" is never an approval.
 
 - **A member asks the admins.** A change that only a space's admins may make, such as to its shared rules, becomes a request when a member wants it. The member confirms the exact request first, every admin sees it, and one admin's decision settles it. Admins are emailed when Homing sends email, the email only links to the request, and the member learns the outcome there or from their assistant.
@@ -601,4 +604,4 @@ Waiting for a real need:
 - What happens to private sides when someone leaves.
 - Retention, legal holds and audit rights.
 - Treating other restructuring, such as un-closing a space, as sharing.
-- PDF and Word documents, files over 1 MB, and erasing a document for good, which comes with deleting a source (§3 History).
+- PDF and Word documents, files over 1 MB, and erasing a single document for good, which comes with deleting a source (§3 History).

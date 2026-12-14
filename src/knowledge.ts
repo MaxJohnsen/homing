@@ -601,9 +601,12 @@ export async function movePage(s: Session, pageId: string, spaceId: string): Pro
   return movedFrom;
 }
 
-/** The person's latest move of a page, if they moved it: from where, by which assistant, and when. */
-export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string; agent: string | null; at: Date } | undefined> {
-  const [move] = await s.tx<{ movedFrom: string; agent: string | null; at: Date }[]>`
+/**
+ * The person's latest move of a page, if they moved it: from where, by which assistant, and when.
+ * From nowhere when the space it was in has since been deleted.
+ */
+export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string | null; agent: string | null; at: Date } | undefined> {
+  const [move] = await s.tx<{ movedFrom: string | null; agent: string | null; at: Date }[]>`
     select moved_from, agent, at from page_moves where page_id = ${pageId}::uuid order by at desc limit 1
   `;
   return move;
@@ -923,7 +926,7 @@ function seenGathering(s: Session, table: string) {
 }
 
 /** How many pages each of these gathers, as far as the viewer can see. */
-async function gatheredCounts(s: Session, pageIds: string[]): Promise<Map<string, number>> {
+export async function gatheredCounts(s: Session, pageIds: string[]): Promise<Map<string, number>> {
   if (pageIds.length === 0) return new Map();
   const rows = await s.tx<{ collectionId: string; count: number }[]>`
     select g.collection_id, count(distinct g.page_id)::int as count
@@ -977,16 +980,28 @@ export async function ungather(s: Session, input: { collectionId: string; pageId
   return removed.length > 0;
 }
 
+/**
+ * The collections each of these pages is in, by title, and whether it's there for everyone: gathered
+ * where the viewer sees it, into a page whose title they see. A page in none has no entry.
+ */
+export async function collectionsOf(s: Session, pageIds: string[]): Promise<Map<string, { id: string; title: string; shared: boolean }[]>> {
+  if (pageIds.length === 0) return new Map();
+  const rows = await s.tx<{ pageId: string; id: string; title: string; shared: boolean }[]>`
+    select g.page_id, g.collection_id as id, ${titleOf(s, s.tx`g.collection_id`)} as title, bool_or(g.private_to is null) as shared
+    from gathered g
+    where g.page_id in ${s.tx(pageIds)} and ${visible(s, 'g')}
+      and exists (select from content t where t.page_id = g.collection_id and t.kind = 'title' and ${visible(s, 't')})
+    group by g.page_id, g.collection_id
+    order by 3, 2
+  `;
+  const collections = new Map<string, { id: string; title: string; shared: boolean }[]>();
+  for (const { pageId, ...collection } of rows) collections.set(pageId, [...(collections.get(pageId) ?? []), collection]);
+  return collections;
+}
+
 /** A page as it sits among others: the collections it's in, and the pages that mention it. */
 export async function linksOf(s: Session, pageId: string) {
-  const collections = await s.tx<{ id: string; title: string; shared: boolean }[]>`
-    select g.collection_id as id, ${titleOf(s, s.tx`g.collection_id`)} as title, bool_or(g.private_to is null) as shared
-    from gathered g
-    where g.page_id = ${pageId}::uuid and ${visible(s, 'g')}
-      and exists (select from content t where t.page_id = g.collection_id and t.kind = 'title' and ${visible(s, 't')})
-    group by g.collection_id
-    order by 2
-  `;
+  const collections = (await collectionsOf(s, [pageId])).get(pageId) ?? [];
   // Mentions are links in what the page's space says about it, as each viewer sees it.
   const mentionedOn = await s.tx<{ id: string; title: string }[]>`
     select distinct c.page_id as id, ${titleOf(s, s.tx`c.page_id`)} as title
