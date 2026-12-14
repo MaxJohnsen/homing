@@ -101,15 +101,16 @@ test('before Ana accepts anything nothing runs, and once she accepts Linear’s 
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(context.includes(`\`read\` place:${place} lists what it can do and how to ask it.`), context);
 
-  // Nothing accepted: every tool waits, and asking one runs nothing.
+  // Nothing accepted: every tool waits, and `read` runs none of them, nor proposes the call: `act` service.run asks her.
   const before = (await claude.call('read', { ref: `place:${place}` })).text;
   assert.ok(before.startsWith('# What the user\'s service "Acme’s Linear" can do\n4 tools, as its MCP server at linear.service.test/mcp lists them now.'), before);
   assert.ok(before.includes('## Wait for the user (4)\n- get_issue(id): "Retrieve an issue by its identifier, with its status, assignee and due date."'), before);
   assert.ok(!before.includes('## Run at once'), before);
-  const refused = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
-  assert.equal(refused.failed, true);
-  assert.ok(refused.text.startsWith('get_issue isn\'t one the user accepted to run at once in the user\'s service "Acme’s Linear"'), refused.text);
+  const waits = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
+  assert.ok(waits.text.startsWith('get_issue isn\'t one the user accepted to run at once in the user\'s service "Acme’s Linear"'), waits.text);
+  assert.ok(waits.text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and the same input asks the user, who decides on a card or at the link it gives.`), waits.text);
   assert.deepEqual(linear.called, []);
+  assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
 
   // Ana accepts the two that only read, in Connections.
   const shown = await toolsShown(ana, place);
@@ -142,9 +143,9 @@ test('before Ana accepts anything nothing runs, and once she accepts Linear’s 
   assert.deepEqual(asked.map((row) => row.asked.input), [{ other: 1 }, { other: 1 }]);
   for (const said of ['get_issue', 'WEB-41', 'B2: book', 'Retrieve an issue']) assert.ok(!logged.some((line) => line.includes(said)), `${said} was logged: ${logged.join('\n')}`);
 
-  // Taking it back: it waits again.
+  // Taking it back: it waits again, and its reference says which arguments service.run takes.
   assert.equal((await accept(ana, place, 'get_issue', null)).status, 200);
-  assert.equal((await claude.call('read', { ref: again })).failed, true);
+  assert.ok((await claude.call('read', { ref: again })).text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and input {"id":"WEB-41"} asks the user, who decides on a card or at the link it gives.`));
   assert.deepEqual(linear.called, ['get_issue', 'get_issue']);
 });
 
@@ -154,7 +155,7 @@ test('a tool marked as changing, or unmarked, never runs through read unless Ana
   for (const name of ['save_comment', 'archive_issue']) assert.equal((await accept(ana, place, name, 'reads')).status, 409);
   for (const name of ['save_comment', 'archive_issue']) {
     const asked = await claude.call('read', { ref: `service:${place}:${name}`, input: { issueId: 'WEB-41', body: 'Booked', id: 'WEB-41' } });
-    assert.ok(asked.text.startsWith(`${name} changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so \`read\` doesn't run it unless the user allows it to in Homing`), asked.text);
+    assert.ok(asked.text.startsWith(`${name} changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing`), asked.text);
   }
   assert.deepEqual(linear.called, []);
 
@@ -164,7 +165,7 @@ test('a tool marked as changing, or unmarked, never runs through read unless Ana
   assert.deepEqual(shown.tools.map((tool) => tool.runs), [null, null, 'changes', null]);
   const done = await claude.call('read', { ref: `service:${place}:save_comment`, input: { issueId: 'WEB-41', body: 'Booked' } });
   assert.equal(done.failed, false, done.text);
-  assert.equal((await claude.call('read', { ref: `service:${place}:archive_issue`, input: { id: 'WEB-41' } })).failed, true);
+  assert.match((await claude.call('read', { ref: `service:${place}:archive_issue`, input: { id: 'WEB-41' } })).text, /^archive_issue changes something .* `act` service\.run with tool /);
   assert.deepEqual(linear.called, ['save_comment']);
   assert.ok((await claude.call('read', { ref: `place:${place}` })).text.includes('- save_comment(issueId, body): "Create or update a comment on an issue". Changes something: the user allowed it to run at once'));
 });
@@ -195,7 +196,7 @@ test('a tool whose description, input or mark changed stops running at once unti
   // A tool marked as only reading that loses the mark is another tool: it waits, and Connections says she accepted it as one that only read.
   linear.tools = linearTools();
   linear.tools[0].onlyReads = false;
-  assert.equal((await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } })).failed, true);
+  assert.match((await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } })).text, /^get_issue changed in .* since the user accepted it, so it doesn't run at once until they accept it again .* `act` service\.run with tool /s);
   const lost = (await toolsShown(ana, place, true)).tools[0];
   assert.deepEqual([lost.onlyReads, lost.runs, lost.accepted, lost.changed], [false, null, 'reads', true]);
   // And one accepted as it was, after Connections showed it, can't be accepted as it was any more.
@@ -451,7 +452,7 @@ test('a question in ø or 日 gives a reference that asks the same again, and ov
     assert.ok(again.text.includes(`{"query":"${query}"}`));
   }
   const over = await claude.call('read', { ref: `service:${place}:list_issues`, input: { query: '日'.repeat(1_993) } });
-  assert.ok(over.text.startsWith('Those arguments are 2,005 characters as JSON. A call that runs at once takes at most 2,000: ask for less.'), over.text);
+  assert.ok(over.text.startsWith("Those arguments are 2,005 characters as JSON. A tool's call takes at most 2,000: ask for less."), over.text);
   assert.deepEqual(linear.called, ['list_issues', 'list_issues', 'list_issues', 'list_issues']);
 });
 
@@ -521,7 +522,7 @@ test('what Ana accepted holds in every place of the same service: one added here
 
   // Taking it back in one place takes it back in all.
   assert.equal((await accept(ana, there, 'get_issue', null)).status, 200);
-  assert.equal((await ask(again)).failed, true);
+  assert.match((await ask(again)).text, /^get_issue isn't one the user accepted to run at once .* `act` service\.run with tool /);
 });
 
 test('Homing asks a person’s services at most so many times an hour, then says how long to wait', async () => {

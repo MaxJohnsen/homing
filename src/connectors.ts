@@ -254,7 +254,7 @@ export interface PlaceKind {
    * For a kind with a catalog: runs one of its tools once, with these arguments, as the system lists
    * it fresh, only if runs says so of the tool as it's listed then, and gives what the system answered.
    */
-  call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean): Promise<Answer>;
+  call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean | Promise<boolean>): Promise<Answer>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */

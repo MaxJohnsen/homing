@@ -54,7 +54,8 @@ import {
   type Item,
   type Source,
 } from '../src/knowledge.ts';
-import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal } from '../src/proposals.ts';
+import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView } from '../src/proposals.ts';
+import { approveRun, settleRun } from '../src/running.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks, tasksWaiting } from '../src/tasks.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
@@ -473,6 +474,42 @@ for (const [layer, sql] of [
           await assert.rejects(as({ ...intruder, direct: true }, (s) => s.tx`select add_place(${space}::uuid, ${connection}::uuid, 'service', ${server}, 'Mine now')`, sql), refused);
         }
       }
+      // A call her assistant asked that waits for her, and one she ran, whose answer is for her assistant alone.
+      linear.tools = [...linear.tools, { name: 'save_comment', description: 'Comment on an issue', onlyReads: false }];
+      const listedNow = await catalogFor(broker, { person: ana.id }, anas, { fresh: true });
+      const saveComment = 'catalog' in listedNow ? listedNow.catalog.tools.find((tool) => tool.name === 'save_comment')! : assert.fail('no list');
+      const call = (body: string) => as({ person: ana.id, agent: 'Claude' }, (s) =>
+        proposeRun(s, { spaceId: acmeSpace, placeId: place, tool: { name: 'save_comment', fingerprint: saveComment.fingerprint, onlyReads: false, said: 'Comment on an issue', arguments: { issueId: 'WEB-41', body } } }), sql);
+      const [waits, ran] = [await call('Waiting for Ana'), await call('Booked with Cara')];
+      assert.equal(((await approveRun(broker, ana.id, ran.id, { shown: saveComment.fingerprint })) as ProposalView).outcome, 'sent');
+      for (const intruder of [cara, ben]) {
+        // Neither is theirs to read, find or decide, in Homing, through an assistant or directly, and neither runs for them.
+        for (const principal of [{ person: intruder.id }, { ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
+          await as(principal, async (s) => {
+            for (const id of [waits.id, ran.id]) {
+              assert.equal(await readProposal(s, id), undefined);
+              assert.equal(await decide(s, id, { approve: false }), undefined);
+            }
+            assert.equal((await searchProposals(s, 'save_comment')).length, 0);
+            assert.deepEqual(await waitingFor(s), []);
+          }, sql);
+        }
+        assert.equal(await approveRun(broker, intruder.id, waits.id, { shown: saveComment.fingerprint, always: true }), 'not a run');
+        await settleRun(broker, intruder.id, ran.id);
+        if (sql === db) {
+          // Straight against the database: no row and no answer, nor any way to write one.
+          for (const principal of [{ person: intruder.id }, { person: intruder.id, agent: 'Claude' }]) {
+            assert.equal((await as(principal, (s) => s.tx`select answer from proposals where id in ${s.tx([waits.id, ran.id])}`)).length, 0);
+            assert.equal(await as(principal, (s) => s.tx<{ kept: boolean }[]>`select keep_answer(${ran.id}::uuid, '{"text":"Mine","length":4}') as kept`).then(([row]) => row.kept, () => false), false);
+            await assert.rejects(as(principal, (s) => s.tx`update proposals set answer = null where id = ${ran.id}`), refused);
+            assert.equal((await as(principal, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${waits.id} returning id`)).length, 0);
+          }
+        }
+      }
+      assert.deepEqual(linear.called, ['save_comment']);
+      const ana_s = await admin<{ id: string; state: string; answer: { text: string } | null }[]>`select id, state, answer from proposals where id in ${admin([waits.id, ran.id])} order by created_at`;
+      assert.deepEqual(ana_s.map((row) => [row.state, row.answer?.text]), [['open', undefined], ['approved', '{"body":"Booked with Cara","issueId":"WEB-41"}']]);
+
       // Nothing was added or changed, and they used nothing of hers.
       assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
       assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [{ name: 'get_issue', fingerprint, runs: 'reads' }]);

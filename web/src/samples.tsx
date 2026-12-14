@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyServiceTools, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyServiceTools, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -196,6 +196,12 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/send/changed': { label: 'A draft changed in Outlook, which made it yours, found as you press Send', render: () => <SampleConfirm proposal={changedSendProposal} message="It was changed in Outlook, so the draft is yours now, and Homing won’t send it." /> },
   '/confirm/send/sent-from-outlook': { label: 'An email sent from Outlook while it waited', render: () => <SampleConfirm proposal={sentFromOutlookProposal} /> },
   '/confirm/send/sent': { label: 'An email sent', render: () => <SampleConfirm proposal={sentProposal} /> },
+  '/confirm/run': { label: 'Confirm running a tool Claude asked for, which changes something', render: () => <SampleConfirm proposal={runProposal} /> },
+  '/confirm/run/reads': { label: 'Confirm running a tool its server marks as only reading', render: () => <SampleConfirm proposal={readsRunProposal} /> },
+  '/confirm/run/allow': { label: 'Always allowing a tool that changes something, which asks first', render: () => <SampleConfirm proposal={runProposal} allowing /> },
+  '/confirm/run/ran': { label: 'A tool run, and allowed from then on', render: () => <SampleConfirm proposal={ranProposal} /> },
+  '/confirm/run/declined': { label: 'A tool you declined to run', render: () => <SampleConfirm proposal={declinedRunProposal} /> },
+  '/confirm/run/changed': { label: 'A tool its server changed since it was shown, which can only be declined', render: () => <SampleConfirm proposal={changedRunProposal} /> },
   '/confirm/invitation': { label: 'Confirm sending a Teams meeting Claude prepared', render: () => <SampleConfirm proposal={invitationProposal} /> },
   '/confirm/invitation/passed': { label: 'An invitation whose start passed, which can only be declined', render: () => <SampleConfirm proposal={passedInvitationProposal} /> },
   '/confirm/invitation/sent': { label: 'An invitation sent', render: () => <SampleConfirm proposal={sentInvitationProposal} /> },
@@ -268,19 +274,27 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/invitation': { label: 'The card for sending an invitation', render: () => <CardPreview sample="invitation" /> },
   '/card-preview/update': { label: 'The card for sending a change to a meeting', render: () => <CardPreview sample="update" /> },
   '/card-preview/decline': { label: 'The card for declining an invitation', render: () => <CardPreview sample="decline" /> },
+  '/card-preview/run': { label: 'The card for running a tool that changes something', render: () => <CardPreview sample="run" /> },
+  '/card-preview/run-reads': { label: 'The card for running a tool its server marks as only reading', render: () => <CardPreview sample="run-reads" /> },
+  '/card-preview/run-allow': { label: 'The card asking first about always allowing a tool', render: () => <CardPreview sample="run-allow" /> },
+  '/card-preview/run-ran': { label: 'The card for a tool run, and allowed from then on', render: () => <CardPreview sample="run-ran" /> },
+  '/card-preview/run-declined': { label: 'The card for a tool you declined to run', render: () => <CardPreview sample="run-declined" /> },
+  '/card-preview/run-changed': { label: 'The card for a tool its server changed since it was shown', render: () => <CardPreview sample="run-changed" /> },
 };
 
 /** The decision page, deciding on the sample instead of the server. */
-function SampleConfirm({ proposal, message }: { proposal: ProposalData; message?: string }) {
+function SampleConfirm({ proposal, message, allowing }: { proposal: ProposalData; message?: string; allowing?: boolean }) {
   const [shown, setShown] = useState(proposal);
   return (
     <InApp route={{ name: 'proposal', id: 'sample' }}>
       <Confirm
         proposal={shown}
         message={message}
+        allowing={allowing}
         withdraw={async () => void setShown({ ...shown, state: 'withdrawn' })}
-        decide={async (approve, onlyHere) => {
+        decide={async (approve, onlyHere, _space, _share, always) => {
           if (approve && shown.request && !shown.request.sent) setShown({ ...shown, state: 'requested', request: { ...shown.request, sent: true } });
+          else if (shown.run) setShown({ ...shown, state: approve ? 'approved' : 'rejected', run: { ...shown.run, outcome: approve ? 'sent' : null, allowed: Boolean(always) } });
           else setShown({ ...shown, onlyHere, state: approve ? 'approved' : 'rejected', rule: shown.rule && { ...shown.rule, current: shown.action !== 'remove' } });
           return undefined;
         }}

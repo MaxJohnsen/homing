@@ -16,7 +16,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, withoutHidden } from './places.ts';
+import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
 import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
@@ -439,6 +439,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             included: item.included,
             changes: item.changes,
             sends: item.sends,
+            service: item.service,
             // For a request: who asked, unless it's the person, and whether it's sent.
             request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null,
             createdAt: item.createdAt,
@@ -813,7 +814,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           pages: active.all,
           collections: collections.pages,
           decisions: decisions.pages,
-          waiting: waiting.map((item) => ({ id: item.id, action: item.action, kind: item.kind, text: item.text, asked: item.asked, member: item.member, included: item.included, changes: item.changes, sends: item.sends, assistant: item.agent ?? 'Your assistant', request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null })),
+          waiting: waiting.map((item) => ({ id: item.id, action: item.action, kind: item.kind, text: item.text, asked: item.asked, member: item.member, included: item.included, changes: item.changes, sends: item.sends, service: item.service, assistant: item.agent ?? 'Your assistant', request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null })),
           // Archived ones last, folded away as in the sidebar.
           spaces: [...spaces].sort((a, b) => Number(a.archived) - Number(b.archived)).map(({ id, name, closed, archived }) => ({ id, name, closed, archived })),
         });
@@ -1216,7 +1217,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             // Each tool as its server lists it, its description's start on one line, and how the person took it: accepted, allowed, changed since, or not yet.
             tools: offered.catalog.tools.map((tool) => ({
               name: tool.name,
-              said: Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join(''),
+              said: toolSaid(tool),
               onlyReads: tool.onlyReads,
               fingerprint: tool.fingerprint,
               runs: runsAtOnce(place, tool) ? (place.accepted.find((one) => one.name === tool.name)?.runs ?? null) : null,

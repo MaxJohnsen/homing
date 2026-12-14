@@ -61,10 +61,12 @@
 }
 
 /* In a dark host, sage gets lighter and a little more saturated so the main action stands out,
-   and the change block darkens with the host. */
+   red gets lighter so a warning, such as Allow it, reads at 4.5:1, and the change block darkens
+   with the host. */
 :root[data-theme="dark"] {
   --primary: #8fc29c;
   --primary-foreground: #0f1d14;
+  --destructive: #f09a82;
   --ring: #8fc29c;
   --private: #4a2c22;
   --private-foreground: #f3c7b3;

@@ -1,13 +1,13 @@
 import { firstChoice, shareButton, shareOf, type ShareChoice } from '@/components/share-space-fields';
 import { useState } from 'react';
 import { cn } from 'cn';
-import { OutcomeIcon, ProposalDetails, SendQuestion, SettledChange } from '@/components/proposal';
+import { AllowFirst, OutcomeIcon, ProposalDetails, RunQuestion, SendQuestion, SettledChange } from '@/components/proposal';
 import { wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Wordmark } from '@/components/wordmark';
 import { draftOf, spaceOf } from '@/components/space-fields';
-import { buttonsOf, changesIn, declineOnly, isSending, outcomeOf, placeOf, planBlocked, type ProposalData } from '@/lib/proposals';
+import { alwaysButton, buttonsOf, changesIn, declineOnly, isSending, outcomeOf, placeOf, planBlocked, type ProposalData } from '@/lib/proposals';
 import type { Decide } from '@/screens/confirm';
 
 const status = { approved: 'Approved', rejected: 'Rejected', expired: 'Expired', gone: 'Nothing to decide', sent: 'Sent' };
@@ -24,6 +24,14 @@ function sendStatus(proposal: ProposalData): string {
   if (proposal.state === 'taken over') return proposal.send?.what === 'email' && proposal.send.draft === 'sent' ? 'Sent from Outlook' : 'Taken over';
   if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
   return proposal.send?.outcome === 'sending' ? 'Sending' : proposal.send?.outcome === 'unknown' ? 'Unclear' : 'Sent';
+}
+
+/** Where running a tool stands, in a word or two. */
+function runStatus(proposal: ProposalData): string {
+  if (proposal.state === 'expired') return 'Expired';
+  if (proposal.state === 'withdrawn') return 'Withdrawn';
+  if (proposal.state === 'rejected' || proposal.run?.outcome === 'refused') return 'Not run';
+  return proposal.run?.outcome === 'sending' ? 'Running' : proposal.run?.outcome === 'unknown' ? 'Unclear' : 'Ran';
 }
 
 /** "Add Cara Lund to Acme?": a change of members as the card asks it. */
@@ -61,6 +69,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
   onOpen?: (link: string) => void;
   message?: string;
 }) {
+  const [allowing, setAllowing] = useState(false);
   const [onlyHere, setOnlyHere] = useState(proposal?.onlyHere ?? false);
   const [draft, setDraft] = useState(() => (proposal?.suggestion ? draftOf(proposal.suggestion.places, proposal.suggestion) : undefined));
   const [busy, setBusy] = useState(false);
@@ -73,13 +82,16 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
     ? { approve: shareButton(proposal.space, choice, proposal.conversion), reject: 'Keep it only mine' }
     : proposal && buttonsOf(proposal.action, sending, proposal.member?.change, placeOf(proposal), proposal.plan ? changesIn(proposal.plan) : 0);
 
-  const choose = async (approve: boolean) => {
+  const choose = async (approve: boolean, always = false) => {
     if (!decide) return;
     setBusy(true);
-    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal?.conversion ? shareOf(choice, proposal.conversion) : undefined);
+    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal?.conversion ? shareOf(choice, proposal.conversion) : undefined, always);
     setProblem(typeof answer === 'string' ? { message: answer } : answer);
+    setAllowing(false);
     setBusy(false);
   };
+  // Always accepting one its server marks as only reading runs it at once; always allowing one that changes something asks first.
+  const always = () => (proposal?.run?.onlyReads ? choose(true, true) : setAllowing(true));
 
   if (done && !proposal) {
     return (
@@ -108,7 +120,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
     <section aria-label={proposal || !initialMessage ? 'Approve a change' : 'Homing'} className="flex flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground sm:p-5">
       <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
         <Wordmark className="text-sm text-foreground" />
-        {proposal && <span>{outcome ? (proposal.action === 'send' ? sendStatus(proposal) : proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
+        {proposal && <span>{outcome ? (proposal.action === 'send' ? sendStatus(proposal) : proposal.action === 'run' ? runStatus(proposal) : proposal.action === 'space' ? spaceStatus[outcome.kind] : proposal.action === 'publish' || proposal.action === 'task' || proposal.action === 'convert' ? shareStatus[outcome.kind] : proposal.action === 'archive' || proposal.action === 'archive page' ? archiveStatus[outcome.kind] : proposal.action === 'reopen page' ? reopenStatus[outcome.kind] : proposal.action === 'plan' ? planStatus[outcome.kind] : status[outcome.kind]) : 'Waiting for you'}</span>}
       </div>
 
       {!proposal ? (
@@ -119,6 +131,8 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
           <p className="text-base font-semibold">
             {proposal.action === 'send' && proposal.send
               ? <SendQuestion send={proposal.send} />
+              : proposal.action === 'run' && proposal.run
+              ? <RunQuestion run={proposal.run} />
               : proposal.action === 'plan' && proposal.plan
               ? proposal.plan.create
                 ? `Create ${proposal.plan.create.name} in ${placeOf(proposal)} and make ${proposal.plan.steps.length === 1 ? 'this change' : `these ${proposal.plan.steps.length} changes`} in it?`
@@ -170,14 +184,21 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
             onShareChange={setChoice}
           />
           {sending && <p className="text-sm text-muted-foreground">Only its admins change its shared rules. Nothing changes until one of them approves it.</p>}
-          <div className="flex flex-wrap gap-2">
-            {!declineOnly(proposal) && (
-              <Button className={cn(wrapsLabel, 'min-h-10 px-4')} disabled={busy || (proposal.action === 'space' && !space?.name)} onClick={() => choose(true)}>{buttons!.approve}</Button>
-            )}
-            <Button variant="outline" className="h-10 px-4" disabled={busy} onClick={() => choose(false)}>{buttons!.reject}</Button>
-          </div>
-          {/* Why a send can't go is said once, above the buttons, where it stays. */}
-          {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && <FieldError>{problem.message}</FieldError>}
+          {allowing && proposal.run ? (
+            <AllowFirst run={proposal.run} busy={busy} onKeep={() => setAllowing(false)} onAllow={() => choose(true, true)} />
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {!declineOnly(proposal) && (
+                <Button className={cn(wrapsLabel, 'min-h-10 px-4')} disabled={busy || (proposal.action === 'space' && !space?.name)} onClick={() => choose(true)}>{buttons!.approve}</Button>
+              )}
+              {proposal.run && !declineOnly(proposal) && (
+                <Button variant="outline" className={cn(wrapsLabel, 'min-h-10 px-4')} disabled={busy} onClick={always}>{alwaysButton(proposal.run)}</Button>
+              )}
+              <Button variant="outline" className="h-10 px-4" disabled={busy} onClick={() => choose(false)}>{buttons!.reject}</Button>
+            </div>
+          )}
+          {/* Why a send can't go, or a tool can't run, is said once, above the buttons, where it stays. */}
+          {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
           {proposal.plan && (
             <p className="text-sm text-muted-foreground">
               {planBlocked(proposal.plan)
