@@ -21,7 +21,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, until, type Member } from './helpers.ts';
+import { admin, as, db, member, until, type Member, startConnecting, listingWith } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -34,7 +34,7 @@ let n = 0;
 before(async () => {
   microsoft = await new MicrosoftStandIn().start();
   ledger = new Ledger();
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), connectors: [ledger.connector], ...testAssistants });
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), connectors: [ledger.connector], catalog: listingWith({ id: 'ledger', name: 'Ledger' }), ...testAssistants });
 });
 
 after(async () => {
@@ -56,7 +56,7 @@ async function assistantOf(who: Member) {
 /** Someone connects a work account in a space through Microsoft's page, then lets Homing act for them, which brings its calendar. Its places by kind. */
 async function connect(who: Member, space: string, account: Account): Promise<Record<string, string>> {
   const back = async (body: Record<string, unknown>) => {
-    const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+    const started = await startConnecting(who, 'microsoft-365', space, body);
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
     await who.browser.fetch(callback.pathname + callback.search);
@@ -70,7 +70,7 @@ async function connect(who: Member, space: string, account: Account): Promise<Re
 /** Someone connects their Ledger account in a space and chooses the company it's for. The company's place. */
 async function connectLedger(who: Member, space: string, companies: string[]): Promise<string> {
   const account = ledger.account(who.name, companies);
-  const started = await who.browser.json(`/api/spaces/${space}/connections/ledger`, {});
+  const started = await startConnecting(who, 'ledger', space);
   const callback = new URL(ledger.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.id} and revoked_at is null`;
@@ -409,6 +409,31 @@ test('a kind without parts gives no answer to in: Ledger is asked nothing, and i
   const bens = await bensClaude.call('search', { in: 'inbox' });
   assert.equal(bens.text.split('\n\n').at(-1), 'The user has no mailbox connected to Homing that this search reaches.');
   assert.deepEqual({ reads: ledger.asked.reads, refreshes: ledger.asked.refreshes }, { reads: ledgerAsked.reads, refreshes: ledgerAsked.refreshes });
+  await close(setup);
+});
+
+test('a place given as the start of its emails’ references is that place, only as its own connector’s and only for its owner', async () => {
+  const setup = await world();
+  const { places, company, mail, claude, carasClaude } = setup;
+  const mailbox = `microsoft:${places.mailbox}`;
+  // Where, days and words, each as place:… gives them.
+  for (const input of [{ in: 'inbox' }, { from: '2026-12-02' }, { query: 'budget' }]) {
+    const given = await claude.call('search', { ...input, place: mailbox });
+    assert.ok(!given.failed, given.text);
+    assert.deepEqual(given, await claude.call('search', { ...input, place: `place:${places.mailbox}` }), JSON.stringify(input));
+  }
+  assert.deepEqual(idsOf((await claude.call('search', { in: 'inbox', place: mailbox })).text), [mail.offer, mail.banner, mail.invoice, mail.budget]);
+
+  // Another connector's start, a place of another connector's, one that isn't there, and Ana's mailbox for Cara, are none of them.
+  const asked = microsoft.asked.graph;
+  const none = { failed: true, text: 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….' };
+  for (const place of [`ledger:${places.mailbox}`, `slack:${places.mailbox}`, `elsewhere:${places.mailbox}`, `microsoft:${company}`, `microsoft:${crypto.randomUUID()}`]) {
+    assert.deepEqual(await claude.call('search', { in: 'inbox', place }), none, place);
+    assert.deepEqual(await claude.call('search', { from: '2026-12-02', place }), none, place);
+  }
+  assert.deepEqual(await carasClaude.call('search', { in: 'inbox', place: mailbox }), none);
+  assert.deepEqual(await carasClaude.call('search', { from: '2026-12-02', place: mailbox }), none);
+  assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
   await close(setup);
 });
 

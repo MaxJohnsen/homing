@@ -18,7 +18,7 @@ import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
 import { Browser } from './browser.ts';
-import { admin, as, db, member, refused, until, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, until, type Member, startConnecting, placesOf } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -40,7 +40,7 @@ const work = (who: string): Account => ({
 
 /** What someone's browser is told, and where it's sent. */
 async function start(who: Member, space: string, body: Record<string, unknown> = {}) {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+  const started = await startConnecting(who, 'microsoft-365', space, body);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   return started.body.url as string;
 }
@@ -57,15 +57,10 @@ async function back(who: Member | { browser: Member['browser'] }, callback: stri
 async function connect(who: Member, space: string, account: Account) {
   const to = await back(who, microsoft.signIn(await start(who, space), account));
   assert.equal(to, `/spaces/${space}/connections?connection=connected`, logged.join('\n'));
-  const listed = await who.browser.json(`/api/spaces/${space}/connections`);
-  return listed.body.places.find((place: { connection: { address: string } }) => place.connection.address === account.address) as {
-    id: string;
-    connection: { id: string; address: string; status: string; can: string[] };
-    elsewhere: { id: string; name: string; personal: boolean }[];
-  };
+  return (await placesOf(who, space)).find((place) => place.connection.address === account.address)!;
 }
 
-const connectionsIn = async (who: Member, space: string) => (await who.browser.json(`/api/spaces/${space}/connections`)).body.places as { id: string; connection: { id: string; status: string } }[];
+const connectionsIn = (who: Member, space: string) => placesOf(who, space);
 const accounts = async (who: Member) => (await who.browser.json('/api/connections')).body.connections as { id: string; address: string; status: string; places: { id: string; space: { id: string; name: string; personal: boolean } }[] }[];
 const broker = () => ({ sql: db, vault: keys, connectors: connectorsFor({ microsoft: microsoft.settings() }) });
 
@@ -115,8 +110,7 @@ test('Ana connects her work mailbox in Acme, only for her, signing in on Microso
 
   const listed = await ana.browser.json(`/api/spaces/${acme}/connections`);
   assert.equal(listed.status, 200);
-  assert.equal(listed.body.microsoft, true);
-  const [place] = listed.body.places;
+  const [place] = await placesOf(ana, acme);
   assert.deepEqual(
     { kind: place.kind, service: place.connection.service, address: place.connection.address, name: place.connection.name, can: place.connection.can, status: place.connection.status },
     { kind: 'mailbox', service: 'Microsoft 365', address: account.address, name: 'Ana Berg', can: ['read mail'], status: 'connected' },
@@ -148,7 +142,6 @@ test('connecting again with the same account, in another space, uses the same co
   const inAcme = await connect(ana, acme, account);
   const inPersonal = await connect(ana, ana.personalSpaceId, account);
   assert.equal(inPersonal.connection.id, inAcme.connection.id);
-  assert.deepEqual(inPersonal.elsewhere, [{ id: acme, name: 'Acme', personal: false }]);
   const again = await connect(ana, acme, account);
   assert.equal(again.id, inAcme.id, 'still one place in Acme');
   const [listed] = (await accounts(ana)).filter((candidate) => candidate.address === account.address);
@@ -162,10 +155,10 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     const before = await connectionsOfAna();
     const callback = new URL(microsoft.signIn(await start(ana, acme), work('Ana')));
     callback.searchParams.set('state', 'made-up-state-that-homing-never-gave-anyone');
-    assert.equal(await back(ana, callback.toString()), '/account?connection=expired');
+    assert.equal(await back(ana, callback.toString()), '/connections?connection=expired');
     // Without being signed in, the browser that comes back gets nothing either.
     const stranger = { browser: new Browser(homing.url) };
-    assert.equal(await back(stranger, microsoft.signIn(await start(ana, acme), work('Ana'))), '/account?connection=expired');
+    assert.equal(await back(stranger, microsoft.signIn(await start(ana, acme), work('Ana'))), '/connections?connection=expired');
     assert.equal(await connectionsOfAna(), before);
   });
 
@@ -174,12 +167,12 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     // Ana signed in on another device: an attempt started here doesn't finish there.
     const elsewhere = new Browser(homing.url);
     assert.equal((await elsewhere.signIn(ana.browser.passkeys)).status, 200);
-    assert.equal(await back({ browser: elsewhere }, microsoft.signIn(await start(ana, acme), work('Ana'))), '/account?connection=expired');
+    assert.equal(await back({ browser: elsewhere }, microsoft.signIn(await start(ana, acme), work('Ana'))), '/connections?connection=expired');
 
     const callback = microsoft.signIn(await start(ana, acme), work('Ana'));
-    assert.equal(await back(cara, callback), '/account?connection=expired');
+    assert.equal(await back(cara, callback), '/connections?connection=expired');
     // And the attempt is used up, so it doesn't work for Ana afterwards either.
-    assert.equal(await back(ana, callback), '/account?connection=expired');
+    assert.equal(await back(ana, callback), '/connections?connection=expired');
     assert.equal(await connectionsOfAna(), before);
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${cara.id}`)[0].count, 0);
   });
@@ -191,7 +184,7 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     assert.equal(await back(ana, first), `/spaces/${acme}/connections?connection=connected`);
     const redeemed = microsoft.asked.codes;
     // Opening the same address again: the attempt is used up, so Homing doesn't even try the code.
-    assert.equal(await back(ana, first), '/account?connection=expired');
+    assert.equal(await back(ana, first), '/connections?connection=expired');
     assert.equal(microsoft.asked.codes, redeemed);
 
     // The same answer twice at once: the attempt is used up by whichever comes first.
@@ -205,16 +198,16 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     const used = new URL(first).searchParams.get('code')!;
     const fresh = new URL(microsoft.signIn(await start(ana, acme), account));
     fresh.searchParams.set('code', used);
-    assert.equal(await back(ana, fresh.toString()), `/spaces/${acme}/connections?connection=expired`);
+    assert.equal(await back(ana, fresh.toString()), `/connections/add/microsoft-365?connection=expired&space=${acme}`);
 
     // A code never used, but issued for another attempt's PKCE challenge.
     const other = new URL(microsoft.signIn(await start(ana, acme), account)).searchParams.get('code')!;
     const mine = new URL(microsoft.signIn(await start(ana, acme), account));
     mine.searchParams.set('code', other);
-    assert.equal(await back(ana, mine.toString()), `/spaces/${acme}/connections?connection=expired`);
+    assert.equal(await back(ana, mine.toString()), `/connections/add/microsoft-365?connection=expired&space=${acme}`);
 
     // A code that expired before it came back.
-    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), account, { expired: true })), `/spaces/${acme}/connections?connection=expired`);
+    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), account, { expired: true })), `/connections/add/microsoft-365?connection=expired&space=${acme}`);
     assert.equal(await connectionsOfAna(), before + 1);
   });
 
@@ -222,7 +215,7 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     const before = await connectionsOfAna();
     const account = work('Ana');
     for (const idToken of [{ nonce: 'a-nonce-from-another-sign-in' }, { audience: crypto.randomUUID() }, { issuer: `https://login.example.test/${account.tenant}/v2.0` }]) {
-      assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), account, { idToken })), `/spaces/${acme}/connections?connection=failed`, JSON.stringify(idToken));
+      assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), account, { idToken })), `/connections/add/microsoft-365?connection=failed&space=${acme}`, JSON.stringify(idToken));
     }
     assert.match(logged.join('\n'), /invalid_id_token/);
     assert.equal(await connectionsOfAna(), before);
@@ -230,8 +223,8 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
 
   test('saying no on Microsoft’s page, or an account without a mailbox', async () => {
     const before = await connectionsOfAna();
-    assert.equal(await back(ana, microsoft.decline(await start(ana, acme))), `/spaces/${acme}/connections?connection=declined`);
-    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), { ...work('Ana'), noMailbox: true })), `/spaces/${acme}/connections?connection=no-mailbox`);
+    assert.equal(await back(ana, microsoft.decline(await start(ana, acme))), `/connections/add/microsoft-365?connection=declined&space=${acme}`);
+    assert.equal(await back(ana, microsoft.signIn(await start(ana, acme), { ...work('Ana'), noMailbox: true })), `/connections/add/microsoft-365?connection=no-mailbox&space=${acme}`);
     assert.equal(await connectionsOfAna(), before);
   });
 
@@ -247,14 +240,14 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     await as(ana, async (s) => assert.equal((await s.tx`select id from places where space_id = ${together}::uuid or id = ${place.id}::uuid`).length, 0));
     assert.equal((await ana.browser.json(`/api/spaces/${together}/connections`)).status, 404);
     assert.ok((await accounts(ana)).every((connection) => connection.places.every((used) => used.space.id !== together)));
-    const startedThere = await ana.browser.json(`/api/spaces/${together}/connections/microsoft`, {});
+    const startedThere = await startConnecting(ana, 'microsoft-365', together);
     assert.equal(startedThere.status, 404);
   });
 
   test('a space Ana never could open', async () => {
     const theirs = await as(cara, (s) => createSpace(s, { name: 'Cara’s own' }));
-    const refusedHere = await ana.browser.json(`/api/spaces/${theirs}/connections/microsoft`, {});
-    const nowhere = await ana.browser.json(`/api/spaces/${crypto.randomUUID()}/connections/microsoft`, {});
+    const refusedHere = await startConnecting(ana, 'microsoft-365', theirs);
+    const nowhere = await startConnecting(ana, 'microsoft-365', crypto.randomUUID());
     assert.deepEqual([refusedHere.status, refusedHere.body], [nowhere.status, nowhere.body]);
     assert.equal(refusedHere.status, 404);
     assert.equal((await ana.browser.json(`/api/spaces/${theirs}/connections`)).status, 404);
@@ -267,7 +260,7 @@ test('Cara, in Acme with Ana, can’t discover or use Ana’s connection, throug
   const seen: unknown[] = [];
 
   const hers = await cara.browser.json(`/api/spaces/${acme}/connections`);
-  assert.deepEqual([hers.status, hers.body.places], [200, []]);
+  assert.deepEqual([hers.status, hers.body.connections], [200, []]);
   const own = await cara.browser.json('/api/connections');
   assert.deepEqual(own.body.connections, []);
   seen.push(hers.body, own.body);
@@ -316,15 +309,17 @@ test('Ana’s assistant can’t read or use her credentials, or connect anything
   await assert.rejects(as(claude, (s) => s.tx`select * from credentials_of(${place.connection.id}::uuid)`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select * from credentials`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select keep_credentials(${place.connection.id}::uuid, '\\x00', null, null)`), refused);
-  await assert.rejects(as(claude, (s) => s.tx`select connect_account(${acme}::uuid, 'microsoft', 't', 'a', 'x@acme.test', null, '{Mail.Read}')`), refused);
+  await assert.rejects(as(claude, (s) => s.tx`select connect_account('microsoft', 't', 'a', 'x@acme.test', null, '{Mail.Read}')`), refused);
+  await assert.rejects(as(claude, (s) => s.tx`select rename_connection(${place.connection.id}::uuid, 'Mine')`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select add_place(${acme}::uuid, ${place.connection.id}::uuid, 'mailbox', 'x')`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select remove_place(${place.id}::uuid)`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select revoke_connection(${place.connection.id}::uuid)`), refused);
   // Not even marked direct, which only Homing's own app does.
   await assert.rejects(as({ ...claude, direct: true }, (s) => s.tx`select * from credentials_of(${place.connection.id}::uuid)`), refused);
 
-  // Over MCP, nothing an assistant can ask for brings up a token or the connection. The mailbox it
-  // reaches is named by its address, so the assistant knows Homing can search it (#125).
+  // Over MCP, nothing an assistant can ask for brings up a token or the connection, beyond the address
+  // of its page in Connections, where Ana changes it. The mailbox it reaches is named by its address,
+  // so the assistant knows Homing can search it (#125).
   const assistant = new Assistant(homing.url, assistants.claude);
   await assistant.connect(ana.browser);
   const mcp = await assistant.open();
@@ -339,7 +334,7 @@ test('Ana’s assistant can’t read or use her credentials, or connect anything
   await mcp.close();
   const all = said.join('\n');
   for (const token of microsoft.issued) assert.ok(!all.includes(token));
-  assert.doesNotMatch(all, new RegExp(`${place.connection.id}|Microsoft 365, |refresh|access token`, 'i'));
+  assert.doesNotMatch(all.replaceAll(new URL(`/connections/${place.connection.id}`, homing.url).toString(), ''), new RegExp(`${place.connection.id}|Microsoft 365, |refresh|access token`, 'i'));
   assert.match(all, new RegExp(`The user's mailboxes? .*${account.address}.* connected to Homing`));
 });
 
@@ -380,7 +375,7 @@ test('Homing refreshes an expired sign-in, and one Microsoft refuses needs atten
   microsoft.allow(account);
   const again = await start(ana, acme, { again: id });
   assert.equal(new URL(again).searchParams.get('login_hint'), account.address);
-  assert.equal(await back(ana, microsoft.signIn(again, account)), `/spaces/${acme}/connections?connection=connected`);
+  assert.equal(await back(ana, microsoft.signIn(again, account)), `/connections/${id}?connection=connected`);
   assert.equal((await accounts(ana)).find((candidate) => candidate.id === id)?.status, 'connected');
   assert.ok(await accessToken(broker(), ana.id, id));
 
@@ -398,7 +393,7 @@ test('signing in again with another account fixes nothing, and says so', async (
 
   const other = work('Ana');
   const before = await connectionsOfAna();
-  assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: place.connection.id }), other)), `/spaces/${acme}/connections?connection=another-account`);
+  assert.equal(await back(ana, microsoft.signIn(await start(ana, acme, { again: place.connection.id }), other)), `/connections/${place.connection.id}?connection=another-account`);
   assert.equal((await accounts(ana)).find((candidate) => candidate.id === place.connection.id)?.status, 'needs attention');
   assert.equal(await connectionsOfAna(), before, 'nor does the other account get connected');
   microsoft.allow(account);
@@ -407,7 +402,7 @@ test('signing in again with another account fixes nothing, and says so', async (
 test('an error Microsoft’s page sends back is logged by its code, so whoever runs Homing sees a mistake in setting it up', async () => {
   const state = new URL(await start(ana, acme)).searchParams.get('state')!;
   const callback = new URL(`/connections/microsoft/callback?${new URLSearchParams({ error: 'invalid_resource', error_description: 'AADSTS500011: The resource principal was not found.', state })}`, homing.url);
-  assert.equal(await back(ana, callback.toString()), `/spaces/${acme}/connections?connection=failed`);
+  assert.equal(await back(ana, callback.toString()), `/connections/add/microsoft-365?connection=failed&space=${acme}`);
   assert.ok(logged.some((line) => line.includes('didn’t sign in (invalid_resource)')), logged.join('\n'));
   assert.ok(!logged.some((line) => line.includes('AADSTS500011')), logged.join('\n'));
 });
@@ -446,7 +441,7 @@ test('two sign-ins with the same account at once make one connection and one pla
   // As Microsoft's callback keeps them: the account, then its mailbox, in one transaction.
   const keep = (s: Parameters<Parameters<typeof as>[1]>[0]) => s.tx<{ connectionId: string; placeId: string }[]>`
     with connection as (
-      select connect_account(${acme}::uuid, 'microsoft', ${account.tenant}, ${account.oid}, ${account.address}, null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as id
+      select connect_account('microsoft', ${account.tenant}, ${account.oid}, ${account.address}, null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as id
     )
     select id as connection_id, add_place(${acme}::uuid, id, 'mailbox', ${account.oid}) as place_id from connection
   `;
@@ -491,7 +486,7 @@ describe('a Homing set up for one organization’s directory', () => {
     const elsewhere: Account = { ...work('Eve'), tenant: '0b6e3f4a-1c2d-4e5f-8a9b-0c1d2e3f4a5b' };
     const startedOther = new URL(await start(eve, eve.personalSpaceId));
     assert.equal(startedOther.pathname, `/${acmeDirectory}/oauth2/v2.0/authorize`);
-    assert.equal(await back(eve, microsoft.signIn(startedOther.toString(), elsewhere)), `/spaces/${eve.personalSpaceId}/connections?connection=failed`);
+    assert.equal(await back(eve, microsoft.signIn(startedOther.toString(), elsewhere)), `/connections/add/microsoft-365?connection=failed&space=${eve.personalSpaceId}`);
     assert.equal(await back(eve, microsoft.signIn(await start(eve, eve.personalSpaceId), work('Eve'))), `/spaces/${eve.personalSpaceId}/connections?connection=connected`);
     assert.deepEqual((await admin`select tenant from connections where person_id = ${eve.id}`).map((row) => row.tenant), [acmeDirectory]);
   });
@@ -553,21 +548,23 @@ test('without Microsoft set up, whoever looks after Homing is told, and nobody i
     const dan = await member(plain.url, 'Dan');
     const eve = await member(plain.url, 'Eve');
     await admin`update people set instance_admin = true where id = ${dan.id}`;
-    const forDan = await dan.browser.json(`/api/spaces/${dan.personalSpaceId}/connections`);
-    const forEve = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections`);
-    // Only Slack, whose app each person sets up, and a service, by its MCP server's address, which need nothing set up.
+    type Listed = { entries: { id: string; byPerson: unknown }[]; notSetUp: string[] };
+    const forDan = (await dan.browser.json('/api/catalog')).body as Listed;
+    const forEve = (await eve.browser.json('/api/catalog')).body as Listed;
+    // Only Slack, whose app each person sets up, and services, by their MCP servers, which need nothing set up; whoever looks
+    // after Homing is told which show once it's set up for them.
     const slack = {
-      id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [],
-      byPerson: {
-        tenant: { one: 'workspace', many: 'workspaces' },
-        registrations: [],
-        setUp: { page: setUpPage(plain.url).toString(), clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials', may: 'Homing may then read your messages when your assistant asks, and posts nothing.' },
-      },
+      tenant: { one: 'workspace', many: 'workspaces' },
+      registrations: [],
+      setUp: { page: setUpPage(plain.url).toString(), clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' },
     };
-    assert.deepEqual(forDan.body, { microsoft: false, connectors: [slack], services: true, looksAfter: true, places: [], choosing: [] });
-    assert.deepEqual(forEve.body, { microsoft: false, connectors: [slack], services: true, looksAfter: false, places: [], choosing: [] });
-    const started = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections/microsoft`, {});
-    assert.equal(started.status, 409);
+    for (const listed of [forDan, forEve]) {
+      assert.deepEqual(listed.entries.filter((entry) => ['microsoft-365', 'slack', 'github'].includes(entry.id)).map((entry) => [entry.id, entry.byPerson]), [['slack', slack]]);
+    }
+    assert.ok(forDan.notSetUp.includes('Microsoft 365') && !forDan.notSetUp.includes('Slack'), JSON.stringify(forDan.notSetUp));
+    assert.deepEqual(forEve.notSetUp, []);
+    const started = await startConnecting(eve, 'microsoft-365', eve.personalSpaceId);
+    assert.equal(started.status, 404);
     assert.equal((await eve.browser.fetch('/connections/microsoft/callback?code=x&state=y')).status, 404);
   } finally {
     await plain.close();

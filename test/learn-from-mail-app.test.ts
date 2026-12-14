@@ -17,7 +17,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, changeMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, share, type Member } from './helpers.ts';
+import { admin, as, db, member, share, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -40,7 +40,7 @@ type Session = Awaited<ReturnType<Assistant['open']>>;
 /** Someone connects their work mailbox in a space, all the way through Microsoft's page. Returns the place's id. */
 async function connect(who: Member, space: string): Promise<{ account: Account; place: string }> {
   const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.name.toLowerCase()}.${++n}@minus1.test`, name: `${who.name} Berg` };
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
   const [{ place }] = await admin<{ place: string }[]>`

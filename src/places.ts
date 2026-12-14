@@ -10,8 +10,8 @@
 import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
-import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
+import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, timeLimit, Unanswered, using, type Broker, type TimeLimit, type Use } from './connections.ts';
+import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Standing, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -74,6 +74,9 @@ export const runsAtOnce = (place: Pick<Place, 'accepted'>, tool: Tool) => place.
 
 /** Whether its owner accepted a tool once, as it was then, which the system has changed since. */
 export const changedSince = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint !== tool.fingerprint);
+
+/** The start of what a system says a tool does, as people see it: its first line, on one line, at most 200 characters. */
+export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join('');
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
@@ -150,7 +153,7 @@ export async function placesToChoose(broker: Broker, principal: Principal, conne
   const discover = kindOf(connector, kind)?.discover;
   if (!connector || !discover) return undefined;
   if (!connector.ready) throw new ConnectionUnusable('not set up');
-  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, AbortSignal.timeout(discoverTimeLimit), (access) => discover(access, resource));
+  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, timeLimit(discoverTimeLimit), (access) => discover(access, resource));
 }
 
 /** The most characters of a chosen place's name Homing keeps. */
@@ -177,7 +180,7 @@ export async function choosePlace(broker: Broker, principal: Principal, spaceId:
   const connector = place && broker.connectors.get(place.connector);
   const guidance = connector && kindOf(connector, kind)?.guidance;
   if (place && guidance) {
-    const found = await using(broker, connector, personOf(principal)!, { connection: place.connection, resource: place.resource }, undefined, AbortSignal.timeout(readTimeLimit), guidance).catch(() => undefined);
+    const found = await using(broker, connector, personOf(principal)!, { connection: place.connection, resource: place.resource }, undefined, timeLimit(readTimeLimit), guidance).catch(() => undefined);
     await keepGuidance(broker, principal, place, found);
   }
   return id;
@@ -468,9 +471,9 @@ async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector.ready) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
-  const deadline = AbortSignal.timeout(limit);
+  const deadline = timeLimit(limit);
   const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
-  const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
+  const late = new Promise<'late'>((resolve) => deadline.signal.addEventListener('abort', () => resolve('late'), { once: true }));
   try {
     const result = await Promise.race([work, late]);
     if (result === 'late') {
@@ -511,7 +514,7 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
   if (!kind.read) return { place, problem: 'not there' };
   if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
-    const deadline = AbortSignal.timeout(readTimeLimit);
+    const deadline = timeLimit(readTimeLimit);
     const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read!(access, ref.id, { related }));
     if (item === 'withheld') return { place, problem: 'never read' };
     if (item === 'not kept') return { place, problem: 'not kept' };
@@ -542,7 +545,7 @@ export async function fileFor(broker: Broker, principal: AgentPrincipal, ref: Re
   if (!connector.ready) return { place, problem: 'not set up' };
   if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
-    const found = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(listTimeLimit), (access) => kind.file!(access, ref.id, name, most));
+    const found = await asOwner(broker, connector, principal, place, 'read', timeLimit(listTimeLimit), (access) => kind.file!(access, ref.id, name, most));
     if (found === 'withheld') return { place, problem: 'never read' };
     return found ? { place, file: found } : { place, problem: 'not there' };
   } catch (error) {
@@ -611,7 +614,7 @@ export async function asOwner<T>(
   principal: AgentPrincipal | { person: string; agent?: undefined },
   place: Place,
   operation: Use['operation'],
-  signal: AbortSignal,
+  limit: TimeLimit,
   fn: (access: Access) => Promise<T>,
   agent = principal.agent,
 ): Promise<T> {
@@ -619,7 +622,7 @@ export async function asOwner<T>(
   const neverRead = follows
     ? neverReadIn(broker.connectors, { connector: place.connector, kind: follows, neverRead: await withPrincipal(broker.sql, principal, (s) => neverReadOf(s, place, follows)) })
     : neverReadIn(broker.connectors, place);
-  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent }, signal, fn);
+  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent }, limit, fn);
 }
 
 /** What's never read in the place of another kind of the same account and resource, such as its mailbox, as its owner left it, or null for as that kind starts it. */
@@ -661,7 +664,7 @@ export async function catalogFor(
   const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
-    return { place, catalog: await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(readTimeLimit), (access) => catalog(access, fresh)) };
+    return { place, catalog: await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, fresh)) };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { place, problem: problem === 'gone' ? 'failed' : problem };
@@ -679,10 +682,18 @@ export type Asked =
 
 /**
  * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
- * arguments, once: only a tool the system lists now exactly as its owner accepted it, which the
- * system is asked for fresh first, in the same session.
+ * arguments, once: only a tool the system lists now exactly as its owner accepted it, or as runs
+ * takes it, such as the person deciding to run what they were shown, which the system is asked for
+ * fresh first, in the same session. The use is the assistant's, or the one given.
  */
-export async function askTool(broker: Broker, principal: AgentPrincipal, place: Place, name: string, args: Record<string, unknown>): Promise<Asked> {
+export async function askTool(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  name: string,
+  args: Record<string, unknown>,
+  { runs = (tool) => runsAtOnce(place, tool), agent = principal.agent }: { runs?: (tool: Tool) => boolean | Promise<boolean>; agent?: string } = {},
+): Promise<Asked> {
   const connector = broker.connectors.get(place.connector);
   const call = kindOf(connector, place.kind)?.call;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
@@ -690,7 +701,7 @@ export async function askTool(broker: Broker, principal: AgentPrincipal, place: 
   const wait = broker.asks?.(principal.person) ?? 0;
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
-    const answer = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(askTimeLimit), (access) => call(access, name, args, (tool) => runsAtOnce(place, tool)));
+    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, runs), agent);
     return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };
   } catch (error) {
     const problem = problemOf(connector, place, error);
@@ -718,6 +729,28 @@ export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: 
   return inOrder(broker, principal, place, 'search', ({ search }) => search && (async (access) => everywhere(await search(access, words, { asking: listAsking }))));
 }
 
+/** How long Homing looks at where a list's conversations stand, so it never holds up the list for long. */
+const standingTimeLimit = 3_000;
+
+/**
+ * Where each of these conversations in one of the person's places read in order stands now
+ * (InOrder.standing), for their assistant, as a use of its own, recorded as the list it's for, within
+ * a few seconds: those it could tell by then, by conversation. Never throws: a place that can't tell,
+ * or doesn't in time, tells nothing, and the list goes on without it.
+ */
+export async function standingsIn(broker: Broker, principal: AgentPrincipal, place: Place, conversations: string[], operation: Use['operation']): Promise<Map<string, Standing>> {
+  const connector = broker.connectors.get(place.connector);
+  const standing = kindOf(connector, place.kind)?.inOrder?.standing;
+  if (!connector?.ready || !standing || !conversations.length || place.status === 'needs attention' || !grants(place, kindOf(connector, place.kind)?.needs)) return new Map();
+  try {
+    return await asOwner(broker, connector, principal, place, operation, timeLimit(standingTimeLimit), (access) => standing(access, [...new Set(conversations)]));
+  } catch (error) {
+    // Logged as any use's would be, where it's something to look into.
+    problemOf(connector, place, error);
+    return new Map();
+  }
+}
+
 /** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */
 async function inOrder<T>(
   broker: Broker,
@@ -733,7 +766,7 @@ async function inOrder<T>(
   if (!connector?.ready || !fn) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
   try {
-    return await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), fn);
+    return await asOwner(broker, connector, principal, place, operation, timeLimit(listTimeLimit), fn);
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
@@ -776,7 +809,7 @@ export async function actIn<I, O>(broker: Broker, principal: AgentPrincipal, pla
   if (!connector?.ready || !run) return { problem: 'not set up' };
   if (!grants(place, run.needs)) return { problem: 'not allowed' };
   try {
-    return { done: await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
+    return { done: await asOwner(broker, connector, principal, place, operation, timeLimit(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };

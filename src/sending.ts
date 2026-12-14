@@ -12,7 +12,7 @@
 
 import postgres from 'postgres';
 import type { OutgoingEvent } from './calendar.ts';
-import { ConnectionUnusable, kindOf, Unanswered, type Broker } from './connections.ts';
+import { ConnectionUnusable, kindOf, timeLimit, Unanswered, type Broker } from './connections.ts';
 import type { Access, Sends, Sent, Taken } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import type { OutgoingMail } from './mail.ts';
@@ -75,8 +75,8 @@ function sendingFrom(broker: Broker, place: Place & { removed: boolean }): { sen
     problem: {
       removed: `Your ${place.address} isn’t connected there any more, so nothing was sent. Connect it again, or do it yourself.`,
       'not set up': `This Homing isn’t set up to reach ${connector?.name ?? place.connector} any more, so nothing was sent.`,
-      'needs attention': `Sign in to ${vendor} again in the space’s Connections first. Nothing was sent.`,
-      'not allowed': `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in the space’s Connections, then send it. Nothing was sent.`,
+      'needs attention': `Sign in to ${vendor} again in Connections, in Homing, first. Nothing was sent.`,
+      'not allowed': `${vendor} hasn’t allowed Homing to send from ${place.address}. Let Homing act for you in Connections, in Homing, then send it. Nothing was sent.`,
     }[from.unusable],
   };
 }
@@ -87,11 +87,11 @@ async function looking<T>(broker: Broker, person: string, place: Place & { remov
   if ('problem' in from) return from;
   const connector = broker.connectors.get(place.connector)!;
   try {
-    return await asOwner(broker, connector, { person }, place, 'read', AbortSignal.timeout(checkTimeLimit), (access) => fn(from.sends, access));
+    return await asOwner(broker, connector, { person }, place, 'read', timeLimit(checkTimeLimit), (access) => fn(from.sends, access));
   } catch (error) {
     const problem = problemOf(connector, place, error);
-    if (problem === 'withdrawn') return { problem: `${connector.vendor} no longer lets Homing send from ${place.address}. Let Homing act for you again in the space’s Connections. Nothing was sent.` };
-    if (problem === 'needs attention') return { problem: `Sign in to ${connector.vendor} again in the space’s Connections first. Nothing was sent.` };
+    if (problem === 'withdrawn') return { problem: `${connector.vendor} no longer lets Homing send from ${place.address}. Let Homing act for you again in Connections, in Homing. Nothing was sent.` };
+    if (problem === 'needs attention') return { problem: `Sign in to ${connector.vendor} again in Connections, in Homing, first. Nothing was sent.` };
     return { problem: `${connector.vendor} didn’t answer, so nothing was sent. Try again in a moment.` };
   }
 }
@@ -188,7 +188,7 @@ async function send(broker: Broker, person: string, found: Found): Promise<Ended
   if ('problem' in from) return { outcome: 'refused', result: 'Homing couldn’t send from the account any more' };
   const connector = broker.connectors.get(place.connector)!;
   try {
-    const sent = await asOwner(broker, connector, { person }, place, 'send', AbortSignal.timeout(sendTimeLimit), async (access) => {
+    const sent = await asOwner(broker, connector, { person }, place, 'send', timeLimit(sendTimeLimit), async (access) => {
       const done = await from.sends.send(access, held);
       if (done.id !== null) await access.acted(done.id, done.link);
       return done;
@@ -390,7 +390,7 @@ export async function discardUnsent(broker: Broker, person: string, proposalId: 
     await s.tx`select set_config('lock_timeout', ${`${checkTimeLimit}ms`}, true), pg_advisory_xact_lock(hashtextextended(${`homing.draft ${found.id}`}, 0))`;
     const [now] = await s.tx<{ draft: string | null }[]>`select draft from proposals where id = ${found.id}::uuid`;
     if (now?.draft) return undefined;
-    const left = await asOwner(broker, connector, { person }, place, 'discard', AbortSignal.timeout(checkTimeLimit), (access) => from.sends.discard!(access, found.held), found.agent ?? undefined);
+    const left = await asOwner(broker, connector, { person }, place, 'discard', timeLimit(checkTimeLimit), (access) => from.sends.discard!(access, found.held), found.agent ?? undefined);
     await s.tx`update proposals set draft = ${left} where id = ${found.id}::uuid and draft is null`;
     return undefined;
   }).catch((error: unknown): Undiscarded => {

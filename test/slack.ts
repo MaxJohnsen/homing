@@ -688,16 +688,17 @@ export class SlackStandIn {
 }
 
 /**
- * Someone sets up Slack for a workspace from a space's Connections, as Homing guides them: they open
- * the page Homing links to, create the app there, paste its Client ID and Client Secret, and go to
- * sign in, all in one request. The app, and the address of Slack's sign-in page Homing sends them to.
+ * Someone sets up Slack for a workspace from Homing's list, as Homing guides them, in a space if
+ * they started in one: they open the page Homing links to, create the app there, paste its Client ID
+ * and Client Secret, and go to sign in, all in one request. The app, and the address of Slack's
+ * sign-in page Homing sends them to.
  */
-export async function setUpSlack(slack: SlackStandIn, browser: Browser, space: string, workspace: Workspace, options: { rotates?: boolean } = {}): Promise<{ app: App; url: string }> {
-  const { body } = await browser.json(`/api/spaces/${space}/connections`);
-  const page = (body.connectors as { id: string; byPerson?: { setUp?: { page: string } } }[]).find((connector) => connector.id === 'slack')?.byPerson?.setUp?.page;
-  if (!page) throw new Error('Connections offer no way to set up Slack.');
+export async function setUpSlack(slack: SlackStandIn, browser: Browser, space: string | undefined, workspace: Workspace, options: { rotates?: boolean } = {}): Promise<{ app: App; url: string }> {
+  const { body } = await browser.json('/api/catalog');
+  const page = (body.entries as { id: string; byPerson: { setUp: { page: string } } | null }[]).find((entry) => entry.id === 'slack')?.byPerson?.setUp.page;
+  if (!page) throw new Error('Homing’s list offers no way to set up Slack.');
   const app = slack.createApp(workspace, page, options);
-  const started = await browser.json(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: app.clientSecret });
+  const started = await browser.json('/api/connections/start', { entry: 'slack', ...(space && { space }), clientId: app.clientId, clientSecret: app.clientSecret });
   if (started.status !== 200) throw new Error(`Setting up Slack failed: ${JSON.stringify(started.body)}`);
   return { app, url: started.body.url as string };
 }

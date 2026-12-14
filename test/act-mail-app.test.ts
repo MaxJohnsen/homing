@@ -16,7 +16,7 @@ import { mailFont } from '../src/mail.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, type Member, startConnecting, placesOf, partsIn, connectedIn, connectionPage, connectionOf } from './helpers.ts';
 import { setSignature, signatureOf } from '../src/signatures.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -50,13 +50,13 @@ const personal = (who: string): Account => ({ tenant: '9188040d-6c67-4c5b-b112-3
 
 const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
 
-/** Signs in on Microsoft's page from a space's Connections, as the app does, and comes back. */
+/** Signs in on Microsoft's page starting in a space, as the app does, and comes back. */
 async function signIn(who: Member, space: string, account: Account, body: Record<string, unknown> = {}) {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+  const started = await startConnecting(who, 'microsoft-365', space, body);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const back = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(back.pathname + back.search);
-  assert.equal(answer.headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+  assert.equal(answer.headers.get('location'), connectedIn(space, body));
 }
 
 type Card = { failed: boolean; text: string; proposal?: Record<string, any> };
@@ -179,10 +179,10 @@ describe('organizing mail at once', () => {
     `;
     assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.item]), [['mail.move', 'Claude', budget], ['mail.mark', 'Claude', budget], ['mail.move', 'Claude', budget]]);
     assert.ok(uses.every((use) => use.link.startsWith('https://outlook.office365.com/')));
-    const listed = (await w.ana.browser.json(`/api/spaces/${w.acme}/connections`)).body.places as { kind: string; done: { operation: string; agent: string; link: string }[] }[];
+    const listed = await partsIn(w.ana, w.acme);
     assert.deepEqual(listed.find((one) => one.kind === 'mailbox')!.done.map((done) => [done.operation, done.agent]), [['mail.move', 'Claude'], ['mail.mark', 'Claude'], ['mail.move', 'Claude']]);
     // Cara sees nothing of it.
-    assert.deepEqual((await w.cara.browser.json(`/api/spaces/${w.acme}/connections`)).body.places, []);
+    assert.deepEqual((await placesOf(w.cara, w.acme)), []);
     await close(w);
   });
 
@@ -198,6 +198,65 @@ describe('organizing mail at once', () => {
     assert.equal(microsoft.email(account, budget)?.wellKnown, 'archive');
     const uses = await admin<{ operation: string; item: string }[]>`select operation, item from connection_uses where place_id = ${place} and item is not null order by used_at`;
     assert.deepEqual(uses.map((use) => [use.operation, use.item]), [['mail.mark', budget], ['mail.move', budget]]);
+    await close(w);
+  });
+
+  test('ten emails are filed and marked four at a time, in about a third of the time one after another takes, and answered in the order given', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, place } = w;
+    const invoices = Array.from({ length: 11 }, (_, one) => microsoft.deliver(account, { from: gunnar, subject: `Invoice ${one + 1}`, html: '<p>The invoice.</p>', at: new Date(Date.UTC(2026, 11, 2, 9, one)) }));
+    const [alone, ...ten] = invoices;
+    const deleted = microsoft.deliver(account, { from: gunnar, subject: 'Deleted', html: '<p>Deleted.</p>', at: new Date('2026-12-02T08:00:00Z') });
+    microsoft.deleteInOutlook(account, deleted);
+    microsoft.deliver(account, { from: gunnar, subject: 'Older', html: '<p>Older</p>', at: new Date('2026-11-01T09:00:00Z'), folder: 'Clients/Northwind' });
+    const done = "Done at once in the user's mailbox, as they would, and recorded for them with you as the assistant. Each email keeps its reference.";
+    const timed = async (emails: string[], action: string, input: Record<string, unknown>) => {
+      microsoft.atOnce.delete(account.oid);
+      const started = performance.now();
+      const answer = await claude.act(action, { emails: emails.map((id) => (id.startsWith('microsoft:') ? id : ref(id))), ...input });
+      return { ...answer, took: performance.now() - started, atOnce: microsoft.atOnce.get(account.oid) };
+    };
+    // In another order than they arrived.
+    const shuffled = [...ten.slice(0, 5).reverse(), ...ten.slice(5)];
+    // Each of Graph's answers takes a while, as it does.
+    microsoft.slow(account, 150);
+    try {
+      // Once Homing knows the mailbox's folders, one email alone takes as long as each took in turn.
+      assert.ok(!(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' })).failed);
+      const one = await timed([alone], 'mail.move', { to: 'archive' });
+      const filed = await timed(shuffled, 'mail.move', { to: 'archive' });
+      assert.equal(filed.text, [done, ...shuffled.map((id) => `- ${ref(id)}: moved to "Archive".`)].join('\n'));
+      assert.ok(filed.took < one.took * 5, `ten took ${Math.round(filed.took)} ms, one ${Math.round(one.took)} ms`);
+      assert.equal(filed.atOnce, 4);
+      assert.ok(ten.every((id) => microsoft.email(account, id)?.wellKnown === 'archive'));
+
+      // Marking the same, each with its own outcome where it was named: one that isn't there any more says so, and one named twice is done once.
+      const named = [...shuffled.slice(0, 4), deleted, ...shuffled.slice(4, 8), `${ref(shuffled[0])}#40`];
+      const marked = await timed(named, 'mail.mark', { read: true, flag: 'flagged' });
+      assert.equal(
+        marked.text,
+        [
+          done,
+          ...named.slice(0, -1).map((id) =>
+            id === deleted
+              ? `- ${ref(id)}: That email isn't in the user's mailbox ${account.address} any more, or it moved to an archive. Search for it again.`
+              : `- ${ref(id)}: marked as read, and flagged.`,
+          ),
+        ].join('\n'),
+      );
+      assert.equal(marked.atOnce, 4);
+
+      // And filing into a folder of hers by its path, once Homing knows the folders it never files into.
+      assert.ok(!(await claude.act('mail.move', { emails: [ref(alone)], to: 'Clients/Northwind' })).failed);
+      const northwind = await timed(shuffled, 'mail.move', { to: 'Clients/Northwind' });
+      assert.equal(northwind.text, [done, ...shuffled.map((id) => `- ${ref(id)}: moved to "Northwind".`)].join('\n'));
+      assert.equal(northwind.atOnce, 4);
+    } finally {
+      microsoft.slow(account, 0);
+    }
+    // Each is recorded on its own, with Claude and the email.
+    const uses = await admin<{ item: string }[]>`select item from connection_uses where place_id = ${place} and operation = 'mail.mark' and agent = 'Claude' and item is not null`;
+    assert.deepEqual(uses.map((use) => use.item).toSorted(), shuffled.slice(0, 8).toSorted());
     await close(w);
   });
 
@@ -227,6 +286,57 @@ describe('organizing mail at once', () => {
     }
     assert.equal(microsoft.asked.changes, changes, 'nothing was changed');
     assert.deepEqual([microsoft.email(account, spam)?.wellKnown, microsoft.email(account, spam)?.read], ['inbox', undefined]);
+    await close(w);
+  });
+});
+
+describe('when Microsoft asks Homing to wait a few seconds', () => {
+  test('a read waits and asks once more itself; a change is never asked twice, and without time to wait, or refused again, it answers as before', async () => {
+    const w = await world();
+    const { account, budget, ref, claude } = w;
+    const asked = (pattern: RegExp) => microsoft.requestsOf(account).filter((one) => pattern.test(one)).length;
+    const email = /^GET \/v1\.0\/me\/messages\/[^/]+$/;
+    const wait = (doing: string) => `Microsoft didn't answer for the user's mailbox ${account.address}${doing}. Try again later. Microsoft asked Homing to wait 2 seconds, so ask again after that.`;
+    let before = asked(email);
+    const read = await claude.call('read', { ref: ref(budget) });
+    assert.ok(read.text.includes('Northwind budget 2027'), read.text);
+    const reads = asked(email) - before;
+
+    // Asked too often once: Homing waits the two seconds itself, asks again, and the assistant gets the email.
+    microsoft.outage(account, 429, 2, { only: email, times: 1 });
+    before = asked(email);
+    let started = performance.now();
+    assert.deepEqual(await claude.call('read', { ref: ref(budget) }), read);
+    assert.ok(performance.now() - started >= 2000);
+    assert.equal(asked(email) - before, reads + 1);
+
+    // Refused again after the wait: the assistant is told how long, as before, and Homing asked twice, not more.
+    microsoft.outage(account, 503, 2, { only: email, times: 2 });
+    before = asked(email);
+    const again = await claude.call('read', { ref: ref(budget) });
+    assert.deepEqual(again, { failed: true, text: wait('') });
+    assert.equal(asked(email) - before, 2);
+
+    // A search by words has no time to wait, so it answers at once, as before.
+    const search = /^GET \/v1\.0\/me\/messages$/;
+    microsoft.outage(account, 429, 2, { only: search, times: 1 });
+    before = asked(search);
+    started = performance.now();
+    const found = await claude.call('search', { query: 'budget' });
+    assert.ok(found.text.endsWith(`Microsoft didn't answer for the user's mailbox ${account.address}, so this leaves it out. Try again later.`), found.text);
+    assert.ok(performance.now() - started < 2000);
+    assert.equal(asked(search) - before, 1);
+
+    // Moving it changes the mailbox, so it's never asked twice: it stays where it is, and the assistant is told how long to wait.
+    const move = /^POST \/v1\.0\/me\/messages\/[^/]+\/move$/;
+    microsoft.outage(account, 429, 2, { only: move, times: 1 });
+    before = asked(move);
+    assert.deepEqual(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' }), { failed: true, text: `Nothing changed.\n- ${ref(budget)}: ${wait('')}` });
+    assert.equal(asked(move) - before, 1);
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'inbox');
+    // Once Microsoft answers, it moves.
+    assert.ok(!(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' })).failed);
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'archive');
     await close(w);
   });
 });
@@ -303,7 +413,7 @@ describe('writing and sending', () => {
     assert.ok(again.failed);
     assert.equal(microsoft.asked.sends, sends + 1);
     // Recorded under her mailbox as sent, for Claude.
-    const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { kind: string; done: { operation: string; agent: string }[] }[];
+    const listed = await partsIn(ana, acme);
     assert.deepEqual(listed.find((one) => one.kind === 'mailbox')!.done.map((done) => [done.operation, done.agent]), [['send', 'Claude'], ['mail.send', 'Claude']]);
     await close(w);
   });
@@ -870,7 +980,7 @@ describe('a draft that changed, and a send that didn’t answer', () => {
     assert.deepEqual([microsoft.email(account, draft)?.wellKnown, microsoft.email(account, draft)?.draft], ['sentitems', false]);
     assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /It was sent from Outlook already, though not by Homing: don't write it again\./);
     // Homing moved nothing in the end, so Done for you lately doesn't say it did.
-    const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { kind: string; done: { operation: string }[] }[];
+    const listed = await partsIn(ana, acme);
     assert.ok(!listed.find((one) => one.kind === 'mailbox')!.done.some((done) => done.operation === 'discard'));
     await close(w);
   });
@@ -1275,9 +1385,11 @@ describe('a signature for each mailbox, kept in Homing', () => {
   /** Ana saves her mailbox's signature in the app: written as text, or a suggestion's HTML with its images. */
   const saveSignature = (who: Member, place: string, saved: string | { html: string; images: { id: string; data: string }[] }) =>
     who.browser.json(`/api/places/${place}/signature`, typeof saved === 'string' ? { text: saved } : saved) as Promise<{ status: number; body: { signature?: Shown | null; message?: string } }>;
-  /** What Ana's Connections in a space say her mailbox's signature is. */
-  const signatureShown = async (who: Member, space: string, place: string) =>
-    ((await who.browser.json(`/api/spaces/${space}/connections`)).body.places as { id: string; signature?: Shown | null }[]).find((one) => one.id === place)?.signature;
+  /** What the page of Ana's mailbox in Connections says its signature is, where it's used in a space. */
+  const signatureShown = async (who: Member, space: string, place: string) => {
+    const mine = (await placesOf(who, space)).find((one) => one.id === place);
+    return mine && ((await connectionOf(who, mine.connection.id)).parts.find((part) => part.kind === 'mailbox')?.signature as Shown | null | undefined);
+  };
   /** What opening the field, or asking again, suggests. */
   const suggestion = async (who: Member, place: string) =>
     (await who.browser.json(`/api/places/${place}/signature`)).body.suggestion as (Shown & { left: { large: number; many: number; missing: number } }) | null;
@@ -1794,8 +1906,8 @@ describe('a signature for each mailbox, kept in Homing', () => {
 describe('without permission, and for anyone else', () => {
   test('without permission to act, the assistant is told where to allow it, and Microsoft isn’t asked', async () => {
     const w = await world({ act: false });
-    const { account, acme, budget, ref, claude } = w;
-    const link = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const { account, acme, budget, ref, claude, place } = w;
+    const link = await connectionPage(homing.url, place);
     const asked = microsoft.asked.graph;
     const notAllowed = `Microsoft hasn't allowed Homing to act in the user's mailbox ${account.address}, so nothing changed. The user allows it in Homing, at ${link}, with Let Homing act for you.`;
     assert.deepEqual(await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'Hi', text: 'Hi' }), { failed: true, text: notAllowed });

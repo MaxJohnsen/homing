@@ -7,6 +7,7 @@ import { Pool } from 'pg';
 import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
 import { callRecorder, callRecordsFromEnvironment, type CallRecords } from './calls.ts';
+import { catalog, type Catalog } from './catalog.ts';
 import { finishConnecting, finishMore, goMore } from './connections.ts';
 import { connectorsFor, type Connector } from './connectors.ts';
 import { uploads } from './documents.ts';
@@ -62,6 +63,8 @@ export interface ServerOptions {
   github?: GitHubSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
+  /** The services Homing offers by name: src/catalog.json, unless a test lists its stand-ins. */
+  catalog?: Catalog;
   /** How requests to a service's MCP server, and the addresses it names, are checked. By default only public addresses, which tests widen to their stand-in. */
   guard?: Guard;
   /** How many times an hour Homing asks a person's services for them, lists and calls together: 120, fewer in tests. */
@@ -170,7 +173,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const cards = new Set(options.cardClients ?? cardClients);
   const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? ((name, input) => askedOf(name, input, connectors)) });
   if (records === 'full') {
-    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 90 days.');
+    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 30 days.');
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
@@ -206,7 +209,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   validateHost = hostHeaderValidation(isLocal(url) ? localhostAllowedHostnames() : [url.hostname]);
   const model = modelSettings && modelOf(modelSettings);
   app = {
-    sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, model,
+    sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, catalog: options.catalog ?? catalog, model,
     uploads: links, uploadLimit: rateLimit ? limiter(200, 10 * 60_000) : () => true,
     // On every Homing, local ones too, since it limits what Homing asks other servers, not sign-in.
     serviceLimit: limiter(10, 60 * 60_000),
@@ -375,7 +378,7 @@ if (import.meta.main) {
   const homing = await startServer(sql, { port, host: process.env.HOST ?? '127.0.0.1' });
   console.log(`Homing is running at ${homing.url}, with MCP at ${new URL('/mcp', homing.url)}`);
   if (process.env.SLACK_CLIENT_ID?.trim()) {
-    console.log('SLACK_CLIENT_ID isn’t used any more: each person sets up Slack for their workspace from a space’s Connections. Connections made with it keep working. See docs/deployment.md.');
+    console.log('SLACK_CLIENT_ID isn’t used any more: each person sets up Slack for their workspace when they add Slack in Connections. Connections made with it keep working. See docs/deployment.md.');
   }
   const link = await setupLink(sql, homing.url);
   if (link) {

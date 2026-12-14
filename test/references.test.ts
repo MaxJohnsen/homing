@@ -14,7 +14,7 @@ import { saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -237,6 +237,7 @@ test('an action on a space itself takes the space or its name, never a page in i
   for (const [action, input] of [
     ['space.rename', { space: `page:${tiles}`, name: 'Tiles and more' }],
     ['space.share', { space: `page:${tiles}`, asked: true }],
+    ['space.move', { space: `page:${tiles}`, to: 'Fjord Bank' }],
     ['members.change', { space: `page:${tiles}`, person: 'Cara', change: 'add' }],
   ] as const) {
     const attempt = await act(action, input);
@@ -417,7 +418,7 @@ test('context without a space says so when nothing of the user’s matches, and 
   const { ana, fjord, relaunch, golive, claude } = await world();
   // Her mailbox holds one newsletter she read, which waits for her all the same.
   const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@fjord.test`, name: 'Ana Berg' };
-  const started = await ana.browser.json(`/api/spaces/${fjord}/connections/microsoft`, {});
+  const started = await startConnecting(ana, 'microsoft-365', fjord);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await ana.browser.fetch(callback.pathname + callback.search);
   microsoft.deliver(account, { from: { name: 'Fjord News', address: 'news@fjord.test' }, subject: 'December news', html: '<p>News.</p>', at: new Date(Date.now() - 3_600_000), read: true });

@@ -18,7 +18,7 @@ import { scopes, setUpPage as pageFor } from '../src/slack.ts';
 import { vault } from '../src/vault.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, authDb, member, db, until, type Member } from './helpers.ts';
+import { admin, as, authDb, member, db, until, type Member, startConnecting, placesOf } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { setUpSlack, SlackStandIn, type Person } from './slack.ts';
 
@@ -114,7 +114,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   // Connecting adds her chat, on her private side of Acme, and the account is her workspace and her id there.
   const [stored] = await admin`select c.provider, c.tenant, c.account, c.address, c.name, p.kind, p.resource, p.private_to from connections c join places p on p.connection_id = c.id where c.id = ${connection}`;
   assert.deepEqual(stored, { provider: 'slack', tenant: w.workspace.id, account: people.ana.id, address, name: 'Ana Berg', kind: 'chat', resource: people.ana.id, privateTo: ana.id });
-  const [shown] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places;
+  const [shown] = (await placesOf(ana, acme));
   assert.deepEqual([shown.kind, shown.connection.service, shown.connection.provider, shown.connection.address, shown.connection.can], ['chat', 'Slack', 'slack', address, ['read messages']]);
 
   // Context says what Homing reaches there, and only that: reading by reference.
@@ -164,7 +164,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
     const theirs = (await someone.call('context', { request: 'What happened to the review?', space: `space:${space}` })).text;
     assert.doesNotMatch(theirs, new RegExp(`slack|chat|${address}`, 'i'));
   }
-  assert.deepEqual((await cara.browser.json(`/api/spaces/${acme}/connections`)).body.places, []);
+  assert.deepEqual((await placesOf(cara, acme)), []);
 
   // Each read was recorded, as reading, for Ana's assistant; nothing Slack or Homing holds of the sign-in went anywhere.
   const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection}`;
@@ -931,7 +931,7 @@ describe('each way Slack refuses or answers badly gives Ana one sentence, and ne
     const w = await world();
     const { acme, place, channel, review, connection, claude, address } = w;
     slack.revoke(w.people.ana);
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = new URL(`/connections/${connection}`, homing.url).toString();
     const needsHer = { failed: true, text: `The user's chat ${address} needs them to sign in to Slack again in Homing, at ${signIn}, before Homing can read it.` };
     const checks = slack.asked['auth.test'] ?? 0;
     assert.deepEqual(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` }), needsHer);
@@ -1024,7 +1024,7 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     const { url } = await setUpSlack(slack, ana.browser, space, workspace);
     const [registration] = await registrationsOf(ana);
     const start = async (ask: Record<string, unknown> = { registration }) => {
-      const started = await ana.browser.json(`/api/spaces/${space}/connections/slack`, ask);
+      const started = await startConnecting(ana, 'slack', space, ask);
       assert.equal(started.status, 200, JSON.stringify(started.body));
       return started.body.url as string;
     };
@@ -1036,32 +1036,32 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     assert.equal(address.searchParams.get('user_scope'), 'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read');
     assert.equal(address.searchParams.get('redirect_uri'), new URL('/connections/slack/callback', homing.url).toString());
 
-    assert.equal(await back(ana, slack.decline(url)), `/spaces/${space}/connections?connection=declined`);
+    assert.equal(await back(ana, slack.decline(url)), `/connections/add/slack?connection=declined&space=${space}`);
     assert.equal(await count(), 0);
 
     const first = slack.signIn(await start(), person);
     const again = new URL(slack.signIn(await start(), person));
     assert.equal(await back(ana, first), `/spaces/${space}/connections?connection=connected`);
     again.searchParams.set('code', new URL(first).searchParams.get('code')!);
-    assert.equal(await back(ana, again.toString()), `/spaces/${space}/connections?connection=expired`);
+    assert.equal(await back(ana, again.toString()), `/connections/add/slack?connection=expired&space=${space}`);
     assert.equal(await count(), 1);
 
     // An app whose token rotation was turned on: the app's settings to fix, which is hers, never this Homing's, and its token isn't kept.
     const elsewhere = slack.workspace('rotating');
     const rotating = await setUpSlack(slack, ana.browser, space, elsewhere, { rotates: true });
-    assert.equal(await back(ana, slack.signIn(rotating.url, slack.person(elsewhere, 'Ana Berg'))), `/spaces/${space}/connections?connection=app`);
+    assert.equal(await back(ana, slack.signIn(rotating.url, slack.person(elsewhere, 'Ana Berg'))), `/connections/add/slack?connection=app&space=${space}`);
     assert.match(logged.join('\n'), /connections: Slack didn’t accept an app someone set up \(Slack refused oauth\.v2\.access: token_rotation\)/);
     assert.doesNotMatch(logged.join('\n'), /refused this Homing itself/);
     assert.equal(await count(), 1);
 
     // Slack granting less than Homing asked for connects nothing it couldn't use.
-    assert.equal(await back(ana, slack.signIn(await start(), person, { without: ['users:read'] })), `/spaces/${space}/connections?connection=failed`);
+    assert.equal(await back(ana, slack.signIn(await start(), person, { without: ['users:read'] })), `/connections/add/slack?connection=failed&space=${space}`);
     assert.match(logged.join('\n'), /connections: connecting a Slack account failed \(Slack refused oauth\.v2\.access: scopes_not_granted\)/);
     assert.equal(await count(), 1);
 
     const grid = slack.workspace('grid');
     const enterprise = await setUpSlack(slack, ana.browser, space, grid);
-    assert.equal(await back(ana, slack.signIn(enterprise.url, slack.person(grid, 'Ana Berg'), { enterprise: true })), `/spaces/${space}/connections?connection=organization`);
+    assert.equal(await back(ana, slack.signIn(enterprise.url, slack.person(grid, 'Ana Berg'), { enterprise: true })), `/connections/add/slack?connection=organization&space=${space}`);
     assert.equal(await count(), 1);
     for (const secret of slack.issued) for (const text of logged) assert.ok(!text.includes(secret));
   });
@@ -1078,22 +1078,26 @@ async function registrationsOf(who: Member) {
   return [...await admin<{ id: string; tenant: string | null; address: string | null }[]>`select id, tenant, address from registrations where person_id = ${who.id} order by registered_at, id`].map((row) => row.id);
 }
 
-/** The apps someone may sign in with, as their space's Connections lists them. */
-async function listed(who: Member, space: string) {
-  const { body } = await who.browser.json(`/api/spaces/${space}/connections`);
-  return body.connectors.find((connector: { id: string }) => connector.id === 'slack').byPerson.registrations as { id: string; address: string | null; waiting: boolean }[];
+/** Slack in Homing's list, as someone sees it, from a space they started in if any. */
+async function slackListed(who: Member, space?: string) {
+  const { body } = await who.browser.json(`/api/catalog${space ? `?space=${space}` : ''}`);
+  return body.entries.find((entry: { id: string }) => entry.id === 'slack');
 }
 
-describe('setting up Slack for a workspace from Connections', () => {
-  test('Ana opens Slack’s page filled in for this Homing, pastes the app’s Client ID and Client Secret, and signs in; Ben does the same at Beta, and neither sees the other’s app', async () => {
+/** The apps someone may sign in with, as Slack's own choices in Homing's list show them. */
+async function listed(who: Member, space?: string) {
+  return (await slackListed(who, space)).byPerson.registrations as { id: string; address: string | null; waiting: boolean }[];
+}
+
+describe('setting up Slack for a workspace from Homing’s list', () => {
+  test('Ana opens Slack’s page filled in for this Homing, pastes the app’s Client ID and Client Secret, signs in, and then chooses the spaces; Ben does the same from Beta, and neither sees the other’s app', async () => {
     const [ana, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben')];
     const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
     const beta = await as(ben, (s) => createSpace(s, { name: 'Beta' }));
-    const { body } = await ana.browser.json(`/api/spaces/${acme}/connections`);
-    const slackData = body.connectors.find((connector: { id: string }) => connector.id === 'slack');
-    assert.deepEqual({ ...slackData.byPerson.setUp, page: undefined }, {
-      page: undefined, clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials', may: 'Homing may then read your messages when your assistant asks, and posts nothing.',
-    });
+    // Slack is in Homing's list like any service, with its own choices: her apps, none yet, and how to set one up.
+    const slackData = await slackListed(ana);
+    assert.deepEqual([slackData.name, slackData.connector, slackData.vendor], ['Slack', 'slack', 'Slack']);
+    assert.deepEqual({ ...slackData.byPerson.setUp, page: undefined }, { page: undefined, clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' });
     assert.deepEqual(slackData.byPerson.registrations, []);
 
     // The page is Slack's own, for a new app, with the manifest filled in: user scopes only, those reading uses and those for later,
@@ -1114,18 +1118,24 @@ describe('setting up Slack for a workspace from Connections', () => {
     const workspace = slack.workspace('acme-setup');
     const people = { ana: slack.person(workspace, 'Ana Berg'), cara: slack.person(workspace, 'Cara Lund') };
     const app = slack.createApp(workspace, page.toString());
-    const started = await ana.browser.json(`/api/spaces/${acme}/connections/slack`, { clientId: `${app.clientId}\n`, clientSecret: ` ${app.clientSecret}` });
+    const started = await startConnecting(ana, 'slack', undefined, { clientId: `${app.clientId}\n`, clientSecret: ` ${app.clientSecret}` });
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const signIn = new URL(started.body.url);
     assert.equal(signIn.searchParams.get('client_id'), app.clientId);
     // Before the first sign-in, Slack's page isn't told the workspace, which nobody knows yet, and the app waits.
     assert.equal(signIn.searchParams.get('team'), null);
     const [registration] = await registrationsOf(ana);
-    assert.deepEqual(await listed(ana, acme), [{ id: registration, address: null, waiting: true }]);
+    assert.deepEqual(await listed(ana), [{ id: registration, address: null, waiting: true }]);
 
-    assert.equal(await back(ana, slack.signIn(signIn.toString(), people.ana)), `/spaces/${acme}/connections?connection=connected`);
-    assert.deepEqual(await listed(ana, acme), [{ id: registration, address: 'acme-setup.slack.com', waiting: false }]);
-    // Her app shows wherever she connects, by its workspace.
+    // Signed in, connecting took no space: she chooses the spaces to use it in next, as for any service.
+    const landed = await back(ana, slack.signIn(signIn.toString(), people.ana));
+    const [{ connection }] = await admin<{ connection: string }[]>`select id as connection from connections where person_id = ${ana.id} and provider = 'slack'`;
+    assert.equal(landed, `/connections/${connection}/where`);
+    assert.deepEqual(await placesOf(ana, acme), []);
+    assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces`, { spaces: [acme] })).status, 200);
+    assert.deepEqual((await placesOf(ana, acme)).map((place) => [place.kind, place.connection.id]), [['chat', connection]]);
+    assert.deepEqual(await listed(ana), [{ id: registration, address: 'acme-setup.slack.com', waiting: false }]);
+    // Her app shows wherever she starts, by its workspace.
     assert.deepEqual(await listed(ana, ana.personalSpaceId), [{ id: registration, address: 'acme-setup.slack.com', waiting: false }]);
 
     // Her assistant reads Cara's message in acme, with its thread.
@@ -1139,10 +1149,10 @@ describe('setting up Slack for a workspace from Connections', () => {
     await claude.close();
 
     // Signing in with it again names the workspace for Slack.
-    const later = await ana.browser.json(`/api/spaces/${acme}/connections/slack`, { registration });
+    const later = await startConnecting(ana, 'slack', acme, { registration });
     assert.equal(new URL(later.body.url).searchParams.get('team'), workspace.id);
 
-    // Ben sets up Slack for beta.slack.com the same way. Each lists only their own.
+    // Ben sets up Slack for beta.slack.com the same way, starting in Beta, where it's used at once. Each lists only their own.
     const betas = slack.workspace('beta-setup');
     const { url } = await setUpSlack(slack, ben.browser, beta, betas);
     assert.equal(await back(ben, slack.signIn(url, slack.person(betas, 'Ben Moe'))), `/spaces/${beta}/connections?connection=connected`);
@@ -1155,7 +1165,7 @@ describe('setting up Slack for a workspace from Connections', () => {
     const ana = await member(homing.url, 'Ana');
     const space = ana.personalSpaceId;
     const app = slack.createApp(slack.workspace('shapes'), pageFor(homing.url).toString());
-    const paste = (clientId: string, clientSecret: string) => ana.browser.json(`/api/spaces/${space}/connections/slack`, { clientId, clientSecret });
+    const paste = (clientId: string, clientSecret: string) => startConnecting(ana, 'slack', space, { clientId, clientSecret });
     const id = { status: 400, body: { field: 'clientId', message: 'That isn’t a Client ID from Slack. Copy it from Basic Information, App Credentials.' } };
     const idHidden = { status: 400, body: { field: 'clientId', message: 'That has a hidden character or a space in it. Copy the Client ID from Basic Information, App Credentials again.' } };
     const secret = { status: 400, body: { field: 'clientSecret', message: 'That isn’t a Client Secret from Slack. Copy it from Basic Information, App Credentials.' } };
@@ -1192,7 +1202,7 @@ describe('setting up Slack for a workspace from Connections', () => {
       answers.push(text, ...[...response.headers.values()]);
       return text ? JSON.parse(text) : undefined;
     };
-    const page = (await ask(`/api/spaces/${space}/connections`)).connectors.find((connector: { id: string }) => connector.id === 'slack').byPerson.setUp.page as string;
+    const page = (await ask('/api/catalog')).entries.find((entry: { id: string }) => entry.id === 'slack').byPerson.setUp.page as string;
     const app = slack.createApp(workspace, page);
     const secrets = [app.clientSecret];
     // Each attempt keeps which app, never its secret, while she's on Slack's page.
@@ -1203,15 +1213,19 @@ describe('setting up Slack for a workspace from Connections', () => {
       const callback = new URL(slack.signIn(started.url, person, options));
       answers.push((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location') ?? '');
     };
-    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: app.clientSecret }));
+    const start = (body: Record<string, unknown>) => ask('/api/connections/start', { entry: 'slack', space, ...body });
+    await signIn(await start({ clientId: app.clientId, clientSecret: app.clientSecret }));
     const [registration] = await registrationsOf(ana);
     assert.ok(attempted.some((value) => JSON.parse(value).registration === registration));
     // A sign-in that expired fails, and once she regenerates the secret in Slack, Slack refuses the old one.
-    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { registration }), { expired: true });
+    await signIn(await start({ registration }), { expired: true });
     secrets.push(slack.regenerate(app));
-    await signIn(await ask(`/api/spaces/${space}/connections/slack`, { registration }));
-    assert.deepEqual(answers.filter((answer) => answer.startsWith('/spaces/')), ['connected', 'expired', 'app'].map((outcome) => `/spaces/${space}/connections?connection=${outcome}`));
-    for (const path of [`/api/spaces/${space}/connections`, '/api/connections']) await ask(path);
+    await signIn(await start({ registration }));
+    assert.deepEqual(answers.filter((answer) => /^\/(spaces|connections)\//.test(answer)), [
+      `/spaces/${space}/connections?connection=connected`,
+      ...['expired', 'app'].map((outcome) => `/connections/add/slack?connection=${outcome}&space=${space}`),
+    ]);
+    for (const path of [`/api/spaces/${space}/connections`, '/api/catalog', `/api/catalog?space=${space}`, '/api/connections', '/api/waiting']) await ask(path);
     // In the database, the one column it's in is the sealed one, where it doesn't open without Homing's secret.
     const columns = await admin<{ schema: string; table: string; column: string; type: string }[]>`
       select c.table_schema as schema, c.table_name as table, c.column_name as column, c.data_type as type
@@ -1237,9 +1251,9 @@ describe('setting up Slack for a workspace from Connections', () => {
     const { url } = await setUpSlack(slack, ana.browser, space, acme);
     const [registration] = await registrationsOf(ana);
     // Slack itself refuses an app that isn't distributed outside its workspace, before its first sign-in too.
-    assert.equal(await back(ana, slack.signIn(url, slack.person(elsewhere, 'Ana Berg'))), `/spaces/${space}/connections?connection=another-workspace`);
+    assert.equal(await back(ana, slack.signIn(url, slack.person(elsewhere, 'Ana Berg'))), `/connections/add/slack?connection=another-workspace&space=${space}`);
     assert.deepEqual(await listed(ana, space), [{ id: registration, address: null, waiting: true }]);
-    assert.equal(await back(ana, slack.signIn((await ana.browser.json(`/api/spaces/${space}/connections/slack`, { registration })).body.url, slack.person(acme, 'Ana Berg'))), `/spaces/${space}/connections?connection=connected`);
+    assert.equal(await back(ana, slack.signIn((await startConnecting(ana, 'slack', space, { registration })).body.url, slack.person(acme, 'Ana Berg'))), `/spaces/${space}/connections?connection=connected`);
     const connections = async () => [...await admin`select id, tenant from connections where person_id = ${ana.id}`];
     const held = await connections();
 
@@ -1248,8 +1262,8 @@ describe('setting up Slack for a workspace from Connections', () => {
     try {
       const asked = { ...slack.asked };
       const issued = slack.issued.length;
-      const start = await ana.browser.json(`/api/spaces/${space}/connections/slack`, { registration });
-      assert.equal(await back(ana, slack.signIn(start.body.url, slack.person(elsewhere, 'Ana Moe'))), `/spaces/${space}/connections?connection=another-workspace`);
+      const start = await startConnecting(ana, 'slack', space, { registration });
+      assert.equal(await back(ana, slack.signIn(start.body.url, slack.person(elsewhere, 'Ana Moe'))), `/connections/add/slack?connection=another-workspace&space=${space}`);
       assert.deepEqual(slack.asked, { ...asked, 'oauth.v2.access': asked['oauth.v2.access'] + 1 });
       const token = slack.issued.slice(issued).find((one) => one.startsWith('xoxp-'))!;
       assert.ok(token);
@@ -1272,7 +1286,7 @@ describe('setting up Slack for a workspace from Connections', () => {
     for (const domain of ['acme‮', 'acme.evil.test/x', 'Acme Corp']) {
       const workspace = slack.workspace(domain);
       const { url } = await setUpSlack(slack, ana.browser, space, workspace);
-      assert.equal(await back(ana, slack.signIn(url, slack.person(workspace, 'Ana Berg'))), `/spaces/${space}/connections?connection=unreachable`, domain);
+      assert.equal(await back(ana, slack.signIn(url, slack.person(workspace, 'Ana Berg'))), `/connections/add/slack?connection=unreachable&space=${space}`, domain);
     }
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count, 0);
     assert.deepEqual((await listed(ana, space)).map((one) => one.waiting), [true, true, true]);
@@ -1287,14 +1301,14 @@ describe('setting up Slack for a workspace from Connections', () => {
     assert.equal(await back(ana, slack.signIn(url, person)), `/spaces/${space}/connections?connection=connected`);
     const [registration] = await registrationsOf(ana);
     const secret = slack.regenerate(app);
-    const again = await ana.browser.json(`/api/spaces/${space}/connections/slack`, { registration });
-    assert.equal(await back(ana, slack.signIn(again.body.url, person)), `/spaces/${space}/connections?connection=app`);
+    const again = await startConnecting(ana, 'slack', space, { registration });
+    assert.equal(await back(ana, slack.signIn(again.body.url, person)), `/connections/add/slack?connection=app&space=${space}`);
     assert.match(logged.join('\n'), /connections: Slack didn’t accept an app someone set up \(Slack refused oauth\.v2\.access: bad_client_secret\)/);
     assert.doesNotMatch(logged.join('\n'), /refused this Homing itself|SLACK_CLIENT/);
     // Her connection was never in question.
     assert.deepEqual([...await admin`select status from connections where person_id = ${ana.id}`], [{ status: 'connected' }]);
     // She pastes the same Client ID with the new secret: the same app, kept with its workspace, and it signs in.
-    const pasted = await ana.browser.json(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: secret });
+    const pasted = await startConnecting(ana, 'slack', space, { clientId: app.clientId, clientSecret: secret });
     assert.equal(new URL(pasted.body.url).searchParams.get('team'), workspace.id);
     assert.equal(await back(ana, slack.signIn(pasted.body.url, person)), `/spaces/${space}/connections?connection=connected`);
     assert.deepEqual(await registrationsOf(ana), [registration]);
@@ -1312,7 +1326,7 @@ describe('setting up Slack for a workspace from Connections', () => {
     const [registration] = await registrationsOf(ana);
     assert.deepEqual(await listed(ana, space), [{ id: registration, address: null, waiting: true }]);
     slack.approve(workspace, app);
-    const later = await ana.browser.json(`/api/spaces/${space}/connections/slack`, { registration });
+    const later = await startConnecting(ana, 'slack', space, { registration });
     assert.equal(await back(ana, slack.signIn(later.body.url, person)), `/spaces/${space}/connections?connection=connected`);
     assert.deepEqual(await listed(ana, space), [{ id: registration, address: 'approving.slack.com', waiting: false }]);
   });
@@ -1336,21 +1350,25 @@ describe('setting up Slack for a workspace from Connections', () => {
     const w = await world();
     const { ana, acme, place, channel, review, connection, claude, address } = w;
     const [registration] = await registrationsOf(ana);
-    const again = await ana.browser.json(`/api/spaces/${acme}/connections/slack`, { again: connection });
+    // With an app for another workspace too, signing in again uses the one for the connection's workspace.
+    await setUpSlack(slack, ana.browser, acme, slack.workspace(`other${crypto.randomUUID().slice(0, 8)}`));
+    const [, other] = await registrationsOf(ana);
+    const again = await startConnecting(ana, 'slack', acme, { again: connection });
     assert.equal(new URL(again.body.url).searchParams.get('team'), w.workspace.id);
+    assert.equal(new URL(again.body.url).searchParams.get('client_id'), (await admin<{ clientId: string }[]>`select client_id from registrations where id = ${registration}`)[0].clientId);
     assert.equal((await ana.browser.json(`/api/registrations/${registration}/forget`, {})).status, 200);
-    assert.deepEqual(await listed(ana, acme), []);
+    assert.deepEqual(await listed(ana, acme), [{ id: other, address: null, waiting: true }]);
     assert.equal((await ana.browser.json(`/api/registrations/${registration}/forget`, {})).status, 404);
     assert.ok(!(await claude.call('read', { ref: `slack:${place}:${channel}/${review}` })).failed);
-    assert.deepEqual(await ana.browser.json(`/api/spaces/${acme}/connections/slack`, { again: connection }), {
+    assert.deepEqual(await startConnecting(ana, 'slack', acme, { again: connection }), {
       status: 409,
-      body: { message: `There’s no Slack app of yours for ${address} any more. Set up Slack for the workspace again, under Connect Slack.` },
+      body: { message: `There’s no Slack app of yours for ${address} any more. Set up Slack for the workspace again, under Add a connection.` },
     });
     // An attempt that began with it connects nothing once it's forgotten.
     const { url } = await setUpSlack(slack, ana.browser, acme, w.workspace);
-    const [newer] = await registrationsOf(ana);
+    const [, newer] = await registrationsOf(ana);
     assert.equal((await ana.browser.json(`/api/registrations/${newer}/forget`, {})).status, 200);
-    assert.equal(await back(ana, slack.signIn(url, w.people.ana)), `/spaces/${acme}/connections?connection=expired`);
+    assert.equal(await back(ana, slack.signIn(url, w.people.ana)), `/connections/add/slack?connection=expired&space=${acme}`);
     assert.equal((await admin`select status from connections where id = ${connection}`)[0].status, 'connected');
     await closeAll(w);
   });
@@ -1366,7 +1384,7 @@ describe('setting up Slack for a workspace from Connections', () => {
     const token = slack.tokenFor(people.ana, scopes);
     const keys = vault(developmentSecret);
     const place = await as({ ...ana, direct: true }, async (s) => {
-      const [{ id }] = await s.tx<{ id: string }[]>`select connect_account(${acme}::uuid, 'slack', ${workspace.id}, ${people.ana.id}, 'before.slack.com', 'Ana Berg', ${s.tx.array(scopes)}::text[]) as id`;
+      const [{ id }] = await s.tx<{ id: string }[]>`select connect_account('slack', ${workspace.id}, ${people.ana.id}, 'before.slack.com', 'Ana Berg', ${s.tx.array(scopes)}::text[]) as id`;
       const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acme}::uuid, ${id}::uuid, 'chat', ${people.ana.id}) as place`;
       await s.tx`select keep_credentials(${id}::uuid, ${keys.seal(token, `connection ${id} refresh token`)}, ${keys.seal(token, `connection ${id} access token`)}, ${new Date(Date.now() - 1000)})`;
       return place;

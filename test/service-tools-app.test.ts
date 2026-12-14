@@ -12,7 +12,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, placesOf } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn, type StandInTool } from './service.ts';
 import { readingMarked, readingTools } from '../web/src/lib/service-tools.ts';
@@ -68,10 +68,10 @@ async function connected(tools = linearTools(), on = homing) {
   linear.tools = tools;
   const ana = await member(on.url, 'Ana');
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
   const callback = new URL(await linear.signIn(started.body.url as string));
   assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
-  const [place] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { id: string }[];
+  const [place] = (await placesOf(ana, acme)) as { id: string }[];
   const assistant = new Assistant(on.url);
   await assistant.connect(ana.browser);
   const claude = await assistant.open();
@@ -101,15 +101,16 @@ test('before Ana accepts anything nothing runs, and once she accepts Linear’s 
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(context.includes(`\`read\` place:${place} lists what it can do and how to ask it.`), context);
 
-  // Nothing accepted: every tool waits, and asking one runs nothing.
+  // Nothing accepted: every tool waits, and `read` runs none of them, nor proposes the call: `act` service.run asks her.
   const before = (await claude.call('read', { ref: `place:${place}` })).text;
   assert.ok(before.startsWith('# What the user\'s service "Acme’s Linear" can do\n4 tools, as its MCP server at linear.service.test/mcp lists them now.'), before);
   assert.ok(before.includes('## Wait for the user (4)\n- get_issue(id): "Retrieve an issue by its identifier, with its status, assignee and due date."'), before);
   assert.ok(!before.includes('## Run at once'), before);
-  const refused = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
-  assert.equal(refused.failed, true);
-  assert.ok(refused.text.startsWith('get_issue isn\'t one the user accepted to run at once in the user\'s service "Acme’s Linear"'), refused.text);
+  const waits = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
+  assert.ok(waits.text.startsWith('get_issue isn\'t one the user accepted to run at once in the user\'s service "Acme’s Linear"'), waits.text);
+  assert.ok(waits.text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and the same input asks the user, who decides on a card or at the link it gives.`), waits.text);
   assert.deepEqual(linear.called, []);
+  assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
 
   // Ana accepts the two that only read, in Connections.
   const shown = await toolsShown(ana, place);
@@ -142,9 +143,9 @@ test('before Ana accepts anything nothing runs, and once she accepts Linear’s 
   assert.deepEqual(asked.map((row) => row.asked.input), [{ other: 1 }, { other: 1 }]);
   for (const said of ['get_issue', 'WEB-41', 'B2: book', 'Retrieve an issue']) assert.ok(!logged.some((line) => line.includes(said)), `${said} was logged: ${logged.join('\n')}`);
 
-  // Taking it back: it waits again.
+  // Taking it back: it waits again, and its reference says which arguments service.run takes.
   assert.equal((await accept(ana, place, 'get_issue', null)).status, 200);
-  assert.equal((await claude.call('read', { ref: again })).failed, true);
+  assert.ok((await claude.call('read', { ref: again })).text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and input {"id":"WEB-41"} asks the user, who decides on a card or at the link it gives.`));
   assert.deepEqual(linear.called, ['get_issue', 'get_issue']);
 });
 
@@ -154,7 +155,7 @@ test('a tool marked as changing, or unmarked, never runs through read unless Ana
   for (const name of ['save_comment', 'archive_issue']) assert.equal((await accept(ana, place, name, 'reads')).status, 409);
   for (const name of ['save_comment', 'archive_issue']) {
     const asked = await claude.call('read', { ref: `service:${place}:${name}`, input: { issueId: 'WEB-41', body: 'Booked', id: 'WEB-41' } });
-    assert.ok(asked.text.startsWith(`${name} changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so \`read\` doesn't run it unless the user allows it to in Homing`), asked.text);
+    assert.ok(asked.text.startsWith(`${name} changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing`), asked.text);
   }
   assert.deepEqual(linear.called, []);
 
@@ -164,7 +165,7 @@ test('a tool marked as changing, or unmarked, never runs through read unless Ana
   assert.deepEqual(shown.tools.map((tool) => tool.runs), [null, null, 'changes', null]);
   const done = await claude.call('read', { ref: `service:${place}:save_comment`, input: { issueId: 'WEB-41', body: 'Booked' } });
   assert.equal(done.failed, false, done.text);
-  assert.equal((await claude.call('read', { ref: `service:${place}:archive_issue`, input: { id: 'WEB-41' } })).failed, true);
+  assert.match((await claude.call('read', { ref: `service:${place}:archive_issue`, input: { id: 'WEB-41' } })).text, /^archive_issue changes something .* `act` service\.run with tool /);
   assert.deepEqual(linear.called, ['save_comment']);
   assert.ok((await claude.call('read', { ref: `place:${place}` })).text.includes('- save_comment(issueId, body): "Create or update a comment on an issue". Changes something: the user allowed it to run at once'));
 });
@@ -195,7 +196,7 @@ test('a tool whose description, input or mark changed stops running at once unti
   // A tool marked as only reading that loses the mark is another tool: it waits, and Connections says she accepted it as one that only read.
   linear.tools = linearTools();
   linear.tools[0].onlyReads = false;
-  assert.equal((await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } })).failed, true);
+  assert.match((await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } })).text, /^get_issue changed in .* since the user accepted it, so it doesn't run at once until they accept it again .* `act` service\.run with tool /s);
   const lost = (await toolsShown(ana, place, true)).tools[0];
   assert.deepEqual([lost.onlyReads, lost.runs, lost.accepted, lost.changed], [false, null, 'reads', true]);
   // And one accepted as it was, after Connections showed it, can't be accepted as it was any more.
@@ -353,7 +354,7 @@ test('Homing’s tools/list is the same size whatever is connected', async () =>
   const before = await size();
   linear.tools = Array.from({ length: 400 }, (_, n) => ({ name: `tool_${n}`, description: 'A tool', onlyReads: true }));
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/service`, { address: linear.address, name: 'Acme’s Linear' });
+  const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
   const callback = new URL(await linear.signIn(started.body.url as string));
   await ana.browser.fetch(callback.pathname + callback.search);
   assert.equal(await size(), before);
@@ -451,7 +452,7 @@ test('a question in ø or 日 gives a reference that asks the same again, and ov
     assert.ok(again.text.includes(`{"query":"${query}"}`));
   }
   const over = await claude.call('read', { ref: `service:${place}:list_issues`, input: { query: '日'.repeat(1_993) } });
-  assert.ok(over.text.startsWith('Those arguments are 2,005 characters as JSON. A call that runs at once takes at most 2,000: ask for less.'), over.text);
+  assert.ok(over.text.startsWith("Those arguments are 2,005 characters as JSON. A tool's call takes at most 2,000: ask for less."), over.text);
   assert.deepEqual(linear.called, ['list_issues', 'list_issues', 'list_issues', 'list_issues']);
 });
 
@@ -465,7 +466,7 @@ test('a sign-in that ended says the user must sign in again, not that the servic
     const said = await claude.call('read', asked);
     assert.equal(said.failed, true);
     assert.ok(said.text.includes('needs them to sign in to'), said.text);
-    assert.ok(said.text.includes(`/spaces/${acme}/connections`), said.text);
+    assert.ok(said.text.includes(`/connections/${connection}`), said.text);
   }
   assert.deepEqual((await ana.browser.json(`/api/places/${place}/tools`)).body, { problem: 'sign in' });
   assert.deepEqual(linear.called, []);
@@ -478,6 +479,26 @@ test('read of a service with input is refused in one sentence, and lists nothing
   assert.deepEqual(linear.asked, []);
 });
 
+test('a service named by the start of its tools’ references, service:…, is read and searched as by place:…, and as another connector’s it’s none', async () => {
+  const { place, claude } = await connected();
+  const listed = await claude.call('read', { ref: `place:${place}` });
+  assert.ok(!listed.failed, listed.text);
+  assert.deepEqual(await claude.call('read', { ref: `service:${place}` }), listed);
+  const found = await claude.call('search', { place: `place:${place}`, query: 'issue' });
+  assert.ok(!found.failed, found.text);
+  assert.deepEqual(await claude.call('search', { place: `service:${place}`, query: 'issue' }), found);
+  linear.reset();
+  assert.deepEqual(await claude.call('read', { ref: `microsoft:${place}` }), {
+    failed: true,
+    text: 'There is no service with that reference that you can see. A place:… reference that `context` names for a service lists what it can do.',
+  });
+  assert.deepEqual(await claude.call('search', { place: `microsoft:${place}`, query: 'issue' }), {
+    failed: true,
+    text: 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….',
+  });
+  assert.deepEqual(linear.asked, []);
+});
+
 test('what Ana accepted holds in every place of the same service: one added here later, and one added again after she removed it', async () => {
   const { ana, acme, place, claude } = await connected();
   assert.equal((await accept(ana, place, 'get_issue', 'reads')).status, 200);
@@ -486,22 +507,22 @@ test('what Ana accepted holds in every place of the same service: one added here
 
   // Added to Beta later, through Add it here: it runs at once there too.
   const beta = await as(ana, (s) => createSpace(s, { name: 'Beta' }));
-  assert.equal((await ana.browser.json(`/api/spaces/${beta}/connections/service`, { use: connection })).status, 200);
-  const [{ id: there }] = (await ana.browser.json(`/api/spaces/${beta}/connections`)).body.places as { id: string }[];
+  assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces`, { spaces: [beta] })).status, 200);
+  const [{ id: there }] = (await placesOf(ana, beta)) as { id: string }[];
   assert.notEqual(there, place);
   assert.equal((await ask(there)).failed, false);
 
   // Removed from Acme and added again: still accepted.
   assert.equal((await ana.browser.json(`/api/places/${place}/remove`, {})).status, 200);
-  assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/service`, { use: connection })).status, 200);
-  const [{ id: again }] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { id: string }[];
+  assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces`, { spaces: [acme] })).status, 200);
+  const [{ id: again }] = (await placesOf(ana, acme)) as { id: string }[];
   assert.notEqual(again, place);
   assert.equal((await ask(again)).failed, false);
   assert.deepEqual(linear.called, ['get_issue', 'get_issue']);
 
   // Taking it back in one place takes it back in all.
   assert.equal((await accept(ana, there, 'get_issue', null)).status, 200);
-  assert.equal((await ask(again)).failed, true);
+  assert.match((await ask(again)).text, /^get_issue isn't one the user accepted to run at once .* `act` service\.run with tool /);
 });
 
 test('Homing asks a person’s services at most so many times an hour, then says how long to wait', async () => {

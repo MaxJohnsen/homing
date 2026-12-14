@@ -2,9 +2,9 @@
 // be studied (spec §10). Ana works for Acme, with her work mailbox connected there. Her assistant
 // asks for context, searches, reads, remembers and acts, and each call leaves a row of its own, in
 // order: which tool and action, the space, how it ended, the shape of what was asked and what the
-// answer held, never a word of either, unless whoever runs Homing asks for everything. The record
-// never holds a call up or fails it, whatever the assistant sends and even when the database can't
-// take it, and is gone after 90 days.
+// answer held, never a word of either, unless whoever runs Homing asks for everything, which goes
+// after 30 days. The record never holds a call up or fails it, whatever the assistant sends and even
+// when the database can't take it, and is gone after 90 days.
 
 import assert from 'node:assert/strict';
 import { createServer, type Socket } from 'node:net';
@@ -20,7 +20,7 @@ import { startServer, type Homing, type ServerOptions } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { addTask } from '../src/tasks.ts';
 import { Assistant, assistants, takesSkills, testAssistants } from './assistant.ts';
-import { admin, as, db, member, until, type Member } from './helpers.ts';
+import { admin, as, db, member, until, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -74,7 +74,7 @@ async function world(at = homing) {
     return { acme, page };
   });
   const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${++n}@acme.test`, name: 'Ana Berg' };
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/microsoft`, {});
+  const started = await startConnecting(ana, 'microsoft-365', acme);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await ana.browser.fetch(callback.pathname + callback.search);
   const [{ place }] = await admin<{ place: string }[]>`select p.id as place from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and p.kind = 'mailbox'`;
@@ -693,6 +693,38 @@ test('records older than 90 days go', async () => {
     await s`set local enable_seqscan = off`;
     const plan = await s`explain delete from assistant_calls where at < now() - interval '90 days'`;
     assert.doesNotMatch(plan.map((row) => row['QUERY PLAN']).join('\n'), /Seq Scan/);
+  });
+});
+
+test('what a call asked and was answered goes after 30 days, and the rest of its record stays', async () => {
+  const ana = await someone(homing, 'Ana');
+  const words = { request: { query: canary() }, answer: `Gunnar wrote ${canary()}`, cut: { answer: 300_000 } };
+  for (const days of [31, 29]) {
+    await admin`
+      insert into assistant_calls (private_to, at, session, nth, tool, ms, bytes, outcome, asked, held, request, answer, cut_from)
+      values (${ana.id}, now() - make_interval(days => ${days}), ${`${days} days`}, 1, 'search', 10, 100, 'answered', '{"query":{"chars":20,"words":1}}', '{"emails":1}', ${admin.json(words.request)}, ${words.answer}, ${admin.json(words.cut)})
+    `;
+  }
+  const kept = async () =>
+    (await admin<{ session: string; asked: unknown; held: unknown; request: unknown; answer: string | null; cutFrom: unknown }[]>`
+      select session, asked, held, request, answer, cut_from from assistant_calls where private_to = ${ana.id} order by at
+    `).map((call) => ({ ...call }));
+  const stop = keepTidy(db);
+  try {
+    await until(async () => (await kept())[0].answer === null);
+  } finally {
+    stop();
+  }
+  const shape = { asked: { query: { chars: 20, words: 1 } }, held: { emails: 1 } };
+  assert.deepEqual(await kept(), [
+    { session: '31 days', ...shape, request: null, answer: null, cutFrom: null },
+    { session: '29 days', ...shape, request: words.request, answer: words.answer, cutFrom: words.cut },
+  ]);
+  // Found by when they came among only the records that still have them, however many there are.
+  await admin.begin(async (s) => {
+    await s`set local enable_seqscan = off`;
+    const plan = await s`explain update assistant_calls set request = null, answer = null, cut_from = null where at >= now() - interval '90 days' and at < now() - interval '30 days' and (request is not null or answer is not null)`;
+    assert.match(plan.map((row) => row['QUERY PLAN']).join('\n'), /assistant_calls_words/);
   });
 });
 

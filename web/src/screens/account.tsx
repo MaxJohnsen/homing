@@ -4,9 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { dateOf, ScreenHeader } from '@/components/screen';
-import type { ConnectedAccountsData } from '@/lib/connections';
 import type { ModelUseData } from '@/lib/model';
-import { ConnectedAccounts, type AccountConnectionActions } from '@/screens/connections';
 import { ModelUse } from '@/screens/model';
 import empty from '@/assets/illustrations/empty.png';
 
@@ -59,25 +57,17 @@ const notices: Record<AccountNotice, (account: AccountData) => { title: string; 
 };
 
 /**
- * Your account: the assistants connected to Homing, the accounts Homing signs in to for you, what
- * Homing's model did for you, and how you sign in. Connected accounts show once you have one, or
- * can connect one, and the model once Homing has one.
+ * Your account: the assistants connected to Homing, what Homing's model did for you, once Homing has
+ * one, and how you sign in. What Homing reaches for you is under Connections.
  */
-export function Account({ account, notice, actions, connections, connectionActions, model, notConnected }: {
+export function Account({ account, notice, actions, model }: {
   account: AccountData;
   notice?: AccountNotice;
   actions?: AccountActions;
-  connections?: ConnectedAccountsData;
-  connectionActions?: AccountConnectionActions;
   /** What Homing's model did for you this month. */
   model?: ModelUseData;
-  /** Coming back from a Microsoft sign-in that didn't finish. */
-  notConnected?: boolean;
 }) {
   const shown = notice && notices[notice](account);
-  const accounts = connections && (connections.connections.length > 0 || connections.connectors.length > 0 || notConnected) && (
-    <ConnectedAccounts data={connections} expired={notConnected} actions={connectionActions} />
-  );
   return (
     <div className="flex max-w-3xl flex-col gap-6">
       {shown ? (
@@ -92,12 +82,10 @@ export function Account({ account, notice, actions, connections, connectionActio
         <>
           <SignInMethods account={account} actions={actions} restoring />
           <Assistants account={account} actions={actions} />
-          {accounts}
         </>
       ) : (
         <>
           <Assistants account={account} actions={actions} />
-          {accounts}
           {model && <ModelUse data={model} />}
           <SignInMethods account={account} actions={actions} />
         </>

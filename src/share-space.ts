@@ -123,11 +123,15 @@ export async function makeCollaborative(
   return space;
 }
 
-/** Where a shared space came from in your personal tree, which only you can see. */
+/**
+ * Where a shared space came from in your personal tree, which only you can see, while sharing it is
+ * the last time it moved. Sharing it is the one move that names no space it went to.
+ */
 export async function movedFrom(s: Session, spaceId: string): Promise<{ id: string; name: string } | null> {
-  const [row] = await s.tx<{ movedFrom: string | null }[]>`
-    select moved_from from space_moves where space_id = ${spaceId}::uuid order by moved_at desc limit 1
+  const [row] = await s.tx<{ movedFrom: string | null; movedTo: string | null }[]>`
+    select moved_from, moved_to from space_moves where space_id = ${spaceId}::uuid order by moved_at desc limit 1
   `;
+  if (row?.movedTo) return null;
   if (!row?.movedFrom) return null;
   const from = (await listSpaces(s)).find((space) => space.id === row.movedFrom && space.privateTo === personOf(s.principal));
   return from ? { id: from.id, name: from.parentId ? from.name : 'your personal space' } : null;

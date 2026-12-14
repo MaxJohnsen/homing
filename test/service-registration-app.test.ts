@@ -5,9 +5,10 @@
 // Homing gets one new registration at the next sign-in, while connections made before keep theirs
 // until the server refuses them, and one whose secret runs out gets a new one before it does. A
 // registration made goes on working when the server stops letting clients register. A secret the
-// server insists on goes only to its token endpoint, by the way it registered, and is never logged
-// or answered. Where Homing registers must be on the server's own host, so nothing is sent anywhere
-// else; a server that refuses public clients, or registers anything else, stays refused, and one that
+// server insists on goes only to its token endpoint, by the way it registered, on the server's own
+// site, and is never logged or answered. Where Homing registers must be on the server's own site too,
+// as New Relic's is on another host of it, so nothing is sent anywhere else; a server that refuses
+// public clients, or registers anything else, stays refused, and one that
 // takes Homing's client metadata document is never registered with. Registering counts as asking the
 // server once more. The mix-ups from #208 still get no code, no refresh token and no secret. The
 // servers are stand-ins (test/service.ts).
@@ -18,9 +19,10 @@ import { accessToken, ConnectionUnusable } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
+import { provedAs, ServiceRefused } from '../src/service.ts';
 import { vault } from '../src/vault.ts';
 import { testAssistants } from './assistant.ts';
-import { admin, db, member, type Member } from './helpers.ts';
+import { admin, db, member, type Member, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
 
@@ -57,9 +59,12 @@ beforeEach(() => {
   logged = [];
 });
 
-/** A server Homing reaches that takes only registered clients and, unless a test says otherwise, lets Homing register itself, under a name of its own. */
-async function registering(name: string, set: Partial<Pick<ServiceStandIn, 'registers' | 'issuesSecret' | 'secretLifetime' | 'refusesPublic' | 'sendsIssuer' | 'scopesListed' | 'authMethodsListed'>> = {}): Promise<ServiceStandIn> {
-  const standIn = await new ServiceStandIn(`${name}.service.test`).start();
+/**
+ * A server Homing reaches that takes only registered clients and, unless a test says otherwise, lets Homing register itself,
+ * under a name of its own, on service.test or, given a whole host, there, answering on other hosts too where a test says.
+ */
+async function registering(name: string, set: Partial<Pick<ServiceStandIn, 'registers' | 'issuesSecret' | 'secretLifetime' | 'refusesPublic' | 'sendsIssuer' | 'scopesListed' | 'authMethodsListed'>> = {}, also: string[] = []): Promise<ServiceStandIn> {
+  const standIn = await new ServiceStandIn(name.includes('.') ? name : `${name}.service.test`, { also }).start();
   Object.assign(standIn, { registeredOnly: true, registers: true }, set);
   started.push(standIn);
   reachable.push(standIn);
@@ -70,7 +75,7 @@ const callback = () => new URL('/connections/service/callback', homing.url).toSt
 const broker = () => ({ sql: db, vault: vault(developmentSecret), connectors: connectorsFor({ service: { home: () => homing.url, guard, sql: db, vault: vault(developmentSecret) } }) });
 
 /** Asks to add a service by its address, as the screen does. */
-const ask = (who: Member, standIn: ServiceStandIn, name: string) => who.browser.json(`/api/spaces/${who.personalSpaceId}/connections/service`, { address: standIn.address, name });
+const ask = (who: Member, standIn: ServiceStandIn, name: string) => startConnecting(who, '', who.personalSpaceId, { address: standIn.address, name });
 
 /** Where the person lands back in Homing, after adding a service and signing in on its page, as the stand-in sends them back. */
 async function addService(who: Member, standIn: ServiceStandIn, name: string): Promise<string | null> {
@@ -145,9 +150,9 @@ test('a server that forgot Homing’s registration needs Ana to sign in again, a
   assert.ok(logged.some((line) => line.includes('forgetful.service.test no longer knows one of Homing’s registrations there')), logged.join('\n'));
 
   // Signing in again registers once more, and says so.
-  const again = await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/service`, { again: id });
+  const again = await startConnecting(ana, '', ana.personalSpaceId, { again: id });
   const back = new URL(await forgetful.signIn(again.body.url as string));
-  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), connected(ana));
+  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/${id}?connection=connected`);
   assert.equal(forgetful.registrations.length, 2);
   const [second] = forgetful.clientsRegistered;
   assert.notEqual(second, first);
@@ -199,15 +204,55 @@ test('a secret the server insists on goes only to its token endpoint, as it says
   }
 });
 
-test('where Homing registers must be on the server’s own host, over https: elsewhere, or on a private address, nothing is sent there and nothing is registered', async () => {
-  const strayed = await registering('strayed');
-  const other = await registering('other-registrar');
+test('Homing registers where the issuer’s own site says, as New Relic’s does on another host of it, and the secret goes only to a token endpoint on that site', async () => {
+  // Like New Relic, whose authorization server is oauth2.service.newrelic.com and which registers clients at dcr.service.newrelic.com.
+  const relic = await registering('relic', { issuesSecret: 'client_secret_post' }, ['dcr-relic.service.test', 'token-relic.service.test']);
+  relic.registrationEndpoint = 'https://dcr-relic.service.test/register';
+  relic.tokenEndpoint = 'https://token-relic.service.test/token';
   const ana = await member(homing.url, 'Ana');
-  const unusable = { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' };
-  for (const address of [`${other.issuer}/register`, 'https://private.service.test/register', `${inside.issuer}/register`]) {
+  assert.equal(await addService(ana, relic, 'Acme’s monitoring'), connected(ana));
+  const [{ id }] = await servicesOf(ana);
+  assert.ok(relic.issued.includes(await refreshed(ana, id)));
+
+  const at = (what: string) => relic.asked.flatMap((one, index) => (one === what ? [relic.hosts[index]] : []));
+  assert.deepEqual(at('POST /register'), ['dcr-relic.service.test']);
+  // The code, then the refresh, each with the secret, at the token endpoint on its other host, and the secret nowhere else.
+  assert.deepEqual(at('POST /token'), ['token-relic.service.test', 'token-relic.service.test']);
+  const [secret] = relic.secretsIssued;
+  const carried = started.flatMap((standIn) => standIn.received.filter((one) => one.includes(secret)));
+  assert.equal(carried.length, 2);
+  for (const one of carried) assert.ok(one.startsWith('POST /token ') && one.includes('"host":"token-relic.service.test'), one.slice(0, 80));
+});
+
+test('a client secret goes only to the token endpoint the metadata names, on the issuer’s own site, whatever else it names', () => {
+  const sent = (token: string, to = token) => {
+    const params = new URLSearchParams();
+    try {
+      provedAs({ issuer: 'https://my.mollie.com', token_endpoint: token }, 'client-1', { secret: 'secret-1', method: 'client_secret_post' })(new Headers(), params, to);
+    } catch (error) {
+      return error instanceof ServiceRefused ? error.code : String(error);
+    }
+    return params.get('client_secret');
+  };
+  // On another host of the issuer's site, as Mollie's is.
+  assert.equal(sent('https://api.mollie.com/oauth2/tokens'), 'secret-1');
+  // On another site, even where the metadata names it, and anywhere but where it names: nothing is sent.
+  assert.equal(sent('https://login.example.com/token'), 'elsewhere');
+  assert.equal(sent('https://mollie.vercel.app/token'), 'elsewhere');
+  assert.equal(sent('https://api.mollie.com/oauth2/tokens', 'https://api.mollie.com/oauth2/other'), 'elsewhere');
+});
+
+test('where Homing registers must be on the server’s own site, over https: on another site, or on a private address, nothing is sent there and nothing is registered', async () => {
+  const strayed = await registering('strayed');
+  const other = await registering('registrar.elsewhere.test');
+  const ana = await member(homing.url, 'Ana');
+  // On another site, whose server would register Homing: the server's sign-in isn't one Homing can use.
+  strayed.registrationEndpoint = `${other.issuer}/register`;
+  assert.deepEqual((await ask(ana, strayed, 'Acme’s tracker')).body, { field: 'address', message: 'That server’s sign-in isn’t one Homing can use, so nothing was connected.' });
+  // On its own site, at a host that resolves to a private address, or at the server inside: Homing reaches no server there.
+  for (const address of ['https://private.service.test/register', `${inside.issuer}/register`]) {
     strayed.registrationEndpoint = address;
-    const asked = await ask(ana, strayed, 'Acme’s tracker');
-    assert.deepEqual([asked.status, asked.body], [409, unusable], address);
+    assert.deepEqual((await ask(ana, strayed, 'Acme’s tracker')).body, { field: 'address', message: 'Homing couldn’t reach an MCP server at that address. Check it and try again.' }, address);
   }
   strayed.registrationEndpoint = `${strayed.issuer.replace('https:', 'http:')}/register`;
   assert.deepEqual((await ask(ana, strayed, 'Acme’s tracker')).body, { field: 'address', message: 'Homing connects only to an address that starts with https:// and has no port number.' });
@@ -262,7 +307,7 @@ test('with a registered client, a server that names another authorization server
   const asked = await ask(ana, mixed, 'Acme’s tracker');
   const back = new URL(await mixed.signIn(asked.body.url as string));
   mixed.authorizationServer = elsewhere.issuer;
-  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${ana.personalSpaceId}/connections?connection=failed`);
+  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/add/address?connection=failed&space=${ana.personalSpaceId}`);
   assert.deepEqual([...mixed.asked, ...elsewhere.asked].filter((one) => one === 'POST /token'), []);
   assert.deepEqual(await servicesOf(ana), []);
 
@@ -291,13 +336,13 @@ test('Homing registers for the scopes the server lists, the same whichever of it
   assert.equal(scoped.lastSignIn!.get('scope'), 'read write');
 });
 
-test('a server that stops letting clients register, or names where they register on another host, keeps the connections made and the sign-ins with Homing’s registration there', async () => {
+test('a server that stops letting clients register, or names where they register on another site, keeps the connections made and the sign-ins with Homing’s registration there', async () => {
   const dropping = await registering('dropping');
   const [ana, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben')];
   assert.equal(await addService(ana, dropping, 'Acme’s tracker'), connected(ana));
   const [{ id }] = await servicesOf(ana);
   const started = await ask(ben, dropping, 'Beta’s tracker');
-  for (const change of [() => void (dropping.registers = false), () => Object.assign(dropping, { registers: true, registrationEndpoint: 'https://other-registrar.service.test/register' })]) {
+  for (const change of [() => void (dropping.registers = false), () => Object.assign(dropping, { registers: true, registrationEndpoint: 'https://registrar.elsewhere.test/register' })]) {
     change();
     assert.ok(dropping.issued.includes(await refreshed(ana, id)));
   }
@@ -315,7 +360,7 @@ test('a registration that changes the redirect, drops a grant, proves the client
   // Each tries once, within the ten times an hour Homing asks servers for a person.
   const ask = async (standIn: ServiceStandIn) => {
     const ana = await member(homing.url, 'Ana');
-    return { ana, asked: await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/service`, { address: standIn.address, name: 'Acme’s tracker' }) };
+    return { ana, asked: await startConnecting(ana, '', ana.personalSpaceId, { address: standIn.address, name: 'Acme’s tracker' }) };
   };
   for (const answer of [
     { redirect_uris: ['https://elsewhere.test/callback'] },
@@ -373,9 +418,9 @@ test('when the server refuses Ben’s client as unknown, his new sign-in registe
   fickle.tokenError = 'invalid_client';
   await assert.rejects(refreshed(ben, bens.id), (error) => error instanceof ConnectionUnusable && error.reason === 'needs attention');
   fickle.tokenError = undefined;
-  const again = await ben.browser.json(`/api/spaces/${ben.personalSpaceId}/connections/service`, { again: bens.id });
+  const again = await startConnecting(ben, '', ben.personalSpaceId, { again: bens.id });
   const back = new URL(await fickle.signIn(again.body.url as string));
-  assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), connected(ben));
+  assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/connections/${bens.id}?connection=connected`);
   const second = fickle.clientsRegistered.find((client) => client !== first)!;
   assert.equal(fickle.lastSignIn!.get('client_id'), second);
 

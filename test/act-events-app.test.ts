@@ -13,7 +13,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting, placesOf, partsIn, connectedIn } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -49,13 +49,13 @@ const ben = () => `ben.${++n}@beta.test`;
 const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
 const at = (when: string) => new Date(`${when}Z`);
 
-/** Signs in on Microsoft's page from a space's Connections, as the app does, and comes back. */
+/** Signs in on Microsoft's page starting in a space, as the app does, and comes back. */
 async function signIn(who: Member, space: string, account: Account, body: Record<string, unknown> = {}) {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+  const started = await startConnecting(who, 'microsoft-365', space, body);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const back = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(back.pathname + back.search);
-  assert.equal(answer.headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+  assert.equal(answer.headers.get('location'), connectedIn(space, body));
 }
 
 type Card = { failed: boolean; text: string; proposal?: Record<string, any> };
@@ -141,7 +141,7 @@ describe('what only Ana gets happens at once', () => {
 
     // Each is recorded with Claude and the event, and Ana sees them under her calendar in Connections.
     assert.deepEqual((await doneIn(place)).map((use) => [use.operation, use.agent, use.item]), [['calendar.create', 'Claude', event.id], ['calendar.create', 'Claude', kept.id]]);
-    const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places as { kind: string; done: { operation: string; link: string | null }[] }[];
+    const listed = await partsIn(ana, acme);
     const done = listed.find((one) => one.kind === 'calendar')!.done;
     assert.deepEqual(done.map((one) => one.operation), ['calendar.create', 'calendar.create']);
     assert.ok(done.every((one) => one.link?.startsWith('https://outlook.office365.com/')));

@@ -114,7 +114,7 @@ export function slackConnector(site = 'https://slack.com'): Connector {
     name: 'Slack',
     vendor: 'Slack',
     ready: true,
-    settings: 'Each person sets up the Slack app they sign in with, from a space’s Connections. See docs/deployment.md.',
+    settings: 'Each person sets up the Slack app they sign in with, when they add Slack in Connections. See docs/deployment.md.',
     ids: slackIds,
     abilities: { 'channels:history': 'read messages' },
     auth: {
@@ -128,11 +128,12 @@ export function slackConnector(site = 'https://slack.com'): Connector {
         secret: { label: 'Client Secret', shape: /^[\x21-\x7e]{16,200}$/ },
         where: 'Basic Information, App Credentials',
         tenant: { one: 'workspace', many: 'workspaces' },
-        may: 'Homing may then read your messages when your assistant asks, and posts nothing.',
       },
       signIn: (attempt) => signInAddress(site, attempt),
       redeem: (answer) => redeem(site, answer),
       account: (grant) => accountOf(site, grant),
+      // The account's chat: everything it reaches there.
+      own: ({ account }) => [{ kind: 'chat', resource: account }],
       refresh: (kept) => refresh(site, kept),
       notice: (error) => {
         // An app made in another workspace than the account's, which Slack doesn't let in.
@@ -229,7 +230,7 @@ const slackHost = /^(?:[a-z0-9-]+\.)+slack\.com$/;
  * the person's name, once one list of their conversations shows reading works. It reads no message. A
  * host that isn't one of Slack's own is no answer.
  */
-async function accountOf(site: string, grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[] }> {
+async function accountOf(site: string, grant: Grant): Promise<{ address: string; name: string | null }> {
   const token = grant.tokens.access;
   const who = await call(site, 'auth.test', {}, { token });
   if (who.team_id !== grant.tenant || who.user_id !== grant.account) throw new SlackUnreachable('auth.test');
@@ -241,7 +242,7 @@ async function accountOf(site: string, grant: Grant): Promise<{ address: string;
       if (!Array.isArray(body.channels)) throw new SlackUnreachable('users.conversations');
     }),
   ]);
-  return { address: host, name: personIn(me.user)?.name ?? null, places: [{ kind: 'chat', resource: grant.account }] };
+  return { address: host, name: personIn(me.user)?.name ?? null };
 }
 
 /** A message's id in Homing: its conversation, and its ts, after its thread's for a reply, such as C07A1B2C3/1796389320.000100. */

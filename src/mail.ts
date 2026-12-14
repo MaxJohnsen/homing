@@ -4,7 +4,7 @@
 // Graph, stays in microsoft.ts, and what's the same for every system, such
 // as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, Standing, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
 import { oneLine, SourceRefused } from './places.ts';
 import { stamped } from './times.ts';
@@ -38,10 +38,12 @@ export interface Email {
   /** Its first words, as the mailbox gives them. */
   preview: string;
   attachments: string[];
+  /** Sent by the mailbox's owner, as the mailbox keeps what they sent, or their draft, not sent, where the mailbox tells. */
+  own?: 'sent' | 'draft';
 }
 
 /** An email as a list of them shows it, such as a search or its thread. */
-export type EmailSummary = Pick<Email, 'id' | 'subject' | 'from' | 'at' | 'preview'> & { conversation?: string | null };
+export type EmailSummary = Pick<Email, 'id' | 'subject' | 'from' | 'at' | 'preview' | 'own'> & { conversation?: string | null };
 
 /** How many of an email's recipients its audience keeps. */
 const audienceKept = 100;
@@ -52,7 +54,7 @@ export function emailFound(email: EmailSummary): Found {
 }
 
 function envelopeOf(email: EmailSummary, audience: Audience = 'unknown'): Envelope {
-  return { id: email.id, title: email.subject, at: email.at, author: email.from, audience, conversation: email.conversation ?? null };
+  return { id: email.id, title: email.subject, at: email.at, author: email.from, audience, conversation: email.conversation ?? null, ...(email.own && { own: email.own }) };
 }
 
 /** Where an email is: the names of its folder and of every folder it's in, and which of them the system makes itself, by its own names for them. */
@@ -94,10 +96,10 @@ export function neverReadSender(parties: Party[], never: NeverRead): boolean {
 
 /**
  * An email as Homing reads it: its sender, recipients, date, subject and attachments' names, its
- * text, and its thread around it. Who could see it are its To and Cc, unless it names nobody there,
- * as an email sent only as Bcc doesn't.
+ * text, its thread around it, and where its conversation stands, where the mailbox told. Who could
+ * see it are its To and Cc, unless it names nobody there, as an email sent only as Bcc doesn't.
  */
-export function emailItem(email: Email, thread: EmailSummary[], moreInThread: Item['moreRelated']): Item {
+export function emailItem(email: Email, thread: EmailSummary[], moreInThread: Item['moreRelated'], standing?: Standing): Item {
   const recipients = [...email.to, ...email.cc];
   const audience: Audience = recipients.length ? { people: recipients.slice(0, audienceKept), more: Math.max(0, recipients.length - audienceKept) } : 'unknown';
   const fields: Item['fields'] = [['From', { party: email.from }]];
@@ -111,6 +113,7 @@ export function emailItem(email: Email, thread: EmailSummary[], moreInThread: It
     text: email.body,
     related: thread.map((summary) => envelopeOf(summary)),
     moreRelated: moreInThread,
+    ...(standing && { standing }),
     files: email.attachments,
     excerpt: (words) => emailExcerpt(email, words),
   };

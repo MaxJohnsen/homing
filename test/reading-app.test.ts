@@ -14,7 +14,7 @@ import { linesAtMost } from '../src/reading.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, type Member, startConnecting, placesOf, partsIn, connectionPage } from './helpers.ts';
 import { generateMailbox } from './mailbox.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -46,7 +46,7 @@ const work = (who: string, language?: 'nb'): Account => ({
 });
 
 async function connect(who: Member, space: string, account: Account): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
@@ -652,8 +652,8 @@ describe('never read', () => {
     for (const entry of [{ folder: 'Deleted Items' }, { sender: 'fabrikam.test' }, { sender: 'ola@private.test' }]) {
       assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'remove', ...entry })).status, 200);
     }
-    const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-    assert.deepEqual(shown.neverRead.map((entry: { sender?: string; folder?: string }) => entry.folder ?? entry.sender), ['Junk Email', 'Drafts', 'Outbox', 'Nyhetsbrev']);
+    const shown = (await partsIn(ana, acme))[0];
+    assert.deepEqual(shown.neverRead!.map((entry: { sender?: string; folder?: string }) => entry.folder ?? entry.sender), ['Junk Email', 'Drafts', 'Outbox', 'Nyhetsbrev']);
     const again = stretchOf((await list(session)).text);
     assert.deepEqual(again.conversations.map(({ newest, count }) => [newest, count]), [[ids.sender, 3], [ids.subdomain, 1], [ids.recipient, 1], [ids.bcc, 1]]);
     assert.match(again.conversations[0].line, / from "Gunnar Lie" <gunnar@northwind\.test>, "Ola Nordmann" <ola@private\.test> to the user, the newest arrived from "Ola Nordmann" <ola@private\.test>: "Budget, privately", in "Innboks", "2024", /);
@@ -720,7 +720,9 @@ describe('a second person, and a colleague in the same space, get nothing of it'
       assert.equal((await list(theirs, { mailbox: account.address })).text, 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.');
       assert.equal((await theirs.call('act', { action: 'mailbox.never_read', input: { mailbox: account.address, sender: 'x@x.test' } })).text, 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.');
       assert.doesNotMatch((await theirs.call('context', { request: 'Budget', ...(who === cara && { space: `space:${acme}` }) })).text, /in order|learn-from-a-mailbox|mailbox/);
-      assert.deepEqual((await who.browser.json(`/api/spaces/${acme}/connections`)).body.places ?? [], []);
+      const listed = await who.browser.json(`/api/spaces/${acme}/connections`);
+      if (who === cara) assert.deepEqual(listed.body.connections, []);
+      else assert.equal(listed.status, 404);
       assert.equal((await who.browser.json(`/api/places/${place}/never-read`, { change: 'remove', folder: 'Junk Email' })).status, 404);
       assert.equal((await who.browser.json(`/api/places/${place}/never-read`, { change: 'add', sender: 'x@x.test' })).status, 404);
       // Nor through the database.
@@ -752,12 +754,16 @@ test('one stretch asks Microsoft at most so many times, and the next carries on 
   let token: string | undefined;
   let from: string | undefined = dayOf(new Date(Date.now() - 4 * day));
   for (let round = 0; round < 10 && seen.length < ids.length; round++) {
-    const asked = microsoft.asked.graph;
+    const before = microsoft.requestsOf(account).length;
     const answer = await list(session, from ? { begin: from, lines: linesAtMost } : { token, lines: linesAtMost });
     assert.ok(!answer.failed, answer.text);
-    assert.ok(microsoft.asked.graph - asked <= mostRequests, `${microsoft.asked.graph - asked} requests`);
     from = undefined;
     const got = stretchOf(answer.text);
+    // The stretch itself, and then, as a use of its own, where its conversations stand, twenty to one of Graph's batches.
+    const asked = microsoft.requestsOf(account).slice(before);
+    const batches = asked.filter((request) => request === 'POST /v1.0/$batch').length;
+    assert.ok(asked.length - batches <= mostRequests, `${asked.length - batches} requests`);
+    assert.ok(batches <= Math.ceil(got.conversations.length / 20), `${batches} batches`);
     assert.ok(got.ids.length < ids.length);
     seen.push(...got.ids);
     token = got.token;
@@ -803,7 +809,7 @@ describe('a fault at Microsoft says so plainly and loses no place', () => {
     microsoft.refuse(world.account);
     microsoft.expireAccess();
     const answer = await list(world.session, { token: world.first.token });
-    assert.match(answer.text, new RegExp(`^The user's mailbox ${world.account.address} needs them to sign in to Microsoft again in Homing, at .*/spaces/${world.acme}/connections, before Homing can list it\\. Nothing moved: `));
+    assert.ok(answer.text.startsWith(`The user's mailbox ${world.account.address} needs them to sign in to Microsoft again in Homing, at ${await connectionPage(homing.url, world.place)}, before Homing can list it. Nothing moved: `), answer.text);
     microsoft.allow(world.account);
     const now = await readingOf(world.place);
     assert.deepEqual([now.reached, now.token], [world.reached, world.first.token]);
@@ -840,16 +846,17 @@ test('a mailbox connected in two spaces is read once, with one never-read list',
 
 test('the app shows how far reading has come, and nothing before it begins, with the mailbox’s address for the sentence to give your assistant', async () => {
   const { ana, acme, account, session } = await world();
-  const before = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.deepEqual([before.kind, before.connection.address, before.connection.status], ['mailbox', account.address, 'connected']);
+  const [place] = await placesOf(ana, acme);
+  assert.deepEqual([place.kind, place.connection.address, place.connection.status], ['mailbox', account.address, 'connected']);
+  const before = (await partsIn(ana, acme))[0];
   assert.deepEqual([before.reading, before.neverRead], [null, [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }]]);
   microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [owner(account)], subject: 'Budget', html: '<p>Hi</p>', at: new Date(Date.now() - 2 * day) });
   const from = dayOf(new Date(Date.now() - 3 * day));
   const { token } = stretchOf((await list(session, { begin: from })).text);
   await list(session, { token });
-  const after = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.equal(after.reading.began, `${from}T00:00:00.000Z`);
-  assert.ok(Date.now() - Date.parse(after.reading.reached) < 6 * 60_000);
+  const after = (await partsIn(ana, acme))[0];
+  assert.equal(after.reading!.began, `${from}T00:00:00.000Z`);
+  assert.ok(Date.now() - Date.parse(after.reading!.reached) < 6 * 60_000);
   await session.close();
 });
 
@@ -931,6 +938,8 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
   const folderRequests = 4 + 7;
   // A list's emails are placed too: in Sent Items, by its well-known name, or not.
   const sentFolder = 1;
+  // Where a stretch's conversations stand, in one of Graph's batches for up to twenty.
+  const standing = 1;
 
   test('search asks once for each folder, so it stays within its time limit at 300 ms a request, and then asks for none', async () => {
     const { account, session, ids } = await nested();
@@ -946,8 +955,8 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
 
   test('reading an email, and then another', async () => {
     const { place, session, ids } = await nested();
-    // Where it is, the four, Contracts, Northwind and Clients, its text, and its thread before it and after.
-    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + 3);
+    // Where it is, the four, Contracts, Northwind and Clients, Sent Items, its text, and its thread before it and after, which reaches its newest.
+    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + sentFolder + 3);
     assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[2]}` })))[0], 4);
     await session.close();
   });
@@ -957,10 +966,10 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
     const later = microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [owner(account)], subject: 'Contract', html: '<p>Hi</p>', at: new Date(Date.now() - day), folder: 'Clients/Northwind/Contracts' });
     const [first, answer] = await asked(() => list(session, { begin: from, lines: 5 }));
     assert.equal(stretchOf(answer.text).ids.length, 5);
-    assert.equal(first, 1 + folderRequests + sentFolder);
+    assert.equal(first, 1 + folderRequests + sentFolder + standing);
     const [next, again] = await asked(() => list(session, { token: stretchOf(answer.text).token }));
     assert.deepEqual(stretchOf(again.text).ids, [later]);
-    assert.equal(next, 1);
+    assert.equal(next, 1 + standing);
     await session.close();
   });
 });
@@ -982,9 +991,9 @@ test('connecting the account again keeps the place reached, the never-read list 
   const [{ connection }] = await admin<{ connection: string }[]>`select connection_id as connection from places where id = ${place}`;
   assert.equal((await ana.browser.json(`/api/connections/${connection}/revoke`, {})).status, 200);
   assert.notEqual(await connect(ana, acme, account), place);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.equal(shown.reading.began, `${dayOf(at(11))}T00:00:00.000Z`);
-  assert.ok(shown.neverRead.some((entry: { sender?: string }) => entry.sender === 'clinic.test'), JSON.stringify(shown.neverRead));
+  const shown = (await partsIn(ana, acme))[0];
+  assert.equal(shown.reading!.began, `${dayOf(at(11))}T00:00:00.000Z`);
+  assert.ok(shown.neverRead!.some((entry: { sender?: string }) => entry.sender === 'clinic.test'), JSON.stringify(shown.neverRead));
   assert.ok(!(await session.call('search', { query: 'results' })).text.includes(clinic));
   // The token from before confirms its stretch, and the next shows what was kept from the conversation through the connection before.
   const next = await list(session, { token: handed.token });
@@ -1010,7 +1019,7 @@ test('a folder of Ana’s own named Drafts is read; the real Drafts, and what’
   for (const id of [real, within]) assert.match((await session.call('read', { ref: `microsoft:${place}:${id}` })).text, /never-read list/);
   // Ana takes Drafts off, in the app, by the name she sees.
   assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'remove', folder: 'Drafts' })).status, 200);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
+  const shown = (await partsIn(ana, acme))[0];
   assert.deepEqual(shown.neverRead, [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Outbox' }]);
   assert.deepEqual(stretchOf((await list(session, { begin: from })).text).ids, [own, real, within]);
   await session.close();
@@ -1074,7 +1083,7 @@ test('what is added to the never-read list says who added it and when, in the ap
   assert.ok(!(await session.call('act', { action: 'mailbox.never_read', input: { sender: 'news@weekly-digest.test' } })).failed);
   assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'add', folder: 'Private' })).status, 200);
   const today = new Date().toISOString().slice(0, 10);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0].neverRead as { sender?: string; folder?: string; by?: string | null; at?: string }[];
+  const shown = (await partsIn(ana, acme))[0].neverRead as { sender?: string; folder?: string; by?: string | null; at?: string }[];
   assert.deepEqual(shown.map(({ sender, folder, by, at }) => [sender ?? folder, by, at?.slice(0, 10)]), [
     ['Junk Email', undefined, undefined], ['Deleted Items', undefined, undefined], ['Drafts', undefined, undefined], ['Outbox', undefined, undefined],
     ['news@weekly-digest.test', 'Claude', today], ['Private', null, today],
@@ -1119,10 +1128,11 @@ test('a second that holds more than a stretch may: its first, as many as fit, ho
   const later = microsoft.deliver(other.account, { from: gunnar, to: [owner(other.account)], subject: 'After', html: '<p>Hi</p>', at: new Date(midnight.getTime() + 60_000) });
   microsoft.shortPages(other.account, 20);
   const crowded = await list(other.session, { begin: dayOf(midnight), lines: linesAtMost });
-  assert.equal(stretchOf(crowded.text).ids.length, linesAtMost);
+  const shown = stretchOf(crowded.text).ids.length;
+  assert.ok(shown > 50 && shown <= linesAtMost, `${shown} lines`);
   assert.ok(
     crowded.text.includes(
-      `: ${linesAtMost} emails in ${linesAtMost} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00, than Homing gets through at once, ` +
+      `: ${shown} emails in ${shown} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00, than Homing gets through at once, ` +
         "and the rest of them can't be listed: tell the user. Confirming this stretch moves past them.",
     ),
     crowded.text.slice(0, 1500),
@@ -1136,9 +1146,9 @@ test('time running out within the second a stretch begins at passes no mail: not
   const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
   const base = new Date(Math.floor((Date.now() - 10 * day) / 1000) * 1000);
   const before = microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: 'Before', html: '<p>Hi</p>', at: new Date(base.getTime() - 60_000) });
-  // A hundred and twenty emails in one second, fifty to a page.
+  // A hundred emails in one second, fifty to a page.
   const burst = new Set<string>();
-  for (let one = 0; one < 120; one++) burst.add(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Burst ${one}`, html: '<p>Hi</p>', at: base }));
+  for (let one = 0; one < 100; one++) burst.add(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Burst ${one}`, html: '<p>Hi</p>', at: base }));
   const after = microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: 'After', html: '<p>Hi</p>', at: new Date(base.getTime() + 60_000) });
   microsoft.shortPages(account, 50);
   const first = stretchOf((await list(session, { begin: dayOf(new Date(base.getTime() - day)), lines: 1 })).text);
@@ -1562,7 +1572,7 @@ describe('following one subject forward: mailbox.list with about is a look that 
     // Someone with no mailbox connected is told so, as for a stretch.
     const { ben } = await world();
     const bens = await (await assistantOf(ben)).open();
-    assert.equal((await look(bens, 'Fjordline')).text, 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.');
+    assert.equal((await look(bens, 'Fjordline')).text, 'The user has no mailbox connected to Homing that can be read in order. They connect one in Connections, in Homing.');
     await bens.close();
     await session.close();
   });

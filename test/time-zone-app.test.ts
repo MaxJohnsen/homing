@@ -15,7 +15,7 @@ import { addMember, createSpace } from '../src/spaces.ts';
 import { telling, when } from '../src/times.ts';
 import { Assistant, testAssistants } from './assistant.ts';
 import { GitHubStandIn } from './github.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { setUpSlack, SlackStandIn } from './slack.ts';
 import { inTestDatabase } from './reset.ts';
@@ -46,14 +46,14 @@ const work = (who: string): Account => ({ tenant: '7d2b1c9e-0000-4000-8000-00000
 /** Someone connects an account in a space through Microsoft's page, then lets Homing act for them, which brings its calendar. */
 async function connect(who: Member, space: string, account: Account): Promise<string> {
   const back = async (body: Record<string, unknown>) => {
-    const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+    const started = await startConnecting(who, 'microsoft-365', space, body);
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
-    assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    return (await who.browser.fetch(callback.pathname + callback.search)).headers.get('location');
   };
-  await back({});
+  assert.equal(await back({}), `/spaces/${space}/connections?connection=connected`);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.oid} and revoked_at is null`;
-  await back({ again: id, act: true });
+  assert.equal(await back({ again: id, act: true }), `/connections/${id}?connection=connected`);
   return id;
 }
 
@@ -155,10 +155,11 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   const notes = github.repository(`acme-${n}`, 'notes', [onGitHub]);
   github.commit(notes, { 'budget.md': '# Budget\n\nNOK 2 million.\n' }, { at: at('2026-12-04T13:02:00') });
   github.install(`acme-${n}`, [notes]);
-  const signIn = await ana.browser.json(`/api/spaces/${acme}/connections/github`, {});
+  const signIn = await startConnecting(ana, 'github', acme);
   const back = new URL(github.signIn(signIn.body.url as string, onGitHub));
-  assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+  const landed = (await ana.browser.fetch(back.pathname + back.search)).headers.get('location');
   const [{ id: viaGitHub }] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and provider = 'github' and revoked_at is null`;
+  assert.equal(landed, `/connections/${viaGitHub}?connection=connected&choose=${acme}`);
   const added = await ana.browser.json(`/api/spaces/${acme}/connections/${viaGitHub}/repository`, { resource: String(notes.id) });
   assert.equal(added.status, 200, JSON.stringify(added.body));
   const file = await ask('read', { ref: `github:${added.body.id}:budget.md` });
