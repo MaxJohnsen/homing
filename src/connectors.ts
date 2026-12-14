@@ -20,7 +20,7 @@ import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 import { serviceConnector, type ServiceSettings } from './service.ts';
-import { slackConnector, type SlackSettings } from './slack.ts';
+import { slackConnector } from './slack.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
 export interface Connector {
@@ -90,19 +90,35 @@ export interface OAuth {
    */
   addressed?: boolean;
   /**
+   * For a system where a person registers the app Homing signs in as, in their own workspace or
+   * organization: the system's page that makes one for this Homing, with what to fill in already
+   * filled in; what they paste back, in the system's words, and what each must look like; where they
+   * find it there; and what one is made in, such as a workspace. Every sign-in then gets the
+   * registration as client.
+   */
+  byPerson?: {
+    page(home: URL): URL;
+    id: { label: string; shape: RegExp };
+    secret: { label: string; shape: RegExp };
+    where: string;
+    tenant: { one: string; many: string };
+  };
+  /**
    * The system's sign-in page, for this attempt only, asking for these permissions, and for one found
    * by asking it, what redeeming the code must hold to, such as where the page is, kept with the attempt.
    * For one the person names by its address, whether Homing may ask it once more for them, beyond
-   * finding its page, as when it registers with the system first.
+   * finding its page, as when it registers with the system first. For one where a person registers
+   * the app, the registration's client and workspace, never its secret.
    */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string; askAgain?: () => boolean }): URL | Promise<URL | { page: URL; kept: string }>;
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string; askAgain?: () => boolean; client?: Omit<Client, 'secret'> }): URL | Promise<URL | { page: URL; kept: string }>;
   /**
    * The account behind the code that came back, and its sign-in, for the permissions the attempt
    * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207),
-   * what signing in kept with the attempt, and for a system the person names by its address, the
-   * addresses of their other connections to it, which it mustn't connect again under another.
+   * what signing in kept with the attempt, for a system the person names by its address, the
+   * addresses of their other connections to it, which it mustn't connect again under another, and for
+   * one where a person registers the app, the registration it signed in with.
    */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string; taken?: string[] }): Promise<Grant>;
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string; taken?: string[]; client?: Client }): Promise<Grant>;
   /**
    * Who the account is, as the system names it, and whether it reaches none of the places a person
    * chooses there yet, such as no repository the app was installed on, so connecting goes on to where
@@ -118,10 +134,20 @@ export interface OAuth {
   own(connection: { tenant: string; account: string; scopes: string[] }): { kind: string; resource: string }[];
   /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
   refresh(kept: string, scopes: string[], at?: string): Promise<Tokens>;
-  /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
+  /**
+   * What the person is told when the system refused connecting, by its error or, sent back from its
+   * page, its code, where it's more than that it failed, such as expired.
+   */
   notice?(error: unknown): string | undefined;
   /** Why the system can't be connected, in plain words for the person, when it refused before its page, such as an address Homing doesn't reach. */
   why?(error: unknown): string | undefined;
+}
+
+/** The registration a sign-in uses, opened in the server for that one step: its client, and its workspace once a sign-in showed it. */
+export interface Client {
+  id: string;
+  secret: string;
+  tenant: string | null;
 }
 
 /** What an account's sign-in holds for Homing: a token to use, and one to get new ones with. */
@@ -644,12 +670,12 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID or SLACK_CLIENT_ID, or there but not ready without them. GitHub is there only
- * once it's set up, so nothing about it shows on a Homing that isn't. Services, any system's own MCP
- * server, are there once Homing knows its own address, which every Homing does. Tests add stand-ins
- * of their own.
+ * MICROSOFT_CLIENT_ID, or there but not ready without them. GitHub is there only once it's set up, so
+ * nothing about it shows on a Homing that isn't. Slack needs nothing, since each person sets up its
+ * app, and is reached where the tests point it. Services, any system's own MCP server, are there once
+ * Homing knows its own address, which every Homing does. Tests add stand-ins of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: SlackSettings; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
   const all = [
     microsoftConnector(settings.microsoft),
     slackConnector(settings.slack),

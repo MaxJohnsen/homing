@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Shell } from '@/components/app-shell';
 import { failed, LoadFailed, ScreenHeader } from '@/components/screen';
 import { api, ApiError } from '@/lib/api';
-import { recallConnecting, startConnecting, type CatalogData, type ListedYours } from '@/lib/catalog';
+import { recallConnecting, recallConnectingAt, startConnecting, type CatalogData, type ListedYours } from '@/lib/catalog';
 import { connectionNotices, nameOf, signInAgain, spaceNamed, type ConnectionPageData, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
 import type { IncludableData, IncludeSummary, WaitingSkill, RuleActions, RuleData, SkillData, SkillSummary } from '@/lib/guidance';
 import type { ChangeData, NewPage, OverviewData, PageActions, PageData, PageOrder, PagesData, SourceData, SourcesData, WriteOverview } from '@/lib/knowledge';
@@ -352,13 +352,24 @@ function CatalogPage({ spaces }: { spaces: SpaceSummary[] }) {
 
 /**
  * Connecting one service in Homing's list, or any other by its address, in a space if you started in
- * one, and back from the service's page with nothing connected, why, said once.
+ * one, and back from the service's page with nothing connected, why, said once, with an app you set
+ * up, naming its workspace where known. Forgetting an app you set up reads the list again.
  */
 function AddConnectionPage({ id, spaces }: { id: string; spaces: SpaceSummary[] }) {
   const space = startedIn(spaces);
   const path = `/api/catalog${space ? `?space=${space.id}` : ''}`;
   const { data, error } = useLoad<CatalogData>(id === 'address' ? '' : path);
   const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
+  const [at] = useState(() => (notice ? recallConnectingAt() : undefined));
+  const forget = async (registration: string) => {
+    try {
+      await api(`/api/registrations/${registration}/forget`, {});
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+    }
+    await reload(path);
+    return undefined;
+  };
   useEffect(() => {
     if (!notice) return;
     const address = new URL(location.href);
@@ -383,7 +394,7 @@ function AddConnectionPage({ id, spaces }: { id: string; spaces: SpaceSummary[] 
     <Titled title={entry ? `Connect ${entry.name}` : 'Add a connection'}>
       {failed(error) && <LoadFailed paths={[path]} />}
       {data && !entry && <ScreenHeader title="There’s no service here" meta="It isn’t one this Homing connects. The services it does are under Add a connection." />}
-      {entry && <AddConnection entry={entry} space={space} notice={notice} start={(body) => startConnecting({ ...body, ...inSpace }, entry.name)} />}
+      {entry && <AddConnection entry={entry} space={space} notice={notice} at={at} start={(body, workspace) => startConnecting({ ...body, ...inSpace }, entry.name, workspace)} forget={forget} />}
     </Titled>
   );
 }

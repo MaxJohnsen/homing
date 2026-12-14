@@ -21,7 +21,6 @@ import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
 import type { Guard } from './guard.ts';
 import { clientDocument, clientDocumentPath } from './service.ts';
-import { slackFromEnvironment, type SlackSettings } from './slack.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
 
@@ -58,8 +57,8 @@ export interface ServerOptions {
   shapeCalls?: typeof askedOf;
   /** How people connect Microsoft 365. By default from MICROSOFT_CLIENT_ID and the settings beside it; null for none. */
   microsoft?: MicrosoftSettings | null;
-  /** How people connect Slack. By default from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET; null for none. */
-  slack?: SlackSettings | null;
+  /** Where Slack is: slack.com, unless a test points it at a stand-in. Each person sets up the app they sign in with. */
+  slackSite?: string;
   /** How people connect GitHub. By default from GITHUB_CLIENT_ID and the settings beside it; null for none. */
   github?: GitHubSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
@@ -88,11 +87,10 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const secret = options.secret ?? secretFor(configured, options.host);
   const proxies = trustedProxies(options.trustedProxies ?? process.env.HOMING_TRUSTED_PROXIES);
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
-  const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
   const github = options.github === undefined ? githubFromEnvironment() : (options.github ?? undefined);
   // Services read Homing's address once it listens, as their sign-in needs it.
   const sealing = vault(secret);
-  const connectors = connectorsFor({ microsoft, slack, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing } }, options.connectors);
+  const connectors = connectorsFor({ microsoft, slack: options.slackSite, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing } }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
@@ -379,6 +377,9 @@ if (import.meta.main) {
   const port = Number(process.env.PORT ?? 4100);
   const homing = await startServer(sql, { port, host: process.env.HOST ?? '127.0.0.1' });
   console.log(`Homing is running at ${homing.url}, with MCP at ${new URL('/mcp', homing.url)}`);
+  if (process.env.SLACK_CLIENT_ID?.trim()) {
+    console.log('SLACK_CLIENT_ID isn’t used any more: each person sets up Slack for their workspace when they add Slack in Connections. Connections made with it keep working. See docs/deployment.md.');
+  }
   const link = await setupLink(sql, homing.url);
   if (link) {
     console.log(`\nCreate the first account with this link. It also looks after this Homing, and works for an hour:\n\n  ${link}\n\nRestart Homing for a new link.\n`);

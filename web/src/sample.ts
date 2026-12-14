@@ -1312,6 +1312,14 @@ export const manyYours: YourConnectionsData = {
 };
 
 /** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
+// Slack's own choices: the app Ana set up for acme.slack.com, and how to set up another, in Slack's words.
+const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, through Homing at homing.acme.no.\n';
+export const sampleOwnApps = {
+  tenant: { one: 'workspace', many: 'workspaces' },
+  registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false }],
+  setUp: { page: `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(slackManifest)}`, clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' },
+};
+
 function page(connection: YoursData, spaces: ConnectionPageData['spaces'], parts: ConnectionPageData['parts'], more: Partial<ConnectionPageData> = {}): ConnectionPageData {
   return { ...connection, server: connection.provider === 'service' ? connection.address : null, chosen: [], spaces, parts, ...more };
 }
@@ -1359,7 +1367,12 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
 // Acme's Slack, which reads her messages in Acme and Website.
-export const sampleSlackPage: ConnectionPageData = page(sampleYours.connections[1], [usedFor('acme', ['chat']), usedFor('website', ['chat'])], [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }]);
+export const sampleSlackPage: ConnectionPageData = page(
+  sampleYours.connections[1],
+  [usedFor('acme', ['chat']), usedFor('website', ['chat'])],
+  [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }],
+  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' } },
+);
 
 // Acme's Linear, through Linear's own server, in Acme and Website.
 export const sampleServicePage: ConnectionPageData = page(
@@ -1412,6 +1425,7 @@ const catalogEntry = (entry: ListedFile & { does?: string; note?: string; region
       ? entry.regions.map((region) => ({ region: { id: region.id, name: region.name }, server: region.mcp.replace(/^https:\/\//, ''), signIn: region.signIn }))
       : [{ region: null, server: (entry.mcp ?? '').replace(/^https:\/\//, ''), signIn: entry.signIn ?? '' }],
   yours: [],
+  byPerson: entry.native === 'slack' ? sampleOwnApps : null,
 });
 const yoursIn = (provider: string, address: string, name: string | null, used = false, id = `${provider}-${address}`) => ({ id, provider, address, name, needs: null, used });
 const catalogYours: Record<string, ReturnType<typeof yoursIn>[]> = {
@@ -1439,12 +1453,12 @@ export const sampleCatalogInAcme: CatalogData = {
   others: [yoursIn('service', 'mcp.wiki.acme.no/mcp', 'Acme’s wiki', false)],
 };
 
-// On a Homing not set up for Microsoft 365, Slack or GitHub, as whoever looks after it sees it.
+// On a Homing not set up for Microsoft 365 or GitHub, as whoever looks after it sees it. Slack needs nothing set up.
 export const sampleCatalogNothingNative: CatalogData = {
   ...sampleCatalog,
-  entries: sampleCatalog.entries.filter((entry) => entry.connector === 'service').map((entry) => ({ ...entry, yours: [] })),
-  starts: sampleCatalog.starts.filter((id) => !['microsoft-365', 'slack', 'github'].includes(id)),
-  notSetUp: ['Microsoft 365', 'Slack', 'GitHub'],
+  entries: sampleCatalog.entries.filter((entry) => ['service', 'slack'].includes(entry.connector)).map((entry) => ({ ...entry, yours: [], ...(entry.byPerson && { byPerson: { ...entry.byPerson, registrations: [] } }) })),
+  starts: sampleCatalog.starts.filter((id) => !['microsoft-365', 'github'].includes(id)),
+  notSetUp: ['Microsoft 365', 'GitHub'],
 };
 
 /** A service in the catalog, by its id. */

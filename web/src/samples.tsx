@@ -37,7 +37,7 @@ import { YourConnections } from '@/screens/your-connections';
 import { Catalog, type StartedIn } from '@/screens/catalog';
 import { AddConnection, ConnectByAddress, type Start } from '@/screens/add-connection';
 import { Where } from '@/screens/where';
-import type { CatalogEntry, StartStep } from '@/lib/catalog';
+import type { CatalogEntry, OwnApp, StartStep } from '@/lib/catalog';
 import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData } from '@/lib/connections';
 import type { PartActions } from '@/screens/connection-parts';
 import { Waiting } from '@/screens/waiting';
@@ -151,7 +151,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/add': { label: 'Add a connection: the services this Homing can connect', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} /></InApp> },
   '/connections/add/in-space': { label: 'Add a connection, started in Acme, with yours already first', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalogInAcme} space={acme} use={notUsed} /></InApp> },
   '/connections/add/search-none': { label: 'Add a connection, with a search that finds nothing', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} search={{ words: 'jira' }} /></InApp> },
-  '/connections/add/nothing-native': { label: 'Add a connection on a Homing not set up for Microsoft 365, Slack or GitHub, for whoever looks after it', render: () => <InApp route={{ name: 'catalog' }} looksAfterHoming><Catalog data={sampleCatalogNothingNative} /></InApp> },
+  '/connections/add/nothing-native': { label: 'Add a connection on a Homing not set up for Microsoft 365 or GitHub, for whoever looks after it', render: () => <InApp route={{ name: 'catalog' }} looksAfterHoming><Catalog data={sampleCatalogNothingNative} /></InApp> },
   '/connections/add/nothing-native/member': { label: 'The same, for everyone else', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={{ ...sampleCatalogNothingNative, notSetUp: [] }} /></InApp> },
   '/connections/add/linear': { label: 'Connect Linear to Homing?', render: () => <SampleAdd entry={{ ...listedEntry('linear'), yours: [] }} /> },
   '/connections/add/linear/yours': { label: 'Connect Linear, with two of yours there already', render: () => <SampleAdd entry={listedEntry('linear')} /> },
@@ -161,7 +161,13 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/add/intercom': { label: 'Connect Intercom, with servers by region', render: () => <SampleAdd entry={listedEntry('intercom')} /> },
   '/connections/add/microsoft': { label: 'Connect Microsoft 365, choosing what Homing may do', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} /> },
   '/connections/add/microsoft/declined': { label: 'Back from Microsoft, not allowed', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} notice="declined" /> },
-  '/connections/add/slack': { label: 'Connect Slack', render: () => <SampleAdd entry={{ ...listedEntry('slack'), yours: [] }} /> },
+  '/connections/add/slack': { label: 'Connect Slack, with no app of yours yet', render: () => <SampleAdd entry={slackWith([], false)} /> },
+  '/connections/add/slack/set-up': { label: 'Connect Slack: setting it up for a workspace, in three steps', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: '', clientSecret: '' }} /> },
+  '/connections/add/slack/wrong-paste': { label: 'Connect Slack: a Client ID that isn’t one', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: 'A07HOMING', clientSecret: 'f3b1c9d2e8a74f5b9c0d1e2f3a4b5c6d' }} initial={{ problem: { field: 'clientId', message: 'That isn’t a Client ID from Slack. Copy it from Basic Information, App Credentials.' } }} /> },
+  '/connections/add/slack/waiting': { label: 'Connect Slack: an app waiting for its first sign-in', render: () => <SampleAdd entry={slackWith([{ id: 'app-new', address: null, waiting: true }], false)} /> },
+  '/connections/add/slack/yours': { label: 'Connect Slack: your app for acme.slack.com, ready to sign in', render: () => <SampleAdd entry={listedEntry('slack')} /> },
+  '/connections/add/slack/another-workspace': { label: 'Back from Slack, signed in to another workspace than the app’s', render: () => <SampleAdd entry={listedEntry('slack')} notice="another-workspace" at="acme.slack.com" /> },
+  '/connections/add/slack/app': { label: 'Back from Slack, which didn’t accept the app', render: () => <SampleAdd entry={listedEntry('slack')} notice="app" /> },
   '/connections/add/github': { label: 'Connect GitHub', render: () => <SampleAdd entry={listedEntry('github')} /> },
   '/connections/add/address': { label: 'Connect a service by its address', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress start={sampleStart} /></InApp> },
   '/connections/add/address/sign-in': { label: 'Connecting by its address: where you’ll sign in', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress start={sampleStart} initial={{ address: 'https://mcp.wiki.acme.no/mcp', name: 'Acme’s wiki', step: { signIn: { at: 'auth.wiki.acme.no', server: 'mcp.wiki.acme.no/mcp', go: () => {} } } }} /></InApp> },
@@ -439,12 +445,25 @@ const sampleStart: Start = async (body): Promise<StartStep> => {
 };
 
 /** Connecting one service in Homing's list, in the app, with Connections current in the sidebar. */
-function SampleAdd({ entry, space, notice, initial }: { entry: CatalogEntry; space?: StartedIn; notice?: ConnectionNotice; initial?: StartStep }) {
+function SampleAdd({ entry, space, notice, at, initial, settingUp }: {
+  entry: CatalogEntry;
+  space?: StartedIn;
+  notice?: ConnectionNotice;
+  at?: string;
+  initial?: StartStep;
+  settingUp?: { clientId: string; clientSecret: string };
+}) {
   return (
     <InApp route={{ name: 'add connection', id: entry.id }}>
-      <AddConnection entry={entry} space={space} notice={notice} start={sampleStart} initial={initial} />
+      <AddConnection entry={entry} space={space} notice={notice} at={at} start={sampleStart} forget={async () => 'Samples don’t forget anything.'} initial={initial} settingUp={settingUp} />
     </InApp>
   );
+}
+
+/** Slack in Homing's list, with these apps of yours, and your connection there or none. */
+function slackWith(registrations: OwnApp[], yours = true): CatalogEntry {
+  const entry = listedEntry('slack');
+  return { ...entry, yours: yours ? entry.yours : [], byPerson: { ...entry.byPerson!, registrations } };
 }
 
 /** One connection's page in the app, with Connections current in the sidebar. */

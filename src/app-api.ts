@@ -16,6 +16,7 @@ import {
   kindOf,
   needsOf,
   placesIn,
+  registrationSealedFor,
   removeFrom,
   removePlace,
   renameConnection,
@@ -1268,6 +1269,14 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
+      case 'forget registration': {
+        if (!(await write((s) => s.tx<{ forgot: boolean }[]>`select forget_registration(${route.id}::uuid) as forgot`))[0].forgot) {
+          return answer(res, 404, { message: 'There’s no app of yours to forget here.' });
+        }
+        json(res, 200, {});
+        break;
+      }
+
       case 'remove place': {
         if (!(await write((s) => removePlace(s, route.id)))) return answer(res, 404, { message: 'There’s nothing of yours to remove here.' });
         json(res, 200, {});
@@ -1300,7 +1309,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // The services this Homing connects, each with the person's own connections under it, and with a space, whether each is used there.
         const space = new URL(req.url ?? '', 'http://homing').searchParams.get('space');
         if (space !== null && !new RegExp(`^${uuid}$`, 'i').test(space)) return answer(res, 404, noSpace);
-        const found = await read(async (s) => (space && !(await spaceView(s, space.toLowerCase())) ? undefined : connectionsOf(s)));
+        const found = await read(async (s) => (space && !(await spaceView(s, space.toLowerCase())) ? undefined : { connections: await connectionsOf(s), registrations: await registrationsOf(s, app.connectors) }));
         if (!found) return answer(res, 404, noSpace);
         json(res, 200, catalogData(app, found, space?.toLowerCase(), await looksAfter()));
         break;
@@ -1530,15 +1539,37 @@ function chosenSaid(connectors: Connectors, connection: Connection | undefined):
   return kind && connector ? `Choose the ${kind.words.places} to use in each space.` : 'This Homing isn’t set up to reach it any more.';
 }
 
+/** Why a value pasted from a system's own page can't be what it asks for: a hidden character or a space, or not its shape. */
+function pastedRefused(value: string, { label, shape }: { label: string; shape: RegExp }, vendor: string, where: string): string | undefined {
+  if (hides(value) || /[\p{Cc}\p{Z}]/u.test(value)) return `That has a hidden character or a space in it. Copy the ${label} from ${where} again.`;
+  if (!shape.test(value)) return `That isn’t a ${label} from ${vendor}. Copy it from ${where}.`;
+  return undefined;
+}
+
+/** A person's own app registration, as their own choices list it: never the client or the secret. */
+type Usable = { id: string; address: string | null; waiting: boolean };
+
+/** The apps the person set up at each system where each sets up their own, such as Slack, by the system's id. */
+async function registrationsOf(s: Session, connectors: Connectors): Promise<Map<string, Usable[]>> {
+  const where = [...connectors.values()].filter((connector) => connector.ready && connector.auth.byPerson);
+  return new Map(await Promise.all(where.map(async (connector): Promise<[string, Usable[]]> => [connector.id, [...(await s.tx<Usable[]>`select id, address, waiting from registrations_usable(${connector.id})`)]])));
+}
+
 /**
  * What Homing's list offers on this Homing: its kinds that have a service listed here, and those
  * services, each with how it's reached here, its connector or its MCP servers, by region where it has
  * them, with the host each signs in at, and the person's own connections under it, with whether each
  * is used in the space, when one is named. Their connections under none listed here, such as one
- * connected by address, come apart. Whoever looks after Homing is told which services show once this
- * Homing is set up for them.
+ * connected by address, come apart. For a system where each person sets up the app Homing signs in
+ * as, such as Slack, the apps they set up and how to set up another, in the system's words. Whoever
+ * looks after Homing is told which services show once this Homing is set up for them.
  */
-function catalogData(app: App, connections: (Connection & { places: PlaceOfConnection[] })[], space: string | undefined, looksAfter: boolean) {
+function catalogData(
+  app: App,
+  { connections, registrations }: { connections: (Connection & { places: PlaceOfConnection[] })[]; registrations: Map<string, Usable[]> },
+  space: string | undefined,
+  looksAfter: boolean,
+) {
   const listed = app.catalog.entries.flatMap((entry) => {
     const resolved = resolve(entry, app.connectors);
     return resolved ? [{ entry, ...resolved }] : [];
@@ -1572,6 +1603,15 @@ function catalogData(app: App, connections: (Connection & { places: PlaceOfConne
       chosen: chosenKinds(connector).map(({ kind, words }) => ({ kind, place: words.place, places: words.places })),
       servers: servers.map((server) => ({ region: server.region ?? null, server: shownAddress(server.mcp), signIn: server.signIn })),
       yours: connections.filter((connection) => under.get(connection.id) === entry.id).map(yours),
+      // Where each person sets up the app Homing signs in as: what one is made in, the apps they may sign in with, never a client
+      // or a secret, and how to set up another, in the system's words.
+      byPerson: connector.auth.byPerson
+        ? {
+            tenant: connector.auth.byPerson.tenant,
+            registrations: registrations.get(connector.id) ?? [],
+            setUp: { page: connector.auth.byPerson.page(app.url).toString(), clientId: connector.auth.byPerson.id.label, clientSecret: connector.auth.byPerson.secret.label, where: connector.auth.byPerson.where },
+          }
+        : null,
     })),
     others: connections.filter((connection) => !listed.some(({ entry }) => entry.id === under.get(connection.id))).map(yours),
     notSetUp: looksAfter ? app.catalog.entries.filter((entry) => entry.native && !entry.heldBack && !resolve(entry, app.connectors)).map((entry) => entry.name) : [],
@@ -1593,7 +1633,8 @@ function partsByKind(connectors: Connectors, connection: { provider: string; pla
 
 /**
  * One connection's page, as its owner sees it: what it is, where it's listed, what it needs of them,
- * for a service its server's address, the kinds of place they choose there, the spaces it's used in,
+ * for a service its server's address, where each person sets up the app Homing signs in as, such as
+ * Slack, its words for that app, the kinds of place they choose there, the spaces it's used in,
  * of those they can open, each with what's used there, and its parts by kind. Each part goes through
  * one of its places (via), for what belongs to the account and not the space, which the place's own
  * endpoints change: whether the system grants what it needs, how far its reading has come and what's
@@ -1608,9 +1649,12 @@ function connectionPage(
   },
 ) {
   const connector = app.connectors.get(connection.provider);
+  const byPerson = connector?.auth.byPerson;
   return {
     ...yoursData(app, connection),
     server: connector?.auth.addressed ? shownAddress(connection.tenant) : null,
+    // Where each person sets up the app Homing signs in as, such as Slack, its words, for what's said on coming back.
+    ...(byPerson && { byPerson: { tenant: byPerson.tenant, clientId: byPerson.id.label, clientSecret: byPerson.secret.label } }),
     chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })),
     spaces: spaces
       .filter((space) => connection.places.some((place) => place.spaceId === space.id))
@@ -1637,9 +1681,10 @@ function connectionPage(
 
 /**
  * Starts connecting, as the app asks: a service in Homing's list, by its id, with its region where it
- * has servers by region, whether to let Homing act for them too, and another account where the
- * person has one already; a server by its address and their name for it; or one of their own
- * connections again, with whether to let Homing act. In a space, if one is named, which it's then used
+ * has servers by region, whether to let Homing act for them too, another account where the person
+ * has one already, and where each person sets up the app Homing signs in as, such as Slack, one of
+ * theirs or the one they pasted just now; a server by its address and their name for it; or one of
+ * their own connections again, with whether to let Homing act. In a space, if one is named, which it's then used
  * in at once. Answers with the system's page for this attempt, the host it's on, for a service its
  * server's address as it shows, and whether that host is the one Homing's list has for it, so the app
  * goes there at once only then, and otherwise shows the host first. Or, for a server the person has
@@ -1680,6 +1725,28 @@ async function startFor(app: App, who: { person: string; session: string }, body
   };
 
   /**
+   * For a system where each person sets up the app Homing signs in as, such as Slack: one of theirs
+   * they chose, or one they set up just now, checked for its shape only and kept, its secret sealed
+   * for them at once, so pasting it and signing in with it is one request. Or why not, about which field.
+   */
+  const ownApp = async (connector: Connector): Promise<{ registration?: string } | { status: number; body: { field: string; message: string } }> => {
+    const byPerson = connector.auth.byPerson;
+    if (!byPerson) return {};
+    const chosen = id(body.registration);
+    if (chosen || (body.clientId === undefined && body.clientSecret === undefined)) return { registration: chosen };
+    // What a copy picks up around each, such as a line break, and nothing else.
+    const pasted = (field: 'clientId' | 'clientSecret') => (typeof body[field] === 'string' ? body[field].replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') : '');
+    const [clientId, clientSecret] = [pasted('clientId'), pasted('clientSecret')];
+    const refused = pastedRefused(clientId, byPerson.id, connector.vendor, byPerson.where);
+    if (refused) return { status: 400, body: { field: 'clientId', message: refused } };
+    const secretRefused = pastedRefused(clientSecret, byPerson.secret, connector.vendor, byPerson.where);
+    if (secretRefused) return { status: 400, body: { field: 'clientSecret', message: secretRefused } };
+    const sealed = app.vault.seal(clientSecret, registrationSealedFor(who.person, connector.id, clientId));
+    const [{ kept }] = await withPrincipal(app.sql, { person: who.person, direct: true }, (s) => s.tx<{ kept: string }[]>`select keep_registration(${connector.id}, ${clientId}, ${sealed}) as kept`);
+    return { registration: kept };
+  };
+
+  /**
    * A service, from Homing's list or by its address. One the person has there already is offered
    * instead, unless they ask for another account, whose name must differ from theirs there, and
    * which starts as the service's own until they give it one. Another account goes by the same
@@ -1698,7 +1765,10 @@ async function startFor(app: App, who: { person: string; session: string }, body
     const entry = app.catalog.entries.find((one) => one.id === body.entry);
     const resolved = entry && resolve(entry, app.connectors);
     if (!entry || !resolved) return { status: 404, body: { message: 'That service isn’t one this Homing connects.' } };
-    if (!resolved.connector.auth.addressed) return started(resolved.connector, { entry: entry.id });
+    if (!resolved.connector.auth.addressed) {
+      const own = await ownApp(resolved.connector);
+      return 'status' in own ? own : started(resolved.connector, { entry: entry.id, ...own });
+    }
     const server = resolved.servers.length === 1 ? resolved.servers[0] : resolved.servers.find((one) => one.region?.id === body.region);
     if (!server) return { status: 400, body: { field: 'region', message: `Choose where your ${entry.name} is hosted.` } };
     const name = typeof body.name === 'string' ? body.name.trim() : undefined;
@@ -1806,7 +1876,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'remove from space'; id: string; space: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1894,6 +1964,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['set signature', `/api/places/${uuid}/signature`],
       ['accept tool', `/api/places/${uuid}/tools`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
+      ['forget registration', `/api/registrations/${uuid}/forget`],
       ['use connection', `/api/connections/${uuid}/spaces`],
       ['rename connection', `/api/connections/${uuid}/name`],
       ['disconnect', `/api/connections/${uuid}/disconnect`],

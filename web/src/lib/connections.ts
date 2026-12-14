@@ -183,6 +183,8 @@ export interface PartData {
 export interface ConnectionPageData extends YoursData {
   server: string | null;
   chosen: ConnectorData['chosen'];
+  /** For a service where you set up the app Homing signs in as, such as Slack, its words for what one is made in and what identifies it. */
+  byPerson?: OwnAppWords;
   spaces: { id: string; name: string; personal: boolean; places: { id: string; kind: string; name: string | null }[] }[];
   parts: PartData[];
 }
@@ -214,14 +216,23 @@ export async function signInAgain(connection: string, act = false): Promise<{ si
   }
 }
 
+/** At a service where you set up the app Homing signs in as, such as Slack, its words: what one is made in, such as a workspace, and what you copy back from it. */
+export interface OwnAppWords {
+  tenant: { one: string; many: string };
+  clientId: string;
+  clientSecret: string;
+}
+
 /**
  * What happened when you came back from signing in with a service, such as Microsoft, or from its
  * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve.
- * Or, once you chose where to use it, that it's used there, or used nowhere yet.
+ * With an app you set up, such as for Slack: an account in another workspace than the app's, or the
+ * service not accepting the app. Or, once you chose where to use it, that it's used there, or used
+ * nowhere yet.
  */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization' | 'more' | 'requested' | 'used' | 'unused';
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'another-workspace' | 'app' | 'organization' | 'more' | 'requested' | 'used' | 'unused';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization', 'more', 'requested', 'used', 'unused'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'another-workspace', 'app', 'organization', 'more', 'requested', 'used', 'unused'];
 
 /** Where a service signs you in, as its MCP server names it, which Homing says before you go there: the page's host, and going there. */
 export interface ServiceSignIn {

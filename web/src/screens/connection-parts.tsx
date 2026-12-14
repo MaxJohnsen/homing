@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
+import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
 import type { SpaceData } from '@/lib/spaces';
 
 /**
@@ -38,10 +38,11 @@ export const inlineLink = cn('rounded-sm font-semibold text-primary-ink hover:un
 
 /**
  * Said once, after coming back from the service's page, such as Microsoft's, which may be one whose
- * places you choose next, such as repositories, with where you let Homing reach more of them, or
+ * places you choose next, such as repositories, with where you let Homing reach more of them, or one
+ * where you set up the app, such as Slack, in its words, with the workspace it's for where known, or
  * after choosing the spaces it's used in, which it names.
  */
-export const notices = (vendor: string, chosen?: string, more?: string, where?: string): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
+export const notices = (vendor: string, chosen?: string, more?: string, where?: string, own?: { words?: OwnAppWords; at?: string }): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
   connected: { text: chosen ? `Connected. Only you see it. Now choose the ${chosen} Homing may read here.` : 'Connected. Only you see it.', problem: false },
   declined: {
     text: vendor === 'Slack'
@@ -57,6 +58,14 @@ export const notices = (vendor: string, chosen?: string, more?: string, where?: 
   unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
   'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
   'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
+  'another-workspace': {
+    text: `Nothing was connected: the ${vendor} account you signed in with isn’t in ${own?.at ?? `the ${own?.words?.tenant.one ?? 'workspace'} the app was made in`}.`,
+    problem: true,
+  },
+  app: {
+    text: `${vendor} didn’t accept the app’s ${own?.words?.clientId ?? 'Client ID'}, ${own?.words?.clientSecret ?? 'Client Secret'} or settings, so nothing was connected. Whoever set it up can paste them again.`,
+    problem: true,
+  },
   organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
   more: { text: `Back from ${vendor}. Choose the ${chosen} Homing may read here.`, problem: false },
   requested: {

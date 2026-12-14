@@ -70,7 +70,9 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
     : `${data.service} ${chosen || kinds.length === 0 ? 'account' : listed(kinds.map((kind) => kindSaid[kind] ?? kind))}`;
   const trip = (space?: string) =>
     chosen?.more && data.provider ? `/connections/${data.provider}/more?${new URLSearchParams({ connection: data.id, kind: chosen.kind, ...(space && { space }) })}` : undefined;
-  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? (data.entry?.name ?? 'the service') : data.vendor, chosen?.places, trip(choose), listed(data.spaces.map(spaceNamed)))[notice]);
+  // Signing in again with an app you set up, such as for Slack, uses yours for its workspace, which the line can name.
+  const own = data.byPerson && { words: data.byPerson, at: data.address };
+  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? (data.entry?.name ?? 'the service') : data.vendor, chosen?.places, trip(choose), listed(data.spaces.map(spaceNamed)), own)[notice]);
   const show = (kind: string) => {
     setCurrent(kind);
     // The address keeps the part, so the back button and a reload show it again.

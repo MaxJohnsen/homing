@@ -1,34 +1,29 @@
-// Slack, as a chat (spec §7), as a connector (connectors.ts). Each Homing has a
-// Slack app of its own, created from the manifest in docs/deployment.md inside
-// the workspace it serves, which keeps Slack's limits for internal apps. A
-// person signs in on Slack's own page and allows it to read as them, with user
-// scopes only: no bot, no events, nothing that writes. The sign-in is OAuth v2
-// without PKCE or token rotation, so its token lasts until the person removes
-// the app; Homing keeps it as both of a sign-in's tokens, good for a day, and
-// asks Slack whether it still works once a day and whenever Slack refuses it.
-// Then Slack's Web API reads a message with its thread, or with the ten before
-// it, its markup made readable and people and conversations by name, which
-// Homing remembers for a while. What's about messaging in general is in chat.ts.
+// Slack, as a chat (spec §7), as a connector (connectors.ts). Each person sets up
+// a Slack app of their own, inside the workspace they connect, from the
+// manifest Homing fills in, which keeps Slack's limits for internal apps: an
+// app installed outside the workspace it was made in gets one request a
+// minute. They paste back its Client ID and Client Secret, which Homing keeps
+// sealed (connections.ts). A person signs in on Slack's own page and allows it
+// to read as them, with user scopes only: no bot, no events, nothing that
+// writes. The sign-in is OAuth v2 without PKCE or token rotation, so its token
+// lasts until the person removes the app; Homing keeps it as both of a
+// sign-in's tokens, good for a day, and asks Slack whether it still works once
+// a day and whenever Slack refuses it, which needs nothing of the app. Then
+// Slack's Web API reads a message with its thread, or with the ten before it,
+// its markup made readable and people and conversations by name, which Homing
+// remembers for a while. What's about messaging in general is in chat.ts.
 
+import { stringify } from 'yaml';
 import { chat, messageItem, type Conversation, type Message, type Writer } from './chat.ts';
-import type { Access, Connector, Grant, Item, Party, Tokens } from './connectors.ts';
+import type { Access, Client, Connector, Grant, Item, Party, Tokens } from './connectors.ts';
 import { oneLine } from './places.ts';
 import { stamped } from './times.ts';
 
-/** How this Homing signs people in with Slack: its own Slack app, made from the manifest. */
-export interface SlackSettings {
-  /** The app's Client ID and Client Secret, from its Basic Information. */
-  clientId: string;
-  clientSecret: string;
-  /** Slack itself, for its sign-in page and its Web API. Tests point it at a stand-in. */
-  site: string;
-}
-
 /**
  * What connecting asks for, the user scopes reading a message needs: the history of every sort of
- * conversation, what each is, and people's names. Nothing that writes. The manifest in
- * docs/deployment.md holds more, for what Homing will use later, and a person is asked only for what
- * it uses so far.
+ * conversation, what each is, and people's names. Nothing that writes. The manifest holds the later
+ * ones too, so a person is asked only for what Homing uses so far, and nobody has to change their app
+ * when it uses more.
  */
 export const scopes = [
   'channels:history', 'groups:history', 'im:history', 'mpim:history',
@@ -36,16 +31,29 @@ export const scopes = [
   'users:read',
 ];
 
+/** The user scopes the manifest holds for what Homing will use later: searching messages, and someone's saved items. */
+const later = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'];
+
+/** The most characters Slack takes in an app's description. */
+const descriptionLength = 140;
+
 /**
- * This Homing's Slack settings, from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET. Undefined when Slack
- * isn't set up; one without the other stops Homing from starting, saying so.
+ * The manifest of a Slack app for this Homing, as YAML: user scopes only, no bot, no events, no token
+ * rotation, an install for one workspace, Homing's callback as its one redirect, and a description
+ * naming this Homing's host, so a workspace's owners reviewing a request see which Homing it's for.
  */
-export function slackFromEnvironment(env: Record<string, string | undefined> = process.env): SlackSettings | undefined {
-  const clientId = env.SLACK_CLIENT_ID?.trim();
-  if (!clientId) return undefined;
-  const clientSecret = env.SLACK_CLIENT_SECRET?.trim();
-  if (!clientSecret) throw new Error('SLACK_CLIENT_ID is set, so Homing needs SLACK_CLIENT_SECRET to sign in to Slack. See docs/deployment.md.');
-  return { clientId, clientSecret, site: 'https://slack.com' };
+export function manifestFor(home: URL): string {
+  const named = `Lets my own assistant read Slack as me, through Homing at ${home.host}.`;
+  return stringify({
+    display_information: { name: 'Homing', description: named.length <= descriptionLength ? named : 'Lets my own assistant read Slack as me, through Homing.' },
+    oauth_config: { redirect_urls: [new URL('/connections/slack/callback', home).toString()], scopes: { user: [...scopes, ...later] } },
+    settings: { org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false },
+  });
+}
+
+/** Slack's page for creating an app, with this Homing's manifest filled in (Sharing manifests). */
+export function setUpPage(home: URL): URL {
+  return new URL(`https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(manifestFor(home))}`);
 }
 
 /** Only what Slack's codes and Homing's method names are made of, so nothing Slack sent can shape a log line. */
@@ -77,7 +85,7 @@ export class SlackUnreachable extends Error {
 
 /** Slack refusing a token, before it says why: one new check of the sign-in finds out whether it still works. */
 const tokenRefused = new Set(['token_revoked', 'invalid_auth', 'account_inactive', 'not_authed', 'token_expired']);
-/** Slack refusing Homing itself, or Homing refusing what Slack's settings for its app give, such as a token that rotates. */
+/** Slack refusing the app, or Homing refusing what the app's settings give, such as a token that rotates. */
 const settingsRefused = new Set(['invalid_client_id', 'bad_client_secret', 'invalid_client', 'bad_redirect_uri', 'invalid_grant_type', 'oauth_authorization_url_mismatch', 'token_rotation']);
 /** The account isn't allowed what was asked, such as a scope Slack doesn't grant it, or something its workspace forbids. */
 const notAllowed = new Set(['missing_scope', 'no_permission', 'restricted_action', 'not_allowed_token_type', 'ekm_access_denied', 'team_access_not_granted', 'app_access_restricted', 'access_denied']);
@@ -93,36 +101,43 @@ const dayLong = 24 * 60 * 60 * 1000;
 const forADay = (token: string): Tokens => ({ access: token, refresh: token, expiresAt: new Date(Date.now() + dayLong) });
 
 /**
- * Slack as a connector: the account's own chat, which connecting adds, and, once this Homing is set
- * up for it, the sign-in and the Web API. Its account is the workspace's id and the user's id there.
- * A second workspace's app would be a second connector from here, under its own id and settings, so
- * nothing in it is shared between them.
+ * Slack as a connector: the account's own chat, which connecting adds, the sign-in with the app the
+ * person set up, and the Web API, at Slack itself, or where a test points it. Its account is the
+ * workspace's id and the user's id there. Nothing about any app is kept here, so the apps of every
+ * workspace share it.
  */
-export function slackConnector(settings?: SlackSettings, id = 'slack'): Connector {
-  const set = (): SlackSettings => {
-    if (!settings) throw new Error('Slack isn’t set up on this Homing.');
-    return settings;
-  };
+export function slackConnector(site = 'https://slack.com'): Connector {
   // The names of people and conversations Homing remembers, for each connection.
   const memory = new Map<string, Known>();
   return {
-    id,
+    id: 'slack',
     name: 'Slack',
     vendor: 'Slack',
-    ready: settings !== undefined,
-    settings: 'Check SLACK_CLIENT_ID and SLACK_CLIENT_SECRET, and that the Slack app has token rotation off, as its manifest has it. See docs/deployment.md.',
+    ready: true,
+    settings: 'Each person sets up the Slack app they sign in with, when they add Slack in Connections. See docs/deployment.md.',
     ids: slackIds,
     abilities: { 'channels:history': 'read messages' },
     auth: {
-      callback: `/connections/${id}/callback`,
+      callback: '/connections/slack/callback',
       scopes,
-      signIn: (attempt) => signInAddress(set(), attempt),
-      redeem: (answer) => redeem(set(), answer),
-      account: (grant) => accountOf(set(), grant),
+      byPerson: {
+        page: setUpPage,
+        // As Slack shows them under Basic Information, which no page of Slack's describes: its id is digits around a dot in
+        // every example Slack gives, and its secret printable characters without spaces.
+        id: { label: 'Client ID', shape: /^\d{1,30}\.\d{1,30}$/ },
+        secret: { label: 'Client Secret', shape: /^[\x21-\x7e]{16,200}$/ },
+        where: 'Basic Information, App Credentials',
+        tenant: { one: 'workspace', many: 'workspaces' },
+      },
+      signIn: (attempt) => signInAddress(site, attempt),
+      redeem: (answer) => redeem(site, answer),
+      account: (grant) => accountOf(site, grant),
       // The account's chat: everything it reaches there.
       own: ({ account }) => [{ kind: 'chat', resource: account }],
-      refresh: (kept) => refresh(set(), kept),
+      refresh: (kept) => refresh(site, kept),
       notice: (error) => {
+        // An app made in another workspace than the account's, which Slack doesn't let in.
+        if (error === 'invalid_team_for_non_distributed_app') return 'another-workspace';
         if (!(error instanceof SlackRefused)) return undefined;
         // A code used before, or one that expired, as when the page is opened again.
         if (error.code === 'invalid_code') return 'expired';
@@ -134,7 +149,7 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
       chat: {
         words: chat,
         needs: scopes,
-        read: async (access, item, { related }) => readMessage(await usingSlack(set(), access, memory), item, { related }),
+        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related }),
       },
     },
     refused: (error) => {
@@ -150,26 +165,36 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
 }
 
 /**
- * Slack's sign-in page, asking the person to allow this Homing's app what connecting asks for, as
- * user scopes, with no bot. The state ties the answer to this attempt. Slack's apps without PKCE take
- * no challenge, and Slack's sign-in no nonce, so neither is sent: the state, which works once for one
+ * Slack's sign-in page, asking the person to allow the app they set up what connecting asks for, as
+ * user scopes, with no bot, and once a sign-in showed the app's workspace, naming it, which Slack
+ * takes as a hint. The state ties the answer to this attempt. Slack's apps without PKCE take no
+ * challenge, and Slack's sign-in no nonce, so neither is sent: the state, which works once for one
  * person and session, and the client secret protect the code.
  */
-export function signInAddress(settings: SlackSettings, input: { redirectUri: string; state: string; scopes?: string[] }): URL {
-  const url = new URL('/oauth/v2/authorize', settings.site);
-  url.search = new URLSearchParams({ client_id: settings.clientId, user_scope: (input.scopes ?? scopes).join(','), redirect_uri: input.redirectUri, state: input.state }).toString();
+export function signInAddress(site: string, input: { redirectUri: string; state: string; scopes?: string[]; client?: Omit<Client, 'secret'> }): URL {
+  if (!input.client) throw new Error('Slack signs in only with an app someone set up.');
+  const url = new URL('/oauth/v2/authorize', site);
+  url.search = new URLSearchParams({
+    client_id: input.client.id,
+    user_scope: (input.scopes ?? scopes).join(','),
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    ...(input.client.tenant && { team: input.client.tenant }),
+  }).toString();
   return url;
 }
 
 /**
  * The account behind a code Slack sent back, and its token, which isn't kept unless it's what this
  * Homing takes: a user's token for one workspace, which doesn't rotate, with every scope Homing asked
- * for. A token that rotates means the app's token rotation was turned on, which is Homing's
- * settings to fix; an install for a whole Enterprise organization is refused too.
+ * for. A token that rotates means the app's token rotation was turned on, which is the app's settings
+ * to fix; an install for a whole Enterprise organization is refused too. Redeeming proves it's the app
+ * with its Client ID and Client Secret, with HTTP Basic, as Slack recommends.
  */
-export async function redeem(settings: SlackSettings, input: { code: string; redirectUri: string }): Promise<Grant> {
+export async function redeem(site: string, input: { code: string; redirectUri: string; client?: Client }): Promise<Grant> {
   const method = 'oauth.v2.access';
-  const answer = await call(settings, method, { code: input.code, redirect_uri: input.redirectUri });
+  if (!input.client) throw new Error('Slack signs in only with an app someone set up.');
+  const answer = await call(site, method, { code: input.code, redirect_uri: input.redirectUri }, { client: input.client });
   if (answer.is_enterprise_install === true) throw new SlackRefused(method, 'enterprise_install');
   const user = answer.authed_user;
   const team = (answer.team as { id?: unknown } | null | undefined)?.id;
@@ -187,9 +212,9 @@ export async function redeem(settings: SlackSettings, input: { code: string; red
  * Whether the token Homing kept still works, as Slack says, and the same token for another day. Any
  * refusal means the account needs its owner to sign in again, such as once they removed the app.
  */
-export async function refresh(settings: SlackSettings, kept: string): Promise<Tokens> {
+export async function refresh(site: string, kept: string): Promise<Tokens> {
   try {
-    await call(settings, 'auth.test', {}, { token: kept });
+    await call(site, 'auth.test', {}, { token: kept });
   } catch (error) {
     if (error instanceof SlackRefused) throw new SlackRefused('auth.test', error.code, { signInAgain: true });
     throw error;
@@ -197,23 +222,27 @@ export async function refresh(settings: SlackSettings, kept: string): Promise<To
   return forADay(kept);
 }
 
+/** A workspace's host as Slack gives it, such as acme.slack.com: only ASCII letters, digits, dots and hyphens, ending in slack.com. */
+const slackHost = /^(?:[a-z0-9-]+\.)+slack\.com$/;
+
 /**
  * Who the account is, as Slack says: its workspace's host as its address, such as acme.slack.com, and
- * the person's name, once one list of their conversations shows reading works. It reads no message.
+ * the person's name, once one list of their conversations shows reading works. It reads no message. A
+ * host that isn't one of Slack's own is no answer.
  */
-async function accountOf(settings: SlackSettings, grant: Grant): Promise<{ address: string; name: string | null }> {
+async function accountOf(site: string, grant: Grant): Promise<{ address: string; name: string | null }> {
   const token = grant.tokens.access;
-  const who = await call(settings, 'auth.test', {}, { token });
+  const who = await call(site, 'auth.test', {}, { token });
   if (who.team_id !== grant.tenant || who.user_id !== grant.account) throw new SlackUnreachable('auth.test');
-  const address = typeof who.url === 'string' && URL.canParse(who.url) ? new URL(who.url).host : '';
-  if (!address) throw new SlackUnreachable('auth.test');
+  const host = typeof who.url === 'string' ? /^https:\/\/([^/?#]+)\/?$/.exec(who.url)?.[1]?.toLowerCase() : undefined;
+  if (!host || !slackHost.test(host) || host.length > 253) throw new SlackUnreachable('auth.test');
   const [me] = await Promise.all([
-    call(settings, 'users.info', { user: grant.account }, { token }),
-    call(settings, 'users.conversations', { types: 'public_channel,private_channel,mpim,im', limit: '1' }, { token }).then((body) => {
+    call(site, 'users.info', { user: grant.account }, { token }),
+    call(site, 'users.conversations', { types: 'public_channel,private_channel,mpim,im', limit: '1' }, { token }).then((body) => {
       if (!Array.isArray(body.channels)) throw new SlackUnreachable('users.conversations');
     }),
   ]);
-  return { address, name: personIn(me.user)?.name ?? null };
+  return { address: host, name: personIn(me.user)?.name ?? null };
 }
 
 /** A message's id in Homing: its conversation, and its ts, after its thread's for a reply, such as C07A1B2C3/1796389320.000100. */
@@ -297,7 +326,7 @@ interface Using {
   mention(id: string): Promise<Remembered | null>;
 }
 
-async function usingSlack(settings: SlackSettings, access: Access, memory: Map<string, Known>): Promise<Using> {
+async function usingSlack(site: string, access: Access, memory: Map<string, Known>): Promise<Using> {
   const token = await access.token();
   // Every request of the use goes through here: at most so many, and so many at once, each waiting for its turn.
   let asked = 0;
@@ -308,7 +337,7 @@ async function usingSlack(settings: SlackSettings, access: Access, memory: Map<s
     if (running < atOnce) running++;
     else await new Promise<void>((resolve) => waiting.push(resolve));
     try {
-      return await call(settings, method, args, { token, signal: access.signal });
+      return await call(site, method, args, { token, signal: access.signal });
     } finally {
       // The turn goes to whoever waits longest, or is free again.
       const next = waiting.shift();
@@ -699,20 +728,20 @@ export function readable(text: string, names: Names): string {
 }
 
 /**
- * Calls one of Slack's Web API methods, as the account with its token, or as this Homing's app with
- * its client id and secret. Arguments go as a form, which every method takes, since some take
- * nothing else and ignore a JSON body. Slack refuses with a 200 and ok false. A 429 says how long to
- * wait; anything else but a 200, such as an HTML page with a 5xx, a body that isn't a JSON object, or
- * ok false with an error of Slack's own trouble, is no answer, never a refusal or an empty list. Its
- * answer is never logged, and nor is the request.
+ * Calls one of Slack's Web API methods, as the account with its token, or as an app with its client
+ * id and secret. Arguments go as a form, which every method takes, since some take nothing else and
+ * ignore a JSON body. Slack refuses with a 200 and ok false. A 429 says how long to wait; anything
+ * else but a 200, such as an HTML page with a 5xx, a body that isn't a JSON object, or ok false with
+ * an error of Slack's own trouble, is no answer, never a refusal or an empty list. Its answer is never
+ * logged, and nor is the request.
  */
-async function call(settings: SlackSettings, method: string, args: Record<string, string>, { token, signal }: { token?: string; signal?: AbortSignal } = {}): Promise<Record<string, unknown>> {
+async function call(site: string, method: string, args: Record<string, string>, { token, client, signal }: { token?: string; client?: Client; signal?: AbortSignal }): Promise<Record<string, unknown>> {
   let response: Response;
   let text: string;
   try {
-    const authorization = token ? `Bearer ${token}` : `Basic ${Buffer.from(`${encodeURIComponent(settings.clientId)}:${encodeURIComponent(settings.clientSecret)}`).toString('base64')}`;
+    const authorization = token ? `Bearer ${token}` : `Basic ${Buffer.from(`${encodeURIComponent(client?.id ?? '')}:${encodeURIComponent(client?.secret ?? '')}`).toString('base64')}`;
     // The whole answer, within Homing's time limit and ten seconds.
-    response = await fetch(new URL(`/api/${method}`, settings.site), {
+    response = await fetch(new URL(`/api/${method}`, site), {
       method: 'POST',
       headers: { authorization, 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
       body: new URLSearchParams(args),

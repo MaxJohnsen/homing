@@ -1,5 +1,5 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronRight, Lock, Plug } from 'lucide-react';
+import { useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { ArrowUpRight, ChevronRight, ExternalLink, Lock, Plug } from 'lucide-react';
 import { cn } from 'cn';
 import { RadioCards } from '@/components/radio-cards';
 import { focusRing, wrapsLabel } from '@/components/screen';
@@ -7,30 +7,43 @@ import { ServiceMark } from '@/components/service-mark';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import type { CatalogEntry, ListedYours, StartStep } from '@/lib/catalog';
+import type { CatalogEntry, ListedYours, OwnApp, OwnApps, StartStep } from '@/lib/catalog';
 import { nameOf, spaceNamed, type ConnectionNotice, type ServiceSignIn } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { StartedIn } from '@/screens/catalog';
 import { Notice, notices, serviceNotices } from '@/screens/connection-parts';
 
-/** Starts connecting, with what the page chose: a region, whether to let Homing act, another account, or an address and your name for it. */
-export type Start = (body: Record<string, unknown>) => Promise<StartStep>;
+/**
+ * Starts connecting, with what the page chose: a region, whether to let Homing act, another account,
+ * one of your apps there, by the workspace it's for, or one you just set up, or an address and your
+ * name for it.
+ */
+export type Start = (body: Record<string, unknown>, at?: string) => Promise<StartStep>;
+
+/** Forgets an app you set up at a service, such as Slack, or says why not. Connections made with it stay. */
+export type Forget = (registration: string) => Promise<string | undefined>;
 
 /**
  * Connecting a service in Homing's list: a decision under its mark, "Connect Linear to Homing?", with
  * what your assistant can then do, where you'll sign in and through what, what the service asks of
- * you first, and "Only for me". Microsoft 365 asks what Homing may do there, and a service with
- * servers by region which is yours. Yours there already are listed first, since this connects
- * another. When the service's server names another sign-in page than Homing's list has, nothing
- * opens until you've seen it. Back from the service with nothing connected, a line at the top says why.
+ * you first, and "Only for me". Microsoft 365 asks what Homing may do there, a service with servers
+ * by region which is yours, and one where you set up the app Homing signs in as, such as Slack, which
+ * of your apps, or to set one up. Yours there already are listed first, since this connects another.
+ * When the service's server names another sign-in page than Homing's list has, nothing opens until
+ * you've seen it. Back from the service with nothing connected, a line at the top says why.
  */
-export function AddConnection({ entry, space, notice, start, initial }: {
+export function AddConnection({ entry, space, notice, at, start, forget, initial, settingUp: initialSettingUp }: {
   entry: CatalogEntry;
   space?: StartedIn;
   notice?: ConnectionNotice;
+  /** With an app you set up, the workspace it's for, where the line said on coming back can name it. */
+  at?: string;
   start?: Start;
+  forget?: Forget;
   /** What starting came to, as a sample shows it. */
   initial?: StartStep;
+  /** Setting up an app, open, with what's pasted, as a sample shows it. */
+  settingUp?: { clientId: string; clientSecret: string };
 }) {
   const regions = entry.servers.filter((server) => server.region);
   const [region, setRegion] = useState(regions[0]?.region?.id);
@@ -41,21 +54,27 @@ export function AddConnection({ entry, space, notice, start, initial }: {
   const server = entry.servers.find((one) => !one.region || one.region.id === region) ?? entry.servers[0];
   const host = server?.server.split('/')[0];
   const inSpace = space ? `?space=${space.id}` : '';
-  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? entry.name : entry.vendor)[notice]);
+  const own = entry.byPerson;
+  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? entry.name : entry.vendor, undefined, undefined, undefined, own ? { words: ownWords(own), at } : undefined)[notice]);
   const another = entry.yours.length > 0;
+  const [setUp, setSetUp] = useState(initialSettingUp);
 
-  const go = async () => {
+  const go = async (chosen: Record<string, unknown> = {}, workspace?: string) => {
     if (!start) return;
     setBusy(true);
     setStep(undefined);
-    const answer = await start({ entry: entry.id, ...(region && { region }), ...(act === 'act' && { act: true }), ...(service && another && { another: true }) });
+    const answer = await start({ entry: entry.id, ...(region && { region }), ...(act === 'act' && { act: true }), ...(service && another && { another: true }), ...chosen }, workspace);
     // On its way to the service's page, the page stays busy until it's gone.
     if ('going' in answer) return;
     setBusy(false);
     setStep(answer);
   };
   const moved = step && 'signIn' in step ? step.signIn : undefined;
-  const problem = step && 'problem' in step ? step.problem.message : undefined;
+  const problemOf = step && 'problem' in step ? step.problem : undefined;
+  // What you pasted to set up an app is said under its field.
+  const pasted = problemOf?.field === 'clientId' || problemOf?.field === 'clientSecret' ? problemOf : undefined;
+  const problem = pasted ? undefined : problemOf?.message;
+  const cancel = <Link href={`/connections/add${inSpace}`} className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), 'h-11 text-base sm:px-5')}>Cancel</Link>;
 
   return (
     <Decision mark={<ServiceMark provider={entry.connector} mark={entry.mark} name={entry.name} size="lg" />} notice={shown && <Notice shown={shown} />}>
@@ -75,6 +94,24 @@ export function AddConnection({ entry, space, notice, start, initial }: {
             { value: 'read', label: 'Only read my mail', detail: 'Homing reads your mail, and changes nothing.' },
             { value: 'act', label: 'Also act for me', detail: 'Homing may also read and change your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.' },
           ]}
+        />
+      )}
+      {own && (
+        <OwnAppChoices
+          entry={entry}
+          own={own}
+          busy={busy}
+          signIn={(app) => go({ registration: app.id }, app.address ?? undefined)}
+          forget={forget}
+          setUp={setUp}
+          open={() => setSetUp({ clientId: '', clientSecret: '' })}
+          close={() => {
+            setSetUp(undefined);
+            setStep(undefined);
+          }}
+          change={setSetUp}
+          submit={() => setUp && go({ clientId: setUp.clientId, clientSecret: setUp.clientSecret })}
+          problem={pasted}
         />
       )}
       {regions.length > 0 && (
@@ -99,11 +136,21 @@ export function AddConnection({ entry, space, notice, start, initial }: {
       {another && <YoursThere entry={entry} />}
       {moved ? (
         <SignInElsewhere signIn={moved} said={`${entry.name}’s server now says you sign in at`} cancel={() => setStep(undefined)} />
+      ) : own ? (
+        // Signing in with one of your apps is on its row; with one you set up here, it ends the steps.
+        <Actions
+          cancel={cancel}
+          main={setUp && (
+            <Button type="submit" form="own-app" size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy || !start || !setUp.clientId.trim() || !setUp.clientSecret.trim()}>
+              Sign in at {entry.vendor}<ArrowUpRight data-icon="inline-end" />
+            </Button>
+          )}
+        />
       ) : (
         <Actions
-          cancel={<Link href={`/connections/add${inSpace}`} className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), 'h-11 text-base sm:px-5')}>Cancel</Link>}
+          cancel={cancel}
           main={
-            <Button size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy || !start} onClick={go}>
+            <Button size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy || !start} onClick={() => go()}>
               Sign in at {service ? server?.signIn : entry.vendor}<ArrowUpRight data-icon="inline-end" />
             </Button>
           }
@@ -132,7 +179,7 @@ function signInSaid(entry: CatalogEntry, host: string | undefined): ReactNode {
   }
   const page = <strong className="font-semibold">{entry.vendor}’s own page</strong>;
   if (entry.connector === 'microsoft') return <>You’ll sign in on {page}, with a work or personal account. Homing never sees your password.</>;
-  if (entry.connector === 'slack') return <>You’ll sign in on {page}, in the workspace this Homing’s Slack app is for. Homing never sees your password.</>;
+  if (entry.byPerson) return <>You’ll sign in on {page}, with an app of yours made in your {entry.byPerson.tenant.one}. Homing never sees your password.</>;
   if (entry.chosen.length) return <>You’ll sign in on {page}, then add the {entry.chosen[0].places} Homing may read, each to the space it’s for. Homing never sees your password.</>;
   return <>You’ll sign in on {page}. Homing never sees your password.</>;
 }
@@ -142,6 +189,202 @@ function nextSaid(entry: CatalogEntry, space?: StartedIn): string {
   const here = space && spaceNamed(space);
   if (entry.chosen.length) return `Next, you add the ${entry.chosen[0].places} Homing may read${here ? ` in ${here}` : ''}.`;
   return here ? `It will be used in ${here}.` : 'Next, you choose the spaces to use it in.';
+}
+
+/** A service's words for the app you set up there, for what's said on coming back. */
+const ownWords = (own: OwnApps) => ({ tenant: own.tenant, clientId: own.setUp.clientId, clientSecret: own.setUp.clientSecret });
+
+/**
+ * At a service where you set up the app Homing signs in as, such as Slack, the step before signing
+ * in: your apps there, each by the workspace it's for, or waiting for its first sign-in, with Sign in
+ * and Forget; and setting one up for another workspace, in three numbered steps opened in place: on
+ * the service's own page, with everything filled in, in a new tab; copying back what identifies it,
+ * which Homing checks only for its shape and keeps sealed; and signing in with it, the page's main
+ * action, which saves it and goes there in one go. Every word is the service's own.
+ */
+function OwnAppChoices({ entry, own, busy, signIn, forget, setUp, open, close, change, submit, problem }: {
+  entry: CatalogEntry;
+  own: OwnApps;
+  busy: boolean;
+  signIn: (app: OwnApp) => void;
+  forget?: Forget;
+  setUp?: { clientId: string; clientSecret: string };
+  open: () => void;
+  close: () => void;
+  change: (setUp: { clientId: string; clientSecret: string }) => void;
+  submit: () => void;
+  problem?: { field?: string; message: string };
+}) {
+  const opener = useRef<HTMLButtonElement>(null);
+  const tenant = own.tenant.one;
+  const title = `Set up ${entry.name} for ${own.registrations.length ? 'another' : 'a'} ${tenant}`;
+  return (
+    <div className="flex flex-col gap-3">
+      {own.registrations.length > 0 && (
+        <div role="group" aria-labelledby="own-apps" className="flex flex-col gap-2">
+          <p id="own-apps" className="text-base font-semibold">Your {entry.name} apps</p>
+          <ul className="flex flex-col gap-2">
+            {own.registrations.map((app) => <OwnAppRow key={app.id} entry={entry} tenant={tenant} app={app} busy={busy} signIn={() => signIn(app)} forget={forget} />)}
+          </ul>
+        </div>
+      )}
+      {setUp ? (
+        <SetUpSteps
+          entry={entry}
+          own={own}
+          title={title}
+          busy={busy}
+          setUp={setUp}
+          change={change}
+          submit={submit}
+          problem={problem}
+          cancel={() => {
+            close();
+            requestAnimationFrame(() => opener.current?.focus());
+          }}
+        />
+      ) : (
+        <Button ref={opener} variant="outline" size="lg" className={cn(wrapsLabel, 'min-h-11 w-full text-base sm:w-fit sm:px-5')} disabled={busy} onClick={open}>
+          {title}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * An app you set up, by the workspace it's for, or waiting for its first sign-in, with Sign in and
+ * Forget. Forgetting asks first, in place, saying your connection stays.
+ */
+function OwnAppRow({ entry, tenant, app, busy, signIn, forget }: { entry: CatalogEntry; tenant: string; app: OwnApp; busy: boolean; signIn: () => void; forget?: Forget }) {
+  const [forgetting, setForgetting] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const opener = useRef<HTMLButtonElement>(null);
+  const { address } = app;
+  const stop = () => {
+    setForgetting(false);
+    requestAnimationFrame(() => opener.current?.focus());
+  };
+  return (
+    <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+        <div className="flex min-w-0 flex-1 basis-56 flex-col gap-0.5">
+          <span className="text-base font-semibold [overflow-wrap:anywhere]">{address ?? `Your ${entry.name} app`}</span>
+          <span className="text-sm text-pretty text-muted-foreground">
+            {app.waiting
+              ? `Waiting for your first sign-in. If your ${tenant} approves apps first, ${entry.vendor} sent its owners a request: sign in once they approve.`
+              : `Set up by you. If you delete the app in ${entry.vendor}, forget it here too.`}
+          </span>
+        </div>
+        {!forgetting && (
+          <div className="flex gap-2">
+            <Button ref={opener} variant="outline" size="sm" disabled={busy || working || !forget} onClick={() => setForgetting(true)}>Forget</Button>
+            <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={busy || working} onClick={signIn}>Sign in<ArrowUpRight data-icon="inline-end" /></Button>
+          </div>
+        )}
+      </div>
+      {forgetting && forget && (
+        <div role="group" aria-label={`Forget ${address ?? `your ${entry.name} app`}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
+          <p className="text-sm text-pretty">
+            {address
+              ? `Homing forgets the app for ${address}. Your connection made with it stays, and works until ${entry.vendor} stops it. To sign in there again, set up ${entry.name} for the ${tenant} again.`
+              : `Homing forgets this app. To connect, set up ${entry.name} for your ${tenant} again.`}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={working} autoFocus onClick={stop}>Keep it</Button>
+            <Button variant="destructive" size="sm" disabled={working} onClick={async () => {
+              setWorking(true);
+              const answer = await forget(app.id);
+              // Forgotten, the row goes once the list is read again.
+              setWorking(false);
+              setProblem(answer);
+              if (answer) stop();
+            }}>Forget the app</Button>
+          </div>
+        </div>
+      )}
+      {problem && <FieldError>{problem}</FieldError>}
+    </li>
+  );
+}
+
+/** Setting up an app at the service, in three numbered steps, in place, the third the page's main action. */
+function SetUpSteps({ entry, own, title, busy, setUp, change, submit, cancel, problem }: {
+  entry: CatalogEntry;
+  own: OwnApps;
+  title: string;
+  busy: boolean;
+  setUp: { clientId: string; clientSecret: string };
+  change: (setUp: { clientId: string; clientSecret: string }) => void;
+  submit: () => void;
+  cancel: () => void;
+  problem?: { field?: string; message: string };
+}) {
+  const words = own.setUp;
+  const step = 'flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-sm font-semibold text-primary-ink';
+  const field = (name: 'clientId' | 'clientSecret') => ({
+    id: `own-app-${name}`,
+    invalid: problem?.field === name || undefined,
+    said: problem?.field === name ? <FieldError id={`own-app-${name}-problem`}>{problem.message}</FieldError> : null,
+    describedBy: problem?.field === name ? `own-app-${name}-problem` : undefined,
+  });
+  const [id, secret] = [field('clientId'), field('clientSecret')];
+  return (
+    <form
+      id="own-app"
+      role="group"
+      aria-label={title}
+      className="flex flex-col gap-5 rounded-xl bg-muted p-4"
+      noValidate
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault();
+        submit();
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <p className="min-w-0 text-base font-semibold">{title}</p>
+        <Button type="button" variant="ghost" size="sm" className="-mt-0.5 shrink-0" disabled={busy} onClick={cancel}>Close</Button>
+      </div>
+      <ol className="flex flex-col gap-5">
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>1</span>
+          <div className="flex min-w-0 flex-col gap-2">
+            <span className="text-base font-semibold">Create the app in {entry.vendor}.</span>
+            <span className="text-sm text-pretty text-muted-foreground">
+              {entry.vendor} opens with everything filled in. Choose your {own.tenant.one} and press Create. You need to be a full member there, not a guest.
+            </span>
+            <a href={words.page} target="_blank" rel="noreferrer" className={cn('inline-flex w-fit items-center gap-1.5 rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
+              Open {entry.vendor}<ExternalLink aria-hidden="true" className="size-4" />
+            </a>
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>2</span>
+          <div className="flex min-w-0 flex-1 flex-col gap-3">
+            <span className="text-base font-semibold">Under {words.where}, copy these here.</span>
+            <Field data-invalid={id.invalid}>
+              <FieldLabel htmlFor={id.id}>{words.clientId}</FieldLabel>
+              <Input id={id.id} autoComplete="off" spellCheck={false} className="h-11 bg-card" value={setUp.clientId} maxLength={200} onChange={(event) => change({ ...setUp, clientId: event.target.value })} aria-invalid={id.invalid} aria-describedby={id.describedBy} disabled={busy} />
+              {id.said}
+            </Field>
+            <Field data-invalid={secret.invalid}>
+              <FieldLabel htmlFor={secret.id}>{words.clientSecret}</FieldLabel>
+              <Input id={secret.id} type="password" autoComplete="off" spellCheck={false} className="h-11 bg-card" value={setUp.clientSecret} maxLength={200} onChange={(event) => change({ ...setUp, clientSecret: event.target.value })} aria-invalid={secret.invalid} aria-describedby={secret.describedBy} disabled={busy} />
+              {secret.said}
+            </Field>
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>3</span>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="text-base font-semibold">Sign in at {entry.vendor}.</span>
+            <span className="text-sm text-pretty text-muted-foreground">Only you can use this app.</span>
+          </div>
+        </li>
+      </ol>
+    </form>
+  );
 }
 
 /** Yours at the service already, each opening its page, above saying this connects another. */

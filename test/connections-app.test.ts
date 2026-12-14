@@ -13,6 +13,7 @@ import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { createPage, readItem, writeItem } from '../src/knowledge.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
+import { setUpPage } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
@@ -542,16 +543,25 @@ test('an export holds nothing of a connection', async () => {
 });
 
 test('without Microsoft set up, whoever looks after Homing is told, and nobody is offered what can’t work', async () => {
-  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, slack: null, logRequests: false });
+  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, logRequests: false });
   try {
     const dan = await member(plain.url, 'Dan');
     const eve = await member(plain.url, 'Eve');
     await admin`update people set instance_admin = true where id = ${dan.id}`;
-    const forDan = (await dan.browser.json('/api/catalog')).body as { entries: { id: string }[]; notSetUp: string[] };
-    const forEve = (await eve.browser.json('/api/catalog')).body as { entries: { id: string }[]; notSetUp: string[] };
-    // Only services, by their MCP servers, which need nothing set up; whoever looks after Homing is told which show once it's set up for them.
-    for (const listed of [forDan, forEve]) assert.ok(!listed.entries.some((entry) => ['microsoft-365', 'slack', 'github'].includes(entry.id)));
-    assert.ok(forDan.notSetUp.includes('Microsoft 365'), JSON.stringify(forDan.notSetUp));
+    type Listed = { entries: { id: string; byPerson: unknown }[]; notSetUp: string[] };
+    const forDan = (await dan.browser.json('/api/catalog')).body as Listed;
+    const forEve = (await eve.browser.json('/api/catalog')).body as Listed;
+    // Only Slack, whose app each person sets up, and services, by their MCP servers, which need nothing set up; whoever looks
+    // after Homing is told which show once it's set up for them.
+    const slack = {
+      tenant: { one: 'workspace', many: 'workspaces' },
+      registrations: [],
+      setUp: { page: setUpPage(plain.url).toString(), clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' },
+    };
+    for (const listed of [forDan, forEve]) {
+      assert.deepEqual(listed.entries.filter((entry) => ['microsoft-365', 'slack', 'github'].includes(entry.id)).map((entry) => [entry.id, entry.byPerson]), [['slack', slack]]);
+    }
+    assert.ok(forDan.notSetUp.includes('Microsoft 365') && !forDan.notSetUp.includes('Slack'), JSON.stringify(forDan.notSetUp));
     assert.deepEqual(forEve.notSetUp, []);
     const started = await startConnecting(eve, 'microsoft-365', eve.personalSpaceId);
     assert.equal(started.status, 404);

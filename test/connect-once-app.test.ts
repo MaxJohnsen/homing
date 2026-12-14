@@ -360,7 +360,7 @@ test('a listed service whose server names another sign-in page than Homing’s l
 });
 
 test('on a Homing without Microsoft set up, Homing’s list has no Microsoft 365, and starting it is refused', async () => {
-  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, slack: null, guard, catalog: listing(), logRequests: false });
+  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, catalog: listing(), logRequests: false });
   try {
     const [dan, eve] = [await member(plain.url, 'Dan'), await member(plain.url, 'Eve')];
     await admin`update people set instance_admin = true where id = ${dan.id}`;
@@ -368,12 +368,13 @@ test('on a Homing without Microsoft set up, Homing’s list has no Microsoft 365
     const forEve = (await eve.browser.json('/api/catalog')).body;
     for (const listed of [forDan, forEve]) {
       const ids = listed.entries.map((entry: { id: string }) => entry.id);
-      assert.deepEqual(['microsoft-365', 'slack', 'github'].filter((id) => ids.includes(id)), []);
+      // Slack needs nothing set up, since each person sets up its app.
+      assert.deepEqual(['microsoft-365', 'slack', 'github'].filter((id) => ids.includes(id)), ['slack']);
       assert.ok(ids.includes('linear'));
       assert.ok(!listed.starts.includes('microsoft-365'));
     }
     // Whoever looks after Homing is told which show once it's set up for them; nobody else is offered anything that can't work.
-    assert.deepEqual([forDan.notSetUp, forEve.notSetUp], [['Microsoft 365', 'Slack', 'GitHub'], []]);
+    assert.deepEqual([forDan.notSetUp, forEve.notSetUp], [['Microsoft 365', 'GitHub'], []]);
     const started = await eve.browser.json('/api/connections/start', { entry: 'microsoft-365' });
     assert.deepEqual([started.status, started.body], [404, { message: 'That service isn’t one this Homing connects.' }]);
   } finally {
