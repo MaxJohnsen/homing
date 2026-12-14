@@ -125,7 +125,7 @@ Revoking an account in Homing deletes Homing's sign-in for it. Someone who also 
 
 ## Slack
 
-Nothing to set up. People set up Slack for their own workspace when they add Slack in Connections: Homing opens Slack's page for creating an app, filled in for this Homing, and they paste back its Client ID and Client Secret, which Homing keeps sealed. One app serves a workspace, made there, since Slack limits an app outside the workspace it was made in to one request a minute. `HOMING_URL` must be the address people reach Homing at: it's the app's redirect address, and the app's description names its host, so a workspace's owners see which Homing it's for.
+Nothing to set up. People set up Slack for their own workspace when they add Slack in Connections: Homing opens Slack's page for creating an app, filled in for this Homing, and they paste back its Client ID and Client Secret, which Homing keeps sealed. An app is for one workspace, the one it was made in, since Slack limits an app outside the workspace it was made in to one request a minute. `HOMING_URL` must be the address people reach Homing at: it's the app's redirect address, and the app's description names its host, so a workspace's owners see which Homing it's for.
 
 Homing uses the app as the person who connected: it reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events. Its manifest holds every permission Homing's Slack support will use, and Homing asks each person only for what it uses so far: reading messages, and people's names.
 

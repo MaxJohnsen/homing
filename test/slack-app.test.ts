@@ -1226,6 +1226,9 @@ describe('setting up Slack for a workspace from Homing’s list', () => {
       ...['expired', 'app'].map((outcome) => `/connections/add/slack?connection=${outcome}&space=${space}`),
     ]);
     for (const path of [`/api/spaces/${space}/connections`, '/api/catalog', `/api/catalog?space=${space}`, '/api/connections', '/api/waiting']) await ask(path);
+    const { connections } = await ask('/api/connections');
+    assert.ok(connections.length > 0);
+    for (const { id } of connections) await ask(`/api/connections/${id}`);
     // In the database, the one column it's in is the sealed one, where it doesn't open without Homing's secret.
     const columns = await admin<{ schema: string; table: string; column: string; type: string }[]>`
       select c.table_schema as schema, c.table_name as table, c.column_name as column, c.data_type as type
@@ -1393,5 +1396,25 @@ describe('setting up Slack for a workspace from Homing’s list', () => {
     const read = await claude.call('read', { ref: `slack:${place}:${channel}/${ts}` });
     assert.ok(!read.failed && read.text.includes('Launch is on Monday.'), read.text);
     await claude.close();
+  });
+
+  test('colleagues in one workspace each keep their own app, and one pasting the other’s Client ID changes nothing of theirs', async () => {
+    const [ana, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
+    const workspace = slack.workspace('shared');
+    const people = { ana: slack.person(workspace, 'Ana Berg'), cara: slack.person(workspace, 'Cara Lund') };
+    const anas = await setUpSlack(slack, ana.browser, ana.personalSpaceId, workspace);
+    assert.equal(await back(ana, slack.signIn(anas.url, people.ana)), `/spaces/${ana.personalSpaceId}/connections?connection=connected`);
+    const [anasApp] = await registrationsOf(ana);
+    // Cara's first sign-in with her own app for the same workspace leaves Ana's app as it was.
+    const caras = await setUpSlack(slack, cara.browser, cara.personalSpaceId, workspace);
+    assert.equal(await back(cara, slack.signIn(caras.url, people.cara)), `/spaces/${cara.personalSpaceId}/connections?connection=connected`);
+    assert.deepEqual(await listed(ana), [{ id: anasApp, address: 'shared.slack.com', waiting: false }]);
+    // Ana's Client ID is in every link to sign in with her app. Cara pasting it keeps an app of Cara's, and Ana's secret stays hers.
+    const pasted = await startConnecting(cara, 'slack', undefined, { clientId: anas.app.clientId, clientSecret: 'f'.repeat(32) });
+    assert.equal(pasted.status, 200, JSON.stringify(pasted.body));
+    assert.equal((await registrationsOf(cara)).length, 2);
+    const again = await startConnecting(ana, 'slack', undefined, { registration: anasApp });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.match((await back(ana, slack.signIn(again.body.url, people.ana))) ?? '', /^\/connections\/[0-9a-f-]+\/where$/);
   });
 });
