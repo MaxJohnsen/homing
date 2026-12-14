@@ -412,6 +412,31 @@ test('a kind without parts gives no answer to in: Ledger is asked nothing, and i
   await close(setup);
 });
 
+test('a place given as the start of its emails’ references is that place, only as its own connector’s and only for its owner', async () => {
+  const setup = await world();
+  const { places, company, mail, claude, carasClaude } = setup;
+  const mailbox = `microsoft:${places.mailbox}`;
+  // Where, days and words, each as place:… gives them.
+  for (const input of [{ in: 'inbox' }, { from: '2026-12-02' }, { query: 'budget' }]) {
+    const given = await claude.call('search', { ...input, place: mailbox });
+    assert.ok(!given.failed, given.text);
+    assert.deepEqual(given, await claude.call('search', { ...input, place: `place:${places.mailbox}` }), JSON.stringify(input));
+  }
+  assert.deepEqual(idsOf((await claude.call('search', { in: 'inbox', place: mailbox })).text), [mail.offer, mail.banner, mail.invoice, mail.budget]);
+
+  // Another connector's start, a place of another connector's, one that isn't there, and Ana's mailbox for Cara, are none of them.
+  const asked = microsoft.asked.graph;
+  const none = { failed: true, text: 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….' };
+  for (const place of [`ledger:${places.mailbox}`, `slack:${places.mailbox}`, `elsewhere:${places.mailbox}`, `microsoft:${company}`, `microsoft:${crypto.randomUUID()}`]) {
+    assert.deepEqual(await claude.call('search', { in: 'inbox', place }), none, place);
+    assert.deepEqual(await claude.call('search', { from: '2026-12-02', place }), none, place);
+  }
+  assert.deepEqual(await carasClaude.call('search', { in: 'inbox', place: mailbox }), none);
+  assert.deepEqual(await carasClaude.call('search', { from: '2026-12-02', place: mailbox }), none);
+  assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+  await close(setup);
+});
+
 test('in goes alone, with words, days, a space or a place; with known, or place beside space, it’s refused', async () => {
   const setup = await world();
   const { acme, places, mail, claude } = setup;

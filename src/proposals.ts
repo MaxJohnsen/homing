@@ -1372,6 +1372,16 @@ export async function openProposals(s: Session, spaceId: string): Promise<Propos
   `;
 }
 
+/** Of these drafts, those an email of the person's that waits for them to send holds, each with that proposal's id. */
+export async function sendsOfDrafts(s: Session, drafts: string[]): Promise<Map<string, string>> {
+  if (drafts.length === 0) return new Map();
+  const rows = await s.tx<{ id: string; draft: string }[]>`
+    select id, change -> 'mail' ->> 'draft' as draft from proposals
+    where ${yours(s)} and action = 'send' and state = 'open' and expires_at > now() and change -> 'mail' ->> 'draft' in ${s.tx(drafts)}
+  `;
+  return new Map(rows.map((row) => [row.draft, row.id]));
+}
+
 /**
  * The person's own proposals and requests still waiting whose words match: the rule, space, person,
  * item, task or page they're about, and why. Optionally within a space and the spaces below it.

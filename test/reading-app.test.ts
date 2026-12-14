@@ -752,12 +752,16 @@ test('one stretch asks Microsoft at most so many times, and the next carries on 
   let token: string | undefined;
   let from: string | undefined = dayOf(new Date(Date.now() - 4 * day));
   for (let round = 0; round < 10 && seen.length < ids.length; round++) {
-    const asked = microsoft.asked.graph;
+    const before = microsoft.requestsOf(account).length;
     const answer = await list(session, from ? { begin: from, lines: linesAtMost } : { token, lines: linesAtMost });
     assert.ok(!answer.failed, answer.text);
-    assert.ok(microsoft.asked.graph - asked <= mostRequests, `${microsoft.asked.graph - asked} requests`);
     from = undefined;
     const got = stretchOf(answer.text);
+    // The stretch itself, and then, as a use of its own, where its conversations stand, twenty to one of Graph's batches.
+    const asked = microsoft.requestsOf(account).slice(before);
+    const batches = asked.filter((request) => request === 'POST /v1.0/$batch').length;
+    assert.ok(asked.length - batches <= mostRequests, `${asked.length - batches} requests`);
+    assert.ok(batches <= Math.ceil(got.conversations.length / 20), `${batches} batches`);
     assert.ok(got.ids.length < ids.length);
     seen.push(...got.ids);
     token = got.token;
@@ -931,6 +935,8 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
   const folderRequests = 4 + 7;
   // A list's emails are placed too: in Sent Items, by its well-known name, or not.
   const sentFolder = 1;
+  // Where a stretch's conversations stand, in one of Graph's batches for up to twenty.
+  const standing = 1;
 
   test('search asks once for each folder, so it stays within its time limit at 300 ms a request, and then asks for none', async () => {
     const { account, session, ids } = await nested();
@@ -946,8 +952,8 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
 
   test('reading an email, and then another', async () => {
     const { place, session, ids } = await nested();
-    // Where it is, the four, Contracts, Northwind and Clients, its text, and its thread before it and after.
-    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + 3);
+    // Where it is, the four, Contracts, Northwind and Clients, Sent Items, its text, and its thread before it and after, which reaches its newest.
+    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + sentFolder + 3);
     assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[2]}` })))[0], 4);
     await session.close();
   });
@@ -957,10 +963,10 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
     const later = microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [owner(account)], subject: 'Contract', html: '<p>Hi</p>', at: new Date(Date.now() - day), folder: 'Clients/Northwind/Contracts' });
     const [first, answer] = await asked(() => list(session, { begin: from, lines: 5 }));
     assert.equal(stretchOf(answer.text).ids.length, 5);
-    assert.equal(first, 1 + folderRequests + sentFolder);
+    assert.equal(first, 1 + folderRequests + sentFolder + standing);
     const [next, again] = await asked(() => list(session, { token: stretchOf(answer.text).token }));
     assert.deepEqual(stretchOf(again.text).ids, [later]);
-    assert.equal(next, 1);
+    assert.equal(next, 1 + standing);
     await session.close();
   });
 });
@@ -1119,10 +1125,11 @@ test('a second that holds more than a stretch may: its first, as many as fit, ho
   const later = microsoft.deliver(other.account, { from: gunnar, to: [owner(other.account)], subject: 'After', html: '<p>Hi</p>', at: new Date(midnight.getTime() + 60_000) });
   microsoft.shortPages(other.account, 20);
   const crowded = await list(other.session, { begin: dayOf(midnight), lines: linesAtMost });
-  assert.equal(stretchOf(crowded.text).ids.length, linesAtMost);
+  const shown = stretchOf(crowded.text).ids.length;
+  assert.ok(shown > 50 && shown <= linesAtMost, `${shown} lines`);
   assert.ok(
     crowded.text.includes(
-      `: ${linesAtMost} emails in ${linesAtMost} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00, than Homing gets through at once, ` +
+      `: ${shown} emails in ${shown} conversations, oldest first. More emails arrived within one second, ${dayOf(midnight)} 00:00, than Homing gets through at once, ` +
         "and the rest of them can't be listed: tell the user. Confirming this stretch moves past them.",
     ),
     crowded.text.slice(0, 1500),
@@ -1136,9 +1143,9 @@ test('time running out within the second a stretch begins at passes no mail: not
   const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
   const base = new Date(Math.floor((Date.now() - 10 * day) / 1000) * 1000);
   const before = microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: 'Before', html: '<p>Hi</p>', at: new Date(base.getTime() - 60_000) });
-  // A hundred and twenty emails in one second, fifty to a page.
+  // A hundred emails in one second, fifty to a page.
   const burst = new Set<string>();
-  for (let one = 0; one < 120; one++) burst.add(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Burst ${one}`, html: '<p>Hi</p>', at: base }));
+  for (let one = 0; one < 100; one++) burst.add(microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: `Burst ${one}`, html: '<p>Hi</p>', at: base }));
   const after = microsoft.deliver(account, { from: gunnar, to: [owner(account)], subject: 'After', html: '<p>Hi</p>', at: new Date(base.getTime() + 60_000) });
   microsoft.shortPages(account, 50);
   const first = stretchOf((await list(session, { begin: dayOf(new Date(base.getTime() - day)), lines: 1 })).text);

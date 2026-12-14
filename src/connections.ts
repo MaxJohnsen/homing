@@ -430,12 +430,23 @@ async function refreshed(broker: Broker, person: string, connectionId: string, {
   return { token: fresh.access };
 }
 
+/** Homing's time limit for one use: the signal it ends with, and when, in milliseconds since the epoch. */
+export interface TimeLimit {
+  signal: AbortSignal;
+  ends: number;
+}
+
+/** A time limit of so many milliseconds from now. */
+export function timeLimit(milliseconds: number): TimeLimit {
+  return { signal: AbortSignal.timeout(milliseconds), ends: Date.now() + milliseconds };
+}
+
 /**
- * Runs fn with access to the person's own connection: a token, taken when the connector asks for
- * it, after the use is recorded. When the system refuses a token before it expires, such as after
- * the person withdrew their consent, one new sign-in finds out whether it still works, and marks
- * the connection as needing attention if it doesn't. What an action acted on is added to its use
- * once the system did it.
+ * Runs fn with access to the person's own connection, within the time limit: a token, taken when
+ * the connector asks for it, after the use is recorded. When the system refuses a token before it
+ * expires, such as after the person withdrew their consent, one new sign-in finds out whether it
+ * still works, and marks the connection as needing attention if it doesn't. What an action acted on
+ * is added to its use once the system did it.
  */
 export async function using<T>(
   broker: Broker,
@@ -443,7 +454,7 @@ export async function using<T>(
   person: string,
   place: { connection: string; resource: string; neverRead?: NeverRead },
   use: Use | undefined,
-  signal: AbortSignal,
+  { signal, ends }: TimeLimit,
   fn: (access: Access) => Promise<T>,
 ): Promise<T> {
   const recorded = use && { ...use, id: randomUUID() };
@@ -453,6 +464,7 @@ export async function using<T>(
       resource: place.resource,
       connection: place.connection,
       signal,
+      left: () => Math.max(0, ends - Date.now()),
       neverRead: place.neverRead,
       // The renewal is part of the same use, which is already recorded.
       token: () => (token ??= accessToken(broker, person, place.connection, renew ? undefined : recorded, { renew, signal })),

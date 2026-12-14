@@ -172,7 +172,7 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const cards = new Set(options.cardClients ?? cardClients);
   const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? ((name, input) => askedOf(name, input, connectors)) });
   if (records === 'full') {
-    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 90 days.');
+    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 30 days.');
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.

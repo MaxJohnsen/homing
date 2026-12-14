@@ -639,6 +639,8 @@ test('an email shorter than a stretch reads whole, as it always has, and from a 
     text,
     '```',
     '',
+    'Where it stands: this email is the newest in the whole conversation, and the user sent nothing after it.',
+    '',
     'To keep something it says, `remember` it with this email\'s reference as a source: Homing keeps the sender, date, subject and the sentences with the words you quote from what its sender wrote.',
   ].join('\n');
   // From its first line, it's the whole email.

@@ -7,7 +7,7 @@
 // person without one, and only they set it, directly.
 
 import { randomBytes } from 'node:crypto';
-import { kindOf, type Broker } from './connections.ts';
+import { kindOf, timeLimit, type Broker } from './connections.ts';
 import { personOf, withPrincipal, type Session } from './db.ts';
 import { hides } from './framing.ts';
 import { imageTypeOf, signatureHtmlLength, signatureImages, signatureLength, type NoSignature, type Signature, type SignatureImage, type SignatureSuggested } from './mail.ts';
@@ -115,7 +115,7 @@ export async function suggestSignature(broker: Broker, person: string, placeId: 
   if (!connector?.ready || !kind?.signature) return { none: 'unreachable' };
   if (place.status === 'needs attention' || !grants(place, kind.needs)) return { none: 'sign in' };
   try {
-    const found = await asOwner(broker, connector, { person }, place, 'read', AbortSignal.timeout(15_000), (access) => kind.signature!(access));
+    const found = await asOwner(broker, connector, { person }, place, 'read', timeLimit(15_000), (access) => kind.signature!(access));
     return typeof found === 'string' ? { none: found } : found.text ? found : { none: 'none shared' };
   } catch (error) {
     // Said in the journal as reading would say it.
