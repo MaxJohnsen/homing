@@ -601,9 +601,12 @@ export async function movePage(s: Session, pageId: string, spaceId: string): Pro
   return movedFrom;
 }
 
-/** The person's latest move of a page, if they moved it: from where, by which assistant, and when. */
-export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string; agent: string | null; at: Date } | undefined> {
-  const [move] = await s.tx<{ movedFrom: string; agent: string | null; at: Date }[]>`
+/**
+ * The person's latest move of a page, if they moved it: from where, by which assistant, and when.
+ * From nowhere when the space it was in has since been deleted.
+ */
+export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string | null; agent: string | null; at: Date } | undefined> {
+  const [move] = await s.tx<{ movedFrom: string | null; agent: string | null; at: Date }[]>`
     select moved_from, agent, at from page_moves where page_id = ${pageId}::uuid order by at desc limit 1
   `;
   return move;

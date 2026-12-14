@@ -1555,7 +1555,7 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
       : []),
     ...(moved
       ? [
-          `Moved here from ${movedFrom ? `${spaceLabel(movedFrom)} (${ref('space', movedFrom.id)})` : moved.from ? "a space the user can't open" : 'being a space of its own'} ` +
+          `Moved here from ${movedFrom ? `${spaceLabel(movedFrom)} (${ref('space', movedFrom.id)})` : moved.from ? "a space the user can't open" : moved.fromDeleted ? 'a space that has since been deleted' : 'being a space of its own'} ` +
             `by ${mover}${moved.agent ? ` through ${moved.agent}` : ''} on ${when(moved.at, 'day')}.`,
         ]
       : []),
@@ -2052,7 +2052,7 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
       `${page.type ? `A ${page.type} page` : 'A page'} in ${space?.name} (${ref('page', page.id)})`,
       ...(page.archived ? [`Archived ${page.archived.since ? 'since' : 'on'} ${when(page.archived.at, 'day')}: no longer active, out of everyday context.`] : []),
       ...(moved
-        ? [`Moved here from ${movedFrom ? `${spaceLabel(movedFrom)} (${ref('space', movedFrom.id)})` : 'a space the user can no longer open'} by ${moved.agent ?? 'the user'} on ${when(moved.at, 'day')}.`]
+        ? [`Moved here from ${movedFrom ? `${spaceLabel(movedFrom)} (${ref('space', movedFrom.id)})` : moved.movedFrom ? 'a space the user can no longer open' : 'a space that has since been deleted'} by ${moved.agent ?? 'the user'} on ${when(moved.at, 'day')}.`]
         : []),
       ...(people.some((item) => ownText(s, item) || ownText(s, item, 'shared'))
         ? [

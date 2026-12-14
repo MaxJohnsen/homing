@@ -5,7 +5,7 @@ import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
 import type { EmailSendData, EventSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
-import type { SpaceData, SpaceSummary } from '@/lib/spaces';
+import type { DeletionData, SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
 
 // Claude proposes a preference for Acme, where two rules already apply.
@@ -258,6 +258,21 @@ const modelOn: ModelProcessingData = { on: true, offAt: null, offBy: null, you: 
 export const sampleModelOff: ModelProcessingData = { on: false, offAt: '2026-10-21T10:15:00Z', offBy: 'Ana Berg', you: true, offAbove: false, offIn: null };
 export const sampleModelOffAbove: ModelProcessingData = { on: false, offAt: null, offBy: null, you: false, offAbove: true, offIn: { id: 'acme', name: 'Acme' } };
 export const sampleModelKeptOff: ModelProcessingData = { ...sampleModelOffAbove, offAt: '2026-10-24T09:20:00Z', offBy: 'Ana Berg', you: true };
+
+/** What deleting the archived Rebrand 2025 takes, when only Ana can open it, and when others can. */
+export const sampleDeletion: DeletionData = {
+  refused: null,
+  spaces: 2,
+  pages: 14,
+  documents: 3,
+  tasks: 5,
+  includedIn: [{ id: 'acme', name: 'Acme' }, { id: 'personal', name: 'your personal space' }],
+  citedElsewhere: 4,
+};
+export const sampleDeletionRefused: DeletionData = {
+  ...sampleDeletion,
+  refused: 'Others can open Rebrand 2025 or a space in it, and have their own private side there, so it can’t be deleted.',
+};
 
 export const sampleSpace: Record<'closed' | 'open' | 'root' | 'personal' | 'kitchen' | 'fromAbove', SpaceData> = {
   closed: {

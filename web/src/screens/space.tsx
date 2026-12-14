@@ -11,7 +11,7 @@ import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Link, navigate, type SpaceView } from '@/lib/router';
-import type { SpaceData } from '@/lib/spaces';
+import type { DeletionData, SpaceData } from '@/lib/spaces';
 import { ModelProcessing } from '@/screens/model';
 
 /**
@@ -146,17 +146,28 @@ export interface ShareSpaceActions {
   convert: (input: { in: string | null; closed: boolean; rules: 'keep' | 'share' | 'drop' }) => Promise<string | undefined>;
 }
 
+/** Deleting an archived space for good: what it takes, once it's loaded, and deleting it. */
+export interface DeleteSpaceActions {
+  /** What deleting it takes, as you see it, or why it can't be deleted. */
+  takes?: DeletionData;
+  /** Deletes it, then goes to where it was. Resolves to what went wrong, if anything. */
+  remove: () => Promise<string | undefined>;
+}
+
 /**
  * A space's own settings. Its admins rename it, share a space in your personal tree with others,
- * and archive it, and a shared space you moved from your personal tree says where it came from, to
- * you. Everyone who can open it exports it. A personal space keeps its name and stays open.
+ * archive it, and once it's archived, delete it, and a shared space you moved from your personal
+ * tree says where it came from, to you. Everyone who can open it exports it. A personal space keeps
+ * its name and stays open.
  */
-export function SpaceSettings({ space, rename, share, archive, modelProcessing }: {
+export function SpaceSettings({ space, rename, share, archive, deletion, modelProcessing }: {
   space: SpaceData;
   rename?: (name: string) => Promise<string | undefined>;
   share?: ShareSpaceActions;
   /** Archives the space, or reopens it. */
   archive?: (archived: boolean) => Promise<string | undefined>;
+  /** Deletes the space for good, when it's archived itself. */
+  deletion?: DeleteSpaceActions;
   /** Turns model processing on or off in the space. */
   modelProcessing?: (on: boolean) => Promise<string | undefined>;
 }) {
@@ -220,19 +231,23 @@ export function SpaceSettings({ space, rename, share, archive, modelProcessing }
       <ModelProcessing space={space} set={modelProcessing} />
       <Export space={space} />
       {archive && looksAfter && <Archive space={space} archive={archive} />}
+      {deletion?.takes && looksAfter && archivedItself(space) && <DeleteSpace space={space} takes={deletion.takes} remove={deletion.remove} />}
     </div>
   );
 }
 
+/** Archived itself, not only with a space above it. */
+export function archivedItself(space: SpaceData): boolean {
+  return Boolean(space.archive && space.archive.at && !space.archive.with);
+}
+
 /**
- * Downloading a space (spec §3): everything the person sees in it, and in the spaces in it they
- * can open, as a zip. Their own private side comes along, marked, and never anyone else's.
+ * Downloading a space's export, fetched first, so a big space says it's on its way, and a refusal
+ * says why instead of downloading it.
  */
-function Export({ space }: { space: SpaceData }) {
-  const name = space.personal ? 'your personal space' : space.name;
+function useExport(space: SpaceData) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
-  // Fetched first, so a big space says it's on its way, and a refusal says why instead of downloading it.
   const download = async () => {
     setBusy(true);
     setProblem(undefined);
@@ -255,6 +270,16 @@ function Export({ space }: { space: SpaceData }) {
       setBusy(false);
     }
   };
+  return { download, busy, problem };
+}
+
+/**
+ * Downloading a space (spec §3): everything the person sees in it, and in the spaces in it they
+ * can open, as a zip. Their own private side comes along, marked, and never anyone else's.
+ */
+function Export({ space }: { space: SpaceData }) {
+  const name = space.personal ? 'your personal space' : space.name;
+  const { download, busy, problem } = useExport(space);
   return (
     <Section
       title="Export"
@@ -343,6 +368,88 @@ function Archive({ space, archive }: { space: SpaceData; archive: (archived: boo
       {problem && <FieldError>{problem}</FieldError>}
     </Section>
   );
+}
+
+/**
+ * Deleting an archived space for good (spec §1), with everything in it and the spaces in it, once
+ * nobody else can open it, since they have their own private side there. Asked in place, it says what
+ * goes, the spaces that lose its rules or skills, and that it can't be undone, and offers the export
+ * first.
+ */
+function DeleteSpace({ space, takes, remove }: { space: SpaceData; takes: DeletionData; remove: DeleteSpaceActions['remove'] }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string>();
+  const saving = useExport(space);
+  const run = async () => {
+    setBusy(true);
+    const answer = await remove();
+    setBusy(false);
+    setProblem(answer);
+  };
+
+  // Others can open it, so it isn't offered.
+  if (takes.refused) {
+    return (
+      <Section title="Delete" className="max-w-2xl">
+        <p className="text-base">{takes.refused}</p>
+      </Section>
+    );
+  }
+  const goes = [
+    takes.spaces > 0 && (takes.spaces === 1 ? 'the space in it' : `the ${takes.spaces} spaces in it`),
+    takes.pages > 0 && counted(takes.pages, 'page'),
+    takes.documents > 0 && counted(takes.documents, 'document'),
+    takes.tasks > 0 && counted(takes.tasks, 'task'),
+  ].filter((part) => part !== false);
+  const including = takes.includedIn.map((other) => other.name);
+  return (
+    <Section
+      title="Delete"
+      className="max-w-2xl"
+      description={`When you no longer need ${space.name}, delete it and everything in it for good. Only you can open it.`}
+    >
+      {asking ? (
+        <div role="group" aria-label={`Delete ${space.name}`} className="flex flex-col gap-3 rounded-xl bg-muted p-3">
+          <p className="text-sm">
+            Delete {space.name} for good? {goes.length > 0 ? `${capitalized(listOf(goes))} ${goes.length > 1 || takes.spaces + takes.pages + takes.documents + takes.tasks > 1 ? 'go' : 'goes'} with it.` : 'Everything in it goes with it.'}
+            {including.length > 0 && ` ${capitalized(listOf(including))} ${including.length === 1 ? 'includes its rules or skills, and loses them' : 'include its rules or skills, and lose them'}.`}
+            {takes.citedElsewhere > 0 && ` ${takes.citedElsewhere === 1 ? '1 item in another space rests on a source kept here, and stays without it' : `${takes.citedElsewhere} items in other spaces rest on sources kept here, and stay without them`}.`}
+            {' '}This can’t be undone, so{' '}
+            <button type="button" className={cn('rounded-sm text-primary-ink underline decoration-primary/30 underline-offset-[3px] hover:decoration-primary', focusRing)} disabled={saving.busy} onClick={saving.download}>
+              download it first
+            </button>{' '}
+            if you might want it back.
+          </p>
+          {saving.busy && <p role="status" className="text-sm text-muted-foreground">Putting the export together. A big space takes a little while.</p>}
+          {saving.problem && <FieldError>{saving.problem}</FieldError>}
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" disabled={busy} onClick={() => setAsking(false)} autoFocus>Keep it</Button>
+            <Button variant="destructive" className={cn(wrapsLabel, 'min-h-9 py-1.5')} disabled={busy} onClick={run}>Delete for good</Button>
+          </div>
+        </div>
+      ) : (
+        <div>
+          <Button variant="outline" size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} onClick={() => setAsking(true)}>Delete {space.name}</Button>
+        </div>
+      )}
+      {problem && <FieldError>{problem}</FieldError>}
+    </Section>
+  );
+}
+
+/** "3 pages", "1 task". */
+function counted(n: number, noun: string) {
+  return `${n} ${noun}${n === 1 ? '' : 's'}`;
+}
+
+/** "Acme", "Acme and Globex", "Acme, Globex and your personal space". */
+function listOf(parts: string[]) {
+  return parts.length <= 1 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
+}
+
+function capitalized(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /**

@@ -22,7 +22,7 @@ import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
 import { conversionOf, makeCollaborative, movedFrom } from './share-space.ts';
 import { addTask, changeTask, searchTasks, shareTask, TaskRefused, tasksIn, type Task } from './tasks.ts';
-import { archiveSpace, changeMember, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, SpaceRefused, spaceView, type Space } from './spaces.ts';
+import { archiveSpace, changeMember, deleteSpace, deletionOf, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, SpaceRefused, spaceView, type Space } from './spaces.ts';
 import { json, readJson, type App } from './web.ts';
 import { documentOf, documentText, newDocumentProblem, partsOf, passagePlace, problemSaid, removedIn, searchDocuments, setDocumentRemoved, versionsOf, type Document } from './documents.ts';
 
@@ -224,6 +224,21 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (typeof body.archived !== 'boolean') return answer(res, 400, { message: 'Archive it or reopen it.' });
         const space = await write((s) => archiveSpace(s, route.id, body.archived as boolean));
         json(res, 200, { id: space.id, archived: space.archived });
+        break;
+      }
+
+      case 'deletion': {
+        // What deleting the space would take with it, as the person sees it, or why it can't be deleted.
+        const deletion = await read((s) => deletionOf(s, route.id));
+        if (!deletion) return answer(res, 404, noSpace);
+        json(res, 200, deletion);
+        break;
+      }
+
+      case 'delete space': {
+        // Only the person, directly, and the space it was in, when they can open that one.
+        const { parentId } = await write((s) => deleteSpace(s, route.id));
+        json(res, 200, { parentId });
         break;
       }
 
@@ -506,10 +521,15 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           const names = await peopleNames(s, [...[...page.items, ...history].map((entry) => entry.writtenBy), ...page.items.map((item) => item.publishedBy), page.archived?.by ?? null]);
           const links = await linksOf(s, page.id);
           const { total: gathers } = await pagesIn(s, page.spaceId, { in: page.id, limit: 1 });
-          // Where the reader moved it from, which only they see.
+          // Where the reader moved it from, which only they see, or that that space has since been deleted.
           const move = await lastMove(s, page.id);
           const from = move && (await listSpaces(s)).find((other) => other.id === move.movedFrom);
-          const moved = move && { from: from ? { id: from.id, name: from.name, personal: from.privateTo !== null && from.parentId === null } : null, agent: move.agent, at: move.at };
+          const moved = move && {
+            from: from ? { id: from.id, name: from.name, personal: from.privateTo !== null && from.parentId === null } : null,
+            deleted: move.movedFrom === null,
+            agent: move.agent,
+            at: move.at,
+          };
           return { page, space, history, names, links, gathers, moved };
         });
         if (!found) return answer(res, 404, noPage);
@@ -1552,7 +1572,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1578,6 +1598,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['sources', `/api/spaces/${uuid}/sources`],
       ['overview', `/api/spaces/${uuid}/overview`],
       ['conversion', `/api/spaces/${uuid}/conversion`],
+      ['deletion', `/api/spaces/${uuid}/deletion`],
       ['export', `/api/spaces/${uuid}/export`],
       ['tasks', `/api/spaces/${uuid}/tasks`],
       ['source', `/api/sources/${uuid}`],
@@ -1611,6 +1632,7 @@ function routeOf(method: string, path: string): Route | undefined {
     for (const [name, pattern] of [
       ['rename space', `/api/spaces/${uuid}`],
       ['archive space', `/api/spaces/${uuid}/archive`],
+      ['delete space', `/api/spaces/${uuid}/delete`],
       ['model processing', `/api/spaces/${uuid}/model-processing`],
       ['add member', `/api/spaces/${uuid}/members`],
       ['convert space', `/api/spaces/${uuid}/conversion`],

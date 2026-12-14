@@ -11,7 +11,7 @@ import { useRecent } from '@/lib/recent';
 import { navigate, routeOf, useAddress, type Route, type SpaceView } from '@/lib/router';
 import { sourceName } from '@/lib/knowledge';
 import type { SearchData, SearchKind } from '@/lib/search';
-import type { SpaceData, SpaceSummary } from '@/lib/spaces';
+import type { DeletionData, SpaceData, SpaceSummary } from '@/lib/spaces';
 import { AccountPage } from '@/pages/account';
 import { ProposalPage } from '@/pages/proposal';
 import type { AccountData } from '@/screens/account';
@@ -27,7 +27,7 @@ import { Source, Sources, type DocumentActions } from '@/screens/sources';
 import { Skill } from '@/screens/skill';
 import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
-import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
+import { archivedItself, Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
 import { connectionNotices, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
@@ -429,8 +429,23 @@ function archiveSpace(spaceId: string) {
   };
 }
 
+/** Deleting a space for good, then going to where it was: the space it was in, or Home. */
+function deleteSpace(spaceId: string) {
+  return async () => {
+    try {
+      const { parentId } = await api<{ parentId: string | null }>(`/api/spaces/${spaceId}/delete`, {});
+      await reload('/api/spaces');
+      navigate(parentId ? `/spaces/${parentId}` : '/');
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+    }
+  };
+}
+
 function SpacePage({ id, view }: { id: string; view: SpaceView }) {
   const { data: space, error } = useLoad<SpaceData>(`/api/spaces/${id}`);
+  // What deleting it takes, for its admins once it's archived itself.
+  const deletion = useLoad<DeletionData>(view === 'settings' && space?.admin && !space.personal && archivedItself(space) ? `/api/spaces/${id}/deletion` : '');
   const guidance = view === 'rules' || view === 'skills' || (space?.private && view === 'members');
   const rulesLoad = useLoad<{ rules: RuleData[]; includes: IncludeSummary[] }>(view === 'rules' || (space?.private && view === 'members') ? `/api/spaces/${id}/rules` : '');
   const skillsLoad = useLoad<{ skills: SkillSummary[]; hidden: IncludeSummary[]; waiting: WaitingSkill[] }>(view === 'skills' ? `/api/spaces/${id}/skills` : '');
@@ -481,7 +496,16 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
           {view === 'tasks' && tasks.data && <Tasks space={space} data={tasks.data} actions={taskActions(id)} />}
           {view === 'connections' && failed(connections.error) && <LoadFailed paths={[`/api/spaces/${id}/connections`]} />}
           {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} from={from} actions={connectionActions(id)} />}
-          {view === 'settings' && <SpaceSettings space={space} rename={renameSpace(id)} share={shareSpace(id)} archive={archiveSpace(id)} modelProcessing={modelProcessing(id)} />}
+          {view === 'settings' && (
+            <SpaceSettings
+              space={space}
+              rename={renameSpace(id)}
+              share={shareSpace(id)}
+              archive={archiveSpace(id)}
+              deletion={{ takes: deletion.data, remove: deleteSpace(id) }}
+              modelProcessing={modelProcessing(id)}
+            />
+          )}
         </Space>
       )}
     </Titled>

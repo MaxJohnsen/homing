@@ -110,12 +110,13 @@ export async function moveSpace(s: Session, spaceId: string, intoId: string): Pr
 }
 
 /**
- * When a space last moved, from where, and who moved it, through which assistant, as the reader may
- * see it: a move shows to whoever could open the space then, before or after it, while they still can.
+ * When a space last moved, from where, or from a space since deleted, and who moved it, through which
+ * assistant, as the reader may see it: a move shows to whoever could open the space then, before or
+ * after it, while they still can.
  */
-export async function spaceMoved(s: Session, spaceId: string): Promise<{ from: string | null; by: string; agent: string | null; at: Date } | undefined> {
-  const [moved] = await s.tx<{ from: string | null; by: string; agent: string | null; at: Date }[]>`
-    select moved_from as "from", moved_by as by, agent, moved_at as at from space_moves where space_id = ${spaceId}::uuid order by moved_at desc limit 1
+export async function spaceMoved(s: Session, spaceId: string): Promise<{ from: string | null; fromDeleted: boolean; by: string; agent: string | null; at: Date } | undefined> {
+  const [moved] = await s.tx<{ from: string | null; fromDeleted: boolean; by: string; agent: string | null; at: Date }[]>`
+    select moved_from as "from", from_deleted, moved_by as by, agent, moved_at as at from space_moves where space_id = ${spaceId}::uuid order by moved_at desc limit 1
   `;
   return moved;
 }

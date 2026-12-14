@@ -1045,6 +1045,26 @@ describe('straight against the database', () => {
     }
   });
 
+  test('nobody deletes another client’s space, nor learns from trying whether it’s there', async () => {
+    const nowhere = crypto.randomUUID();
+    const tries = {
+      delete: (s: Session, space: string) => s.tx`select delete_space(${space}::uuid)`,
+      others: (s: Session, space: string) => s.tx`select space_others(${space}::uuid)`,
+    };
+    for (const { intruder, target } of attempts()) {
+      for (const principal of [{ ...intruder.person, direct: true as const }, { person: intruder.person.id, agent: 'Claude' }]) {
+        for (const [name, attempt] of Object.entries(tries)) {
+          const outcome = (space: string) => as(principal, (s) => attempt(s, space)).then(() => 'done', (error: { code?: string; message: string }) => [error.code, error.message]);
+          const theirs = await outcome(target.space);
+          assert.deepEqual(theirs, await outcome(nowhere), `${intruder.name}: ${name}`);
+          assert.equal(theirs[0], '42501', `${intruder.name}: ${name}`);
+        }
+      }
+      assert.equal((await admin`select count(*)::int from spaces where id = ${target.space}`)[0].count, 1);
+    }
+    await assertUntouched();
+  });
+
   test('nobody can put their own table in place of Homing’s', async () => {
     await assert.rejects(
       as(acme.person, (s) => s.tx`create temp table space_access (person_id uuid, space_id uuid, admin boolean)`),
@@ -1424,6 +1444,18 @@ describe('through the app’s endpoints', () => {
       [ben.pages.collection, ben.pages.shared, true],
       [ben.pages.collection, ben.pages.own, false],
     ]);
+  });
+
+  test('nobody deletes another client’s space, nor learns from what deleting it would take whether it’s there', async () => {
+    const nowhere = crypto.randomUUID();
+    for (const [intruder, target] of [[ben, ana], [ana, ben]]) {
+      for (const [path, body] of [['deletion', undefined], ['delete', {}]] as const) {
+        const theirs = await intruder.browser.json(`/api/spaces/${target.space}/${path}`, body);
+        assert.equal(theirs.status, 404, `${intruder.name}: ${path}`);
+        assert.deepEqual(theirs.body, (await intruder.browser.json(`/api/spaces/${nowhere}/${path}`, body)).body, `${intruder.name}: ${path}`);
+      }
+      assert.equal((await target.browser.json(`/api/spaces/${target.space}`)).status, 200);
+    }
   });
 
   test('a colleague in the same space finds nothing private to someone else', async () => {

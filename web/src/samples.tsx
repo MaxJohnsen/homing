@@ -7,7 +7,7 @@ import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnectedAccounts, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyServiceTools, manyRepositories, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
-import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
+import { sampleChanges, sampleDeletion, sampleDeletionRefused, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
 import { CardPreview } from '@/screens/card-preview';
@@ -165,7 +165,14 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
     label: 'An archived space’s settings',
     render: () => {
       const space = { ...sampleSpace.closed, id: 'rebrand', name: 'Rebrand 2025', archived: true, archive: { at: '2026-09-30T14:00:00+02:00', by: 'Cara Lund', you: false, with: null } };
-      return <InApp spaceId="rebrand"><Space space={space} view="settings"><SpaceSettings space={space} rename={async () => 'Samples don’t save anything.'} archive={async () => 'Samples don’t save anything.'} /></Space></InApp>;
+      return <InApp spaceId="rebrand"><Space space={space} view="settings"><SpaceSettings space={space} rename={async () => 'Samples don’t save anything.'} archive={async () => 'Samples don’t save anything.'} deletion={{ takes: sampleDeletionRefused, remove: async () => 'Samples don’t save anything.' }} /></Space></InApp>;
+    },
+  },
+  '/spaces/settings/archived/only-you': {
+    label: 'An archived space’s settings, when only you can open it, to delete it',
+    render: () => {
+      const space = { ...sampleSpace.closed, id: 'rebrand', name: 'Rebrand 2025', archived: true, members: [sampleSpace.closed.members[0]], archive: { at: '2026-09-30T14:00:00+02:00', by: null, you: true, with: null } };
+      return <InApp spaceId="rebrand"><Space space={space} view="settings"><SpaceSettings space={space} rename={async () => 'Samples don’t save anything.'} archive={async () => 'Samples don’t save anything.'} deletion={{ takes: sampleDeletion, remove: async () => 'Samples don’t save anything.' }} /></Space></InApp>;
     },
   },
   '/spaces/from-above': { label: 'Members of a space whose parent you can’t open', render: () => <InApp spaceId="website"><Space space={sampleSpace.fromAbove} view="members"><Members space={sampleSpace.fromAbove} /></Space></InApp> },
