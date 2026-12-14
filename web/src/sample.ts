@@ -3,7 +3,7 @@ import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
-import type { EmailSendData, EventSendData, ProposalData, RequestData, WaitingData } from '@/lib/proposals';
+import type { EmailSendData, EventSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
 import type { SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
@@ -1056,6 +1056,56 @@ const sampleEmail = sendProposal.send as EmailSendData;
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+// Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't let run at once.
+export const runProposal: ProposalData = {
+  id: 'run-1',
+  assistant: 'Claude',
+  spaceId: 'acme',
+  space: 'Acme',
+  personal: false,
+  within: null,
+  action: 'run',
+  kind: 'preference',
+  text: null,
+  rule: null,
+  shared: false,
+  onlyHere: false,
+  state: 'open',
+  alreadyApplies: [],
+  run: {
+    tool: 'save_issue',
+    service: 'Acme’s Linear',
+    onlyReads: false,
+    said: 'Create or update an issue in a team, with its title, description, labels and who it’s for',
+    arguments: {
+      team: 'WEB',
+      title: 'Book the design review with Cara',
+      description: 'Cara has Thursday and Friday afternoon free.\n\nAsk Gunnar which suits Northwind better, then send the invitation.',
+      labels: ['review', 'Q1'],
+      priority: 2,
+      assignee: { email: 'ana.berg@acme.no' },
+    },
+    removed: false,
+    allowed: false,
+    outcome: null,
+    endedAt: null,
+    result: null,
+    shown: '5d2c1e0b4a3f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807f6e5d4c3b2a1',
+  },
+};
+
+const sampleRun = runProposal.run as RunData;
+
+// One its server marks as only reading, which she hasn't accepted; the call once she ran it, and allowed it from then on; declined; and one whose server changed it since.
+export const readsRunProposal: ProposalData = {
+  ...runProposal,
+  id: 'run-2',
+  run: { ...sampleRun, tool: 'get_issue', onlyReads: true, said: 'Retrieve an issue by its identifier, with its status, assignee and due date', arguments: { id: 'WEB-41' } },
+};
+export const ranProposal: ProposalData = { ...runProposal, state: 'approved', run: { ...sampleRun, outcome: 'sent', endedAt: '2026-12-14T10:12:00+01:00', allowed: true } };
+export const declinedRunProposal: ProposalData = { ...runProposal, state: 'rejected' };
+export const changedRunProposal: ProposalData = { ...runProposal, run: { ...sampleRun, result: 'Its server changed save_issue since this was shown, so Homing won’t run it.' } };
+
 export const forwardProposal: ProposalData = {
   ...sendProposal,
   send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }, { name: null, inline: true }] },

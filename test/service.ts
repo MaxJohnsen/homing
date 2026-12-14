@@ -27,7 +27,7 @@
 // error, an error answer for input it refuses, an error from a handler that throws, more than 1 MB,
 // after 60 seconds, not as MCP at all, by asking for input, or by refusing for a capability the
 // client didn't declare. It lists them 100 at a time, saying how long the list stays fresh, and
-// counts each call by the tool's name.
+// counts each call by the tool's name, keeping the arguments it was called with.
 //
 // It serves https with a certificate for service.test, elsewhere.test and their subdomains, two
 // sites, from a test-only authority (test/service-tls). Its addresses are https on its usual port, as Homing asks only
@@ -92,9 +92,10 @@ export class ServiceStandIn {
   private sessions = new Map<string, NodeStreamableHTTPServerTransport>();
   private modern = toNodeHandler(createMcpHandler(() => serverOf(this), { legacy: 'reject' }));
 
-  /** Its tools, which a test changes, and the name of each tool called, in order. */
+  /** Its tools, which a test changes, and the name of each tool called, in order, with its arguments. */
   tools: StandInTool[] = [];
   called: string[] = [];
+  calledWith: Record<string, unknown>[] = [];
   /** How long it says its list of tools stays fresh, in milliseconds, which a test changes. */
   ttl = 5 * 60_000;
 
@@ -201,6 +202,7 @@ export class ServiceStandIn {
     this.registrations = [];
     this.received = [];
     this.called = [];
+    this.calledWith = [];
   }
 
   /** Forgets every client registered with it, as a server that expired or lost them does. */
@@ -431,6 +433,7 @@ function serverOf(standIn: ServiceStandIn) {
     if (!tool) throw new Error('No such tool.');
     standIn.called.push(tool.name);
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    standIn.calledWith.push(args);
     if (tool.answers === 'slow') await new Promise((resolve) => setTimeout(resolve, 60_000).unref());
     const said = () => (tool.text ?? ((given) => JSON.stringify(given)))(args);
     if (tool.answers === 'refuses') throw new ProtocolError(-32602, said(), { field: 'id' });

@@ -1,35 +1,38 @@
 import { firstChoice, shareButton, shareOf, type ShareChoice } from '@/components/share-space-fields';
 import { useState } from 'react';
-import { OutcomeIcon, ProposalDetails, SendQuestion, SettledChange } from '@/components/proposal';
+import { AllowFirst, OutcomeIcon, ProposalDetails, RunQuestion, SendQuestion, SettledChange } from '@/components/proposal';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { cn } from 'cn';
 import { focusRing, wrapsLabel } from '@/components/screen';
 import { draftOf, spaceOf, type SpaceSet } from '@/components/space-fields';
-import { buttonsOf, changesIn, declineOnly as onlyDecline, isSending, outcomeOf, placeOf, planBlocked, wantsTo, type ProposalData } from '@/lib/proposals';
+import { alwaysButton, buttonsOf, changesIn, declineOnly as onlyDecline, isSending, outcomeOf, placeOf, planBlocked, wantsTo, type ProposalData } from '@/lib/proposals';
 import { Link } from '@/lib/router';
 
-/**
- * Approves or rejects, keeping a new rule to its space if asked, or creating a suggested space as
- * the person set it. Resolves to what to show, if anything, and which field it's about.
- */
 /** Sharing a space from your personal tree: where it goes, whether it's closed there, and what becomes of its rules. */
 export type ShareSet = { in: string | null; closed: boolean; rules: 'keep' | 'share' | 'drop' };
 
-export type Decide = (approve: boolean, onlyHere: boolean, space?: SpaceSet, share?: ShareSet) => Promise<string | { field?: string; message: string } | undefined>;
+/**
+ * Approves or rejects, keeping a new rule to its space if asked, creating a suggested space as the
+ * person set it, or for a tool to run, letting it run at once from now on too. Resolves to what to
+ * show, if anything, and which field it's about.
+ */
+export type Decide = (approve: boolean, onlyHere: boolean, space?: SpaceSet, share?: ShareSet, always?: boolean) => Promise<string | { field?: string; message: string } | undefined>;
 
 /**
  * The decision an assistant links to, where the person decides a change it proposed. It opens inside
  * the app. A request to a space's admins comes here twice: first for the member to send it, then for
  * any admin to decide it, and in between it tells the member who it waits for.
  */
-export function Confirm({ proposal, decide, withdraw, message: initialMessage }: {
+export function Confirm({ proposal, decide, withdraw, message: initialMessage, allowing: initiallyAllowing = false }: {
   proposal: ProposalData;
   decide?: Decide;
   /** Withdraws a request you sent while it waits for the admins. Answers with what went wrong, if anything. */
   withdraw?: () => Promise<string | undefined>;
   /** Something to tell the person before they decide. */
   message?: string;
+  /** For a tool that changes something: whether it opens asking first about always allowing it, as after pressing Always allow. */
+  allowing?: boolean;
 }) {
   const [onlyHere, setOnlyHere] = useState(proposal.onlyHere);
   const [draft, setDraft] = useState(() => (proposal.suggestion ? draftOf(proposal.suggestion.places, proposal.suggestion) : undefined));
@@ -40,6 +43,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
   const sending = isSending(proposal);
   const outcome = outcomeOf(proposal);
   const [choice, setChoice] = useState<ShareChoice>(firstChoice);
+  const [allowing, setAllowing] = useState(initiallyAllowing);
   const buttons = proposal.conversion
     ? { approve: shareButton(proposal.space, choice, proposal.conversion), reject: 'Keep it only mine' }
     : buttonsOf(action, sending, proposal.member?.change, placeOf(proposal), proposal.plan ? changesIn(proposal.plan) : 0);
@@ -48,13 +52,16 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
   const blocked = (action === 'space' && !space?.name) || declineOnly;
   const place = placeOf(proposal);
 
-  const choose = async (approve: boolean) => {
+  const choose = async (approve: boolean, always = false) => {
     if (!decide) return;
     setBusy(true);
-    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal.conversion ? shareOf(choice, proposal.conversion) : undefined);
+    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal.conversion ? shareOf(choice, proposal.conversion) : undefined, always);
     setProblem(typeof answer === 'string' ? { message: answer } : answer);
+    setAllowing(false);
     setBusy(false);
   };
+  // Always accepting one its server marks as only reading runs it at once; always allowing one that changes something asks first.
+  const always = () => (proposal.run?.onlyReads ? choose(true, true) : setAllowing(true));
 
   return (
     <div className="mx-auto w-full max-w-xl">
@@ -62,7 +69,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
         {!outcome ? (
           <>
             <div className="flex flex-col gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight text-balance">{proposal.send ? <SendQuestion send={proposal.send} /> : wantsTo(proposal)}</h1>
+              <h1 className="text-2xl font-semibold tracking-tight text-balance">{proposal.send ? <SendQuestion send={proposal.send} /> : proposal.run ? <RunQuestion run={proposal.run} /> : wantsTo(proposal)}</h1>
               {(request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why) && (
                 <p className="text-base text-muted-foreground">“{request?.why ?? suggestion?.why ?? proposal.member?.why ?? proposal.publication?.why ?? proposal.task?.why ?? proposal.archive?.why ?? proposal.conversion?.why ?? proposal.page?.why ?? proposal.plan?.why ?? proposal.why}”</p>
               )}
@@ -83,18 +90,27 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
               onShareChange={setChoice}
             />
             {/* A long button, such as one naming a space, takes a line of its own, still above the other. */}
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap-reverse sm:justify-end">
-              <Button variant="outline" size="lg" className="h-11 text-base sm:px-5" disabled={busy} onClick={() => choose(false)}>
-                {buttons.reject}
-              </Button>
-              {!declineOnly && (
-                <Button size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy || blocked} onClick={() => choose(true)}>
-                  {buttons.approve}
+            {allowing && proposal.run ? (
+              <AllowFirst run={proposal.run} busy={busy} onKeep={() => setAllowing(false)} onAllow={() => choose(true, true)} />
+            ) : (
+              <div className="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap-reverse sm:justify-end">
+                <Button variant="outline" size="lg" className="h-11 text-base sm:px-5" disabled={busy} onClick={() => choose(false)}>
+                  {buttons.reject}
                 </Button>
-              )}
-            </div>
+                {proposal.run && !declineOnly && (
+                  <Button variant="outline" size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy} onClick={always}>
+                    {alwaysButton(proposal.run)}
+                  </Button>
+                )}
+                {!declineOnly && (
+                  <Button size="lg" className={cn(wrapsLabel, 'min-h-11 text-base sm:px-5')} disabled={busy || blocked} onClick={() => choose(true)}>
+                    {buttons.approve}
+                  </Button>
+                )}
+              </div>
+            )}
             {/* Why a send can't go is said once, above the buttons, where it stays. */}
-            {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && <FieldError>{problem.message}</FieldError>}
+            {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
             {/* Someone who can't be added is only declined, so there's no approving to explain. */}
             {!(declineOnly && action === 'members') && <p className="text-sm text-muted-foreground">
               {proposal.plan
@@ -105,6 +121,10 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage }:
                 ? proposal.send?.problem
                   ? `Homing sends only what you saw, so it can’t send this. ${proposal.send.what === 'email' ? 'Send it from Outlook' : `Ask ${assistant} again`} if you still want it to go.`
                   : `Only you can send it, and ${assistant} can’t do it for you. It goes once, exactly as shown.`
+                : action === 'run'
+                ? declineOnly
+                  ? `Homing runs only what you saw, so it can’t run this. Ask ${assistant} again if you still want it run.`
+                  : `Only you can run it, and ${assistant} can’t do it for you. It runs once, exactly as shown.`
                 : action === 'members' || action === 'archive'
                 ? `Only you can approve this. ${assistant} can’t do it for you.`
                 : action === 'convert'

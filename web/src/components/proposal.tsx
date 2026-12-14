@@ -1,4 +1,5 @@
 import { ShareSpaceFields, type ShareChoice } from '@/components/share-space-fields';
+import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { CircleCheck, CircleSlash, Clock, Send } from 'lucide-react';
 import { cn } from 'cn';
@@ -10,7 +11,7 @@ import { RuleReach } from '@/components/rule-reach';
 import { parentOf, SpaceFields, type SpaceDraft } from '@/components/space-fields';
 import { Avatar, dateOf, focusRing } from '@/components/screen';
 import { restsOn } from '@/lib/knowledge';
-import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type SendData, type TaskShareData } from '@/lib/proposals';
+import { placeOf, precedenceOf, type IncludeData, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type RunData, type SendData, type TaskShareData } from '@/lib/proposals';
 
 /**
  * The exact change an assistant proposed, as the decision page and the card show it: a new rule
@@ -46,6 +47,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
   if (action === 'send') return proposal.send ? (proposal.send.what === 'email' ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : <EventSendDetails send={proposal.send} assistant={proposal.assistant} />) : null;
+  if (action === 'run') return proposal.run ? <RunDetails run={proposal.run} assistant={proposal.assistant} /> : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
   if (action === 'task') return proposal.task ? <TaskShareDetails place={placeOf(proposal)} task={proposal.task} /> : null;
@@ -106,6 +108,7 @@ export function SettledChange({ proposal }: { proposal: ProposalData }) {
   }
   if (action === 'members') return member && <Who member={member} settled />;
   if (action === 'send') return proposal.send && (proposal.send.what === 'email' ? <EmailShown send={proposal.send} settled /> : <EventShown send={proposal.send} settled />);
+  if (action === 'run') return proposal.run && <RunShown run={proposal.run} settled />;
   if (action === 'publish') return proposal.publication && <ProposedChange kind="preference" label={`On ${proposal.publication.page}`} text={proposal.publication.text} settled />;
   if (action === 'task') return proposal.task && <ProposedChange kind="preference" label="Task" text={proposal.task.title} settled />;
   if (action === 'archive' || action === 'convert') return <ProposedChange kind="preference" label="Space" text={proposal.space} settled />;
@@ -615,6 +618,84 @@ export function SendQuestion({ send }: { send: SendData }) {
   if (send.what === 'cancellation') return <>Send this cancellation to everyone invited?</>;
   const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
   return send.organizer?.address ? <>{answer} this invitation from <bdi>{send.organizer.address}</bdi>?</> : <>{answer} this invitation?</>;
+}
+
+/** The question a decision asks about a call to one of your services: "Run save_issue in Acme’s Linear?" */
+export function RunQuestion({ run }: { run: RunData }) {
+  return <>Run {run.tool} in <bdi>{run.service}</bdi>?</>;
+}
+
+/**
+ * A call to one of your services: who wants it, the arguments exactly as they'd go, set apart, the
+ * start of what its server says the tool does, in its words, and what running it means. One whose
+ * tool changed since, or whose service is no longer connected, says so, and can only be declined.
+ */
+function RunDetails({ run, assistant }: { run: RunData; assistant: string }) {
+  const problem = run.removed ? `${run.service} isn’t connected there any more, so Homing can’t run it.` : run.result;
+  return (
+    <>
+      <RunShown run={run} assistant={assistant} />
+      {run.said && <p className="text-sm text-muted-foreground">In its server’s words: “<bdi>{run.said}</bdi>”</p>}
+      {problem ? (
+        <p className="rounded-xl bg-muted px-4 py-3 text-base">{problem}</p>
+      ) : (
+        <p className="text-base">
+          {run.onlyReads ? 'Its server marks it as only reading, which is its word for it.' : <>It changes something in <bdi>{run.service}</bdi>, and Homing can’t undo it.</>}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * A call as it would run, or ran, greyed once it's decided: who wants it, then each argument on its
+ * own line, by its name, a text as it is and anything else as formatted JSON, never cut, every name
+ * and text isolated so none can turn the text around it.
+ */
+function RunShown({ run, assistant, settled = false }: { run: RunData; assistant?: string; settled?: boolean }) {
+  const args = Object.entries(run.arguments);
+  return (
+    <div className="flex flex-col gap-3">
+      <p className={cn(settled ? 'text-sm text-muted-foreground' : 'text-base')}>
+        {settled ? <>{run.tool} in <bdi>{run.service}</bdi>{args.length ? ', with these arguments' : ', without arguments'}</> : `${assistant} wants to run it${args.length ? ' with these arguments.' : ', without arguments.'}`}
+      </p>
+      {args.length > 0 && (
+        <dl aria-label="Its arguments" className={cn('flex flex-col gap-3 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
+          {args.map(([name, value]) => (
+            <div key={name} className="flex min-w-0 flex-col gap-0.5">
+              <dt className="text-sm text-muted-foreground [overflow-wrap:anywhere] [unicode-bidi:isolate]">{name}</dt>
+              <dd className="min-w-0">
+                {typeof value === 'string' && value !== '' ? (
+                  <p className="max-w-prose text-base leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]">{value}</p>
+                ) : (
+                  <pre className="font-mono text-sm whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]">{JSON.stringify(value, null, 2)}</pre>
+                )}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Letting a tool that changes something run at once from now on asks first, in place, in the words
+ * Connections uses for Allow, since it then runs without asking you.
+ */
+export function AllowFirst({ run, busy, onKeep, onAllow }: { run: RunData; busy: boolean; onKeep: () => void; onAllow: () => void }) {
+  return (
+    <div role="alertdialog" aria-label={`Let ${run.tool} run without asking you?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
+      <p>
+        <span className="font-semibold">Let {run.tool} run without asking you?</span>{' '}
+        It changes something in <bdi>{run.service}</bdi>. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={onKeep}>Keep asking</Button>
+        <Button variant="destructive" size="sm" disabled={busy} onClick={onAllow}>Allow it</Button>
+      </div>
+    </div>
+  );
 }
 
 /** What a change to a meeting changes, as the page says it. */

@@ -404,7 +404,7 @@ export function serviceConnector(settings: ServiceSettings): Connector {
               hold(access, catalog, ttl);
               const tool = catalog.tools.find((one) => one.name === name);
               if (!tool) return { problem: 'not listed' };
-              if (!runs(tool)) return { problem: 'changed' };
+              if (!(await runs(tool))) return { problem: 'changed' };
               let result;
               try {
                 result = await client.callTool(

@@ -17,6 +17,7 @@ import { quoted } from './framing.ts';
 import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
 import { decide, proposalData, readProposal, Undecidable, withdraw } from './proposals.ts';
+import { approveRun, settleRun } from './running.ts';
 import { approveSend, discardUnsent, lookAtSend, settleSend } from './sending.ts';
 import { accountFinder } from './people.ts';
 import { accessibleSpaces, SpaceRefused, type Who } from './spaces.ts';
@@ -224,6 +225,7 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
       // never by sending, and one that won't go leaves no draft.
       await lookAtSend(app, person, id);
       await settleSend(app, person, id).catch((error: unknown) => console.error(error));
+      await settleRun(app, person, id).catch((error: unknown) => console.error(error));
       await discardUnsent(app, person, id).catch((error: unknown) => console.error(error));
       // Signed in, the person deciding sees whether an email has an account (spec §1, #31).
       const found = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
@@ -233,9 +235,11 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const body = await readJson(req);
     if (typeof body.approve !== 'boolean') return json(res, 400, { message: 'Approve or reject it.' });
     try {
-      // Deciding is a person acting directly, never their assistant. Sending an email is sent outside any transaction.
-      const sent = body.approve === true ? await approveSend(app, person, id, { shown: typeof body.shown === 'string' ? body.shown : undefined }) : 'not a send';
-      const decided = sent !== 'not a send' ? sent : await withPrincipal(app.sql, { person, direct: true }, (s) =>
+      // Deciding is a person acting directly, never their assistant. An email is sent, and a tool run, outside any transaction.
+      const shown = typeof body.shown === 'string' ? body.shown : undefined;
+      const sent = body.approve === true ? await approveSend(app, person, id, { shown }) : 'not a send';
+      const ran = body.approve === true && sent === 'not a send' ? await approveRun(app, person, id, { shown, always: body.always === true }) : 'not a run';
+      const decided = sent !== 'not a send' ? sent : ran !== 'not a run' ? ran : await withPrincipal(app.sql, { person, direct: true }, (s) =>
         decide(s, id, {
           approve: body.approve as boolean,
           shown: typeof body.shown === 'string' ? body.shown : undefined,

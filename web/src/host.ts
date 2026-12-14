@@ -3,8 +3,8 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 
 // The card's side of MCP Apps (https://github.com/modelcontextprotocol/ext-apps): JSON-RPC 2.0 over
 // postMessage with the assistant that shows it, as the SDK's App speaks it, and only what the card
-// uses: it says hello and takes the host's context, hears the tool result and changes to the
-// context, calls Homing's tools through the host, opens a link, tells the model what the person
+// uses: it says hello and takes the host's context, hears the tool's input and result and changes
+// to the context, calls Homing's tools through the host, opens a link, tells the model what the person
 // decided, and keeps the host told how tall it is. The SDK's App checks every message against its
 // schemas, which made the card ten times larger than what it shows.
 
@@ -24,6 +24,7 @@ interface Message {
 
 /** The assistant showing the card, reached through the window it's in. */
 export class Host {
+  ontoolinput?: (input: { arguments?: Record<string, unknown> }) => void;
   ontoolresult?: (result: CallToolResult) => void;
   onhostcontextchanged?: (context: McpUiHostContext) => void;
   private context: McpUiHostContext = {};
@@ -76,6 +77,8 @@ export class Host {
       // Of what the host asks, the card only answers that it's there, and that it's done when the host lets it go.
       const known = message.method === 'ping' || message.method === 'ui/resource-teardown';
       this.post(known ? { jsonrpc: '2.0', id: message.id, result: {} } : { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } });
+    } else if (message.method === 'ui/notifications/tool-input') {
+      this.ontoolinput?.(message.params as { arguments?: Record<string, unknown> });
     } else if (message.method === 'ui/notifications/tool-result') {
       this.ontoolresult?.(message.params as unknown as CallToolResult);
     } else if (message.method === 'ui/notifications/host-context-changed') {

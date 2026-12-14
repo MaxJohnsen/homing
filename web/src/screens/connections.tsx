@@ -716,7 +716,7 @@ function ServiceTools({ place, actions }: { place: PlaceData; actions: Connectio
               {running.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
             </div>
           ))}
-          {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant can’t use them through Homing yet, unless you allow one.', shown.tools.filter((tool) => !tool.onlyReads))}
+          {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant asks you each time it wants to run one, unless you allow it.', shown.tools.filter((tool) => !tool.onlyReads))}
           {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
         </>
       )}

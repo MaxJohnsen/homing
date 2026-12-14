@@ -12,7 +12,7 @@ import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
 import { when } from './times.ts';
 
-export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send';
+export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send' | 'run tool';
 
 /**
  * A change of who is in a space: about someone the user shares a space with, by their id, or about
@@ -24,6 +24,20 @@ export interface MembersChange {
   personName?: string;
   email?: string;
   member: MemberChange;
+}
+
+/**
+ * A call to one of a service's tools that waits for the person (spec §7): the tool's name, its
+ * fingerprint as its server listed it then, whether the server marks it as only reading, the start
+ * of what the server says it does, and the arguments as the assistant gave them. Running it runs
+ * exactly this, only while the server lists the tool as it was.
+ */
+export interface ToolRun {
+  name: string;
+  fingerprint: string;
+  onlyReads: boolean;
+  said: string;
+  arguments: Record<string, unknown>;
 }
 
 /** A space an assistant suggests: its name, who it's for, where it goes, and whether it's closed. */
@@ -62,17 +76,27 @@ export interface Proposal {
    * everyone and whether it's a space's rules or a skill, but never what it points to. A share
    * that ended when its page moved keeps the space the page moved to.
    */
-  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
-  /** For something to send, the place it goes from: the mailbox an email's draft is in, or a calendar. */
+  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange>;
+  /** For something to send, the place it goes from: the mailbox an email's draft is in, or a calendar. For a tool to run, the service. */
   placeId: string | null;
   /**
    * For something to send, once it's approved: whether it's sending, sent, refused, or Homing can't
    * tell, and when that was known. Its result is the reference of what it sent or changed, or why it was refused,
    * or, while it waits, why it can't be sent any more, such as that an event was changed in Outlook.
+   * A tool to run the same way: running, ran, refused, or Homing can't tell, its result what came of
+   * it, such as that its server said the call failed, or while it waits, why it can't run any more.
    */
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
   outcomeAt: Date | null;
   result: string | null;
+  /**
+   * For a tool that ran or was refused, what its server answered or said as it refused it, as much as
+   * the assistant is shown, how long it was, and whether the server said the call failed. Kept for
+   * the assistant to read until housekeeping clears it, a day after the call.
+   */
+  answer: { text: string; length: number; failed?: boolean } | null;
+  /** For a tool to run, the service by the person's name for it, while they can see its place. */
+  service: string | null;
   /**
    * For an email whose send ended without going, what became of its draft: discarded to Deleted
    * Items, kept as it is since it was changed in Outlook, sent from Outlook or on its way, or gone,
@@ -192,6 +216,8 @@ export interface ProposalView extends Proposal {
   } | null;
   /** For a plan: each change as it is now, and what they add up to. */
   plan: PlanView | null;
+  /** For a tool to run: whether its service is still connected there, and whether the tool runs at once now, as shown, as after Always allow. */
+  run: { removed: boolean; allowed: boolean } | null;
 }
 
 /** A plan as the person it's for sees it: each change, as it is now, and what they add up to. */
@@ -276,6 +302,15 @@ export interface Place {
 export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent })): Promise<Proposal> {
   const change = 'mail' in input ? { mail: input.mail } : { event: input.event };
   return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
+}
+
+/**
+ * Proposes running one call to a tool of the person's service, exactly as their assistant asked it
+ * and as the server lists the tool now, for them to decide (spec §7). Never a request: only they
+ * decide what runs in their own places.
+ */
+export async function proposeRun(s: Session, input: { spaceId: string; placeId: string; tool: ToolRun }): Promise<Proposal> {
+  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'run tool', itemId: null, change: { tool: input.tool }, request: false, reason: null });
 }
 
 /** Why a proposal can't be decided as asked. Nothing changed. */
@@ -1236,7 +1271,20 @@ export async function readProposal(s: Session, proposalId: string, findAccount?:
           }
         : null,
     plan: await planNow(s, proposal, spaces, deciding, findAccount),
+    run: proposal.action === 'run tool' ? await runNow(s, proposal) : null,
   };
+}
+
+/** For a tool to run: whether its service is still connected in the space, and whether the tool runs at once now, exactly as shown. */
+async function runNow(s: Session, proposal: Proposal): Promise<ProposalView['run']> {
+  const tool = proposal.change.tool;
+  const [row] = await s.tx<{ removed: boolean; allowed: boolean }[]>`
+    select p.removed_at is not null or c.revoked_at is not null as removed,
+           exists (select from jsonb_array_elements(c.accepted) one where one->>'name' = ${tool?.name ?? ''} and one->>'fingerprint' = ${tool?.fingerprint ?? ''}) as allowed
+    from places p join connections c on c.id = p.connection_id
+    where p.id = ${proposal.placeId}::uuid and p.private_to = ${personOf(s.principal) ?? null}::uuid
+  `;
+  return row ?? { removed: true, allowed: false };
 }
 
 /**
@@ -1393,7 +1441,7 @@ export async function searchProposals(s: Session, query: string, options: { spac
   // Someone has only a few waiting, so their words are matched as they are, without an index.
   const words = s.tx`to_tsvector('simple', concat_ws(' ',
     change->>'text', change->>'name', change->>'personName', change->>'email', reason, change->'mail'->>'subject', change->'mail'->>'text',
-    change->'event'->>'subject', change->'event'->>'text',
+    change->'event'->>'subject', change->'event'->>'text', change->'tool'->>'name',
     (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', change->'event'->'attendees', '[]')) person),
     (select c.body from content c where c.id = proposals.item_id and ${visible(s, 'c')}),
     (select t.title from tasks t where t.id = proposals.task_id and ${visible(s, 't')}),
@@ -1495,6 +1543,8 @@ export interface Waiting {
   changes: number | null;
   /** For something to send: what it is, an email, or an invitation, a change, a cancellation or an answer from a calendar. The text is its subject. */
   sends: 'email' | OutgoingEvent['what'] | null;
+  /** For a tool to run: the service, by the person's name for it. The text is the tool's name. */
+  service: string | null;
   /** For a request: whether it's sent, whether the person asked themselves, and who asked when it's someone else they know. */
   request: boolean;
   sent: boolean;
@@ -1513,11 +1563,11 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     select p.id, p.space_id, s.name as space, s.private_to is not null and s.parent_id is null as personal,
            case when above.private_to is not null and above.parent_id is null then 'your personal space' else above.name end as within,
            p.action, coalesce(p.change->>'kind', rule.kind, 'preference') as kind,
-           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
+           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->'tool'->>'name', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
                     (select t.body from content t where t.page_id = p.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
                     case when p.action in ('archive space', 'share space') then s.name end, included.name) as text,
            included.kind as included, p.agent, case when p.action = 'plan' then jsonb_array_length(p.change->'steps') end as changes,
-           case when p.action = 'send' then coalesce(p.change->'event'->>'what', 'email') end as sends,
+           case when p.action = 'send' then coalesce(p.change->'event'->>'what', 'email') end as sends, service.name as service,
            coalesce((p.change->>'asked')::boolean, false) as asked, p.change->>'member' as member, p.request, p.state = 'requested' as sent, p.private_to,
            coalesce(p.requested_at, p.created_at) as created_at
     from proposals p
@@ -1526,6 +1576,7 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     left join content rule on rule.id = p.item_id and ${visible(s, 'rule')}
     left join tasks task on task.id = p.task_id
     left join people who on who.id = (p.change->>'person')::uuid
+    left join places service on service.id = p.place_id and p.action = 'run tool'
     ${includedName(s, 'p')}
     where p.space_id in (${accessibleSpaces(s)}) and p.expires_at > now() and ${ruleStands(s, 'p')} and ${taskStands(s, 'p')} and ${includeStands(s, 'p')} and ${spaceOpen(s, 'p')} and ${pageStands(s, 'p')}
       and ((p.private_to = ${me}::uuid and p.state = 'open')
@@ -1660,8 +1711,9 @@ export async function decide(
     throw new Undecidable('decided', 'You sent this request, so one of the space’s admins decides it.');
   }
 
-  // An email is sent only by approving it as sending.ts does, never as part of another decision.
+  // An email is sent only by approving it as sending.ts does, never as part of another decision, and a tool is run only as running.ts does.
   if (proposal.action === 'send' && decision.approve) throw new Undecidable('changed', 'Send it from its own card or page.');
+  if (proposal.action === 'run tool' && decision.approve) throw new Undecidable('changed', 'Run it from its own card or page.');
   const state = decision.approve ? (sending ? 'requested' : 'approved') : 'rejected';
   // The decision is recorded as the person, while they can see it, in the transaction that makes the
   // change: nothing is made without it.
@@ -1858,7 +1910,7 @@ export function publicationData(publication: Publication, audience: { people: nu
 export const shortAction = {
   'add rule': 'add', 'change rule': 'change', 'remove rule': 'remove', 'add space': 'space', 'change members': 'members', publish: 'publish', 'share task': 'task',
   'archive space': 'archive', 'share space': 'convert', 'archive page': 'archive page', 'reopen page': 'reopen page',
-  'add include': 'include', 'remove include': 'exclude', plan: 'plan', send: 'send',
+  'add include': 'include', 'remove include': 'exclude', plan: 'plan', send: 'send', 'run tool': 'run',
 } as const;
 
 /** What the decision page and the card show: the exact change, where, and what already applies there. */
@@ -1940,6 +1992,8 @@ export function proposalData(proposal: ProposalView) {
       : null,
     // An email to send: exactly what goes, from which account, who's outside its domain, and how it ended.
     send: proposal.action !== 'send' ? null : proposal.change.mail ? sendData(proposal, proposal.change.mail) : proposal.change.event ? eventSendData(proposal, proposal.change.event) : null,
+    // A tool to run: exactly the call, in which service, what its server says of it, and how it ended. Never what the server answered, which is for the assistant.
+    run: proposal.action === 'run tool' && proposal.change.tool ? runData(proposal, proposal.change.tool) : null,
     // Including another space's rules or a skill, or no longer: what it brings in for the reader, as it is now.
     include: proposal.include,
     included: proposal.change.what ?? null,
@@ -2001,6 +2055,28 @@ function sendData(proposal: Proposal, mail: OutgoingMail) {
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
     shown: mail.shown,
     draft: proposal.draft,
+  };
+}
+
+/**
+ * A tool to run as its card and page show it: the tool and the service, whether its server marks it
+ * as only reading, the start of what the server says it does, the arguments exactly as they'd go,
+ * whether the service is still connected, and once decided, how it ended, and whether the tool runs
+ * at once now. What approving checks it against is the tool's fingerprint as it was listed.
+ */
+function runData(proposal: ProposalView, tool: ToolRun) {
+  return {
+    tool: tool.name,
+    service: proposal.service ?? 'your service',
+    onlyReads: tool.onlyReads,
+    said: tool.said || null,
+    arguments: tool.arguments,
+    removed: proposal.run?.removed ?? false,
+    allowed: proposal.run?.allowed ?? false,
+    outcome: proposal.outcome,
+    endedAt: proposal.outcomeAt,
+    result: proposal.result,
+    shown: tool.fingerprint,
   };
 }
 
@@ -2107,7 +2183,9 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since, answer,
+    -- A tool's service, by the person's name for it, while they can see its place.
+    (select x.name from places x where x.id = proposals.place_id and proposals.action = 'run tool') as service,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.
     (
       select jsonb_strip_nulls(jsonb_build_object('space', x.space_included, 'skill', x.skill_included)) from (

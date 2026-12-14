@@ -75,6 +75,9 @@ export const runsAtOnce = (place: Pick<Place, 'accepted'>, tool: Tool) => place.
 /** Whether its owner accepted a tool once, as it was then, which the system has changed since. */
 export const changedSince = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint !== tool.fingerprint);
 
+/** The start of what a system says a tool does, as people see it: its first line, on one line, at most 200 characters. */
+export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join('');
+
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
   const standard = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard;
@@ -679,10 +682,18 @@ export type Asked =
 
 /**
  * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
- * arguments, once: only a tool the system lists now exactly as its owner accepted it, which the
- * system is asked for fresh first, in the same session.
+ * arguments, once: only a tool the system lists now exactly as its owner accepted it, or as runs
+ * takes it, such as the person deciding to run what they were shown, which the system is asked for
+ * fresh first, in the same session. The use is the assistant's, or the one given.
  */
-export async function askTool(broker: Broker, principal: AgentPrincipal, place: Place, name: string, args: Record<string, unknown>): Promise<Asked> {
+export async function askTool(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  name: string,
+  args: Record<string, unknown>,
+  { runs = (tool) => runsAtOnce(place, tool), agent = principal.agent }: { runs?: (tool: Tool) => boolean | Promise<boolean>; agent?: string } = {},
+): Promise<Asked> {
   const connector = broker.connectors.get(place.connector);
   const call = kindOf(connector, place.kind)?.call;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
@@ -690,7 +701,7 @@ export async function askTool(broker: Broker, principal: AgentPrincipal, place: 
   const wait = broker.asks?.(principal.person) ?? 0;
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
-    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, (tool) => runsAtOnce(place, tool)));
+    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, runs), agent);
     return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };
   } catch (error) {
     const problem = problemOf(connector, place, error);

@@ -243,6 +243,7 @@ function whoProposes(item: OverviewData['waiting'][number]): string {
     case 'change members': return `${assistant} proposes ${{ add: 'adding them', 'make admin': 'making them an admin', 'make member': 'making them a member, not an admin', remove: 'removing them' }[item.member ?? 'add']}`;
     case 'add include': return `${assistant} proposes including ${item.included === 'skill' ? 'this skill' : 'its rules'}`;
     case 'remove include': return `${assistant} proposes no longer including ${item.included === 'skill' ? 'this skill' : 'its rules'}`;
+    case 'run tool': return `${assistant} wants to run it${item.service ? ` in ${item.service}` : ''}`;
     default: return `${assistant} proposes`;
   }
 }

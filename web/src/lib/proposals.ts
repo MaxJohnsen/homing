@@ -15,10 +15,10 @@ export interface ProposalData {
   within?: string | null;
   /**
    * A rule to add, change or remove, a space an assistant suggests, a change of who is in a space,
-   * sharing an item or a task, archiving or reopening a page, or including another space's rules or
-   * a skill, or no longer.
+   * sharing an item or a task, archiving or reopening a page, including another space's rules or
+   * a skill, or no longer, or running a tool of one of your services.
    */
-  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan' | 'send';
+  action: 'add' | 'change' | 'remove' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'archive page' | 'reopen page' | 'include' | 'exclude' | 'plan' | 'send' | 'run';
   kind: RuleKind;
   /** The new rule, or the rule's new wording. */
   text: string | null;
@@ -94,7 +94,38 @@ export interface ProposalData {
   plan?: PlanData | null;
   /** Something to send from one of your places, an email or what goes from your calendar: exactly what goes, and once you sent it, how that ended. */
   send?: SendData | null;
+  /** A call to one of your services: exactly what runs, and once you ran it, how that ended. */
+  run?: RunData | null;
 }
+
+/**
+ * A call to one of your services that waits for you to run it or not, as the decision page and the
+ * card show it: the tool and the service, whether its server marks it as only reading, the start of
+ * what the server says it does, in its words, the arguments exactly as they'd go, and once decided,
+ * how it ended. Never what the server answered, which is for your assistant.
+ */
+export interface RunData {
+  tool: string;
+  /** The service, by your name for it. */
+  service: string;
+  onlyReads: boolean;
+  said: string | null;
+  arguments: Record<string, unknown>;
+  /** The service isn't connected there any more, so it can only be declined. */
+  removed: boolean;
+  /** The tool runs at once now, as it was shown, as after you always allowed it. */
+  allowed: boolean;
+  /** Once you ran it: still running, ran, refused, or Homing can't tell. */
+  outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
+  endedAt: string | null;
+  /** While it waits, why it can't run any more, such as that its server changed the tool since; once run, what came of it, such as that the server said the call failed. */
+  result: string | null;
+  /** What running it checks it against, so only what was shown runs. */
+  shown: string;
+}
+
+/** The button that lets a tool run at once from now on, and runs it: "Always allow save_issue", or for one its server marks as only reading, "Always accept get_issue". */
+export const alwaysButton = (run: Pick<RunData, 'tool' | 'onlyReads'>) => `Always ${run.onlyReads ? 'accept' : 'allow'} ${run.tool}`;
 
 /** Someone an email or an invitation goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
 export interface Recipient {
@@ -311,6 +342,8 @@ export interface WaitingData extends Pick<ProposalData, 'id' | 'assistant' | 'sp
   changes?: number | null;
   /** For something to send: what it is. The text is its subject. */
   sends?: SendData['what'] | null;
+  /** For a tool to run: the service, by your name for it. The text is the tool. */
+  service?: string | null;
   /** For a space: whether you asked for it. */
   asked?: boolean;
   /** For a change of members: what changes. The text is who, by name or email. */
@@ -339,11 +372,17 @@ export function wantsTo(
     changes?: number | null;
     sends?: SendData['what'] | null;
     send?: Pick<SendData, 'what'> | null;
+    service?: string | null;
+    run?: Pick<RunData, 'tool' | 'service'> | null;
   },
   withPlace = true,
 ): string {
   const { assistant, action, kind, request } = proposal;
   if (action === 'send') return `${assistant} wants to send ${sendsSaid[proposal.send?.what ?? proposal.sends ?? 'email']}`;
+  if (action === 'run') {
+    const service = proposal.run?.service ?? proposal.service;
+    return `${assistant} wants to run ${proposal.run?.tool ?? proposal.text ?? 'a tool'}${service ? ` in ${service}` : ''}`;
+  }
   if (action === 'plan') {
     // The changes in the space it creates, which isn't one of them, or all of them.
     const changes = proposal.plan?.steps.length ?? proposal.changes ?? 0;
@@ -434,10 +473,11 @@ export function isGone(proposal: Pick<ProposalData, 'action' | 'rule' | 'publica
 }
 
 /** Whether the reader can only decline it: an email nobody uses Homing with, or including what they can't open. */
-export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send'>): boolean {
+export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send' | 'run'>): boolean {
   if (proposal.member?.found === false) return true;
-  // What can't go any more, such as an event changed in Outlook since, is never sent from here.
+  // What can't go any more, such as an event changed in Outlook since, is never sent from here, and a tool changed since, or of a service removed, never runs.
   if (proposal.send?.problem) return true;
+  if (proposal.run && (proposal.run.result || proposal.run.removed)) return true;
   if (proposal.plan) return planBlocked(proposal.plan);
   return proposal.include?.open === false && !(proposal.action === 'exclude' && proposal.include.current);
 }
@@ -446,6 +486,7 @@ export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | '
 export function buttonsOf(action: ProposalData['action'], sending = false, member?: MemberChange, place?: string, changes = 0): { approve: string; reject: string } {
   if (sending) return { approve: 'Send request', reject: 'Don’t send' };
   if (action === 'send') return { approve: 'Send', reject: 'Don’t send' };
+  if (action === 'run') return { approve: 'Run once', reject: 'Decline' };
   if (action === 'plan') return { approve: changes === 2 ? 'Approve both' : `Approve all ${changes}`, reject: 'Decline' };
   // The button names who will see it.
   if (action === 'publish' || action === 'task') return { approve: place ? `Share with ${place}` : 'Share', reject: 'Don’t share' };
@@ -514,6 +555,7 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   }
   if (draft === 'sent') return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: 'Sent from Outlook', detail: `${state === 'withdrawn' ? `${withdrew}.` : ''}${draftLeft.sent}`.trim() };
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
+  if (state === 'withdrawn' && action === 'run') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing ran.` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
   if (action === 'send' && proposal.send) {
     const { send } = proposal;
@@ -532,6 +574,21 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
     }
     if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: `Nothing was sent.${left}` };
     if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: `Nothing was sent.${left}` };
+    return undefined;
+  }
+  if (action === 'run' && proposal.run) {
+    const { run } = proposal;
+    const allowed = run.allowed ? ' It runs without asking you from now on, while its server lists it as it is.' : '';
+    if (state === 'approved') {
+      if (run.outcome === 'sent') {
+        return { kind: 'approved', heading: 'Ran', detail: `Homing ran ${run.tool} in ${run.service} once, as shown${run.result ? `, and ${run.result}.` : `. ${assistant} can read what it answered.`}${allowed}` };
+      }
+      if (run.outcome === 'refused') return { kind: 'rejected', heading: 'Not run', detail: `${capitalize(run.result ?? 'its server refused it')}.${allowed}` };
+      if (run.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it ran', detail: `Look in ${run.service}. Homing won’t run it again.${allowed}` };
+      return { kind: 'sent', heading: 'Running', detail: `Homing is running ${run.tool} in ${run.service}.` };
+    }
+    if (state === 'rejected') return { kind: 'rejected', heading: 'Not run', detail: 'You declined it, so nothing ran.' };
+    if (state === 'expired') return { kind: 'expired', heading: 'This expired', detail: `Nothing ran. Ask ${assistant} again if you still want it.` };
     return undefined;
   }
   if (action === 'plan' && proposal.plan) {
