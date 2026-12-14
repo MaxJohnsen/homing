@@ -1497,7 +1497,9 @@ function connectionData(connectors: Connectors, connection: Connection) {
 /**
  * The systems this Homing is set up to reach, for the app to offer connecting: each by its id, its
  * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
- * words them, and whether they can let Homing reach more of them on the system's own page.
+ * words them, and whether they can let Homing reach more of them on the system's own page. For one
+ * where each person sets up the app, what one is made in, and in a space, the person's apps there
+ * and how to set up another.
  */
 function connectorsData(connectors: Connectors, here?: { home: URL; registrations: ReadonlyMap<string, readonly { id: string; address: string | null; waiting: boolean }[]> }) {
   return [...connectors.values()]

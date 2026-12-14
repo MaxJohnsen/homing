@@ -32,7 +32,7 @@ export const scopes = [
 ];
 
 /** The user scopes the manifest holds for what Homing will use later: searching messages, and someone's saved items. */
-export const later = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'];
+const later = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'];
 
 /** The most characters Slack takes in an app's description. */
 const descriptionLength = 140;
