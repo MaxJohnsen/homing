@@ -13,8 +13,10 @@ import {
   lastMove,
   movePage,
   addSource,
+  collectionsOf,
   createPage,
   gather,
+  gatheredCounts,
   linksOf,
   listPages,
   overviewLength,
@@ -55,7 +57,7 @@ import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { moveOf, moveSpace, spaceMoved, type Move, type MoveEffects, type MovedRule, type MovedSkill } from './move-space.ts';
 import { afterDecision, type Notifier } from './notify.ts';
 import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
-import { homingSkill, learningSkill, offeredSkill, offeredSkills, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
+import { homingSkill, learningSkill, offeredSkill, offeredSkills, organizingSkill, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
 import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, tasksWaiting, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
@@ -1496,6 +1498,9 @@ async function resolve(s: Session, links: Links, request: string): Promise<{ tex
 /** How many pages context lists; search finds the rest. */
 const shownPages = 50;
 
+/** How many pages in no collection make context suggest organizing the space: fewer still read well as one list. */
+const loosePages = 12;
+
 /** With a space: its pages, and what is relevant to the request. */
 async function spaceContext(s: Session, links: Links, spaceId: string, request?: string): Promise<string> {
   const spaces = await listSpaces(s);
@@ -1505,6 +1510,11 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
 
   const me = personOf(s.principal)!;
   const pages = await listPages(s, spaceId);
+  // Which collections each page is in and how many pages each gathers, of all the pages, as the user sees them.
+  const inCollections = await collectionsOf(s, pages.map((page) => page.id));
+  const gathers = await gatheredCounts(s, pages.map((page) => page.id));
+  const loose = pages.filter((page) => !inCollections.has(page.id) && !gathers.has(page.id)).length;
+  const organizing = !space.archived && loose >= loosePages ? await organizingSkill(s, spaceId) : undefined;
   const shelved = await archivedPages(s, spaceId);
   const rules = await rulesFor(s, spaceId);
   const skills = await skillsFor(s, spaceId);
@@ -1617,11 +1627,25 @@ async function spaceContext(s: Session, links: Links, spaceId: string, request?:
     '\n## Pages',
     ...(pages.length
       ? [
+          ...(pages.some((page) => gathers.has(page.id)) ? ['Collections gather pages here. A new page goes in the one it belongs to, with `remember` and gatherInto.'] : []),
           ...(pages.length > shownPages ? [`The ${shownPages} most recently changed of ${pages.length}. Use \`search\` to find the others.`] : []),
-          ...pages.slice(0, shownPages).map((page) => `- ${page.title ?? 'Untitled'}${page.type ? ` (${page.type})` : ''}, ${ref('page', page.id)}, ${page.items === 1 ? '1 item' : `${page.items} items`}`),
+          ...pages.slice(0, shownPages).map((page) => {
+            const collections = inCollections.get(page.id);
+            const gathered = gathers.get(page.id);
+            return (
+              `- ${page.title ?? 'Untitled'}${page.type ? ` (${page.type})` : ''}, ${ref('page', page.id)}, ${page.items === 1 ? '1 item' : `${page.items} items`}` +
+              (collections ? `, in ${listed(collections.map((collection) => quote(collection.title)))}` : '') +
+              (gathered ? `, gathers ${gathered === 1 ? '1 page' : `${gathered} pages`}` : '')
+            );
+          }),
         ]
       : ['No pages yet.']),
     ...(shelved ? [`${shelved === 1 ? '1 archived page is' : `${shelved} archived pages are`} left out. \`search\` finds what's on them.`] : []),
+    ...(organizing
+      ? [
+          `${loose} pages here are in no collection. Once what the user asked for is done, offer once to organize them as the skill ${organizing.name} (${ref('page', organizing.pageId)}) says, and drop it if they say no.`,
+        ]
+      : []),
   ];
   if (request) {
     const hits = await search(s, request, { spaceId, limit: 10, current: true, knowledge: true });
@@ -2279,7 +2303,21 @@ async function remember(
   const saved =
     `Saved on your private side as ${ref('item', written.id)}, on ${target.created ? 'the new page' : target.archived ? 'the archived page' : 'the page'} "${target.title}" (${ref('page', target.id)}).${there}` +
     (target.archived ? ' It stays out of everyday context; if the subject is active again, ask the user and reopen it with page.archive.' : '');
-  return input.gatherInto || input.removeFrom ? `${saved} ${await collect(s, spaceId, { ...input, page: ref('page', target.id) })}` : saved;
+  if (input.gatherInto || input.removeFrom) return `${saved} ${await collect(s, spaceId, { ...input, page: ref('page', target.id) })}`;
+  // A page just made by its title, not the space's Notes, may belong in one of the space's collections.
+  return target.created && input.page !== undefined ? `${saved}${await collectionsFor(s, spaceId)}` : saved;
+}
+
+/** How many collections the answer for a new page names; the rest are counted. */
+const shownCollections = 12;
+
+/** For a new page: that it's in no collection yet, and the space's collections, as the user sees them. Nothing when there are none. */
+async function collectionsFor(s: Session, spaceId: string): Promise<string> {
+  const { pages, total } = await pagesIn(s, spaceId, { collections: true, order: 'name', limit: shownCollections });
+  if (!total) return '';
+  const named = pages.map((page) => `${quote(page.title)} (${ref('page', page.id)})`);
+  const more = total > pages.length ? [`${total - pages.length} more`] : [];
+  return ` It's in no collection yet. The collections here are ${listed([...named, ...more])}: if one fits, put the page in it with gatherInto.`;
 }
 
 /** An item's text with the edits made to it, kept trimmed, as a whole text is, or why they can't be made. */
