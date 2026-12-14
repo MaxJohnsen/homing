@@ -2,7 +2,8 @@
 // studied. It's its person's own, kept for 90 days, and by default holds the call's shape, never
 // its words: which tool and action, how long it took and how large its answer was, which inputs
 // were given and how long each was, how it ended, by a fixed name for each refusal, and how much
-// the answer held of each kind. Whoever runs a Homing can keep the inputs and answers too.
+// the answer held of each kind. Whoever runs a Homing can keep the inputs and answers too, which go
+// after 30 days.
 //
 // The handlers say what they know as they answer, through the call's note (holds and the rest,
 // below), and the server writes the record once the answer is sent, outside the call's transaction,

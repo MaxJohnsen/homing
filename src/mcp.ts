@@ -684,7 +684,7 @@ export function askedOf(name: string, input: unknown, connectors?: Connectors): 
   const tool = Object.hasOwn(toolInputs, name) ? name : 'unknown';
   const asked = shapeOf(input, tool === 'search' && connectors ? searchInputFor(connectors) : toolInputs[tool], inputNames);
   // A service's tool's arguments are its server's, so by default (shape) only how many there are is kept, never their names or
-  // values. With ASSISTANT_CALLS=full, the record keeps them whole, with the service's answer, as every call's, for 90 days.
+  // values. With ASSISTANT_CALLS=full, the record keeps them whole, with the service's answer, as every call's, for 30 days.
   const args = typeof input === 'object' && input !== null ? (input as Record<string, unknown>).input : undefined;
   if (tool === 'read' && asked && typeof asked === 'object' && !Array.isArray(asked) && !('chars' in asked) && args !== undefined) {
     asked.input = typeof args === 'object' && args !== null && !Array.isArray(args) ? { other: Object.keys(args).length } : 'other';

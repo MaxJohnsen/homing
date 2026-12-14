@@ -59,9 +59,15 @@ Put them in `.env`, next to `compose.yaml`.
 
 Homing keeps a record of each call an assistant makes, so you can see how assistants use it: which tool and action, how long it took and how large the answer was, how it ended, which inputs were given and how long each was, and how much the answer held, such as how many emails a search found. By default it keeps none of the words asked or answered. Each record is its person's own, and goes after 90 days. They're in the `assistant_calls` table, which the admin role reads, such as with `docker compose exec db psql -U homing`.
 
-`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
+`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call, for 30 days; the rest of the record stays its 90. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
 
-Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 90 days old. To clear them now:
+To see what a session asked and got, newest first:
+
+```sh
+docker compose exec db psql -U homing -c "select at, session, nth, tool, action, request, left(answer, 2000) as answer from assistant_calls where at > now() - interval '1 day' order by at desc"
+```
+
+Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 30 days old. To clear them now:
 
 ```sh
 docker compose exec db psql -U homing -c "update assistant_calls set request = null, answer = null, cut_from = null where request is not null or answer is not null"
