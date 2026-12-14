@@ -89,7 +89,7 @@ const servicesOf = async (who: Member) => [...await admin<{ id: string; tenant: 
 
 /** Homing's registrations with a stand-in, as kept, oldest first. */
 const registrationAt = async (standIn: ServiceStandIn) => [...await admin<{ clientId: string; authMethod: string; clientSecret: Uint8Array | null; secretExpiresAt: Date | null }[]>`
-  select client_id, auth_method, client_secret, secret_expires_at from service_registrations where issuer = ${standIn.issuer} order by registered_at
+  select client_id, auth_method, client_secret, secret_expires_at from registrations where origin = 'homing' and tenant = ${standIn.issuer} order by registered_at
 `];
 
 /** Uses a connection once its access token ran out, so Homing refreshes it. */
@@ -420,5 +420,5 @@ test('of two registrations kept with an issuer at once, the first is kept, and t
   });
   assert.equal(meanwhile, 'waiting');
   assert.deepEqual((await second!).map((one) => one.kept), ['first']);
-  assert.deepEqual([...await admin<{ clientId: string }[]>`select client_id from service_registrations where issuer = ${issuer}`].map((one) => one.clientId), ['first']);
+  assert.deepEqual([...await admin<{ clientId: string }[]>`select client_id from registrations where origin = 'homing' and tenant = ${issuer}`].map((one) => one.clientId), ['first']);
 });
