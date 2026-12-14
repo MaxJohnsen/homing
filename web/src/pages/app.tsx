@@ -109,7 +109,7 @@ function Screen({ route, me, spaces, waiting, needing, recent }: { route: Route;
     case 'catalog':
       return <Titled title="Add a connection"><CatalogPage spaces={spaces} /></Titled>;
     case 'add connection':
-      return <AddConnectionPage id={route.id} spaces={spaces} />;
+      return <AddConnectionPage id={route.id} spaces={spaces} you={me.name} />;
     case 'where':
       return <WherePage id={route.id} spaces={spaces} />;
     case 'search':
@@ -353,23 +353,26 @@ function CatalogPage({ spaces }: { spaces: SpaceSummary[] }) {
 /**
  * Connecting one service in Homing's list, or any other by its address, in a space if you started in
  * one, and back from the service's page with nothing connected, why, said once, with an app you set
- * up, naming its workspace where known. Forgetting an app you set up reads the list again.
+ * up, naming its workspace where known. Forgetting an app you set up, offering it to a space or no
+ * longer, reads the list again.
  */
-function AddConnectionPage({ id, spaces }: { id: string; spaces: SpaceSummary[] }) {
+function AddConnectionPage({ id, spaces, you }: { id: string; spaces: SpaceSummary[]; you: string }) {
   const space = startedIn(spaces);
   const path = `/api/catalog${space ? `?space=${space.id}` : ''}`;
   const { data, error } = useLoad<CatalogData>(id === 'address' ? '' : path);
   const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
   const [at] = useState(() => (notice ? recallConnectingAt() : undefined));
-  const forget = async (registration: string) => {
+  const changed = async (asked: Promise<unknown>) => {
     try {
-      await api(`/api/registrations/${registration}/forget`, {});
+      await asked;
     } catch (error) {
       return error instanceof Error ? error.message : 'Something went wrong. Try again.';
     }
     await reload(path);
     return undefined;
   };
+  const forget = (registration: string) => changed(api(`/api/registrations/${registration}/forget`, {}));
+  const offer = (registration: string, space: string | null) => changed(api(`/api/registrations/${registration}/offer`, { space }));
   useEffect(() => {
     if (!notice) return;
     const address = new URL(location.href);
@@ -394,7 +397,7 @@ function AddConnectionPage({ id, spaces }: { id: string; spaces: SpaceSummary[] 
     <Titled title={entry ? `Connect ${entry.name}` : 'Add a connection'}>
       {failed(error) && <LoadFailed paths={[path]} />}
       {data && !entry && <ScreenHeader title="There’s no service here" meta="It isn’t one this Homing connects. The services it does are under Add a connection." />}
-      {entry && <AddConnection entry={entry} space={space} notice={notice} at={at} start={(body, workspace) => startConnecting({ ...body, ...inSpace }, entry.name, workspace)} forget={forget} />}
+      {entry && <AddConnection entry={entry} space={space} notice={notice} at={at} start={(body, workspace) => startConnecting({ ...body, ...inSpace }, entry.name, workspace)} forget={forget} offer={offer} you={you} spaces={spaces} />}
     </Titled>
   );
 }

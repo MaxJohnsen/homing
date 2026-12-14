@@ -40,7 +40,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
+import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
 import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
@@ -1269,6 +1269,25 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
+      case 'offer registration': {
+        // An app the person set up, offered to one space others can open with them, or with none, no longer offered.
+        const body = await readJson(req);
+        const space = typeof body.space === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.space) ? body.space.toLowerCase() : null;
+        if (body.space !== null && !space) return answer(res, 404, noSpace);
+        let offered: boolean;
+        try {
+          offered = (await write((s) => s.tx<{ offered: boolean }[]>`select offer_registration(${route.id}::uuid, ${space}::uuid) as offered`))[0].offered;
+        } catch (error) {
+          // A space the offer wouldn't hold in, as one that doesn't exist, and an app still waiting for its first sign-in.
+          if (error instanceof postgres.PostgresError && error.code === '42501') return answer(res, 404, { message: 'There’s no space here that you can offer it to.' });
+          if (error instanceof postgres.PostgresError && error.code === '23514') return answer(res, 409, { message: 'Sign in with it once first, so Homing knows its workspace.' });
+          throw error;
+        }
+        if (!offered) return answer(res, 404, { message: 'There’s no app of yours here.' });
+        json(res, 200, {});
+        break;
+      }
+
       case 'forget registration': {
         if (!(await write((s) => s.tx<{ forgot: boolean }[]>`select forget_registration(${route.id}::uuid) as forgot`))[0].forgot) {
           return answer(res, 404, { message: 'There’s no app of yours to forget here.' });
@@ -1546,13 +1565,42 @@ function pastedRefused(value: string, { label, shape }: { label: string; shape: 
   return undefined;
 }
 
-/** A person's own app registration, as their own choices list it: never the client or the secret. */
-type Usable = { id: string; address: string | null; waiting: boolean };
+/**
+ * An app registration the person may sign in with, as their own choices list it: theirs, with the
+ * space it's offered to and those they may offer it to, or one offered to them, with who offered it,
+ * on one line, and the space. Never the client or the secret, nor who signed in with one.
+ */
+type Usable = {
+  id: string;
+  address: string | null;
+  waiting: boolean;
+  mine: boolean;
+  by: string | null;
+  offered: { id: string; name: string } | null;
+  offerTo: { id: string; name: string }[];
+};
 
-/** The apps the person set up at each system where each sets up their own, such as Slack, by the system's id. */
+/** The apps the person may sign in with at each system where each sets up their own, such as Slack, by the system's id: theirs first, then those offered to them. */
 async function registrationsOf(s: Session, connectors: Connectors): Promise<Map<string, Usable[]>> {
   const where = [...connectors.values()].filter((connector) => connector.ready && connector.auth.byPerson);
-  return new Map(await Promise.all(where.map(async (connector): Promise<[string, Usable[]]> => [connector.id, [...(await s.tx<Usable[]>`select id, address, waiting from registrations_usable(${connector.id})`)]])));
+  if (where.length === 0) return new Map();
+  const spaces = (await s.tx<{ id: string; name: string }[]>`select id, name from spaces_to_offer_in()`).map((space) => ({ id: space.id, name: oneLine(space.name) }));
+  const usable = async (connector: Connector): Promise<Usable[]> => {
+    const rows = await s.tx<{ id: string; address: string | null; waiting: boolean; mine: boolean; offeredBy: string | null; offeredIn: string | null; spaceName: string | null }[]>`
+      select id, address, waiting, mine, offered_by, offered_in, space_name from registrations_usable(${connector.id})
+    `;
+    return rows.map((row) => ({
+      id: row.id,
+      address: row.address,
+      waiting: row.waiting,
+      mine: row.mine,
+      by: row.offeredBy === null ? null : oneLine(row.offeredBy),
+      offered: row.offeredIn === null ? null : { id: row.offeredIn, name: oneLine(row.spaceName ?? '') },
+      // An app is offered once its first sign-in showed its workspace, to one space at a time.
+      offerTo: row.mine && !row.waiting ? spaces.filter((space) => space.id !== row.offeredIn) : [],
+    }));
+  };
+  return new Map(await Promise.all(where.map(async (connector): Promise<[string, Usable[]]> => [connector.id, await usable(connector)])));
 }
 
 /**
@@ -1561,8 +1609,9 @@ async function registrationsOf(s: Session, connectors: Connectors): Promise<Map<
  * them, with the host each signs in at, and the person's own connections under it, with whether each
  * is used in the space, when one is named. Their connections under none listed here, such as one
  * connected by address, come apart. For a system where each person sets up the app Homing signs in
- * as, such as Slack, the apps they set up and how to set up another, in the system's words. Whoever
- * looks after Homing is told which services show once this Homing is set up for them.
+ * as, such as Slack, the apps they may sign in with, their own and those offered to them, and how to
+ * set up another, in the system's words. Whoever looks after Homing is told which services show once
+ * this Homing is set up for them.
  */
 function catalogData(
   app: App,
@@ -1876,7 +1925,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'remove from space'; id: string; space: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'offer registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1965,6 +2014,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['accept tool', `/api/places/${uuid}/tools`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
       ['forget registration', `/api/registrations/${uuid}/forget`],
+      ['offer registration', `/api/registrations/${uuid}/offer`],
       ['use connection', `/api/connections/${uuid}/spaces`],
       ['rename connection', `/api/connections/${uuid}/name`],
       ['disconnect', `/api/connections/${uuid}/disconnect`],
