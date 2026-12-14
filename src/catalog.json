@@ -994,7 +994,7 @@
       "signIn": "mcp-oauth.egnyte.com",
       "client": "metadata-document",
       "docs": "https://developers.egnyte.com/docs/read/Remote_MCP_Server",
-      "mark": "egnyte",
+      "mark": null,
       "note": "Only on some Egnyte plans. An admin can check under Settings, AI, MCP Server."
     },
     {
@@ -1019,7 +1019,7 @@
       "signIn": "mcp.cal.com",
       "client": "metadata-document",
       "docs": "https://cal.com/docs/mcp-server",
-      "mark": "caldotcom"
+      "mark": null
     },
     {
       "id": "fireflies",

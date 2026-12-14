@@ -141,16 +141,88 @@ export interface SpaceConnectionsData {
   choosing: ChoosingData[];
 }
 
-/** One of your accounts, with the spaces it's used in. */
-export interface AccountConnectionData extends ConnectionData {
-  places: { id: string; space: { id: string; name: string; personal: boolean } }[];
+/** What a connection needs of you before Homing uses all of it: signing in again, letting Homing act again, or nothing. */
+export type Needs = 'sign in' | 'acting' | null;
+
+/**
+ * One of your connections, as Connections lists it: what it is, its entry in Homing's list, by its id,
+ * name and mark, or none for one connected by its address, the kind it's grouped under, and what it
+ * needs of you.
+ */
+export interface YoursData extends ConnectionData {
+  entry: { id: string; name: string; mark: string | null } | null;
+  kind: string;
+  needs: Needs;
 }
 
-export interface ConnectedAccountsData {
-  microsoft: boolean;
-  slack?: boolean;
-  connectors: ConnectorData[];
-  connections: AccountConnectionData[];
+/** Your connections, each with the spaces it's used in, of those you can open. */
+export interface YourConnectionsData {
+  connections: (YoursData & { places: { id: string; space: { id: string; name: string; personal: boolean } }[] })[];
+}
+
+/**
+ * Of Homing's list, what Your connections shows: its kinds in order, the services someone with
+ * nothing connected starts with, and every service this Homing lists, each by its id, name, kind,
+ * line and mark.
+ */
+export interface ListedData {
+  kinds: { id: string; name: string }[];
+  starts: string[];
+  entries: { id: string; name: string; kind: string; what: string; mark: string | null; connector: string }[];
+}
+
+/**
+ * One part of a connection, by its kind, such as its mailbox: one of its places to reach it through
+ * (via), whether the system grants what it needs, how far reading has come, what's never read, what
+ * Homing did through any of its places lately, and a mailbox's signature.
+ */
+export interface PartData {
+  kind: string;
+  via: string;
+  allowed: boolean;
+  reading: { began: string; reached: string } | null;
+  neverRead: NeverReadData | null;
+  done: DoneData[];
+  signature?: SignatureData | null;
+}
+
+/**
+ * One connection's page: what it is, for a service its server's address, the kinds of place you
+ * choose there, such as repositories, the spaces it's used in with what of it is used in each, and its
+ * parts, none while it's used in no space.
+ */
+export interface ConnectionPageData extends YoursData {
+  server: string | null;
+  chosen: ConnectorData['chosen'];
+  spaces: { id: string; name: string; personal: boolean; places: { id: string; kind: string; name: string | null }[] }[];
+  parts: PartData[];
+}
+
+/** Where a sign-in starts, as Homing answers: the system's page, its host, a service's server, and whether that host is the one Homing's list has. */
+export interface Started {
+  url: string;
+  signInAt: string;
+  server: string | null;
+  asListed: boolean;
+}
+
+/**
+ * Signs in to one of your connections again, or lets Homing act with it, on the system's own page.
+ * Where the page is the one Homing expects, it goes at once; a service's server names its own, so
+ * where you'll sign in is said first. Or why not.
+ */
+export async function signInAgain(connection: string, act = false): Promise<{ signIn: ServiceSignIn } | { problem: string } | undefined> {
+  try {
+    const started = await api<Started>('/api/connections/start', { again: connection, ...(act && { act }) });
+    const go = () => location.assign(started.url);
+    if (started.asListed && !started.server) {
+      go();
+      return undefined;
+    }
+    return { signIn: { at: started.signInAt, server: started.server ?? undefined, go } };
+  } catch (error) {
+    return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+  }
 }
 
 /**
@@ -195,4 +267,31 @@ export async function askService(spaceId: string, ask: { address: string; name: 
   } catch (error) {
     return { problem: { field: error instanceof ApiError ? error.field : undefined, message: error instanceof Error ? error.message : 'Something went wrong. Try again.' } };
   }
+}
+
+/** "Acme", "Acme and Beta", "Acme, Beta and your personal space". */
+export function listed(names: string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : (names[0] ?? '');
+}
+
+/** A space as a sentence names it: by its name, or "your personal space". */
+export const spaceNamed = (space: { name: string; personal: boolean }) => (space.personal ? 'your personal space' : space.name);
+
+/** What a connection goes by: your name for a service, otherwise the address it reaches, such as a mailbox's. */
+export const nameOf = (connection: Pick<ConnectionData, 'provider' | 'name' | 'address'>) => (connection.provider === 'service' ? (connection.name ?? connection.address) : connection.address);
+
+/** The service a connection is, as Homing's list names it, or as Service for one connected by its address. */
+export const serviceOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'service'>) => connection.entry?.name ?? (connection.provider === 'service' ? 'Service' : connection.service);
+
+/** The name a connection's mark stands for: its service in Homing's list, or for one connected by its address, your name for it. */
+export const markedAs = (connection: Pick<YoursData, 'entry' | 'provider' | 'service' | 'name' | 'address'>) => connection.entry?.name ?? (connection.provider === 'service' ? nameOf(connection) : connection.service);
+
+/** Who stopped letting Homing in: the vendor, such as Microsoft, a listed service by its name, or its server. */
+const whoOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'vendor'>) => (connection.provider === 'service' ? (connection.entry?.name ?? 'Its server') : connection.vendor);
+
+/** Why a connection needs you, as Connections and Home say it, or nothing when it doesn't. */
+export function needsSaid(connection: Pick<YoursData, 'entry' | 'provider' | 'vendor' | 'needs'>): string | undefined {
+  if (connection.needs === 'sign in') return `${whoOf(connection)} stopped letting Homing in, so it isn’t used until you sign in again.`;
+  if (connection.needs === 'acting') return `${whoOf(connection)} no longer lets Homing act for you, so its calendar isn’t used until you allow it again.`;
+  return undefined;
 }

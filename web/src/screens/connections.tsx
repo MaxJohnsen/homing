@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { cn } from 'cn';
 import { Lock } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
@@ -7,15 +7,13 @@ import { dateOf, focusRing, Section, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
-import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceStep, ServiceToolData, ServiceToolsData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
+import type { ChoosingData, ConnectionData, ConnectionNotice, ConnectorData, PlaceData, ServiceSignIn, ServiceStep, SpaceConnectionsData } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { AskToLearn, ChooseFrom, DoneLately, inlineLink, moreAddress, NeverRead, ServiceMark, ServiceTools, Signature } from '@/screens/connection-parts';
+import { AskToLearn, ChooseFrom, choosingNext, SignInAt, DoneLately, moreAddress, NeverRead, Notice, notices, ServiceMark, serviceNotices, ServiceTools, Signature, type PartActions } from '@/screens/connection-parts';
 
-/** What a space's Connections does. Each resolves to a message to show, or nothing when it worked. */
-export interface ConnectionActions {
-  /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
-  connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
+/** What a space's Connections does, beside what its parts do. Each resolves to a message to show, or nothing when it worked. */
+export interface ConnectionActions extends PartActions {
   /**
    * Asks to connect a service here: by the address of its MCP server and your name for it, which
    * comes to where you'll sign in, or the service of yours there already; one of yours added here
@@ -24,67 +22,9 @@ export interface ConnectionActions {
   service: (ask: { address: string; name: string } | { use: string } | { again: string }) => Promise<ServiceStep>;
   /** Stops using something of yours in this space. The account stays connected. */
   remove: (placeId: string) => Promise<string | undefined>;
-  /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
-  neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
-  /** A signature to suggest for a mailbox of yours, the one the emails you sent lately share, read now and never kept, or why there's none. */
-  suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
-  /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
-  signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
-  /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
-  tools: (placeId: string) => Promise<ServiceToolsData>;
-  /** Accepts tools that only read, allows one that changes something, or takes them back, each as it was shown, or says why not. */
-  acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
-  /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
-  toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
-  /** Adds one of them to this space, only for you. */
-  choose: (connectionId: string, kind: string, resource: string) => Promise<string | undefined>;
 }
 
 const deploymentGuide = 'https://github.com/MaxJohnsen/homing/blob/main/docs/deployment.md#microsoft-365';
-
-/**
- * Said once, after coming back from the service's page, such as Microsoft's, which may be one whose
- * places you choose next, such as repositories, with where you let Homing reach more of them.
- */
-const notices = (vendor: string, chosen?: string, more?: string): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
-  connected: { text: chosen ? `Connected. Only you see it. Now choose the ${chosen} Homing may read here.` : 'Connected. Only you see it.', problem: false },
-  declined: {
-    text: vendor === 'Slack'
-      ? 'Nothing was connected, because Slack didn’t let Homing in. If your workspace approves apps first, ask its owners to approve Homing.'
-      : vendor === 'Microsoft'
-        ? 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.'
-        : `Nothing was connected, because ${vendor} didn’t let Homing in.`,
-    problem: true,
-  },
-  'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
-  expired: { text: 'That sign-in expired, so nothing was connected. Try again.', problem: true },
-  failed: { text: `${vendor} didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.`, problem: true },
-  unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
-  'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
-  'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
-  organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
-  more: { text: `Back from ${vendor}. Choose the ${chosen} Homing may read here.`, problem: false },
-  requested: {
-    text: (
-      <>
-        {vendor} asked the organization’s owners to let Homing in, since one of them has to approve it first. Once they do, its {chosen} show here. Meanwhile, you can{' '}
-        {more ? <a href={more} className={inlineLink}>let Homing into your own account’s {chosen}</a> : `let Homing into your own account’s ${chosen}`}.
-      </>
-    ),
-    problem: false,
-  },
-});
-
-/** What's said after coming back from a service's own page, where it differs from the rest: the service isn't Homing's to vouch for. */
-const serviceNotices: Partial<Record<ConnectionNotice, { text: ReactNode; problem: boolean }>> = {
-  connected: { text: 'Connected. Only you see it.', problem: false },
-  declined: { text: 'Nothing was connected, because the service didn’t let Homing in.', problem: true },
-  failed: { text: 'The service didn’t connect, so nothing changed. Try again, and if it keeps happening, check the address with whoever runs the service.', problem: true },
-  unreachable: { text: 'Homing couldn’t reach the service, so nothing was connected. Try again in a moment.', problem: true },
-};
-
-/** Notices that open the places to choose, such as repositories, since choosing is what comes next. */
-const choosingNext: (ConnectionNotice | undefined)[] = ['connected', 'more', 'requested'];
 
 /**
  * A space's Connections: what Homing can reach for you there, such as your work mailbox, and
@@ -104,7 +44,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
           ? `What Homing can reach for you in ${space.personal ? 'your personal space' : space.name}, such as your mailbox. Only you see it.`
           : `What Homing can reach for you in ${space.name}, such as your work mailbox. What you connect is only yours: others in ${space.name} don’t see it, or that it’s there.`}
       >
-        {shown && (shown.problem ? <FieldError className="text-base">{shown.text}</FieldError> : <p role="status" className="text-base">{shown.text}</p>)}
+        {shown && <Notice shown={shown} />}
         {data.places.length > 0 && (
           <ul className="flex flex-col gap-2">
             {data.places.map((place, index) => {
@@ -197,7 +137,7 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
         </div>
       )}
       {place.kind === 'mailbox' && connection.status === 'connected' && <AskToLearn place={place} />}
-      {place.kind === 'service' && connection.status === 'connected' && actions && <ServiceTools place={place} actions={actions} />}
+      {place.kind === 'service' && connection.status === 'connected' && actions && <ServiceTools place={place} service={null} actions={actions} />}
       {place.neverRead && <NeverRead place={place} list={place.neverRead} change={actions?.neverRead} />}
       {/* Only once you let Homing act for you there, since before that it writes no mail there. */}
       {place.signature !== undefined && connection.status === 'connected' && connection.acting === true && <Signature place={place} actions={actions} />}
@@ -223,8 +163,8 @@ function PlaceRow({ space, place, first, offer, actions }: { space: SpaceData; p
       {actions && removing && (
         <div role="group" aria-label={`Remove from ${here}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
           <p className="text-sm">
-            Homing stops using the {place.kind} {place.name ?? `of ${connection.address}`} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you revoke it in{' '}
-            <Link href="/account" className={cn('rounded-sm underline underline-offset-[3px]', focusRing)}>your account</Link>.
+            Homing stops using the {place.kind} {place.name ?? `of ${connection.address}`} in {here}. The account stays connected{place.elsewhere.length > 0 && `, and in use in ${elsewhere},`} until you disconnect it in{' '}
+            <Link href={`/connections/${connection.id}`} className={cn('rounded-sm underline underline-offset-[3px]', focusRing)}>Connections</Link>.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => {
@@ -418,26 +358,6 @@ function AddService({ space, first, ask }: { space: SpaceData; first: boolean; a
   );
 }
 
-/**
- * Where a service signs you in, said before you go there: its MCP server names the page, so a server
- * you didn't mean could name someone else's.
- */
-function SignInAt({ signIn, server, cancel }: { signIn: ServiceSignIn; server: string; cancel: () => void }) {
-  const [going, setGoing] = useState(false);
-  return (
-    <div role="group" aria-label={`Sign in at ${signIn.at}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
-      <p className="text-sm text-pretty [overflow-wrap:anywhere]">You’ll sign in at {signIn.at}, which {signIn.server ?? server} names as its sign-in.</p>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="outline" size="sm" disabled={going} onClick={cancel}>Cancel</Button>
-        <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={going} autoFocus onClick={() => {
-          setGoing(true);
-          signIn.go();
-        }}>Sign in at {signIn.at}</Button>
-      </div>
-    </div>
-  );
-}
-
 /** What you choose at a service, as Homing words it: "repositories". */
 const placesOf = (connector: ConnectorData) => listed(connector.chosen.map((kind) => kind.places));
 
@@ -482,7 +402,7 @@ function ChoosePlaces({ space, connector, accounts, open, requested, actions }: 
       {accounts.flatMap(({ connection, kinds }) =>
         connector.chosen
           .filter((kind) => kinds.includes(kind.kind))
-          .map((kind) => <ChooseFrom key={`${connection.id} ${kind.kind}`} space={space} account={connection} kind={kind} open={open} requested={requested} actions={actions} />),
+          .map((kind) => <ChooseFrom key={`${connection.id} ${kind.kind}`} space={space} account={connection} kind={kind} open={open} requested={requested} trip={kind.more && connection.provider ? moreAddress(connection.provider, space, kind.kind) : undefined} actions={actions} />),
       )}
       <div>
         {accounts.length ? (
@@ -510,121 +430,5 @@ function NotSetUp({ looksAfter, services }: { looksAfter: boolean; services: boo
         How to set it up
       </a>
     </Section>
-  );
-}
-
-/** What your account's Connected accounts does. Each resolves to a message to show, or nothing when it worked. */
-export interface AccountConnectionActions {
-  /** Deletes Homing's sign-in for the account, and stops everything relying on it at once. */
-  revoke: (id: string) => Promise<string | undefined>;
-  /** Signs in again for the account, from a space it's used in, on its service's page. */
-  signInAgain: (spaceId: string, id: string, service?: string) => Promise<string | undefined>;
-  /** For a service, where you'll sign in again, which it says before you go, or why not. */
-  serviceAgain: (spaceId: string, id: string) => Promise<ServiceStep>;
-}
-
-/**
- * The accounts Homing signs in to for you, such as your work Microsoft 365, and where each is
- * used. Revoking one stops it everywhere; removing it from one space is done in that space.
- */
-export function ConnectedAccounts({ data, expired, actions }: { data: ConnectedAccountsData; expired?: boolean; actions?: AccountConnectionActions }) {
-  return (
-    <section aria-labelledby="accounts-heading" className="flex flex-col gap-4 rounded-2xl bg-card px-6 py-5 sm:px-8 sm:py-6">
-      <div className="flex flex-col gap-1">
-        <h2 id="accounts-heading" className="text-lg font-semibold tracking-tight">Connected accounts</h2>
-        <p className="text-base text-muted-foreground">Accounts Homing signs in to for you, such as your work Microsoft 365. Only you see them.</p>
-      </div>
-      {expired && <FieldError className="text-base">That sign-in didn’t finish, so nothing was connected. Start again from the space’s Connections.</FieldError>}
-      {data.connections.length === 0 ? (
-        <p className="text-base">None yet. You connect one in a space, from its Connections, such as your work mailbox in your company’s space.</p>
-      ) : (
-        <ul className="flex flex-col gap-2">
-          {data.connections.map((connection) => <AccountRow key={connection.id} connection={connection} actions={actions} />)}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function AccountRow({ connection, actions }: { connection: AccountConnectionData; actions?: AccountConnectionActions }) {
-  const [revoking, setRevoking] = useState(false);
-  const [problem, setProblem] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const [signIn, setSignIn] = useState<ServiceSignIn>();
-  const opener = useRef<HTMLButtonElement>(null);
-  const run = async (action: () => Promise<string | undefined>) => {
-    setBusy(true);
-    const answer = await action();
-    setBusy(false);
-    setProblem(answer);
-  };
-  const spaces = connection.places.map((place) => place.space);
-  // A service says where you'll sign in before you go.
-  const signInAgain = (space: string) => run(async () => {
-    if (connection.provider !== 'service') return actions?.signInAgain(space, connection.id, connection.provider);
-    const step = await actions?.serviceAgain(space, connection.id);
-    if (step && 'signIn' in step) setSignIn(step.signIn);
-    return step && 'problem' in step ? step.problem.message : undefined;
-  });
-  const named = (space: { name: string; personal: boolean }) => (space.personal ? 'your personal space' : space.name);
-  return (
-    <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
-      <div className="flex items-center gap-3">
-        <ServiceMark provider={connection.provider} />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className="text-base font-semibold [overflow-wrap:anywhere]">{connection.provider === 'service' ? (connection.name ?? connection.address) : connection.address}</span>
-          <span className="text-sm text-pretty text-muted-foreground">
-            {connection.provider === 'service' ? `Service, through its MCP server at ${connection.address}` : connection.service}.{' '}
-            {spaces.length === 0 ? 'Not used in any space now.' : (
-              <>
-                Used in{' '}
-                {spaces.map((space, index) => (
-                  <Fragment key={space.id}>
-                    {index > 0 && (index === spaces.length - 1 ? ' and ' : ', ')}
-                    <Link href={`/spaces/${space.id}/connections`} className={cn('rounded-sm text-primary-ink underline decoration-primary/30 underline-offset-[3px] hover:decoration-primary', focusRing)}>
-                      {named(space)}
-                    </Link>
-                  </Fragment>
-                ))}
-                .
-              </>
-            )}
-          </span>
-        </div>
-        {actions && !revoking && <Button ref={opener} variant="outline" size="sm" onClick={() => setRevoking(true)}>Revoke</Button>}
-      </div>
-      {connection.status === 'needs attention' && (
-        <div className="flex flex-col items-start gap-2">
-          <p className="text-sm text-destructive">
-            {connection.vendor} stopped letting Homing in, so it isn’t used until you sign in again{spaces.length === 0 ? ', from a space’s Connections' : ''}.
-          </p>
-          {actions && spaces.length > 0 && !signIn && (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => signInAgain(spaces[0].id)}>Sign in again</Button>
-          )}
-          {signIn && <SignInAt signIn={signIn} server={connection.address} cancel={() => setSignIn(undefined)} />}
-        </div>
-      )}
-      {actions && revoking && (
-        <div role="group" aria-label={`Revoke ${connection.address}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
-          <p className="text-sm">
-            {spaces.length === 0
-              ? `Homing deletes its sign-in for ${connection.address}, so it can’t be used any more.`
-              : spaces.length === 1
-                ? `Homing deletes its sign-in for ${connection.address} and stops using it in ${named(spaces[0])} at once.`
-                : `Homing deletes its sign-in for ${connection.address} and stops using it at once, in ${listed(spaces.map(named))}.`}{' '}
-            What it already kept stays, and who sees it doesn’t change.
-            {spaces.length > 0 && ' To stop using it in one space only, remove it from that space’s Connections instead.'}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => {
-              setRevoking(false);
-              requestAnimationFrame(() => opener.current?.focus());
-            }}>Keep it</Button>
-            <Button variant="destructive" size="sm" disabled={busy} onClick={() => run(() => actions.revoke(connection.id))}>Revoke</Button>
-          </div>
-        </div>
-      )}
-      {problem && <FieldError>{problem}</FieldError>}
-    </li>
   );
 }

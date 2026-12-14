@@ -1,4 +1,5 @@
-import type { ConnectedAccountsData, ConnectionData, ConnectorData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
+import listingFile from '../../src/catalog.json';
+import type { ConnectionData, ConnectionPageData, ConnectorData, ListedData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
@@ -176,15 +177,6 @@ export const sampleActing: SpaceConnectionsData = {
 export const sampleActingLost: SpaceConnectionsData = {
   ...sampleConnections,
   places: [sampleConnections.places[0], { ...sampleActing.places[1], connection: sampleConnection, allowed: false }],
-};
-
-export const sampleConnectedAccounts: ConnectedAccountsData = {
-  microsoft: true,
-  connectors: [microsoftSetUp],
-  connections: [
-    { ...sampleConnection, places: [{ id: 'mailbox-acme', space: { id: 'acme', name: 'Acme', personal: false } }, { id: 'mailbox-personal', space: { id: 'personal', name: 'Personal', personal: true } }] },
-    { ...sampleConnection, id: 'microsoft-home', address: 'ana.berg@outlook.com', status: 'needs attention', connectedAt: '2026-09-02T20:10:00+02:00', places: [{ id: 'mailbox-kitchen', space: { id: 'kitchen', name: 'Kitchen renovation', personal: false } }] },
-  ],
 };
 
 // Ana's GitHub account, which reaches the repositories of Acme and its client Northwind that Homing was let into.
@@ -1298,3 +1290,202 @@ export const manyServiceTools: ServiceToolsData = {
   ],
   leftOut: 0,
 };
+
+// Homing's list, as a Homing set up for Microsoft 365, Slack and GitHub lists it: every service not held back.
+type ListedFile = (typeof listingFile.entries)[number] & { native?: string; heldBack?: string; mcp?: string; regions?: { mcp: string }[] };
+const listedEntries = (listingFile.entries as ListedFile[]).filter((entry) => !entry.heldBack);
+export const sampleListing: ListedData = {
+  kinds: listingFile.kinds,
+  starts: listingFile.starts,
+  entries: listedEntries.map((entry) => ({ id: entry.id, name: entry.name, kind: entry.kind, what: entry.what, mark: entry.mark, connector: entry.native ?? 'service' })),
+};
+
+const spaceOf = (id: string) => {
+  const space = sampleSpaces.find((one) => one.id === id)!;
+  return { id: space.id, name: space.name, personal: space.personal };
+};
+const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting'>> = {
+  microsoft: { service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: null },
+  github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
+  service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
+};
+
+/** One of Ana's connections, as Connections lists it: a service in Homing's list, the address it reaches or her name for it, and the spaces it's used in. */
+function yours(entryId: string, name: string | null, used: string[], more: Partial<YoursData> = {}, at = '2026-11-18T10:05:00+01:00'): YourConnectionsData['connections'][number] {
+  const entry = listedEntries.find((one) => one.id === entryId)!;
+  const provider = entry.native ?? 'service';
+  const server = (entry.mcp ?? entry.regions?.[0].mcp ?? '').replace(/^https:\/\//, '');
+  return {
+    id: `${entryId}-${(name ?? entry.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    provider,
+    ...connectors[provider],
+    address: provider === 'service' ? server : (name ?? entry.name),
+    name: provider === 'service' ? (name ?? entry.name) : 'Ana Berg',
+    status: more.needs === 'sign in' ? 'needs attention' : 'connected',
+    connectedAt: at,
+    refreshedAt: at,
+    entry: { id: entry.id, name: entry.name, mark: entry.mark },
+    kind: entry.kind,
+    needs: null,
+    places: used.map((space, index) => ({ id: `${entryId}-${space}-${index}`, space: spaceOf(space) })),
+    ...more,
+  };
+}
+
+// Ana's work mailbox, Acme's Slack and Acme's Linear.
+export const sampleYours: YourConnectionsData = {
+  connections: [
+    yours('microsoft-365', 'ana.berg@acme.no', ['acme', 'personal'], {}, '2026-10-24T09:30:00+02:00'),
+    yours('slack', 'acme.slack.com', ['acme', 'website'], {}, '2026-12-04T10:15:00+01:00'),
+    yours('linear', 'Acme’s Linear', ['acme', 'website']),
+  ],
+};
+
+// The same, after Microsoft stopped letting Homing act for her and Linear stopped letting Homing in.
+export const sampleYoursNeedingYou: YourConnectionsData = {
+  connections: [
+    { ...sampleYours.connections[0], acting: false, can: ['read mail'], needs: 'acting' },
+    sampleYours.connections[1],
+    { ...sampleYours.connections[2], status: 'needs attention', needs: 'sign in' },
+  ],
+};
+
+// Years in: 54 connections, over three mailboxes, two Slack workspaces, two GitHub accounts and the services her clients use.
+export const manyYours: YourConnectionsData = {
+  connections: [
+    yours('microsoft-365', 'ana.berg@acme.no', ['acme', 'personal']),
+    yours('microsoft-365', 'ana.berg@outlook.com', ['kitchen'], { needs: 'sign in' }),
+    yours('microsoft-365', 'ana@northwind.no', ['northwind'], { needs: 'acting', acting: false, can: ['read mail'] }),
+    yours('slack', 'acme.slack.com', ['acme', 'website']),
+    yours('slack', 'northwind.slack.com', ['northwind']),
+    yours('granola', null, ['acme', 'northwind']),
+    yours('fireflies', null, ['acme']),
+    yours('linear', 'Acme’s Linear', ['acme', 'website']),
+    yours('linear', 'Northwind’s Linear', ['northwind']),
+    yours('monday', null, ['acme']),
+    yours('todoist', null, ['personal']),
+    yours('airtable', null, ['website']),
+    yours('basecamp', 'Berg family Basecamp', ['family']),
+    yours('shortcut', null, ['northwind']),
+    yours('notion', 'Acme’s Notion', ['acme', 'website']),
+    yours('notion', 'Our family Notion', ['family']),
+    yours('guru', null, ['acme']),
+    yours('gamma', null, ['website']),
+    yours('superhuman-docs', null, ['acme']),
+    yours('attio', null, ['acme']),
+    yours('pipedrive', null, ['website']),
+    yours('close', null, ['northwind']),
+    yours('apollo', null, ['acme']),
+    yours('intercom', null, ['acme']),
+    yours('help-scout', 'Northwind’s Help Scout', ['northwind']),
+    yours('plain', null, ['website']),
+    yours('tripletex', 'Acme’s Tripletex', ['acme']),
+    yours('tripletex', 'Northwind’s Tripletex', ['northwind']),
+    yours('mercury', null, ['acme']),
+    yours('spiris', null, ['personal']),
+    yours('dinero', null, ['family']),
+    yours('stripe', null, ['acme', 'website']),
+    yours('mollie', null, ['website']),
+    yours('figma', null, ['acme', 'website', 'northwind']),
+    yours('miro', null, ['acme', 'northwind']),
+    yours('lucid', null, ['acme']),
+    yours('webflow', null, ['website']),
+    yours('framer', null, ['website']),
+    yours('mailchimp', null, ['acme']),
+    yours('klaviyo', null, ['website']),
+    yours('buffer', null, ['website']),
+    yours('github', 'ana-berg', ['acme', 'website']),
+    yours('github', 'northwind-dev', ['northwind']),
+    yours('sentry', null, ['acme', 'website']),
+    yours('netlify', null, ['northwind']),
+    yours('cloudflare', null, ['website']),
+    yours('supabase', null, ['website']),
+    yours('railway', null, ['acme']),
+    yours('neon', null, []),
+    yours('posthog', null, ['website']),
+    yours('amplitude', null, ['acme']),
+    yours('egnyte', null, ['acme']),
+    yours('calendly', null, ['personal']),
+    yours('cal-com', null, ['acme']),
+  ],
+};
+
+/** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
+function page(connection: YoursData, spaces: ConnectionPageData['spaces'], parts: ConnectionPageData['parts'], more: Partial<ConnectionPageData> = {}): ConnectionPageData {
+  return { ...connection, server: connection.provider === 'service' ? connection.address : null, chosen: [], spaces, parts, ...more };
+}
+const usedFor = (space: string, kinds: string[], names: (string | null)[] = kinds.map(() => null)) => ({ ...spaceOf(space), places: kinds.map((kind, index) => ({ id: `${kind}-${space}-${index}`, kind, name: names[index] })) });
+const standardFolders = [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }];
+
+// Ana's work mailbox, which Homing acts for, used with its calendar in Acme and on its own in her personal space.
+export const sampleMailboxPage: ConnectionPageData = page(
+  { ...sampleYours.connections[0], name: 'Ana Berg' },
+  [usedFor('acme', ['mailbox', 'calendar']), usedFor('personal', ['mailbox'])],
+  [
+    {
+      kind: 'mailbox', via: 'mailbox-acme', allowed: true,
+      reading: { began: '2025-01-01T00:00:00Z', reached: '2025-03-14T10:42:07Z' },
+      neverRead: [...standardFolders, { folder: 'Private', by: 'Claude', at: '2026-11-18T09:12:00Z' }, { sender: 'hr@acme.no', by: null, at: '2026-11-20T16:40:00Z' }, { sender: 'dnb.no' }],
+      done: (sampleDone.places[0].done ?? []),
+      signature: samplePlainSignature,
+    },
+    { kind: 'calendar', via: 'calendar-acme', allowed: true, reading: null, neverRead: null, done: sampleDone.places[1].done ?? [] },
+  ],
+);
+
+// The same mailbox before Ana let Homing act for her: it only reads, so it has no calendar and no signature.
+export const sampleReadingPage: ConnectionPageData = {
+  ...sampleMailboxPage,
+  acting: false,
+  can: ['read mail'],
+  spaces: [usedFor('acme', ['mailbox']), usedFor('personal', ['mailbox'])],
+  parts: [{ ...sampleMailboxPage.parts[0], reading: null, neverRead: standardFolders, done: [], signature: null }],
+};
+
+// After Microsoft stopped letting Homing act and Ana signed in again only to read: its calendar stays, unused.
+export const sampleActingLostPage: ConnectionPageData = {
+  ...sampleMailboxPage,
+  acting: false,
+  can: ['read mail'],
+  needs: 'acting',
+  parts: [sampleMailboxPage.parts[0], { ...sampleMailboxPage.parts[1], allowed: false }],
+};
+
+// After Microsoft stopped letting Homing in.
+export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxPage, status: 'needs attention', needs: 'sign in' };
+
+// Connected, and used in no space yet.
+export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
+
+// Acme's Slack, which reads her messages in Acme and Website.
+export const sampleSlackPage: ConnectionPageData = page(sampleYours.connections[1], [usedFor('acme', ['chat']), usedFor('website', ['chat'])], [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }]);
+
+// Acme's Linear, through Linear's own server, in Acme and Website.
+export const sampleServicePage: ConnectionPageData = page(
+  { ...sampleYours.connections[2], address: 'mcp.linear.app/mcp' },
+  [usedFor('acme', ['service']), usedFor('website', ['service'])],
+  [{ kind: 'service', via: 'service-acme', allowed: true, reading: null, neverRead: null, done: [] }],
+  { server: 'mcp.linear.app/mcp' },
+);
+
+// A wiki Ana connected by the address of its MCP server, which isn't in Homing's list.
+export const sampleByAddressPage: ConnectionPageData = {
+  ...sampleServicePage,
+  id: 'service-wiki',
+  name: 'Acme’s wiki',
+  address: 'mcp.wiki.acme.no/mcp',
+  server: 'mcp.wiki.acme.no/mcp',
+  entry: null,
+  kind: 'more',
+  spaces: [usedFor('acme', ['service'])],
+  connectedAt: '2026-12-12T10:05:00+01:00',
+};
+
+// Ana's GitHub account, with two repositories in Acme and one in Website.
+export const sampleGitHubPage: ConnectionPageData = page(
+  { ...yours('github', 'ana-berg', ['acme', 'website'], {}, '2026-12-09T14:20:00+01:00') },
+  [usedFor('acme', ['repository', 'repository'], ['acme/handbook', 'acme/infrastructure']), usedFor('website', ['repository'], ['acme/website'])],
+  [{ kind: 'repository', via: 'repository-acme-0', allowed: true, reading: null, neverRead: null, done: [] }],
+  { chosen: githubSetUp.chosen },
+);

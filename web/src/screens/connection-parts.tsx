@@ -3,20 +3,111 @@ import { cn } from 'cn';
 import { Check, Copy, Hash, Plug, X } from 'lucide-react';
 import { readingMarked, readingTools } from '@/lib/service-tools';
 import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
-import { dateOf, focusRing, timeOf } from '@/components/screen';
+import { dateOf, focusRing, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { ConnectionData, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
+import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
 import type { SpaceData } from '@/lib/spaces';
-import type { ConnectionActions } from '@/screens/connections';
+
+/**
+ * What a connection's parts do, through one of its places, wherever they show: a connection's own
+ * page, or a space's Connections. Each resolves to a message to show, or nothing when it worked.
+ */
+export interface PartActions {
+  /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
+  connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
+  /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
+  neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
+  /** A signature to suggest for a mailbox of yours, the one the emails you sent lately share, read now and never kept, or why there's none. */
+  suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
+  /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
+  signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
+  /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
+  tools: (placeId: string) => Promise<ServiceToolsData>;
+  /** Lets tools that only read run at once, allows one that changes something, or takes them back, each as it was shown, or says why not. */
+  acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
+  /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
+  toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
+  /** Adds one of them to this space, only for you. */
+  choose: (connectionId: string, kind: string, resource: string) => Promise<string | undefined>;
+}
 
 /** Where you set out to let Homing reach more of a kind of place at a service, such as installing GitHub's app on more repositories, and come back to this space. */
 export const moreAddress = (provider: string, space: SpaceData, kind: string) => `/connections/${provider}/more?${new URLSearchParams({ space: space.id, kind })}`;
 
 /** A link in a sentence, such as to let Homing into more repositories. */
 export const inlineLink = cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing);
+
+/**
+ * Said once, after coming back from the service's page, such as Microsoft's, which may be one whose
+ * places you choose next, such as repositories, with where you let Homing reach more of them.
+ */
+export const notices = (vendor: string, chosen?: string, more?: string): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
+  connected: { text: chosen ? `Connected. Only you see it. Now choose the ${chosen} Homing may read here.` : 'Connected. Only you see it.', problem: false },
+  declined: {
+    text: vendor === 'Slack'
+      ? 'Nothing was connected, because Slack didn’t let Homing in. If your workspace approves apps first, ask its owners to approve Homing.'
+      : vendor === 'Microsoft'
+        ? 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.'
+        : `Nothing was connected, because ${vendor} didn’t let Homing in.`,
+    problem: true,
+  },
+  'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
+  expired: { text: 'That sign-in expired, so nothing was connected. Try again.', problem: true },
+  failed: { text: `${vendor} didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.`, problem: true },
+  unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
+  'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
+  'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
+  organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
+  more: { text: `Back from ${vendor}. Choose the ${chosen} Homing may read here.`, problem: false },
+  requested: {
+    text: (
+      <>
+        {vendor} asked the organization’s owners to let Homing in, since one of them has to approve it first. Once they do, its {chosen} show here. Meanwhile, you can{' '}
+        {more ? <a href={more} className={inlineLink}>let Homing into your own account’s {chosen}</a> : `let Homing into your own account’s ${chosen}`}.
+      </>
+    ),
+    problem: false,
+  },
+});
+
+/** What's said after coming back from a service's own page, where it differs from the rest: the service isn't Homing's to vouch for. */
+export const serviceNotices: Partial<Record<ConnectionNotice, { text: ReactNode; problem: boolean }>> = {
+  connected: { text: 'Connected. Only you see it.', problem: false },
+  declined: { text: 'Nothing was connected, because the service didn’t let Homing in.', problem: true },
+  failed: { text: 'The service didn’t connect, so nothing changed. Try again, and if it keeps happening, check the address with whoever runs the service.', problem: true },
+  unreachable: { text: 'Homing couldn’t reach the service, so nothing was connected. Try again in a moment.', problem: true },
+};
+
+/** Notices that open the places to choose, such as repositories, since choosing is what comes next. */
+export const choosingNext: (ConnectionNotice | undefined)[] = ['connected', 'more', 'requested'];
+
+/** The line said on coming back, in the destructive color when nothing happened. */
+export function Notice({ shown }: { shown: { text: ReactNode; problem: boolean } }) {
+  return shown.problem ? <FieldError className="text-base">{shown.text}</FieldError> : <p role="status" className="text-base">{shown.text}</p>;
+}
+
+/**
+ * Where a service signs you in, said before you go there: its MCP server names the page, so a server
+ * you didn't mean could name someone else's.
+ */
+export function SignInAt({ signIn, server, cancel }: { signIn: ServiceSignIn; server: string; cancel: () => void }) {
+  const [going, setGoing] = useState(false);
+  return (
+    <div role="group" aria-label={`Sign in at ${signIn.at}`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
+      <p className="text-sm text-pretty [overflow-wrap:anywhere]">You’ll sign in at {signIn.at}, which {signIn.server ?? server} names as its sign-in.</p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={going} onClick={cancel}>Cancel</Button>
+        <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={going} autoFocus onClick={() => {
+          setGoing(true);
+          signIn.go();
+        }}>Sign in at {signIn.at}</Button>
+      </div>
+    </div>
+  );
+}
 
 /** How far back the sentence asks your assistant to read. The choice only shapes the sentence: nothing is sent or kept. */
 const periods = [
@@ -30,23 +121,28 @@ const periods = [
 /**
  * Your assistant learns from a mailbox when you ask it to, since Homing starts nothing itself: the
  * sentence to give it, with how far back to read, and once reading has begun, the one that carries on,
- * which a scheduled task in your assistant can give it too.
+ * which a scheduled task in your assistant can give it too. On a card of its own, it says first how
+ * far reading has come, which a space's Connections says beside the mailbox instead.
  */
-export function AskToLearn({ place }: { place: PlaceData }) {
+export function AskToLearn({ place, bare = false }: { place: PlaceData; bare?: boolean }) {
   const [back, setBack] = useState('two years');
   const { address } = place.connection;
   const id = `learn-${place.id}`;
+  const said = bare ? 'text-base text-pretty' : 'text-sm text-pretty text-muted-foreground';
   if (place.reading) {
     return (
-      <div className="flex flex-col gap-2">
-        <p className="text-sm text-pretty text-muted-foreground">To carry on, give your assistant this, now or in a scheduled task:</p>
+      <div className={cn('flex flex-col', bare ? 'gap-3' : 'gap-2')}>
+        <p className={said}>
+          {bare && `Your assistant has read it in order from ${dateOf(place.reading.began)} up to ${dateOf(place.reading.reached)}. `}
+          To carry on, give your assistant this, now or in a scheduled task:
+        </p>
         <CopySentence sentence={`Carry on learning from my mailbox ${address} in Homing.`} />
       </div>
     );
   }
   return (
-    <div className="flex flex-col gap-2">
-      <p className="text-sm text-pretty text-muted-foreground">Your assistant learns from this mailbox when you ask it to. To begin, give it this:</p>
+    <div className={cn('flex flex-col', bare ? 'gap-3' : 'gap-2')}>
+      <p className={said}>Your assistant learns from this mailbox when you ask it to. To begin, give it this:</p>
       <CopySentence sentence={`Learn from my mailbox ${address} in Homing, ${periods.find((period) => period.value === back)?.words}.`}>
         <label htmlFor={id} className="sr-only">How far back</label>
         <select
@@ -103,7 +199,7 @@ function CopySentence({ sentence, children }: { sentence: string; children?: Rea
  * when, beside those it starts with, and each of which you can take off, which asks first, and a
  * field to add one. Your assistant can add to it; only you take something off.
  */
-export function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadData; change?: ConnectionActions['neverRead'] }) {
+export function NeverRead({ place, list, change, bare = false }: { place: PlaceData; list: NeverReadData; change?: PartActions['neverRead']; /** On a card of its own, which names it. */ bare?: boolean }) {
   const [entry, setEntry] = useState('');
   const [taking, setTaking] = useState<NeverReadEntry>();
   const [problem, setProblem] = useState<string>();
@@ -122,7 +218,7 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
   const named = (what: NeverReadEntry) => ('sender' in what ? what.sender : what.folder);
   const chips = (entries: NeverReadData) =>
     entries.map((one) => (
-      <li key={'sender' in one ? `sender ${one.sender}` : `folder ${one.folder}`} className="flex items-center gap-0.5 rounded-2xl bg-card py-0.5 pr-0.5 pl-2.5 text-sm">
+      <li key={'sender' in one ? `sender ${one.sender}` : `folder ${one.folder}`} className={cn('flex items-center gap-0.5 rounded-2xl py-0.5 pr-0.5 pl-2.5 text-sm', bare ? 'bg-muted' : 'bg-card')}>
         <span className="min-w-0 [overflow-wrap:anywhere]">
           {named(one)}
           {one.at && <span className="text-muted-foreground"> added by {one.by ?? 'you'}, {dateOf(one.at)}</span>}
@@ -137,26 +233,27 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
   const folders = list.filter((one) => 'folder' in one);
   const senders = list.filter((one) => 'sender' in one);
   const id = `never-read-${place.id}`;
+  const said = 'Homing doesn’t read mail from or to these senders, or in these folders and the folders in them, for anyone. Your assistant can add to the list; only you can take something off.';
   return (
-    <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
-      <div className="flex flex-col gap-0.5">
-        <span id={`${id}-title`} className="text-sm font-semibold">Never read</span>
-        <span className="text-sm text-pretty text-muted-foreground">
-          Homing doesn’t read mail from or to these senders, or in these folders and the folders in them, for anyone. Your assistant can add to the list; only you can take something off.
-        </span>
-      </div>
-      <div className="flex flex-col gap-2 text-sm">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-muted-foreground">Folders:</span>
-          {folders.length ? <ul className="flex flex-wrap gap-1.5">{chips(folders)}</ul> : <span>none</span>}
+    <div role={bare ? undefined : 'group'} aria-labelledby={bare ? undefined : `${id}-title`} className={cn('flex flex-col', bare ? 'gap-4' : 'gap-3 rounded-lg bg-muted p-3')}>
+      {bare ? (
+        <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">{said}</p>
+      ) : (
+        <div className="flex flex-col gap-0.5">
+          <span id={`${id}-title`} className="text-sm font-semibold">Never read</span>
+          <span className="text-sm text-pretty text-muted-foreground">{said}</span>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-muted-foreground">Senders:</span>
-          {senders.length ? <ul className="flex flex-wrap gap-1.5">{chips(senders)}</ul> : <span>none</span>}
-        </div>
+      )}
+      <div className={cn('flex flex-col text-sm', bare ? 'gap-4' : 'gap-2')}>
+        {([['Folders', folders], ['Senders', senders]] as const).map(([label, entries]) => (
+          <div key={label} className={cn('flex flex-wrap gap-1.5', bare ? 'flex-col items-start gap-2' : 'items-center')}>
+            <span className="text-muted-foreground">{label}{bare ? '' : ':'}</span>
+            {entries.length ? <ul className="flex flex-wrap gap-1.5" aria-label={label}>{chips(entries)}</ul> : <span>none</span>}
+          </div>
+        ))}
       </div>
       {taking && change && (
-        <div role="alertdialog" aria-label={`Take ${named(taking)} off the list?`} className="flex flex-col gap-2 rounded-lg bg-card p-3 text-sm">
+        <div role="alertdialog" aria-label={`Take ${named(taking)} off the list?`} className={cn('flex flex-col gap-2 rounded-lg p-3 text-sm', bare ? 'bg-muted' : 'bg-card')}>
           <p>
             <span className="font-semibold">Take {named(taking)} off the list?</span>{' '}
             {'sender' in taking ? 'Homing then reads mail from and to it again' : 'Homing then reads mail in it again'}, when your assistant asks for it.
@@ -189,8 +286,10 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
  * mail in, the page's own styles give way to the browser's, as in an email, and an image the email
  * shows from the web, which the app never loads, is a small box saying where it's from.
  */
-function SignatureShown({ signature, id }: { signature: SignatureData; id?: string }) {
-  if (!signature.html) return <p id={id} className="rounded-lg bg-card p-3 text-sm whitespace-pre-line [overflow-wrap:anywhere]">{signature.text}</p>;
+function SignatureShown({ signature, id, bare }: { signature: SignatureData; id?: string; bare?: boolean }) {
+  // A step away from what it sits on, as an email's white is from a muted group, and the page's tone from a card.
+  const tone = bare ? 'bg-background' : 'bg-card';
+  if (!signature.html) return <p id={id} className={cn('rounded-lg p-3 text-sm whitespace-pre-line [overflow-wrap:anywhere]', tone)}>{signature.text}</p>;
   const images = new Map(signature.images.map((image) => [image.id, image]));
   const html = signature.html
     .replace(/src="cid:([^"]*)"/g, (whole, contentId: string) => {
@@ -204,7 +303,7 @@ function SignatureShown({ signature, id }: { signature: SignatureData; id?: stri
       id={id}
       role="img"
       aria-label={`Your signature: ${signature.text.replace(/\n/g, ', ')}`}
-      className="max-w-full overflow-x-auto rounded-lg bg-card p-3 text-sm [overflow-wrap:anywhere] [&_*]:[all:revert] [&_a]:pointer-events-none [&_img]:max-w-none"
+      className={cn('max-w-full overflow-x-auto rounded-lg p-3 text-sm [overflow-wrap:anywhere] [&_*]:[all:revert] [&_a]:pointer-events-none [&_img]:max-w-none', tone)}
       // The font Homing writes mail in.
       style={{ fontFamily: 'Aptos, Calibri, Arial, Helvetica, sans-serif' }}
       dangerouslySetInnerHTML={{ __html: html }}
@@ -239,7 +338,7 @@ const noSignature: Record<NoSignature, string> = {
  * it holds the signature the emails you sent lately share, images and all, read then, and kept only
  * once you save it. Changing a saved one can ask for that again. Edited as text, it's plain text.
  */
-export function Signature({ place, actions }: { place: PlaceData; actions?: ConnectionActions }) {
+export function Signature({ place, actions, bare = false }: { place: PlaceData; actions?: PartActions; /** On a card of its own, which names it. */ bare?: boolean }) {
   const saved = place.signature ?? null;
   const [editing, setEditing] = useState<Editing>();
   const [hint, setHint] = useState<string>();
@@ -297,20 +396,23 @@ export function Signature({ place, actions }: { place: PlaceData; actions?: Conn
   };
   const empty = editing !== undefined && 'text' in editing && !editing.text.trim();
   const unchanged = editing !== undefined && ('found' in editing ? editing.found === saved : saved?.html === null && editing.text.trim() === saved.text) || (empty && !saved);
+  const said = 'Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.';
   return (
-    <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
-      <div className="flex flex-col gap-0.5">
-        <span id={`${id}-title`} className="text-sm font-semibold">Signature</span>
-        <span className="text-sm text-pretty text-muted-foreground">
-          Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.
-        </span>
-      </div>
+    <div role={bare ? undefined : 'group'} aria-labelledby={bare ? undefined : `${id}-title`} className={cn('flex flex-col', bare ? 'gap-4' : 'gap-3 rounded-lg bg-muted p-3')}>
+      {bare ? (
+        <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">{said}</p>
+      ) : (
+        <div className="flex flex-col gap-0.5">
+          <span id={`${id}-title`} className="text-sm font-semibold">Signature</span>
+          <span className="text-sm text-pretty text-muted-foreground">{said}</span>
+        </div>
+      )}
       {editing === undefined && busy ? (
         <p role="status" className="text-sm text-muted-foreground">{hint}</p>
       ) : editing !== undefined ? (
         <div className="flex flex-col gap-2">
           {'found' in editing ? (
-            <SignatureShown signature={editing.found} id={`${id}-shown`} />
+            <SignatureShown signature={editing.found} id={`${id}-shown`} bare={bare} />
           ) : (
             <>
               <label htmlFor={`${id}-text`} className="sr-only">Signature</label>
@@ -337,9 +439,9 @@ export function Signature({ place, actions }: { place: PlaceData; actions?: Conn
           </div>
         </div>
       ) : (
-        <div className="flex flex-col items-start gap-2">
-          {saved ? <SignatureShown signature={saved} /> : <p className="text-sm">None yet, so Homing adds none.</p>}
-          {actions && <Button ref={opener} variant="outline" size="sm" onClick={open}>{saved ? 'Change' : 'Add signature'}</Button>}
+        <div className={cn('flex flex-col gap-2', bare ? 'items-stretch' : 'items-start')}>
+          {saved ? <SignatureShown signature={saved} bare={bare} /> : <p className="text-sm">None yet, so Homing adds none.</p>}
+          {actions && <Button ref={opener} variant="outline" size="sm" className="self-start" onClick={open}>{saved ? 'Change' : 'Add signature'}</Button>}
         </div>
       )}
       {problem && <FieldError>{problem}</FieldError>}
@@ -361,16 +463,21 @@ const doneSaid: Record<string, string> = {
 };
 
 /** How many tools of each kind a service shows before Show all. */
-const toolsAtFirst = 20;
+const toolsAtFirst = 5;
+
+/** "1 runs", "3 run": how many tools do something, as the tools' parts say it. */
+const runCount = (n: number) => `${n} ${n === 1 ? 'runs' : 'run'}`;
 
 /**
- * What a service can do, as its MCP server lists it now, asked when the card shows: its tools that
+ * What a service can do, as its MCP server lists it now, asked when the part shows: its tools that
  * only read, as the server marks them, and those that change something, each with the start of what
- * the server says it does, quoted. You accept one that only reads, or all of them at once, and allow
- * one that changes something, one at a time, which asks first, since it then runs without asking you.
- * A tool the server changed since waits again until you accept it as it is now.
+ * the server says it does, quoted, and how it stands. You let one that only reads run at once, or all
+ * those waiting in one go, and always allow one that changes something, one at a time, which asks
+ * first, since it then runs without asking you. Any other asks you first, in the conversation. A tool
+ * the server changed since waits again until you take it as it is now. The service goes by its name,
+ * or as "its server" for one connected by its address.
  */
-export function ServiceTools({ place, actions }: { place: PlaceData; actions: ConnectionActions }) {
+export function ServiceTools({ place, service, actions, bare = false }: { place: PlaceData; service: string | null; actions: PartActions; /** On a card of its own, which names it. */ bare?: boolean }) {
   const [shown, setShown] = useState<ServiceToolsData>();
   const [allowing, setAllowing] = useState<ServiceToolData>();
   const [all, setAll] = useState<Record<string, boolean>>({});
@@ -398,40 +505,51 @@ export function ServiceTools({ place, actions }: { place: PlaceData; actions: Co
     setBusy(false);
   };
   const id = `tools-${place.id}`;
-  const service = place.name ?? place.connection.address;
-  const { reads, waiting, running } = readingTools(shown && 'tools' in shown ? shown.tools : []);
+  const Named = service ?? 'Its server';
+  const named = service ?? 'its server';
+  const tools = shown && 'tools' in shown ? shown.tools : [];
+  const { reads, waiting, running } = readingTools(tools);
+  const changing = tools.filter((tool) => !tool.onlyReads);
+  const allowed = changing.filter((tool) => tool.runs !== null);
   const row = (tool: ServiceToolData) => {
     const runs = tool.runs !== null;
-    // Changed since you took it as it's marked now: Accept again or Allow again. One that lost its mark since you accepted it is Allow, which asks first.
+    // Changed since you took it as it's marked now: let it run again, or allow it again. One that lost its mark since you let it run is Always allow, which asks first.
     const again = tool.changed && tool.accepted === (tool.onlyReads ? 'reads' : 'changes');
+    const action = runs ? 'Take back' : tool.onlyReads ? `Run at once${again ? ' again' : ''}` : again ? 'Allow again' : 'Always allow';
     return (
-      <li key={tool.name} className="flex flex-col gap-2 rounded-lg bg-card p-3">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-          <div className="flex min-w-0 flex-col gap-0.5 text-sm">
-            <span className="font-semibold [overflow-wrap:anywhere]">{tool.name}</span>
-            {tool.said && <span className="text-pretty text-muted-foreground [overflow-wrap:anywhere]">“{tool.said}”</span>}
-            {runs && <span>Runs at once{tool.onlyReads ? '' : ', without asking you'}.</span>}
-            {tool.changed && <span className="text-destructive">The server changed it since you {tool.accepted === 'changes' ? 'allowed' : 'accepted'} it, so it waits for you.</span>}
+      <li key={tool.name} className="flex flex-col gap-2 rounded-xl bg-card py-2.5 pr-2.5 pl-3.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+          <div className="flex min-w-0 basis-full flex-col sm:basis-auto sm:flex-1">
+            <span className={cn('font-semibold [overflow-wrap:anywhere]', bare ? 'text-base' : 'text-sm')}>{tool.name}</span>
+            {tool.said && <span className="truncate text-sm text-muted-foreground" title={tool.said}>“{tool.said}”</span>}
+            {tool.changed && (
+              <span className="text-sm text-pretty text-destructive">
+                {Named} changed this tool since you {tool.accepted === 'changes' ? 'allowed it' : 'let it run at once'}, so it asks you first again.
+              </span>
+            )}
           </div>
+          <span className={cn('text-sm whitespace-nowrap', !runs && 'text-muted-foreground')}>
+            {runs ? (tool.onlyReads ? 'Runs at once' : 'Runs without asking you') : 'Asks you first'}
+          </span>
           <Button
             variant="outline"
             size="sm"
-            className="shrink-0 self-start"
+            className="ml-auto shrink-0"
             disabled={busy}
-            aria-label={`${runs ? 'Take back' : tool.onlyReads ? 'Accept' : 'Allow'} ${tool.name}`}
+            aria-label={`${action} ${tool.name}`}
             onClick={() => (runs ? take([tool], null) : tool.onlyReads ? take([tool], 'reads') : setAllowing(tool))}
           >
-            {runs ? 'Take back' : `${tool.onlyReads ? 'Accept' : 'Allow'}${again ? ' again' : ''}`}
+            {action}
           </Button>
         </div>
         {allowing?.name === tool.name && (
           <div role="alertdialog" aria-label={`Let ${tool.name} run without asking you?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
-            <p>
+            <p className="text-pretty">
               <span className="font-semibold">Let {tool.name} run without asking you?</span>{' '}
-              It changes something in {service}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
+              It changes something {service ? `in ${service}` : 'there'}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
             </p>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep it waiting</Button>
+              <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep asking</Button>
               <Button variant="destructive" size="sm" disabled={busy} onClick={() => take([tool], 'changes')}>Allow it</Button>
             </div>
           </div>
@@ -439,33 +557,30 @@ export function ServiceTools({ place, actions }: { place: PlaceData; actions: Co
       </li>
     );
   };
-  const group = (key: string, title: string, said: string, tools: ServiceToolData[], controls?: ReactNode) => {
-    if (tools.length === 0) return null;
-    const listed = all[key] ? tools : tools.slice(0, toolsAtFirst);
+  const group = (key: string, title: string, said: string, list: ServiceToolData[], controls?: ReactNode) => {
+    if (list.length === 0) return null;
+    const listed = all[key] ? list : list.slice(0, toolsAtFirst);
     return (
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-col gap-0.5 text-sm">
-          <span className="font-semibold">{title}, {tools.length}</span>
-          <span className="text-pretty text-muted-foreground">{said}</span>
+      <div role="group" aria-labelledby={`${id}-${key}`} className={cn('flex flex-col gap-3', bare && 'rounded-[14px] bg-muted p-3 sm:p-4')}>
+        <div className="flex flex-col items-start gap-2">
+          <div className="flex flex-col text-sm">
+            <span id={`${id}-${key}`} className={cn('font-semibold', bare && 'text-base')}>{title}, {list.length}</span>
+            <span className="text-pretty text-muted-foreground">{said}</span>
+          </div>
+          {controls}
         </div>
-        {controls}
         <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>
-        {listed.length < tools.length && (
-          <Button variant="ghost" size="sm" className="self-start" onClick={() => setAll({ ...all, [key]: true })}>Show all {tools.length}</Button>
+        {listed.length < list.length && (
+          <Button variant="ghost" size="sm" className="-ml-3 self-start text-primary-ink" onClick={() => setAll({ ...all, [key]: true })}>Show all {list.length}</Button>
         )}
       </div>
     );
   };
   return (
-    <div role="group" aria-labelledby={`${id}-title`} className="flex flex-col gap-3 rounded-lg bg-muted p-3">
-      <div className="flex flex-col gap-0.5">
-        <span id={`${id}-title`} className="text-sm font-semibold">What it can do</span>
-        <span className="text-sm text-pretty text-muted-foreground">
-          Its server lists these tools, in its own words. Your assistant runs one at once only once you accept it here, and only while the server lists it as it is now. Anything else waits for you.
-        </span>
-      </div>
+    <div role={bare ? undefined : 'group'} aria-labelledby={bare ? undefined : `${id}-title`} className={cn('flex flex-col', bare ? 'gap-4' : 'gap-3 rounded-lg bg-muted p-3')}>
+      {!bare && <span id={`${id}-title`} className="text-sm font-semibold">What it can do</span>}
       {!shown ? (
-        <p className="text-sm text-muted-foreground">Asking its server what it can do…</p>
+        <p role="status" className="text-sm text-muted-foreground">Asking {named} what it can do…</p>
       ) : 'problem' in shown ? (
         <div className="flex flex-col items-start gap-2">
           <p className="text-sm">
@@ -477,17 +592,20 @@ export function ServiceTools({ place, actions }: { place: PlaceData; actions: Co
           </p>
           {shown.problem === 'unreachable' && <Button variant="outline" size="sm" onClick={look}>Try again</Button>}
         </div>
-      ) : shown.tools.length === 0 && !shown.leftOut ? (
-        <p className="text-sm">Its server lists no tools.</p>
+      ) : tools.length === 0 && !shown.leftOut ? (
+        <p className="text-sm">{Named} lists no tools.</p>
       ) : (
         <>
-          {group('reads', 'Only read', `The server marks ${readingMarked(reads.length, shown.tools.length)} as only reading, which is its word for them. Accept those your assistant may use without asking.`, reads, (waiting.length > 1 || running.length > 1) && (
+          <p className={cn('max-w-[65ch] text-pretty', bare ? 'text-base' : 'text-sm text-muted-foreground')}>
+            {Named} lists {tools.length === 1 ? '1 tool' : `${tools.length} tools`}, in its own words. Your assistant runs one at once only if you let it, and only while {named} lists it as it is now. Any other reaches you in the conversation first, where you run it once, always allow it or decline.
+          </p>
+          {group('reads', 'Only read', `${Named} marks ${readingMarked(reads.length, tools.length)} as only reading, which is its word for them.${running.length ? ` ${runCount(running.length)} at once.` : ''}`, reads, (waiting.length > 1 || running.length > 1) && (
             <div className="flex flex-wrap gap-2">
-              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>Accept all {waiting.length} that only read</Button>}
+              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>{waiting.length < reads.length ? `Let the other ${waiting.length} run at once` : waiting.length === 2 ? 'Let both run at once' : `Let all ${waiting.length} run at once`}</Button>}
               {running.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
             </div>
           ))}
-          {group('changes', 'Change something', 'These change something there, or the server doesn’t say they only read. Your assistant asks you each time it wants to run one, unless you allow it.', shown.tools.filter((tool) => !tool.onlyReads))}
+          {group('changes', 'Change something', `These change something ${service ? `in ${service}` : 'there'}, or ${named} doesn’t say they only read.${allowed.length ? ` ${runCount(allowed.length)} without asking you.` : ''}`, changing)}
           {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
         </>
       )}
@@ -501,14 +619,14 @@ export function ServiceTools({ place, actions }: { place: PlaceData; actions: Co
  * it opens in the service's own app. What you approved sending says it was sent, and a draft that
  * wasn't sent, that Homing moved it to Deleted Items.
  */
-export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
+export function DoneLately({ place, done, bare = false }: { place: PlaceData; done: DoneData[]; /** On a card of its own, which names it. */ bare?: boolean }) {
   const id = `done-${place.id}`;
   return (
-    <div role="group" aria-labelledby={id} className="flex flex-col gap-2 rounded-lg bg-muted p-3">
-      <span id={id} className="text-sm font-semibold">Done for you lately</span>
-      <ul className="flex flex-col gap-1.5 text-sm">
+    <div role={bare ? undefined : 'group'} aria-labelledby={bare ? undefined : id} className={cn('flex flex-col gap-2', !bare && 'rounded-lg bg-muted p-3')}>
+      {!bare && <span id={id} className="text-sm font-semibold">Done for you lately</span>}
+      <ul className={cn('flex flex-col', bare ? 'gap-3 text-base' : 'gap-1.5 text-sm')}>
         {done.map((one, index) => (
-          <li key={index} className="flex flex-wrap items-baseline gap-x-2">
+          <li key={index} className={cn('flex gap-x-2', bare ? 'flex-col sm:flex-row sm:items-baseline sm:justify-between sm:gap-x-6' : 'flex-wrap items-baseline')}>
             <span>
               {one.operation === 'send'
                 ? place.kind === 'calendar'
@@ -520,7 +638,7 @@ export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[]
               <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
             </span>
             {one.link && (
-              <a href={one.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
+              <a href={one.link} target="_blank" rel="noreferrer" className={cn('w-fit shrink-0 rounded-sm font-semibold text-primary-ink hover:underline', bare && 'text-sm', focusRing)}>
                 Open in Outlook
               </a>
             )}
@@ -536,12 +654,22 @@ const choicesShown = 50;
 const filterFrom = 10;
 
 /**
- * Adding places of one kind from one of your accounts, such as its repositories: what it reaches now,
- * by name, on request, with those already here marked, a filter when the list is long, and where on
- * the service's own page you let Homing reach more. One the service stopped letting Homing into asks
- * you to sign in again first.
+ * Adding places of one kind from one of your accounts to a space, such as its repositories: what it
+ * reaches now, by name, on request, with those already there marked, a filter when the list is long,
+ * and where on the service's own page you let Homing reach more (trip). One the service stopped
+ * letting Homing into asks you to sign in again first. In a group of the account's own, it names the
+ * account; inside one that names the space instead, on the account's page, it's only the list.
  */
-export function ChooseFrom({ space, account, kind, open, requested, actions }: { space: SpaceData; account: ConnectionData; kind: ConnectorData['chosen'][number]; open: boolean; requested: boolean; actions?: ConnectionActions }) {
+export function ChooseFrom({ space, account, kind, open, requested, trip, inline = false, actions }: {
+  space: Pick<SpaceData, 'id' | 'name' | 'personal'>;
+  account: ConnectionData;
+  kind: ConnectorData['chosen'][number];
+  open: boolean;
+  requested: boolean;
+  trip?: string;
+  inline?: boolean;
+  actions?: PartActions;
+}) {
   const here = space.personal ? 'your personal space' : space.name;
   const [list, setList] = useState<PlaceToChooseData[]>();
   const [cut, setCut] = useState(false);
@@ -595,20 +723,26 @@ export function ChooseFrom({ space, account, kind, open, requested, actions }: {
   const matching = list?.filter((place) => place.name.toLowerCase().includes(words)) ?? [];
   const id = `choose-${account.id}-${kind.kind}`;
   // To the service's page and back, where the list opens again by itself.
-  const more = kind.more && account.provider && (
-    <a href={moreAddress(account.provider, space, kind.kind)} className={inlineLink}>
+  const more = trip && (
+    <a href={trip} className={inlineLink}>
       {cut ? `let Homing into fewer ${kind.places} on ${account.vendor}` : list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
     </a>
   );
   return (
-    <div role="group" aria-labelledby={`${id}-account`} className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <ServiceMark provider={account.provider} />
-        <span id={`${id}-account`} className="min-w-0 flex-1 text-base font-semibold [overflow-wrap:anywhere]">{account.address}</span>
-        {usable && !list && !problem && actions && (
-          <Button variant="outline" size="sm" disabled={asking} onClick={() => look(true)}>Choose {kind.places}</Button>
-        )}
-      </div>
+    <div role={inline ? undefined : 'group'} aria-labelledby={inline ? undefined : `${id}-account`} className={cn('flex flex-col gap-3', !inline && 'rounded-xl bg-muted px-4 py-3')}>
+      {inline ? (
+        usable && !list && !problem && actions && (
+          <Button variant="outline" size="sm" className="self-start" disabled={asking} onClick={() => look(true)}>Add {kind.places}</Button>
+        )
+      ) : (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <ServiceMark provider={account.provider} />
+          <span id={`${id}-account`} className="min-w-0 flex-1 text-base font-semibold [overflow-wrap:anywhere]">{account.address}</span>
+          {usable && !list && !problem && actions && (
+            <Button variant="outline" size="sm" disabled={asking} onClick={() => look(true)}>Choose {kind.places}</Button>
+          )}
+        </div>
+      )}
       {!usable && (
         <div className="flex flex-col items-start gap-2">
           <p className="text-sm text-destructive">{account.vendor} stopped letting Homing in, so you can’t add {kind.places} from it until you sign in again.</p>
@@ -633,6 +767,8 @@ export function ChooseFrom({ space, account, kind, open, requested, actions }: {
       )}
       {usable && list && list.length > 0 && (
         <div ref={opened} tabIndex={-1} aria-label={`The ${kind.places} ${account.address} reaches`} className="flex flex-col gap-2 rounded-sm outline-none">
+          {/* Beside the ones a space has already, the list says what it is. */}
+          {inline && <p className="text-sm text-muted-foreground">The {kind.places} {account.address} reaches on {account.vendor}:</p>}
           {/* More than one answer lists: the list says so, and how to find one that isn't in it. */}
           {cut && (
             <p className="text-sm text-pretty text-muted-foreground">
