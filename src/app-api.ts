@@ -88,8 +88,6 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
   const noItem = { message: 'There’s nothing here that you can change.' };
   const noRule = { message: 'There’s no rule here that you can change.' };
   const noConnection = { message: 'There’s no connection of yours here.' };
-  const microsoft = app.connectors.get('microsoft')?.ready ?? false;
-  const slack = app.connectors.get('slack')?.ready ?? false;
   const looksAfter = async () =>
     (await read((s) => s.tx<{ instanceAdmin: boolean }[]>`select instance_admin from people where id = ${person}::uuid`))[0]?.instanceAdmin ?? false;
 
@@ -1096,56 +1094,19 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'connections': {
-        // The person's own connections in the space, never anyone else's, and whether more can be connected here.
-        const here = await read(async (s) => {
-          if (!(await spaceView(s, route.id))) return undefined;
-          const found = await placesIn(s, route.id);
-          // A mailbox's signature, which only its owner sees, here.
-          const signatures = new Map(await Promise.all(found.filter((place) => place.kind === 'mailbox').map(async (place) => [place.id, await signatureOf(s, place.id)] as const)));
-          return { found, signatures, connections: await connectionsOf(s) };
-        });
-        if (!here) return answer(res, 404, noSpace);
-        const { found, signatures } = here;
-        // Each account's places together, in the order its connector has its kinds, such as its mailbox, then its calendar.
-        const accounts = [...new Set(found.map((place) => place.connection.id))];
-        const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
-        found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
-        const connectors = connectorsData(app.connectors);
-        // Whether a person can add another system by its MCP server's address here.
-        const services = [...app.connectors.values()].some((connector) => connector.auth.addressed && connector.ready);
+        // The short list of the person's own connections used in the space, never anyone else's, each with what of it is used there.
+        const found = await read(async (s) => ((await spaceView(s, route.id)) ? connectionsOf(s) : undefined));
+        if (!found) return answer(res, 404, noSpace);
+        const used = found.filter((connection) => connection.places.some((place) => place.spaceId === route.id));
         json(res, 200, {
-          microsoft,
-          slack,
-          connectors,
-          services,
-          // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
-          looksAfter: !connectors.length && (await looksAfter()),
-          places: found.map((place) => ({
-            id: place.id,
-            kind: place.kind,
-            // The name of a place the person chose, as the system named it then, such as a repository's.
-            name: place.name,
-            addedAt: place.addedAt,
-            elsewhere: place.elsewhere,
-            connection: connectionData(app.connectors, place.connection),
-            // Whether the system granted what the place needs, such as the calendar after acting was dropped.
-            allowed: grants(place.connection, kindOf(app.connectors.get(place.connection.provider), place.kind)?.needs),
-            // For a kind read in order, such as a mailbox: how far its reading has come, and what's never read there, folders by name.
-            reading: place.began && { began: place.began, reached: place.reached },
-            neverRead:
-              neverReadIn(app.connectors, { connector: place.connection.provider, kind: place.kind, neverRead: place.neverRead })?.map((entry) =>
-                'standard' in entry ? { folder: entryName(app.connectors, { connector: place.connection.provider, kind: place.kind }, entry) } : entry,
-              ) ?? null,
-            // What Homing did there for you lately.
-            done: place.done,
-            // For a mailbox, the signature Homing adds below what it writes there, or null for none.
-            ...(place.kind === 'mailbox' && { signature: ((found) => found && signatureData(found))(signatures.get(place.id) ?? null) }),
+          connections: used.map((connection) => ({
+            ...yoursData(app, connection),
+            // Its line in Homing's list, which a service that goes by the service's own name shows.
+            what: entryOf(app.catalog, connection)?.what ?? null,
+            // The kinds of place the person chooses there, such as repositories, which the row counts.
+            chosen: chosenKinds(app.connectors.get(connection.provider)).map(({ kind, words }) => ({ kind, place: words.place, places: words.places })),
+            places: byKind(app.connectors, connection).filter((place) => place.spaceId === route.id).map((place) => ({ id: place.id, kind: place.kind, name: place.name })),
           })),
-          // The person's accounts that reach places they choose, wherever they're used, so a space can get one from an account with none here yet.
-          choosing: here.connections.flatMap((connection) => {
-            const kinds = chosenKinds(app.connectors.get(connection.provider));
-            return kinds.length ? [{ connection: connectionData(app.connectors, connection), kinds: kinds.map((chosen) => chosen.kind) }] : [];
-          }),
         });
         break;
       }
@@ -1287,55 +1248,6 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
-      case 'connect': {
-        // A system this Homing has a connector for, such as Microsoft 365, set up or not.
-        const connector = app.connectors.get(route.connector);
-        if (!connector) return answer(res, 404, { message: 'Not found.' });
-        const body = await readJson(req);
-        const again = typeof body.again === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.again) ? body.again.toLowerCase() : undefined;
-        // A system the person names by its address, such as a service's MCP server: the address, and their own name for it, on one line.
-        let named: { at?: string; name?: string } = {};
-        if (connector.auth.addressed) {
-          // One of the person's services, used here too, without signing in again.
-          const use = typeof body.use === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.use) ? body.use.toLowerCase() : undefined;
-          if (use) {
-            const added = await write(async (s) => ((await spaceView(s, route.id)) ? useIn(s, app.connectors, use, [route.id]) : 'none'));
-            if (added !== 'used') return answer(res, 404, { message: 'There’s no service of yours to add here.' });
-            json(res, 200, { added: true });
-            break;
-          }
-          if (!again) {
-            const at = typeof body.address === 'string' ? serviceAddress(body.address) : undefined;
-            if (!at) return answer(res, 400, { field: 'address', message: 'That isn’t a web address. Copy the address the service gives for its MCP server, such as https://mcp.linear.app/mcp.' });
-            const name = typeof body.name === 'string' ? body.name.trim() : '';
-            const refused = nameRefused(name);
-            if (refused) return answer(res, 400, { field: 'name', message: refused });
-            // One they have at the server is offered, to add here or sign in to again.
-            const existing = (await read((s) => addressedConnections(s, connector.id))).find((one) => sameServer(one.tenant, at));
-            if (existing) {
-              json(res, 200, { existing: { id: existing.id, name: existing.name, address: shownAddress(existing.tenant) } });
-              break;
-            }
-            named = { at, name };
-          }
-          // Each time asks the server, and every address it names, so nobody can use Homing to look around many of them.
-          if (!app.serviceLimit(person)) {
-            return answer(res, 429, { ...(!again && { field: 'address' }), message: tooOften });
-          }
-        }
-        try {
-          // Letting Homing act for them asks for more, on the system's own page, only when the person asks. It lands back here, whatever happens.
-          const address = await startConnecting(app, { person, session: session.session.id }, connector, { space: route.id, fromSpace: true, again, act: body.act === true, ...named });
-          if (!address) return answer(res, 404, noSpace);
-          // For a system found at an address, where it signs people in, which the person sees before going there.
-          json(res, 200, { url: address.toString(), ...(connector.auth.addressed && { signInAt: address.host, ...(named.at && { server: shownAddress(named.at) }) }) });
-        } catch (error) {
-          if (error instanceof ConnectRefused) return answer(res, 409, { ...(connector.auth.addressed && !again && { field: 'address' }), message: error.message });
-          throw error;
-        }
-        break;
-      }
-
       case 'remove place': {
         if (!(await write((s) => removePlace(s, route.id)))) return answer(res, 404, { message: 'There’s nothing of yours to remove here.' });
         json(res, 200, {});
@@ -1346,9 +1258,6 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const found = await read(async (s) => ({ connections: await connectionsOf(s), spaces: await listSpaces(s) }));
         const spaces = new Map(found.spaces.map((space) => [space.id, space]));
         json(res, 200, {
-          microsoft,
-          slack,
-          connectors: connectorsData(app.connectors),
           connections: found.connections.map((connection) => ({
             ...yoursData(app, connection),
             // Where it's used, in the spaces the person can open.
@@ -1616,6 +1525,7 @@ function catalogData(app: App, connections: (Connection & { places: PlaceOfConne
   });
   const yours = (connection: (typeof connections)[number]) => ({
     id: connection.id,
+    provider: connection.provider,
     name: connection.name,
     address: connection.address,
     needs: needsOf(app.connectors, connection),
@@ -1634,6 +1544,8 @@ function catalogData(app: App, connections: (Connection & { places: PlaceOfConne
       note: entry.note ?? null,
       mark: entry.mark,
       connector: connector.id,
+      // Whose page signing in is on, such as Microsoft's, for what's said on coming back.
+      vendor: connector.vendor,
       // Whether connecting can let Homing act for them too, which its first step offers.
       acting: Boolean(connector.acting?.length),
       // The kinds of place a person chooses there, such as repositories, so connecting it is choosing them instead of spaces.
@@ -1796,17 +1708,6 @@ async function startFor(app: App, who: { person: string; session: string }, body
   return { status: 400, body: { message: 'Choose a service to connect.' } };
 }
 
-/**
- * The systems this Homing is set up to reach, for the app to offer connecting: each by its id, its
- * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
- * words them, and whether they can let Homing reach more of them on the system's own page.
- */
-function connectorsData(connectors: Connectors) {
-  return [...connectors.values()]
-    .filter((connector) => connector.ready && !connector.auth.addressed)
-    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })) }));
-}
-
 /** The kinds of place a person chooses among those their account reaches, in a system this Homing is set up to reach. */
 function chosenKinds(connector: Connector | undefined) {
   if (!connector?.ready) return [];
@@ -1883,7 +1784,6 @@ function answer(res: ServerResponse, status: number, body: unknown): true {
 type Route =
   | { name: 'spaces' | 'waiting' | 'admin' | 'requests' | 'search' | 'changes' | 'create space' | 'import' | 'import preview' | 'import progress' | 'preview progress' | 'accounts' | 'model use' | 'model limit' | 'time zone' | 'catalog' | 'start connecting' }
  | { name: 'change member'; id: string; person: string }
-  | { name: 'connect'; id: string; connector: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'remove from space'; id: string; space: string }
   | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
@@ -1945,9 +1845,6 @@ function routeOf(method: string, path: string): Route | undefined {
     // Adding a place an account of the person's reaches to a space, such as a repository.
     const choosing = new RegExp(`^/api/spaces/${uuid}/connections/${uuid}/([a-z][a-z0-9_]*)$`, 'i').exec(path);
     if (choosing) return { name: 'choose place', id: choosing[1].toLowerCase(), connection: choosing[2].toLowerCase(), kind: choosing[3] };
-    // Connecting an account of a system, such as Microsoft 365, in a space.
-    const connecting = new RegExp(`^/api/spaces/${uuid}/connections/([a-z][a-z0-9]*)$`, 'i').exec(path);
-    if (connecting) return { name: 'connect', id: connecting[1].toLowerCase(), connector: connecting[2].toLowerCase() };
     for (const [name, pattern] of [
       ['rename space', `/api/spaces/${uuid}`],
       ['archive space', `/api/spaces/${uuid}/archive`],

@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sampleDone, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleActing, sampleActingLost, sampleConnections, sampleConnection, sampleSlack, sampleGitHub, sampleGitHubConnected, sampleGitHubAdded, sampleGitHubNeedsYou, sampleRepositories, sampleRepositoriesAdded, sampleServices, sampleServiceAdded, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -32,9 +32,14 @@ import { Tasks } from '@/screens/tasks';
 import { ImportSpace, type ImportActions, type ImportPreviewData } from '@/screens/import-space';
 import { Members, Space, SpaceSettings, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connection, type ConnectionPageActions } from '@/screens/connection';
-import { Connections, type ConnectionActions } from '@/screens/connections';
+import { Connections } from '@/screens/connections';
 import { YourConnections } from '@/screens/your-connections';
-import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData, SpaceConnectionsData } from '@/lib/connections';
+import { Catalog, type StartedIn } from '@/screens/catalog';
+import { AddConnection, ConnectByAddress, type Start } from '@/screens/add-connection';
+import { Where } from '@/screens/where';
+import type { CatalogEntry, StartStep } from '@/lib/catalog';
+import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData } from '@/lib/connections';
+import type { PartActions } from '@/screens/connection-parts';
 import { Waiting } from '@/screens/waiting';
 
 // Every screen with sample data, for `npm run dev:web`. Each state has its own address for review.
@@ -143,40 +148,34 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <SampleConnection data={sampleGitHubPage} choose="acme" actions={sampleConnectionPageActions({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /> },
   '/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <SampleConnection data={{ ...sampleGitHubPage, status: 'needs attention', needs: 'sign in' }} needs={1} /> },
   '/home/connection-needs-you': { label: 'Home, with changes waiting and connections that need you', render: () => <InApp waiting={3} needs={2}><Home data={{ name: 'Ana Berg', waiting: sampleWaiting, assistants: 2, mcpUrl: sampleAccount.mcpUrl, changes: sampleChanges.slice(0, 3), moreChanges: true, connections: sampleYoursNeedingYou.connections.filter((connection) => connection.needs) }} signInAgain={sampleSignInAgain} /></InApp> },
-  '/spaces/connections': { label: 'A space’s connections: your mailbox, only for you', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleConnections} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/reading': { label: 'A mailbox your assistant reads in order, with more that’s never read', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleReading} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/connected': { label: 'A space’s connections, just after connecting', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: sampleConnections.places.map((place) => ({ ...place, elsewhere: [] })) }} notice="connected" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/services': { label: 'Connecting a service by its MCP server’s address', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleServices} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/service': { label: 'A service of yours, added by its MCP server’s address', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleServiceAdded} notice="connected" from="service" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/service/many': { label: 'A service of yours with hundreds of tools, some accepted', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleServiceAdded} actions={{ ...sampleConnectionActions, tools: () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)) }} /></Space></InApp> },
-  '/spaces/connections/empty': { label: 'A space with nothing connected yet', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/personal': { label: 'Your personal space’s connections', render: () => <InApp spaceId="personal"><Space space={sampleSpace.personal} view="connections"><Connections space={sampleSpace.personal} data={{ ...sampleConnections, places: [] }} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/needs-you': { label: 'A connection that needs you to sign in again', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [{ ...sampleConnections.places[0], connection: { ...sampleConnection, status: 'needs attention' } }] }} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/signature': { label: 'A mailbox without a signature, whose field suggests the one its sent emails share', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/signature/web': { label: 'A suggestion with a logo from the web, and an image Homing left out', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={{ ...sampleConnectionActions, suggestSignature: async () => sampleWebSignature }} /></Space></InApp> },
-  '/spaces/connections/signature/too-long': { label: 'A mailbox whose sent emails end with more than a signature', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={{ ...sampleConnectionActions, suggestSignature: async () => ({ none: 'too long' as const }) }} /></Space></InApp> },
-  '/spaces/connections/signature/saved': { label: 'A mailbox with its signature saved, logo and all', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleActing, places: [{ ...sampleActing.places[0], signature: sampleSignature }, sampleActing.places[1]] }} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/signature/text': { label: 'A mailbox with a signature written as text', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleActing, places: [{ ...sampleActing.places[0], signature: samplePlainSignature }, sampleActing.places[1]] }} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/signature/none': { label: 'A mailbox whose sent emails share no signature to suggest', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={{ ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none shared' as const }) }} /></Space></InApp> },
-  '/spaces/connections/done': { label: 'A mailbox with what Homing did for you lately', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleDone} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/acting': { label: 'A mailbox you let Homing act with, and its calendar', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActing} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/acting-lost': { label: 'A calendar Microsoft no longer lets Homing use', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleActingLost} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/not-allowed': { label: 'Back from Microsoft, not allowed to act', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleConnections} notice="not-allowed" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/declined': { label: 'Back from Microsoft, not allowed', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleConnections, places: [] }} notice="declined" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/slack': { label: 'A space’s connections: your mailbox and your Slack', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleSlack} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/slack-declined': { label: 'Back from Slack, not allowed', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ ...sampleSlack, places: [] }} notice="declined" from="slack" actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/github': { label: 'GitHub set up, before you connect it', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHub} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/github/connected': { label: 'Back from GitHub, choosing among a few repositories', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} notice="connected" from="github" actions={choosingFrom({ places: sampleRepositories })} /></Space></InApp> },
-  '/spaces/connections/github/more': { label: 'Back from letting Homing into more repositories on GitHub', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} notice="more" from="github" actions={choosingFrom({ places: sampleRepositories })} /></Space></InApp> },
-  '/spaces/connections/github/requested': { label: 'Back from GitHub, where installing became a request to the organization’s owners', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} notice="requested" from="github" actions={choosingFrom({ places: [] })} /></Space></InApp> },
-  '/spaces/connections/github/none': { label: 'A GitHub account that reaches no repositories Homing may read', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ places: [] })} /></Space></InApp> },
-  '/spaces/connections/github/many': { label: 'Choosing among many repositories, with a filter', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories })} /></Space></InApp> },
-  '/spaces/connections/github/cut': { label: 'Choosing among more repositories than Homing lists at once', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: manyRepositories, cut: true })} /></Space></InApp> },
-  '/spaces/connections/github/added': { label: 'A repository added to the space', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubAdded} actions={choosingFrom({ places: sampleRepositoriesAdded })} /></Space></InApp> },
-  '/spaces/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubNeedsYou} actions={sampleConnectionActions} /></Space></InApp> },
-  '/spaces/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleGitHubConnected} actions={choosingFrom({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /></Space></InApp> },
-  '/spaces/connections/not-set-up': { label: 'Connections with nothing set up, for whoever looks after Homing', render: () => <InApp spaceId="acme" looksAfterHoming><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, connectors: [], looksAfter: true, places: [], choosing: [] }} /></Space></InApp> },
-  '/spaces/connections/not-set-up/member': { label: 'Connections with nothing set up, for everyone else', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ microsoft: false, connectors: [], looksAfter: false, places: [], choosing: [] }} /></Space></InApp> },
+  '/connections/add': { label: 'Add a connection: the services this Homing can connect', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} /></InApp> },
+  '/connections/add/in-space': { label: 'Add a connection, started in Acme, with yours already first', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalogInAcme} space={acme} use={notUsed} /></InApp> },
+  '/connections/add/search-none': { label: 'Add a connection, with a search that finds nothing', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} search={{ words: 'jira' }} /></InApp> },
+  '/connections/add/nothing-native': { label: 'Add a connection on a Homing not set up for Microsoft 365, Slack or GitHub, for whoever looks after it', render: () => <InApp route={{ name: 'catalog' }} looksAfterHoming><Catalog data={sampleCatalogNothingNative} /></InApp> },
+  '/connections/add/nothing-native/member': { label: 'The same, for everyone else', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={{ ...sampleCatalogNothingNative, notSetUp: [] }} /></InApp> },
+  '/connections/add/linear': { label: 'Connect Linear to Homing?', render: () => <SampleAdd entry={{ ...listedEntry('linear'), yours: [] }} /> },
+  '/connections/add/linear/yours': { label: 'Connect Linear, with two of yours there already', render: () => <SampleAdd entry={listedEntry('linear')} /> },
+  '/connections/add/linear/in-space': { label: 'Connect Linear, started in Acme', render: () => <SampleAdd entry={{ ...listedEntry('linear'), yours: [] }} space={acme} /> },
+  '/connections/add/linear/moved': { label: 'Connect Linear, whose server now names another sign-in', render: () => <SampleAdd entry={{ ...listedEntry('linear'), yours: [] }} initial={{ signIn: { at: 'auth.linear.app', server: 'mcp.linear.app/mcp', go: () => {} } }} /> },
+  '/connections/add/tripletex': { label: 'Connect Tripletex, which asks something of you first', render: () => <SampleAdd entry={{ ...listedEntry('tripletex'), yours: [] }} /> },
+  '/connections/add/intercom': { label: 'Connect Intercom, with servers by region', render: () => <SampleAdd entry={listedEntry('intercom')} /> },
+  '/connections/add/microsoft': { label: 'Connect Microsoft 365, choosing what Homing may do', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} /> },
+  '/connections/add/microsoft/declined': { label: 'Back from Microsoft, not allowed', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} notice="declined" /> },
+  '/connections/add/slack': { label: 'Connect Slack', render: () => <SampleAdd entry={{ ...listedEntry('slack'), yours: [] }} /> },
+  '/connections/add/github': { label: 'Connect GitHub', render: () => <SampleAdd entry={listedEntry('github')} /> },
+  '/connections/add/address': { label: 'Connect a service by its address', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress start={sampleStart} /></InApp> },
+  '/connections/add/address/sign-in': { label: 'Connecting by its address: where you’ll sign in', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress start={sampleStart} initial={{ address: 'https://mcp.wiki.acme.no/mcp', name: 'Acme’s wiki', step: { signIn: { at: 'auth.wiki.acme.no', server: 'mcp.wiki.acme.no/mcp', go: () => {} } } }} /></InApp> },
+  '/connections/add/address/refused': { label: 'Connecting by its address: a server Homing can’t connect', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress start={sampleStart} initial={{ address: 'http://wiki.acme.no:8080/mcp', name: 'Acme’s wiki', step: { problem: { field: 'address', message: 'Homing connects only to an address that starts with https:// and has no port number.' } } }} /></InApp> },
+  '/connections/add/address/yours': { label: 'Connecting by its address: one you have there already', render: () => <InApp route={{ name: 'add connection', id: 'address' }}><ConnectByAddress space={acme} start={sampleStart} use={notUsed} initial={{ address: 'https://mcp.wiki.acme.no/mcp', name: 'Wiki', step: { existing: [{ id: 'service-wiki', name: 'Acme’s wiki', address: 'mcp.wiki.acme.no/mcp' }] } }} /></InApp> },
+  '/connections/where': { label: 'Linear is connected: where should your assistant use it?', render: () => <InApp route={{ name: 'where', id: 'linear' }}><Where data={sampleWhereLinear} spaces={sampleSpaces} place={notPlaced} /></InApp> },
+  '/connections/where/microsoft': { label: 'A mailbox is connected: where should your assistant use it?', render: () => <InApp route={{ name: 'where', id: 'mailbox' }}><Where data={sampleWhereMailbox} spaces={sampleSpaces} place={notPlaced} /></InApp> },
+  '/connections/where/many-spaces': { label: 'Choosing where, among a hundred spaces', render: () => <InApp route={{ name: 'where', id: 'linear' }} spaces={manySpaces}><Where data={sampleWhereLinear} spaces={manySpaces} place={notPlaced} /></InApp> },
+  '/connections/where/personal': { label: 'Choosing where, with only your personal space', render: () => <InApp route={{ name: 'where', id: 'linear' }} spaces={sampleSpaces.filter((space) => space.personal)}><Where data={sampleWhereLinear} spaces={sampleSpaces.filter((space) => space.personal)} place={notPlaced} /></InApp> },
+  '/spaces/connections': { label: 'A space’s connections: yours used there', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleSpaceConnections} signInAgain={sampleSignInAgain} /></Space></InApp> },
+  '/spaces/connections/empty': { label: 'A space where nothing of yours is used yet', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={{ connections: [] }} /></Space></InApp> },
+  '/spaces/connections/many': { label: 'A space where 25 of yours are used, one of which needs you', render: () => <InApp spaceId="acme" needs={1}><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={manySpaceConnections} signInAgain={sampleSignInAgain} /></Space></InApp> },
+  '/spaces/connections/personal': { label: 'Your personal space’s connections', render: () => <InApp spaceId="personal"><Space space={sampleSpace.personal} view="connections"><Connections space={sampleSpace.personal} data={personalSpaceConnections} /></Space></InApp> },
+  '/spaces/connections/connected': { label: 'A space’s connections, back from connecting Linear there', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="connections"><Connections space={sampleSpace.root} data={sampleSpaceConnections} notice="Linear is connected, and your assistant uses it in Acme." /></Space></InApp> },
   '/spaces/closed': { label: 'A closed space’s members', render: () => <InApp spaceId="northwind"><Space space={sampleSpace.closed} view="members"><Members space={sampleSpace.closed} /></Space></InApp> },
   '/spaces/open': { label: 'Members of a space open to everyone above it', render: () => <InApp spaceId="website"><Space space={sampleSpace.open} view="members"><Members space={sampleSpace.open} /></Space></InApp> },
   '/spaces/root': { label: 'Members of a space at the top, as its admin', render: () => <InApp spaceId="acme"><Space space={sampleSpace.root} view="members"><Members space={sampleSpace.root} actions={sampleMemberActions} /></Space></InApp> },
@@ -374,22 +373,8 @@ const sampleMemberActions: MemberActions = {
 /** Samples show the form, and say so when asked to create something. */
 const notCreated: CreateSpace = async () => ({ problem: 'Samples don’t create spaces.' });
 
-/** Ana's mailbox, read in order from the start of the year, with a newsletter and a folder she never wants read. */
-const sampleReading: SpaceConnectionsData = {
-  ...sampleConnections,
-  places: [{
-    ...sampleConnections.places[0],
-    reading: { began: '2025-01-01T00:00:00Z', reached: '2025-03-14T10:42:07Z' },
-    neverRead: [
-      { folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' },
-      { sender: 'news@weekly-digest.test', by: 'Claude', at: '2025-02-03T09:12:00Z' }, { sender: 'cloudvendor.test', by: null, at: '2025-02-10T16:40:00Z' }, { folder: 'Private', by: null, at: '2025-01-02T08:05:00Z' },
-    ],
-  }],
-};
-
-const sampleConnectionActions: ConnectionActions = {
+const sampleConnectionActions: PartActions = {
   connect: async () => 'Samples don’t connect anything.',
-  remove: async () => 'Samples don’t save anything.',
   neverRead: async () => 'Samples don’t save anything.',
   suggestSignature: () => new Promise((resolve) => setTimeout(() => resolve(sampleSignature), 600)),
   signature: async () => 'Samples don’t save anything.',
@@ -397,15 +382,10 @@ const sampleConnectionActions: ConnectionActions = {
   acceptTools: async () => 'Samples don’t save anything.',
   toChoose: async () => ({ places: sampleRepositories }),
   choose: async () => 'Samples don’t save anything.',
-  // Linear's address is one Ana connected already; any other signs in at its own page.
-  service: async (ask) =>
-    'address' in ask && ask.address.includes('mcp.linear.app')
-      ? { existing: { id: 'service-linear', name: 'Acme’s Linear', address: 'mcp.linear.app/mcp' } }
-      : { signIn: { at: 'auth.notion.com', server: 'mcp.notion.com/mcp', go: () => {} } },
 };
 
 /** The same, with what a service answers when asked for the places an account reaches, a moment later, as it would. */
-const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | { problem: string }): ConnectionActions => ({
+const choosingFrom = (answer: { places: PlaceToChooseData[]; cut?: boolean } | { problem: string }): PartActions => ({
   ...sampleConnectionActions,
   toChoose: () => new Promise((resolve) => setTimeout(() => resolve(answer), 600)),
 });
@@ -431,6 +411,34 @@ const sampleRepositoriesInAcme = sampleRepositories.map((place) => ({ ...place, 
 
 /** Ana's mailbox, with a signature saved, or none yet. */
 const withSignature = (signature: ConnectionPageData['parts'][number]['signature']): ConnectionPageData => ({ ...sampleMailboxPage, parts: [{ ...sampleMailboxPage.parts[0], signature }, sampleMailboxPage.parts[1]] });
+
+/** Acme, as the space adding a connection started in. */
+const acme: StartedIn = { id: 'acme', name: 'Acme', personal: false, private: false };
+
+/** Using one of yours in a space, in samples, saves nothing. */
+const notUsed = async () => 'Samples don’t save anything.';
+const notPlaced = async () => ({ message: 'Samples don’t save anything.' });
+
+/**
+ * Starting to connect from a sample says where you'd sign in for an address, finds Linear's in
+ * Homing's list, and otherwise goes nowhere.
+ */
+const sampleStart: Start = async (body): Promise<StartStep> => {
+  if (typeof body.address === 'string') {
+    if (body.address.includes('mcp.linear.app')) return { problem: { message: 'Linear is in Homing’s list, which samples don’t open.' } };
+    return { signIn: { at: 'auth.wiki.acme.no', server: 'mcp.wiki.acme.no/mcp', go: () => {} } };
+  }
+  return { problem: { message: 'Samples don’t connect anything.' } };
+};
+
+/** Connecting one service in Homing's list, in the app, with Connections current in the sidebar. */
+function SampleAdd({ entry, space, notice, initial }: { entry: CatalogEntry; space?: StartedIn; notice?: ConnectionNotice; initial?: StartStep }) {
+  return (
+    <InApp route={{ name: 'add connection', id: entry.id }}>
+      <AddConnection entry={entry} space={space} notice={notice} start={sampleStart} initial={initial} />
+    </InApp>
+  );
+}
 
 /** One connection's page in the app, with Connections current in the sidebar. */
 function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, needs = 0 }: { data: ConnectionPageData; notice?: ConnectionNotice; choose?: string; part?: string; actions?: ConnectionPageActions; disconnecting?: boolean; needs?: number }) {

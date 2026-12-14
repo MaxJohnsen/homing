@@ -63,7 +63,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { makeCollaborative } from '../src/share-space.ts';
 import { addMember, createSpace, listSpaces, peopleNames } from '../src/spaces.ts';
 import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unknownSkillAnswers } from './assistant.ts';
-import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person } from './helpers.ts';
+import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
@@ -1398,7 +1398,8 @@ describe('through the app’s endpoints', () => {
         [`/api/places/${target.connection.place}/remove`, {}],
         [`/api/places/${target.connection.place}/never-read`, { change: 'remove', sender: `news@${target.connection.address.split('@')[1]}` }],
         [`/api/connections/${target.connection.id}/revoke`, {}],
-        [`/api/spaces/${target.space}/connections/microsoft`, {}],
+        [`/api/connections/start`, { entry: 'microsoft-365', space: target.space }],
+        [`/api/connections/start`, { again: target.connection.id }],
         [`/api/spaces/${target.space}/model-processing`, { on: false }],
         [`/api/spaces/${target.personalSpaceId}/model-processing`, { on: false }],
         [`/api/admin/model-limit`, { limit: 1000 }],
@@ -1541,7 +1542,7 @@ describe('through the app’s endpoints', () => {
     // What changed shows Cara Ana's shared launch, and nothing she keeps to herself.
     await get('/api/changes');
     // Ana's mailbox, connected in the space they share, isn't there for Cara: not listed, not counted, not hers to remove.
-    assert.deepEqual((await get(`/api/spaces/${ana.space}/connections`)).places, []);
+    assert.deepEqual((await get(`/api/spaces/${ana.space}/connections`)).connections, []);
     assert.deepEqual((await get('/api/connections')).connections, []);
     for (const path of [`/api/places/${ana.connection.place}/remove`, `/api/places/${ana.connection.calendar}/remove`, `/api/connections/${ana.connection.id}/revoke`, `/api/connections/${ana.connection.id}/disconnect`, `/api/connections/${ana.connection.id}/spaces/${ana.space}/remove`]) {
       const answer = await cara.browser.json(path, {});
@@ -2284,7 +2285,7 @@ describe('through a chat', () => {
     const person = slack.person(workspace, `${who.name} at ${name}`);
     const channel = slack.channel(workspace, `${name.toLowerCase()}-launch`, [person], { private: true });
     const ts = slack.post(channel, { user: person, text: `${name} launches on 1 March.` });
-    const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
+    const started = await startConnecting(who, 'slack', space);
     const callback = new URL(slack.signIn(started.body.url as string, person));
     assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
     const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
@@ -2397,10 +2398,11 @@ describe('through a chat', () => {
     assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
     assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
     assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
-    // Signing in again for her connection is a sign-in of his own: it isn't tied to hers, so his account comes back connected.
-    const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: anas.connection });
-    const back = new URL(slack.signIn(again.body.url as string, bens.person));
-    assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${bens.space}/connections?connection=connected`);
+    // Signing in again for her connection answers as for one that doesn't exist, and starts nothing.
+    const again = await startConnecting(ben, 'slack', bens.space, { again: anas.connection });
+    const nowhere = await startConnecting(ben, 'slack', bens.space, { again: crypto.randomUUID() });
+    assert.deepEqual([again.status, again.body], [nowhere.status, nowhere.body]);
+    assert.equal(again.status, 404);
     assert.deepEqual((await ben.browser.json('/api/connections')).body.connections.map((connection: { id: string }) => connection.id), [bens.connection]);
     const [stored] = await admin`select c.status, c.revoked_at, p.removed_at from connections c join places p on p.connection_id = c.id where c.id = ${anas.connection}`;
     assert.deepEqual(stored, { status: 'connected', revokedAt: null, removedAt: null });
@@ -2456,7 +2458,7 @@ describe('through a list by where', () => {
     });
     await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
     const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@acme.test`, name: 'Ana Berg' };
-    const started = await ana.browser.json(`/api/spaces/${acmeSpace}/connections/microsoft`, {});
+    const started = await startConnecting(ana, 'microsoft-365', acmeSpace);
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
     assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acmeSpace}/connections?connection=connected`);
     const [{ mailbox }] = await admin<{ mailbox: string }[]>`select p.id as mailbox from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and p.kind = 'mailbox'`;
@@ -2547,7 +2549,7 @@ describe('through what waits', () => {
     const account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `ana.${crypto.randomUUID().slice(0, 8)}@acme.test`, name: 'Ana Berg' };
     for (const body of [{}, { act: true }]) {
       const [connection] = await admin<{ id: string }[]>`select id from connections where person_id = ${ana.id} and revoked_at is null`;
-      const started = await ana.browser.json(`/api/spaces/${acmeSpace}/connections/microsoft`, connection ? { ...body, again: connection.id } : body);
+      const started = await startConnecting(ana, 'microsoft-365', acmeSpace, connection ? { ...body, again: connection.id } : body);
       const callback = new URL(microsoft.signIn(started.body.url as string, account));
       await ana.browser.fetch(callback.pathname + callback.search);
     }

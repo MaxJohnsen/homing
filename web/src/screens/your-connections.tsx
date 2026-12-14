@@ -167,7 +167,7 @@ function Header({ meta, add = false }: { meta: string; add?: boolean }) {
 }
 
 /** Tiles fill the column, as many to a row as fit at 260 px or wider. */
-const tiles = 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-2';
+export const tiles = 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-2';
 
 function Tiles({ connections }: { connections: YourConnectionsData['connections'] }) {
   return (
@@ -187,7 +187,7 @@ function Tiles({ connections }: { connections: YourConnectionsData['connections'
 }
 
 /** A connection, or a service to connect: its mark, its name and one line, opening its page. */
-function Tile({ href, mark, name, line }: { href: string; mark: ReactNode; name: string; line: string }) {
+export function Tile({ href, mark, name, line }: { href: string; mark: ReactNode; name: string; line: ReactNode }) {
   return (
     <Link href={href} className={cn('flex min-h-16 items-center gap-3 rounded-[14px] bg-card px-3.5 py-3 transition-colors hover:bg-accent', focusRing)}>
       {mark}

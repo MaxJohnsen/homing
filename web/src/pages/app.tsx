@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Shell } from '@/components/app-shell';
 import { failed, LoadFailed, ScreenHeader } from '@/components/screen';
 import { api, ApiError } from '@/lib/api';
-import { askService, connectionNotices, nameOf, signInAgain, type ConnectionPageData, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
+import { recallConnecting, startConnecting, type CatalogData, type ListedYours } from '@/lib/catalog';
+import { connectionNotices, nameOf, signInAgain, spaceNamed, type ConnectionPageData, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
 import type { IncludableData, IncludeSummary, WaitingSkill, RuleActions, RuleData, SkillData, SkillSummary } from '@/lib/guidance';
 import type { ChangeData, NewPage, OverviewData, PageActions, PageData, PageOrder, PagesData, SourceData, SourcesData, WriteOverview } from '@/lib/knowledge';
 import { reload, useLoad } from '@/lib/load';
@@ -30,7 +31,10 @@ import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connection, type ConnectionPageActions } from '@/screens/connection';
 import type { PartActions } from '@/screens/connection-parts';
-import { Connections, type ConnectionActions } from '@/screens/connections';
+import { AddConnection, ConnectByAddress } from '@/screens/add-connection';
+import { Catalog, type StartedIn } from '@/screens/catalog';
+import { Connections } from '@/screens/connections';
+import { Where } from '@/screens/where';
 import { YourConnections } from '@/screens/your-connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
@@ -102,6 +106,12 @@ function Screen({ route, me, spaces, waiting, needing, recent }: { route: Route;
       return <Titled title="Connections"><ConnectionsPage /></Titled>;
     case 'connection':
       return <ConnectionPage id={route.id} spaces={spaces} />;
+    case 'catalog':
+      return <Titled title="Add a connection"><CatalogPage spaces={spaces} /></Titled>;
+    case 'add connection':
+      return <AddConnectionPage id={route.id} spaces={spaces} />;
+    case 'where':
+      return <WherePage id={route.id} spaces={spaces} />;
     case 'search':
       return <Titled title="Search"><SearchPage /></Titled>;
     case 'changes':
@@ -309,59 +319,105 @@ function memberActions(spaceId: string): MemberActions {
   };
 }
 
-/** Which service's page the person went to, so what happened there is said in its words when they're back. */
-const connectingKey = 'homing-connecting';
+/** The space you started adding a connection in, as the address names it, if it's one of yours. */
+function startedIn(spaces: SpaceSummary[]): StartedIn | undefined {
+  const id = new URLSearchParams(location.search).get('space')?.toLowerCase();
+  const space = spaces.find((one) => one.id === id);
+  return space && { id: space.id, name: space.name, personal: space.personal, private: space.private };
+}
 
-/** Connecting something in a space on its own page, such as Microsoft's, and removing it, then showing the space's connections as they are now. */
-function connectionActions(spaceId: string): ConnectionActions {
-  return {
-    ...placeActions(() => reload(`/api/spaces/${spaceId}/connections`)),
-    connect: async (again, act, service = 'microsoft') => {
-      try {
-        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, { ...(again && { again }), ...(act && { act }) });
-        try {
-          sessionStorage.setItem(connectingKey, service);
-        } catch {
-          // Without it, what happened is said in Microsoft's words.
-        }
-        location.assign(url);
-      } catch (error) {
-        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-      }
-    },
-    service: async (ask) => {
-      const step = await askService(spaceId, ask);
-      if ('added' in step) await reload(`/api/spaces/${spaceId}/connections`);
-      return step;
-    },
-    remove: async (placeId) => {
-      try {
-        await api(`/api/places/${placeId}/remove`, {});
-        await reload(`/api/spaces/${spaceId}/connections`);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) await reload(`/api/spaces/${spaceId}/connections`);
-        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-      }
-    },
-    // An account that needs its owner, or is gone, shows as it is now.
-    toChoose: async (connectionId, kind) => {
-      try {
-        return await api<{ places: PlaceToChooseData[]; cut: boolean }>(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`);
-      } catch (error) {
-        if (error instanceof ApiError && (error.status === 404 || error.status === 409)) await reload(`/api/spaces/${spaceId}/connections`);
-        return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
-      }
-    },
-    choose: async (connectionId, kind, resource) => {
-      try {
-        await api(`/api/spaces/${spaceId}/connections/${connectionId}/${kind}`, { resource });
-        await reload(`/api/spaces/${spaceId}/connections`);
-      } catch (error) {
-        if (error instanceof ApiError && (error.status === 404 || error.status === 409)) await reload(`/api/spaces/${spaceId}/connections`);
-        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-      }
-    },
+/** Uses one of your connections in the space you started in, without signing in again, then shows its Connections there. */
+function usingIn(space: StartedIn | undefined) {
+  return async (connection: ListedYours) => {
+    if (!space) return 'Choose the space first.';
+    try {
+      await api(`/api/connections/${connection.id}/spaces`, { spaces: [space.id] });
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+    }
+    await Promise.all([reload('/api/connections'), reload(`/api/spaces/${space.id}/connections`)]);
+    navigate(`/spaces/${space.id}/connections?${new URLSearchParams({ connection: 'used', name: nameOf(connection) })}`);
   };
+}
+
+/** Homing's list of services to connect, in a space if you started in one. */
+function CatalogPage({ spaces }: { spaces: SpaceSummary[] }) {
+  const space = startedIn(spaces);
+  const path = `/api/catalog${space ? `?space=${space.id}` : ''}`;
+  const { data, error } = useLoad<CatalogData>(path);
+  if (failed(error)) return <LoadFailed paths={[path]} />;
+  if (!data) return null;
+  return <Catalog data={data} space={space} use={usingIn(space)} />;
+}
+
+/**
+ * Connecting one service in Homing's list, or any other by its address, in a space if you started in
+ * one, and back from the service's page with nothing connected, why, said once.
+ */
+function AddConnectionPage({ id, spaces }: { id: string; spaces: SpaceSummary[] }) {
+  const space = startedIn(spaces);
+  const path = `/api/catalog${space ? `?space=${space.id}` : ''}`;
+  const { data, error } = useLoad<CatalogData>(id === 'address' ? '' : path);
+  const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
+  useEffect(() => {
+    if (!notice) return;
+    const address = new URL(location.href);
+    address.searchParams.delete('connection');
+    history.replaceState(null, '', address);
+  }, [notice]);
+  const inSpace = space && { space: space.id };
+  if (id === 'address') {
+    return (
+      <Titled title="Connect a service by its address">
+        <ConnectByAddress
+          space={space}
+          start={(body) => startConnecting({ ...body, ...inSpace }, typeof body.name === 'string' ? body.name : 'It')}
+          use={usingIn(space)}
+          onListed={(entry) => navigate(`/connections/add/${entry}${space ? `?space=${space.id}` : ''}`, { replace: true })}
+        />
+      </Titled>
+    );
+  }
+  const entry = data?.entries.find((one) => one.id === id);
+  return (
+    <Titled title={entry ? `Connect ${entry.name}` : 'Add a connection'}>
+      {failed(error) && <LoadFailed paths={[path]} />}
+      {data && !entry && <ScreenHeader title="There’s no service here" meta="It isn’t one this Homing connects. The services it does are under Add a connection." />}
+      {entry && <AddConnection entry={entry} space={space} notice={notice} start={(body) => startConnecting({ ...body, ...inSpace }, entry.name)} />}
+    </Titled>
+  );
+}
+
+/** Back from the service, where your assistant uses the connection: the spaces chosen, your name for a service, then its page. */
+function WherePage({ id, spaces }: { id: string; spaces: SpaceSummary[] }) {
+  const path = `/api/connections/${id}`;
+  const { data, error } = useLoad<ConnectionPageData>(path);
+  // One whose places you choose, such as GitHub's repositories, chooses them on its page instead.
+  useEffect(() => {
+    if (data?.chosen.length) navigate(`/connections/${id}`, { replace: true });
+  }, [data, id]);
+  return (
+    <Titled title={data ? `Where to use ${nameOf(data)}` : 'Connection'}>
+      {error?.status === 404 && <ScreenHeader title="There’s no connection of yours here" meta="It may have been disconnected. Your connections are under Connections." />}
+      {failed(error) && <LoadFailed paths={[path]} />}
+      {data && !error && !data.chosen.length && (
+        <Where
+          data={data}
+          spaces={spaces}
+          place={async (chosen, name) => {
+            try {
+              if (name !== undefined) await api(`${path}/name`, { name });
+              if (chosen.length) await api(`${path}/spaces`, { spaces: chosen });
+            } catch (error) {
+              return { field: error instanceof ApiError ? error.field : undefined, message: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+            }
+            await Promise.all([reload(path), reload('/api/connections')]);
+            navigate(`/connections/${id}?connection=${chosen.length ? 'used' : 'unused'}`, { replace: true });
+          }}
+        />
+      )}
+    </Titled>
+  );
 }
 
 /** Your connections, and what happened on a system's page, said once, such as a sign-in that expired. */
@@ -568,23 +624,17 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
   const collections = useList<PagesData>(view === 'collections' ? `/api/spaces/${id}/pages` : undefined, { collections: '1' });
   const sources = useList<SourcesData>(view === 'sources' ? `/api/spaces/${id}/sources` : undefined);
   const connections = useLoad<SpaceConnectionsData>(view === 'connections' ? `/api/spaces/${id}/connections` : '');
-  // What happened on the service's page, said once, and not again after a reload.
-  const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
-  const [from] = useState(() => {
-    try {
-      return sessionStorage.getItem(connectingKey) ?? undefined;
-    } catch {
-      return undefined;
-    }
+  // Back from connecting, or using one of yours, here: said once, and not again after a reload.
+  const [landing] = useState(() => {
+    const search = new URLSearchParams(location.search);
+    const outcome = search.get('connection');
+    if (outcome === 'connected') return { outcome, name: recallConnecting() };
+    if (outcome === 'used') return { outcome, name: search.get('name')?.slice(0, 120) ?? undefined };
+    return undefined;
   });
   useEffect(() => {
-    if (notice) history.replaceState(null, '', location.pathname);
-    try {
-      sessionStorage.removeItem(connectingKey);
-    } catch {
-      // Nothing to forget.
-    }
-  }, [notice]);
+    if (landing) history.replaceState(null, '', location.pathname);
+  }, [landing]);
   return (
     <Titled title={space?.name ?? 'Space'}>
       {error?.status === 404 && <ScreenHeader title="There’s no space here" meta="It may have been removed, or you can’t open it." />}
@@ -604,12 +654,19 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
           {view === 'tasks' && failed(tasks.error) && <LoadFailed paths={[`/api/spaces/${id}/tasks`]} />}
           {view === 'tasks' && tasks.data && <Tasks space={space} data={tasks.data} actions={taskActions(id)} />}
           {view === 'connections' && failed(connections.error) && <LoadFailed paths={[`/api/spaces/${id}/connections`]} />}
-          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} from={from} actions={connectionActions(id)} />}
+          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={landing && landedSaid(landing, space)} signInAgain={signInAgain} />}
           {view === 'settings' && <SpaceSettings space={space} rename={renameSpace(id)} share={shareSpace(id)} archive={archiveSpace(id)} modelProcessing={modelProcessing(id)} />}
         </Space>
       )}
     </Titled>
   );
+}
+
+/** What's said at the top of a space's Connections, back from connecting there or using one of yours there. */
+function landedSaid({ outcome, name }: { outcome: string; name?: string }, space: SpaceData): string {
+  const here = spaceNamed(space);
+  if (outcome === 'used') return `Your assistant now uses ${name ?? 'it'} in ${here}.`;
+  return name ? `${name} is connected, and your assistant uses it in ${here}.` : `It’s connected, and your assistant uses it in ${here}.`;
 }
 
 /**

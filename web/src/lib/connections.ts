@@ -1,4 +1,4 @@
-import { api, ApiError } from '@/lib/api';
+import { api } from '@/lib/api';
 
 /** An account Homing signs in to for you, such as your work Microsoft 365. Never its credentials. */
 export interface ConnectionData {
@@ -115,30 +115,11 @@ export interface ConnectorData {
   chosen: { kind: string; place: string; places: string; more: boolean }[];
 }
 
-/** One of your accounts that reaches places you choose, such as repositories, wherever it's used, and which kinds. */
-export interface ChoosingData {
-  connection: ConnectionData;
-  kinds: string[];
-}
-
 /** A place your account reaches, for you to choose: by the service's id and name, and whether it's in the space already. */
 export interface PlaceToChooseData {
   resource: string;
   name: string;
   added: boolean;
-}
-
-/** A space's Connections: yours there, what this Homing can connect, and your accounts that reach places you choose. */
-export interface SpaceConnectionsData {
-  microsoft: boolean;
-  slack?: boolean;
-  connectors: ConnectorData[];
-  /** Whether you can connect another system here by its MCP server's address. */
-  services?: boolean;
-  /** Whether you look after this Homing, so you're told how to set it up. */
-  looksAfter: boolean;
-  places: PlaceData[];
-  choosing: ChoosingData[];
 }
 
 /** What a connection needs of you before Homing uses all of it: signing in again, letting Homing act again, or nothing. */
@@ -153,6 +134,14 @@ export interface YoursData extends ConnectionData {
   entry: { id: string; name: string; mark: string | null } | null;
   kind: string;
   needs: Needs;
+}
+
+/**
+ * A space's Connections: yours used there, each with its line in Homing's list, the kinds of place
+ * you choose there, such as repositories, and what of it is used there, such as its mailbox and calendar.
+ */
+export interface SpaceConnectionsData {
+  connections: (YoursData & { what: string | null; chosen: { kind: string; place: string; places: string }[]; places: { id: string; kind: string; name: string | null }[] })[];
 }
 
 /** Your connections, each with the spaces it's used in, of those you can open. */
@@ -228,10 +217,11 @@ export async function signInAgain(connection: string, act = false): Promise<{ si
 /**
  * What happened when you came back from signing in with a service, such as Microsoft, or from its
  * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve.
+ * Or, once you chose where to use it, that it's used there, or used nowhere yet.
  */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization' | 'more' | 'requested';
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization' | 'more' | 'requested' | 'used' | 'unused';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization', 'more', 'requested'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization', 'more', 'requested', 'used', 'unused'];
 
 /** Where a service signs you in, as its MCP server names it, which Homing says before you go there: the page's host, and going there. */
 export interface ServiceSignIn {
@@ -239,34 +229,6 @@ export interface ServiceSignIn {
   /** The server's address as it shows, when Homing gave it. */
   server?: string;
   go: () => void;
-}
-
-/** What asking to connect a service comes to: where you'll sign in, the service of yours at that address already, that it's added here, or why not, and about which field. */
-export type ServiceStep =
-  | { signIn: ServiceSignIn }
-  | { existing: { id: string; name: string | null; address: string } }
-  | { added: true }
-  | { problem: { field?: string; message: string } };
-
-/** Asks to connect a service in a space: by its MCP server's address and your name for it, one of yours used here as well, or signing in to one again. */
-export async function askService(spaceId: string, ask: { address: string; name: string } | { use: string } | { again: string }): Promise<ServiceStep> {
-  try {
-    const answer = await api<{ url?: string; signInAt?: string; server?: string; existing?: { id: string; name: string | null; address: string } }>(`/api/spaces/${spaceId}/connections/service`, ask);
-    if (answer.existing) return { existing: answer.existing };
-    const url = answer.url;
-    if (!url) return { added: true };
-    const go = () => {
-      try {
-        sessionStorage.setItem('homing-connecting', 'service');
-      } catch {
-        // Without it, what happened is said in Microsoft's words.
-      }
-      location.assign(url);
-    };
-    return { signIn: { at: answer.signInAt ?? new URL(url).host, server: answer.server, go } };
-  } catch (error) {
-    return { problem: { field: error instanceof ApiError ? error.field : undefined, message: error instanceof Error ? error.message : 'Something went wrong. Try again.' } };
-  }
 }
 
 /** "Acme", "Acme and Beta", "Acme, Beta and your personal space". */

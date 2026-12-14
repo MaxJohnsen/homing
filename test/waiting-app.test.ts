@@ -23,7 +23,7 @@ import { addTask, tasksWaiting } from '../src/tasks.ts';
 import { midnightIn, wallTime } from '../src/times.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, until, type Member } from './helpers.ts';
+import { admin, as, db, member, until, type Member, startConnecting, listingWith } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -36,7 +36,7 @@ let n = 0;
 before(async () => {
   microsoft = await new MicrosoftStandIn().start();
   ledger = new Ledger();
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), connectors: [ledger.connector], ...testAssistants });
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), connectors: [ledger.connector], catalog: listingWith({ id: 'ledger', name: 'Ledger' }), ...testAssistants });
 });
 
 after(async () => {
@@ -58,7 +58,7 @@ async function assistantOf(who: Member) {
 /** Someone connects a work account in a space through Microsoft's page, then lets Homing act for them, which brings its calendar. Its places by kind. */
 async function connect(who: Member, space: string, account: Account): Promise<Record<string, string>> {
   const back = async (body: Record<string, unknown>) => {
-    const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, body);
+    const started = await startConnecting(who, 'microsoft-365', space, body);
     assert.equal(started.status, 200, JSON.stringify(started.body));
     const callback = new URL(microsoft.signIn(started.body.url as string, account));
     await who.browser.fetch(callback.pathname + callback.search);
@@ -72,7 +72,7 @@ async function connect(who: Member, space: string, account: Account): Promise<Re
 /** Someone connects their Ledger account in a space and chooses the company it's for. The company's place. */
 async function connectLedger(who: Member, space: string, companies: string[]): Promise<string> {
   const account = ledger.account(who.name, companies);
-  const started = await who.browser.json(`/api/spaces/${space}/connections/ledger`, {});
+  const started = await startConnecting(who, 'ledger', space);
   const callback = new URL(ledger.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.id} and revoked_at is null`;

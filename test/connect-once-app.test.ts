@@ -20,7 +20,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, type Member } from './helpers.ts';
+import { admin, as, db, member, type Member, placesOf } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
@@ -139,7 +139,7 @@ test('Ana connects Linear from Homing’s list without choosing a space, then us
   for (const space of [acme, website]) assert.match(await contextIn(ana, space), /The user's service "Linear" in (Acme|Website) .*is connected to Homing/);
   // Homing's list now says it's hers, and where it's used.
   const yours = (await ana.browser.json(`/api/catalog?space=${website}`)).body.entries.find((one: { id: string }) => one.id === 'linear').yours;
-  assert.deepEqual(yours, [{ id: connection, name: 'Linear', address: 'linear.service.test/mcp', needs: null, used: true }]);
+  assert.deepEqual(yours, [{ id: connection, provider: 'service', name: 'Linear', address: 'linear.service.test/mcp', needs: null, used: true }]);
 
   // Cara, in Acme with her, and Ben, at Beta, find nothing of it: not by its id, in Homing's list, among what waits, or in context.
   for (const [someone, space] of [[cara, acme], [ben, beta]] as const) {
@@ -314,7 +314,7 @@ test('Ana renames her Linear, and every space shows the new name', async () => {
   const renamed = await ana.browser.json(`/api/connections/${connection}/name`, { name: 'Acme’s Linear' });
   assert.equal(renamed.status, 200);
   for (const space of [acme, website]) {
-    const [place] = (await ana.browser.json(`/api/spaces/${space}/connections`)).body.places;
+    const [place] = (await placesOf(ana, space));
     assert.equal(place.name, 'Acme’s Linear');
     assert.match(await contextIn(ana, space), /The user's service "Acme’s Linear" in /);
   }

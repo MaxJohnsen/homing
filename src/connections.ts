@@ -620,13 +620,10 @@ interface Attempt {
   session: string;
   /**
    * Where it started, which says where it lands, never anything that comes back: the space it was
-   * started in, if any, and the service in Homing's list it's for, if it was chosen there. Started from
-   * a space's own Connections, which lists and chooses its places there, it lands back there, whatever
-   * happened.
+   * started in, if any, and the service in Homing's list it's for, if it was chosen there.
    */
   space?: string;
   entry?: string;
-  fromSpace?: boolean;
   /** The system it's for, whose page it has to come back from. */
   connector: string;
   verifier: string;
@@ -667,8 +664,6 @@ export interface Starting {
   space?: string;
   /** The service in Homing's list it's for, if it was chosen there. */
   entry?: string;
-  /** Started from a space's own Connections, so it lands back there, whatever happened. */
-  fromSpace?: boolean;
   /** Signing in again for one of the person's connections to the system. */
   again?: string;
   /** Asking to let Homing act for them too. */
@@ -719,7 +714,6 @@ export async function startConnecting(app: App, who: { person: string; session: 
     session: who.session,
     ...(space && { space }),
     ...(starting.entry && { entry: starting.entry }),
-    ...(starting.fromSpace && { fromSpace: true }),
     connector: connector.id,
     verifier,
     nonce,
@@ -779,16 +773,15 @@ const withQuery = (path: string, query: Record<string, string | undefined>) => {
 };
 
 /**
- * Where an attempt lands, by where it started, never by anything the system sent: back on the space's
- * own Connections, when that's where it started; once connected, on the connection's page when its
- * places are chosen there, such as repositories, with the space it started in to choose them for, or
- * when it signed in again, on the space's Connections when it started in one, and otherwise on where
- * the person chooses the spaces it's used in. When nothing was connected, on the connection's page
- * for signing in again, and otherwise where it started, the service in Homing's list or the address.
+ * Where an attempt lands, by where it started, never by anything the system sent: once connected, on
+ * the connection's page when its places are chosen there, such as repositories, with the space it
+ * started in to choose them for, or when it signed in again, on the space's Connections when it
+ * started in one, and otherwise on where the person chooses the spaces it's used in. When nothing was
+ * connected, on the connection's page for signing in again, and otherwise where it started, the
+ * service in Homing's list or the address, in the space it started in.
  */
 function landing(attempt: Attempt, outcome: string, connected?: { id: string; chosen: boolean }): string {
   const said = { connection: outcome };
-  if (attempt.fromSpace && attempt.space) return withQuery(`/spaces/${attempt.space}/connections`, said);
   if (connected) {
     if (connected.chosen) return withQuery(`/connections/${connected.id}`, { ...said, choose: attempt.space });
     if (attempt.again) return withQuery(`/connections/${connected.id}`, said);
@@ -905,7 +898,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     if (account.reachesNone && kind) {
       let page: URL;
       try {
-        page = await startTrip(app, { person: attempt.person, session: attempt.session, connection: id, space: attempt.space, fromSpace: attempt.fromSpace }, connector, kind, true);
+        page = await startTrip(app, { person: attempt.person, session: attempt.session, connection: id, space: attempt.space }, connector, kind, true);
       } catch (error) {
         // It's connected all the same, and the list's own link goes there.
         console.error(`connections: couldn’t send someone on to let Homing reach ${connector.kinds[kind].words.places} (${messageOf(error)})`);
@@ -932,14 +925,13 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
  * such as installing GitHub's app on more repositories, between sending them there and their coming
  * back. Like an attempt, it comes back to the sign-in session it started in. It carries no code and
  * connects nothing: coming back only says where to land, on the connection's page, with the space to
- * choose them for, if any, or on the space's own Connections, when that's where it started.
+ * choose them for, if any.
  */
 interface Trip {
   person: string;
   session: string;
-  connection?: string;
+  connection: string;
   space?: string;
-  fromSpace?: boolean;
   connector: string;
   kind: string;
   /** Whether it goes on from connecting an account that reached none, so coming back finishes connecting. */
@@ -950,15 +942,14 @@ const tripKey = (state: string) => `homing-more:${state}`;
 /** Choosing repositories, or asking an organization's owners, can take a while. */
 const tripMinutes = 30;
 
-/** Keeps a trip for this person and session, for a connection of theirs or a space's own Connections, and gives the system's page for it. */
-async function startTrip(app: App, who: Pick<Trip, 'person' | 'session' | 'connection' | 'space' | 'fromSpace'>, connector: Connector, kind: string, connecting: boolean): Promise<URL> {
+/** Keeps a trip for this person and session, for a connection of theirs, and gives the system's page for it. */
+async function startTrip(app: App, who: Pick<Trip, 'person' | 'session' | 'connection' | 'space'>, connector: Connector, kind: string, connecting: boolean): Promise<URL> {
   const state = randomBytes(24).toString('base64url');
   const trip: Trip = {
     person: who.person,
     session: who.session,
-    ...(who.connection && { connection: who.connection }),
+    connection: who.connection,
     ...(who.space && { space: who.space }),
-    ...(who.fromSpace && { fromSpace: true }),
     connector: connector.id,
     kind,
     connecting,
@@ -972,10 +963,10 @@ const uuidOnly = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 /**
  * Starts letting Homing reach more of a kind of place, such as installing GitHub's app on more
  * repositories, from a connection's page, for one of the person's connections to the system, and a
- * space to choose them for if they name one, or from a space's own Connections: sends the person to
- * the system's page, for this trip only. Someone signed out, a connection that isn't theirs, a space
- * they can't open or a kind without such a page lands on Homing's start. The trip connects nothing, so
- * a link to it from anywhere does no more than open the system's page.
+ * space to choose them for if they name one: sends the person to the system's page, for this trip
+ * only. Someone signed out, no connection or one that isn't theirs, a space they can't open or a kind
+ * without such a page lands on Homing's start. The trip connects nothing, so a link to it from
+ * anywhere does no more than open the system's page.
  */
 export async function goMore(app: App, connector: Connector, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const go = (to: string) => {
@@ -988,11 +979,10 @@ export async function goMore(app: App, connector: Connector, req: IncomingMessag
   const query = new URL(req.url ?? '/', app.url).searchParams;
   const [connection, space, kind] = [query.get('connection'), query.get('space'), query.get('kind') ?? ''];
   const session = await app.auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
-  if (!session || (!connection && !space) || ![connection, space].every((id) => id === null || uuidOnly.test(id)) || !kindOf(connector, kind)?.more) return go('/');
-  const who = { person: session.user.id, session: session.session.id, connection: connection?.toLowerCase(), space: space?.toLowerCase(), fromSpace: !connection };
+  if (!session || !connection || !uuidOnly.test(connection) || (space !== null && !uuidOnly.test(space)) || !kindOf(connector, kind)?.more) return go('/');
+  const who = { person: session.user.id, session: session.session.id, connection: connection.toLowerCase(), space: space?.toLowerCase() };
   const allowed = await withPrincipal(app.sql, { person: who.person }, async (s) => {
     if (who.space && !(await spaceView(s, who.space))) return false;
-    if (!who.connection) return true;
     const [theirs] = await s.tx`select from connections where id = ${who.connection}::uuid and person_id = ${who.person}::uuid and provider = ${connector.id} and revoked_at is null`;
     return Boolean(theirs);
   });
@@ -1004,8 +994,7 @@ export async function goMore(app: App, connector: Connector, req: IncomingMessag
  * Where the system sends the person back after its page, such as GitHub's Setup URL. The trip must
  * be one this person started, in this sign-in session, for this system, in the last half hour, and is
  * used up; otherwise they land on Homing's start, as when they installed the app from GitHub itself.
- * They land on the connection's page, or the space's own Connections the trip started from, where the
- * places to choose open by themselves: just connected, more of them, or a request that waits for
+ * They land on the connection's page, where the places to choose open by themselves: just connected, more of them, or a request that waits for
  * someone else to approve it. Nothing the system sent goes into the address, and nothing it sent is
  * trusted: what the account reaches is asked of the system when the list opens.
  */
@@ -1023,6 +1012,5 @@ export async function finishMore(app: App, connector: Connector, req: IncomingMe
   const more = trip && kindOf(connector, trip.kind)?.more;
   if (!session || !trip || !more || trip.connector !== connector.id || trip.session !== session.session.id || trip.person !== session.user.id) return go('/');
   const outcome = more.requested(query) ? 'requested' : trip.connecting ? 'connected' : 'more';
-  if (trip.fromSpace || !trip.connection) return go(withQuery(`/spaces/${trip.space}/connections`, { connection: outcome }));
   return go(withQuery(`/connections/${trip.connection}`, { connection: outcome, choose: trip.space }));
 }

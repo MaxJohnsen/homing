@@ -101,7 +101,7 @@ function Sidebar({ person, spaces, waiting, needs = 0, recent, route, spaceId, o
             )}
           </NavLink>
           {/* Everything Homing reaches for you, with how many of them need you. */}
-          <NavLink href="/connections" active={route.name === 'connections' || route.name === 'connection'}>
+          <NavLink href="/connections" active={['connections', 'connection', 'catalog', 'add connection', 'where'].includes(route.name)}>
             <Plug aria-hidden="true" className="size-[18px]" />
             <span className="flex-1">Connections</span>
             {needs > 0 && (

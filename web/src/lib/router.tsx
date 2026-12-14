@@ -11,7 +11,10 @@ export type Route =
   | { name: 'new space' }
   | { name: 'import space' }
   | { name: 'connections' }
+  | { name: 'catalog' }
+  | { name: 'add connection'; id: string }
   | { name: 'connection'; id: string }
+  | { name: 'where'; id: string }
   | { name: 'space'; id: string; view?: SpaceView }
   | { name: 'page'; id: string }
   | { name: 'source'; id: string }
@@ -32,7 +35,10 @@ const patterns: [RegExp, (id: string, view?: string) => Route][] = [
   [/^\/spaces\/new$/, () => ({ name: 'new space' })],
   [/^\/spaces\/import$/, () => ({ name: 'import space' })],
   [/^\/connections$/, () => ({ name: 'connections' })],
+  [/^\/connections\/add$/, () => ({ name: 'catalog' })],
+  [/^\/connections\/add\/([a-z0-9-]+)$/, (id) => ({ name: 'add connection', id })],
   [new RegExp(`^/connections/${uuid}$`, 'i'), (id) => ({ name: 'connection', id: id.toLowerCase() })],
+  [new RegExp(`^/connections/${uuid}/where$`, 'i'), (id) => ({ name: 'where', id: id.toLowerCase() })],
   [new RegExp(`^/spaces/${uuid}(?:/(pages|collections|sources|rules|skills|tasks|members|connections|settings))?$`, 'i'), (id, view) => ({ name: 'space', id: id.toLowerCase(), view: view as SpaceView | undefined })],
   [new RegExp(`^/pages/${uuid}$`, 'i'), (id) => ({ name: 'page', id: id.toLowerCase() })],
   [new RegExp(`^/sources/${uuid}$`, 'i'), (id) => ({ name: 'source', id: id.toLowerCase() })],
@@ -61,7 +67,10 @@ export function addressOf(route: Route): string {
     case 'new space': return '/spaces/new';
     case 'import space': return '/spaces/import';
     case 'connections': return '/connections';
+    case 'catalog': return '/connections/add';
+    case 'add connection': return `/connections/add/${route.id}`;
     case 'connection': return `/connections/${route.id}`;
+    case 'where': return `/connections/${route.id}/where`;
     case 'space': return `/spaces/${route.id}${route.view ? `/${route.view}` : ''}`;
     case 'page': return `/pages/${route.id}`;
     case 'source': return `/sources/${route.id}`;

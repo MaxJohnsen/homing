@@ -14,7 +14,7 @@ import { linesAtMost } from '../src/reading.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, type Member, startConnecting, placesOf, partsIn, connectionPage } from './helpers.ts';
 import { generateMailbox } from './mailbox.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -46,7 +46,7 @@ const work = (who: string, language?: 'nb'): Account => ({
 });
 
 async function connect(who: Member, space: string, account: Account): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
@@ -652,8 +652,8 @@ describe('never read', () => {
     for (const entry of [{ folder: 'Deleted Items' }, { sender: 'fabrikam.test' }, { sender: 'ola@private.test' }]) {
       assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'remove', ...entry })).status, 200);
     }
-    const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-    assert.deepEqual(shown.neverRead.map((entry: { sender?: string; folder?: string }) => entry.folder ?? entry.sender), ['Junk Email', 'Drafts', 'Outbox', 'Nyhetsbrev']);
+    const shown = (await partsIn(ana, acme))[0];
+    assert.deepEqual(shown.neverRead!.map((entry: { sender?: string; folder?: string }) => entry.folder ?? entry.sender), ['Junk Email', 'Drafts', 'Outbox', 'Nyhetsbrev']);
     const again = stretchOf((await list(session)).text);
     assert.deepEqual(again.conversations.map(({ newest, count }) => [newest, count]), [[ids.sender, 3], [ids.subdomain, 1], [ids.recipient, 1], [ids.bcc, 1]]);
     assert.match(again.conversations[0].line, / from "Gunnar Lie" <gunnar@northwind\.test>, "Ola Nordmann" <ola@private\.test> to the user, the newest arrived from "Ola Nordmann" <ola@private\.test>: "Budget, privately", in "Innboks", "2024", /);
@@ -720,7 +720,9 @@ describe('a second person, and a colleague in the same space, get nothing of it'
       assert.equal((await list(theirs, { mailbox: account.address })).text, 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.');
       assert.equal((await theirs.call('act', { action: 'mailbox.never_read', input: { mailbox: account.address, sender: 'x@x.test' } })).text, 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.');
       assert.doesNotMatch((await theirs.call('context', { request: 'Budget', ...(who === cara && { space: `space:${acme}` }) })).text, /in order|learn-from-a-mailbox|mailbox/);
-      assert.deepEqual((await who.browser.json(`/api/spaces/${acme}/connections`)).body.places ?? [], []);
+      const listed = await who.browser.json(`/api/spaces/${acme}/connections`);
+      if (who === cara) assert.deepEqual(listed.body.connections, []);
+      else assert.equal(listed.status, 404);
       assert.equal((await who.browser.json(`/api/places/${place}/never-read`, { change: 'remove', folder: 'Junk Email' })).status, 404);
       assert.equal((await who.browser.json(`/api/places/${place}/never-read`, { change: 'add', sender: 'x@x.test' })).status, 404);
       // Nor through the database.
@@ -807,7 +809,7 @@ describe('a fault at Microsoft says so plainly and loses no place', () => {
     microsoft.refuse(world.account);
     microsoft.expireAccess();
     const answer = await list(world.session, { token: world.first.token });
-    assert.match(answer.text, new RegExp(`^The user's mailbox ${world.account.address} needs them to sign in to Microsoft again in Homing, at .*/spaces/${world.acme}/connections, before Homing can list it\\. Nothing moved: `));
+    assert.ok(answer.text.startsWith(`The user's mailbox ${world.account.address} needs them to sign in to Microsoft again in Homing, at ${await connectionPage(homing.url, world.place)}, before Homing can list it. Nothing moved: `), answer.text);
     microsoft.allow(world.account);
     const now = await readingOf(world.place);
     assert.deepEqual([now.reached, now.token], [world.reached, world.first.token]);
@@ -844,16 +846,17 @@ test('a mailbox connected in two spaces is read once, with one never-read list',
 
 test('the app shows how far reading has come, and nothing before it begins, with the mailbox’s address for the sentence to give your assistant', async () => {
   const { ana, acme, account, session } = await world();
-  const before = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.deepEqual([before.kind, before.connection.address, before.connection.status], ['mailbox', account.address, 'connected']);
+  const [place] = await placesOf(ana, acme);
+  assert.deepEqual([place.kind, place.connection.address, place.connection.status], ['mailbox', account.address, 'connected']);
+  const before = (await partsIn(ana, acme))[0];
   assert.deepEqual([before.reading, before.neverRead], [null, [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }]]);
   microsoft.deliver(account, { from: { name: 'Gunnar Lie', address: 'gunnar@northwind.test' }, to: [owner(account)], subject: 'Budget', html: '<p>Hi</p>', at: new Date(Date.now() - 2 * day) });
   const from = dayOf(new Date(Date.now() - 3 * day));
   const { token } = stretchOf((await list(session, { begin: from })).text);
   await list(session, { token });
-  const after = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.equal(after.reading.began, `${from}T00:00:00.000Z`);
-  assert.ok(Date.now() - Date.parse(after.reading.reached) < 6 * 60_000);
+  const after = (await partsIn(ana, acme))[0];
+  assert.equal(after.reading!.began, `${from}T00:00:00.000Z`);
+  assert.ok(Date.now() - Date.parse(after.reading!.reached) < 6 * 60_000);
   await session.close();
 });
 
@@ -988,9 +991,9 @@ test('connecting the account again keeps the place reached, the never-read list 
   const [{ connection }] = await admin<{ connection: string }[]>`select connection_id as connection from places where id = ${place}`;
   assert.equal((await ana.browser.json(`/api/connections/${connection}/revoke`, {})).status, 200);
   assert.notEqual(await connect(ana, acme, account), place);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
-  assert.equal(shown.reading.began, `${dayOf(at(11))}T00:00:00.000Z`);
-  assert.ok(shown.neverRead.some((entry: { sender?: string }) => entry.sender === 'clinic.test'), JSON.stringify(shown.neverRead));
+  const shown = (await partsIn(ana, acme))[0];
+  assert.equal(shown.reading!.began, `${dayOf(at(11))}T00:00:00.000Z`);
+  assert.ok(shown.neverRead!.some((entry: { sender?: string }) => entry.sender === 'clinic.test'), JSON.stringify(shown.neverRead));
   assert.ok(!(await session.call('search', { query: 'results' })).text.includes(clinic));
   // The token from before confirms its stretch, and the next shows what was kept from the conversation through the connection before.
   const next = await list(session, { token: handed.token });
@@ -1016,7 +1019,7 @@ test('a folder of Ana’s own named Drafts is read; the real Drafts, and what’
   for (const id of [real, within]) assert.match((await session.call('read', { ref: `microsoft:${place}:${id}` })).text, /never-read list/);
   // Ana takes Drafts off, in the app, by the name she sees.
   assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'remove', folder: 'Drafts' })).status, 200);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0];
+  const shown = (await partsIn(ana, acme))[0];
   assert.deepEqual(shown.neverRead, [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Outbox' }]);
   assert.deepEqual(stretchOf((await list(session, { begin: from })).text).ids, [own, real, within]);
   await session.close();
@@ -1080,7 +1083,7 @@ test('what is added to the never-read list says who added it and when, in the ap
   assert.ok(!(await session.call('act', { action: 'mailbox.never_read', input: { sender: 'news@weekly-digest.test' } })).failed);
   assert.equal((await ana.browser.json(`/api/places/${place}/never-read`, { change: 'add', folder: 'Private' })).status, 200);
   const today = new Date().toISOString().slice(0, 10);
-  const shown = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places[0].neverRead as { sender?: string; folder?: string; by?: string | null; at?: string }[];
+  const shown = (await partsIn(ana, acme))[0].neverRead as { sender?: string; folder?: string; by?: string | null; at?: string }[];
   assert.deepEqual(shown.map(({ sender, folder, by, at }) => [sender ?? folder, by, at?.slice(0, 10)]), [
     ['Junk Email', undefined, undefined], ['Deleted Items', undefined, undefined], ['Drafts', undefined, undefined], ['Outbox', undefined, undefined],
     ['news@weekly-digest.test', 'Claude', today], ['Private', null, today],

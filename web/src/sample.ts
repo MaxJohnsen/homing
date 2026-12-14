@@ -1,5 +1,6 @@
 import listingFile from '../../src/catalog.json';
-import type { ConnectionData, ConnectionPageData, ConnectorData, ListedData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
+import type { CatalogData, CatalogEntry } from '@/lib/catalog';
+import type { ConnectionData, ConnectionPageData, ConnectorData, DoneData, ListedData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
@@ -92,38 +93,8 @@ export const sampleAccount: AccountData = {
   mcpUrl: 'https://homing.acme.no/mcp',
 };
 
-// What a Homing can be set up to reach, as the app lists it: Microsoft 365, Slack, and GitHub, whose repositories you choose.
-const microsoftSetUp: ConnectorData = { id: 'microsoft', name: 'Microsoft 365', vendor: 'Microsoft', chosen: [] };
-const slackSetUp: ConnectorData = { id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [] };
-const githubSetUp: ConnectorData = {
-  id: 'github', name: 'GitHub', vendor: 'GitHub',
-  chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }],
-};
-
-// Ana's work mailbox, connected in Acme only for her, and in her personal space too.
-export const sampleConnection: ConnectionData = {
-  id: 'microsoft-ana',
-  service: 'Microsoft 365',
-  vendor: 'Microsoft',
-  address: 'ana.berg@acme.no',
-  name: 'Ana Berg',
-  can: ['read mail'],
-  acting: false,
-  status: 'connected',
-  connectedAt: '2026-10-24T09:30:00+02:00',
-  refreshedAt: '2026-10-24T09:30:00+02:00',
-};
-
-export const sampleConnections: SpaceConnectionsData = {
-  microsoft: true,
-  connectors: [microsoftSetUp],
-  looksAfter: false,
-  choosing: [],
-  places: [{
-    id: 'mailbox-acme', kind: 'mailbox', addedAt: '2026-10-24T09:30:00+02:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }], connection: sampleConnection, allowed: true,
-    reading: null, neverRead: [{ folder: 'Junk Email' }, { folder: 'Deleted Items' }, { folder: 'Drafts' }, { folder: 'Outbox' }], signature: null,
-  }],
-};
+// GitHub, whose repositories you choose, as a connection's page has it.
+const githubSetUp: Pick<ConnectorData, 'chosen'> = { chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }] };
 
 /** The signature the emails Ana sent lately share, Acme's logo beside her name, which Homing suggests for her mailbox. */
 export const sampleSignature: SuggestedSignature = {
@@ -146,68 +117,8 @@ export const sampleWebSignature: SuggestedSignature = {
 /** A signature Ana wrote as text. */
 export const samplePlainSignature: SignatureData = { text: 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567', html: null, images: [] };
 
-// Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
-export const sampleSlack: SpaceConnectionsData = {
-  ...sampleConnections,
-  slack: true,
-  connectors: [microsoftSetUp, slackSetUp],
-  places: [
-    sampleConnections.places[0],
-    {
-      id: 'chat-acme', kind: 'chat', addedAt: '2026-12-04T10:15:00+01:00', elsewhere: [], allowed: true, reading: null, neverRead: null,
-      connection: { ...sampleConnection, id: 'slack-ana', provider: 'slack', service: 'Slack', vendor: 'Slack', address: 'acme.slack.com', can: ['read messages'], acting: null, connectedAt: '2026-12-04T10:15:00+01:00' },
-    },
-  ],
-};
-
-// The same mailbox once Ana let Homing act for her, which brought her calendar.
-export const sampleActing: SpaceConnectionsData = {
-  ...sampleConnections,
-  places: [
-    { ...sampleConnections.places[0], connection: { ...sampleConnection, can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true } },
-    {
-      id: 'calendar-acme', kind: 'calendar', addedAt: '2026-11-02T14:05:00+01:00', elsewhere: [{ id: 'personal', name: 'Personal', personal: true }],
-      connection: { ...sampleConnection, can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
-      allowed: true, reading: null, neverRead: null,
-    },
-  ],
-};
-
-// The same, after Microsoft stopped letting Homing act and Ana signed in again only to read: her calendar stays, unused.
-export const sampleActingLost: SpaceConnectionsData = {
-  ...sampleConnections,
-  places: [sampleConnections.places[0], { ...sampleActing.places[1], connection: sampleConnection, allowed: false }],
-};
-
-// Ana's GitHub account, which reaches the repositories of Acme and its client Northwind that Homing was let into.
-const sampleGitHubAccount: ConnectionData = {
-  id: 'github-ana', provider: 'github', service: 'GitHub', vendor: 'GitHub', address: 'ana-berg', name: 'Ana Berg', can: ['read the repositories you add'], acting: null,
-  status: 'connected', connectedAt: '2026-12-09T14:20:00+01:00', refreshedAt: '2026-12-09T14:20:00+01:00',
-};
-
-// On a Homing with GitHub set up, before Ana connects it in Acme.
-export const sampleGitHub: SpaceConnectionsData = { ...sampleConnections, connectors: [microsoftSetUp, githubSetUp] };
-
-// Once she connected it, before she added a repository: connecting adds none.
-export const sampleGitHubConnected: SpaceConnectionsData = { ...sampleGitHub, choosing: [{ connection: sampleGitHubAccount, kinds: ['repository'] }] };
-
-// With acme/handbook added to Acme.
-const handbook: SpaceConnectionsData['places'][number] = {
-  id: 'repository-acme', kind: 'repository', name: 'acme/handbook', addedAt: '2026-12-09T14:22:00+01:00', elsewhere: [], connection: sampleGitHubAccount, allowed: true, reading: null, neverRead: null,
-};
-export const sampleGitHubAdded: SpaceConnectionsData = { ...sampleGitHubConnected, places: [...sampleConnections.places, handbook] };
-
-// After GitHub stopped letting Homing in, as when Ana withdrew its authorization there.
-const githubNeedsYou: ConnectionData = { ...sampleGitHubAccount, status: 'needs attention' };
-export const sampleGitHubNeedsYou: SpaceConnectionsData = {
-  ...sampleGitHubConnected,
-  places: [...sampleConnections.places, { ...handbook, connection: githubNeedsYou }],
-  choosing: [{ connection: githubNeedsYou, kinds: ['repository'] }],
-};
-
 // The repositories her account reaches, by name: a few, with the handbook once it's added, and many.
 export const sampleRepositories: PlaceToChooseData[] = ['acme/handbook', 'acme/infrastructure', 'acme/website', 'northwind/b2-integration'].map((name, index) => ({ resource: String(4100 + index), name, added: false }));
-export const sampleRepositoriesAdded: PlaceToChooseData[] = sampleRepositories.map((place) => ({ ...place, added: place.name === 'acme/handbook' }));
 export const manyRepositories: PlaceToChooseData[] = [
   'analytics', 'android', 'api', 'billing', 'brand', 'careers', 'checkout', 'cli', 'cms', 'data-pipeline', 'design-system', 'docs', 'email-templates', 'forms', 'handbook', 'helm-charts', 'infrastructure', 'intranet', 'ios',
   'landing', 'legal', 'monitoring', 'notifications', 'onboarding', 'payments', 'platform', 'pricing', 'reports', 'search', 'security', 'status', 'terraform', 'website',
@@ -1154,30 +1065,19 @@ export const forwardProposal: ProposalData = {
   send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }, { name: null, inline: true }] },
 };
 
-// Ana's mailbox, after Claude filed, flagged and wrote for her, and she sent one.
-export const sampleDone: SpaceConnectionsData = {
-  ...sampleActing,
-  places: [
-    {
-      ...sampleActing.places[0],
-      done: [
-        { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-        { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
-        { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-        { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-        { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-      ],
-    },
-    {
-      ...sampleActing.places[1],
-      done: [
-        { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
-        { operation: 'calendar.respond', agent: 'Claude', at: '2026-12-07T15:02:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
-        { operation: 'calendar.create', agent: 'Claude', at: '2026-12-07T14:40:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
-      ],
-    },
-  ],
-};
+// What Homing did with Ana's mailbox and calendar lately: Claude filed, flagged and wrote for her, and she sent one.
+const mailboxDone: DoneData[] = [
+  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+];
+const calendarDone: DoneData[] = [
+  { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+  { operation: 'calendar.respond', agent: 'Claude', at: '2026-12-07T15:02:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+  { operation: 'calendar.create', agent: 'Claude', at: '2026-12-07T14:40:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
+];
 
 // Claude proposed a Teams meeting with Ben, outside Acme, and Cara, for Ana to send from her calendar.
 const sampleInvitation: EventSendData = {
@@ -1250,21 +1150,6 @@ export const cancelProposal: ProposalData = {
   ...invitationProposal,
   id: 'send-5',
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
-};
-
-// Ana's own Linear, which she added to Acme by the address of its MCP server.
-const sampleLinear: ConnectionData = {
-  id: 'service-linear', provider: 'service', service: 'MCP server', vendor: 'mcp.linear.app/mcp', address: 'mcp.linear.app/mcp', name: 'Acme’s Linear', can: [], acting: null,
-  status: 'connected', connectedAt: '2026-12-12T10:05:00+01:00', refreshedAt: '2026-12-12T10:05:00+01:00',
-};
-
-// Before Ana adds a service in Acme, on a Homing where anyone can.
-export const sampleServices: SpaceConnectionsData = { ...sampleConnections, services: true };
-
-// With Acme's Linear added.
-export const sampleServiceAdded: SpaceConnectionsData = {
-  ...sampleServices,
-  places: [...sampleConnections.places, { id: 'service-acme', kind: 'service', name: 'Acme’s Linear', addedAt: '2026-12-12T10:05:00+01:00', elsewhere: [], connection: sampleLinear, allowed: true, reading: null, neverRead: null }],
 };
 
 // What Acme's Linear can do, as its server lists it: two tools Ana accepted, one the server changed since, one that lost its only-reads mark since she accepted it, a comment tool she allowed, and one it leaves out.
@@ -1427,10 +1312,10 @@ export const sampleMailboxPage: ConnectionPageData = page(
       kind: 'mailbox', via: 'mailbox-acme', allowed: true,
       reading: { began: '2025-01-01T00:00:00Z', reached: '2025-03-14T10:42:07Z' },
       neverRead: [...standardFolders, { folder: 'Private', by: 'Claude', at: '2026-11-18T09:12:00Z' }, { sender: 'hr@acme.no', by: null, at: '2026-11-20T16:40:00Z' }, { sender: 'dnb.no' }],
-      done: (sampleDone.places[0].done ?? []),
+      done: mailboxDone,
       signature: samplePlainSignature,
     },
-    { kind: 'calendar', via: 'calendar-acme', allowed: true, reading: null, neverRead: null, done: sampleDone.places[1].done ?? [] },
+    { kind: 'calendar', via: 'calendar-acme', allowed: true, reading: null, neverRead: null, done: calendarDone },
   ],
 );
 
@@ -1489,3 +1374,106 @@ export const sampleGitHubPage: ConnectionPageData = page(
   [{ kind: 'repository', via: 'repository-acme-0', allowed: true, reading: null, neverRead: null, done: [] }],
   { chosen: githubSetUp.chosen },
 );
+
+// Homing's list as the catalog shows it, with Ana's connections under each: two mailboxes, her
+// Slack, two Linears, her Notion, Tripletex, Stripe, Figma and GitHub, and a wiki by its address.
+const vendors: Record<string, string> = { microsoft: 'Microsoft', slack: 'Slack', github: 'GitHub' };
+const actingConnectors = ['microsoft'];
+const catalogEntry = (entry: ListedFile & { does?: string; note?: string; regions?: { id: string; name: string; mcp: string; signIn: string }[]; signIn?: string }): CatalogEntry => ({
+  id: entry.id,
+  name: entry.name,
+  kind: entry.kind,
+  what: entry.what,
+  does: entry.does ?? null,
+  note: entry.note ?? null,
+  mark: entry.mark,
+  connector: entry.native ?? 'service',
+  vendor: entry.native ? vendors[entry.native] : 'its MCP server',
+  acting: actingConnectors.includes(entry.native ?? ''),
+  chosen: entry.native === 'github' ? [{ kind: 'repository', place: 'repository', places: 'repositories' }] : [],
+  servers: entry.native
+    ? []
+    : entry.regions
+      ? entry.regions.map((region) => ({ region: { id: region.id, name: region.name }, server: region.mcp.replace(/^https:\/\//, ''), signIn: region.signIn }))
+      : [{ region: null, server: (entry.mcp ?? '').replace(/^https:\/\//, ''), signIn: entry.signIn ?? '' }],
+  yours: [],
+});
+const yoursIn = (provider: string, address: string, name: string | null, used = false, id = `${provider}-${address}`) => ({ id, provider, address, name, needs: null, used });
+const catalogYours: Record<string, ReturnType<typeof yoursIn>[]> = {
+  'microsoft-365': [yoursIn('microsoft', 'ana.berg@acme.no', 'Ana Berg', true), yoursIn('microsoft', 'ana.berg@outlook.com', 'Ana Berg')],
+  slack: [yoursIn('slack', 'acme.slack.com', 'Ana Berg', true)],
+  linear: [yoursIn('service', 'mcp.linear.app/mcp', 'Acme’s Linear', true, 'linear-acme-s-linear'), yoursIn('service', 'mcp.linear.app/mcp', 'Northwind’s Linear', false, 'linear-northwind-s-linear')],
+  notion: [yoursIn('service', 'mcp.notion.com/mcp', 'Our family Notion')],
+  tripletex: [yoursIn('service', 'mcp.tripletex.no/mcp', 'Acme’s Tripletex', true)],
+  stripe: [yoursIn('service', 'mcp.stripe.com', 'Stripe', true)],
+  figma: [yoursIn('service', 'mcp.figma.com/mcp', 'Figma', false)],
+  github: [yoursIn('github', 'ana-berg', 'Ana Berg', false, 'github-ana-berg')],
+};
+export const sampleCatalog: CatalogData = {
+  kinds: listingFile.kinds.filter((kind) => listedEntries.some((entry) => entry.kind === kind.id)),
+  starts: listingFile.starts,
+  entries: listedEntries.map((entry) => ({ ...catalogEntry(entry), yours: (catalogYours[entry.id] ?? []).map(({ used: _, ...one }) => one) })),
+  others: [],
+  notSetUp: [],
+};
+
+// The same, started from Acme's Connections: which of hers are used there already.
+export const sampleCatalogInAcme: CatalogData = {
+  ...sampleCatalog,
+  entries: listedEntries.map((entry) => ({ ...catalogEntry(entry), yours: catalogYours[entry.id] ?? [] })),
+  others: [yoursIn('service', 'mcp.wiki.acme.no/mcp', 'Acme’s wiki', false)],
+};
+
+// On a Homing not set up for Microsoft 365, Slack or GitHub, as whoever looks after it sees it.
+export const sampleCatalogNothingNative: CatalogData = {
+  ...sampleCatalog,
+  entries: sampleCatalog.entries.filter((entry) => entry.connector === 'service').map((entry) => ({ ...entry, yours: [] })),
+  starts: sampleCatalog.starts.filter((id) => !['microsoft-365', 'slack', 'github'].includes(id)),
+  notSetUp: ['Microsoft 365', 'Slack', 'GitHub'],
+};
+
+/** A service in the catalog, by its id. */
+export const listedEntry = (id: string) => sampleCatalog.entries.find((entry) => entry.id === id)!;
+
+// Linear, just connected and used in no space yet, for choosing where.
+export const sampleWhereLinear: ConnectionPageData = page({ ...yours('linear', 'Linear', []), connectedAt: '2026-12-14T10:05:00+01:00' }, [], [], { server: 'mcp.linear.app/mcp' });
+
+// Ana's work mailbox, just connected, for choosing where.
+export const sampleWhereMailbox: ConnectionPageData = page({ ...yours('microsoft-365', 'ana.berg@acme.no', []), acting: false, can: ['read mail'] }, [], []);
+
+// A space's Connections: hers used in Acme, each with what of it is used there.
+const usedHere = (connection: YourConnectionsData['connections'][number], space: string, kinds: string[], names: (string | null)[] = kinds.map(() => null)): SpaceConnectionsData['connections'][number] => {
+  const { places: _, ...rest } = connection;
+  const entry = listedEntries.find((one) => one.id === connection.entry?.id);
+  return {
+    ...rest,
+    what: entry?.what ?? null,
+    chosen: connection.provider === 'github' ? [{ kind: 'repository', place: 'repository', places: 'repositories' }] : [],
+    places: kinds.map((kind, index) => ({ id: `${connection.id}-${space}-${index}`, kind, name: names[index] })),
+  };
+};
+const kindsOf = (connection: YourConnectionsData['connections'][number]) =>
+  connection.provider === 'microsoft' ? ['mailbox', 'calendar'] : connection.provider === 'slack' ? ['chat'] : connection.provider === 'github' ? ['repository'] : ['service'];
+const repositories = ['acme/handbook', 'acme/infrastructure', 'acme/website', 'acme/design-system', 'acme/terraform'];
+
+// Ana's mailbox, Acme's Slack and Acme's Linear, in Acme.
+export const sampleSpaceConnections: SpaceConnectionsData = {
+  connections: sampleYours.connections.map((connection) => usedHere(connection, 'acme', kindsOf(connection))),
+};
+
+// Years in: the 25 of hers used in Acme, one of which needs her.
+export const manySpaceConnections: SpaceConnectionsData = {
+  connections: manyYours.connections
+    .filter((connection) => connection.places.some((place) => place.space.id === 'acme'))
+    .map((connection) => (connection.provider === 'github'
+      ? usedHere(connection, 'acme', repositories.map(() => 'repository'), repositories)
+      : usedHere({ ...connection, ...(connection.entry?.id === 'monday' && { status: 'needs attention' as const, needs: 'sign in' as const }) }, 'acme', kindsOf(connection)))),
+};
+
+// Her personal space: her own mailbox and her to-do list.
+export const personalSpaceConnections: SpaceConnectionsData = {
+  connections: [
+    usedHere(yours('microsoft-365', 'ana.berg@outlook.com', ['personal'], { acting: false, can: ['read mail'] }), 'personal', ['mailbox']),
+    usedHere(yours('todoist', null, ['personal']), 'personal', ['service']),
+  ],
+};

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { after } from 'node:test';
+import { catalog, type Catalog } from '../src/catalog.ts';
 import { adminUrl, authDatabaseUrl, connect, databaseUrl, withPrincipal, type Principal, type Session } from '../src/db.ts';
 import { publishItem } from '../src/knowledge.ts';
 import { createPerson } from '../src/spaces.ts';
@@ -64,6 +65,64 @@ export async function member(url: URL, name: string, { verified = true }: { veri
 }
 
 export type Member = Awaited<ReturnType<typeof member>>;
+
+/**
+ * Starts connecting as the app does, from Homing's list or Use a connection here in a space: a
+ * service by its id in the list, such as microsoft-365, or none with an address, or with again, one
+ * of the person's connections again. Answers as Homing does, with the system's page to go to.
+ */
+export function startConnecting(who: { browser: Browser }, entry: string, space?: string, body: Record<string, unknown> = {}) {
+  return who.browser.json('/api/connections/start', { ...(entry && body.again === undefined && { entry }), ...(space && { space }), ...body });
+}
+
+/** Where coming back connected lands: on the connection's page after signing in to it again, and otherwise in the space it started in. */
+export const connectedIn = (space: string, body: Record<string, unknown> = {}) =>
+  typeof body.again === 'string' ? `/connections/${body.again}?connection=connected` : `/spaces/${space}/connections?connection=connected`;
+
+/** The address of a connection's own page in Connections, where Homing sends the person, by one of its places. */
+export async function connectionPage(homing: URL, place: string): Promise<string> {
+  const [{ id }] = await admin<{ id: string }[]>`select connection_id as id from places where id = ${place}`;
+  return new URL(`/connections/${id}`, homing).toString();
+}
+
+/**
+ * A person's places in a space, as its Connections lists them, such as their mailbox and its
+ * calendar, each with the connection it's of.
+ */
+export async function placesOf(who: { browser: Browser }, space: string) {
+  const answer = await who.browser.json(`/api/spaces/${space}/connections`);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  type Row = { id: string; provider: string; address: string; name: string | null; status: string; can: string[]; acting: boolean | null; service: string; vendor: string; places: { id: string; kind: string; name: string | null }[] };
+  return (answer.body.connections as Row[]).flatMap(({ places, ...connection }) => places.map((place) => ({ ...place, connection })));
+}
+
+/** One of a person's connections, as its page has it: its parts by kind, each with what Homing did there lately, what's never read and how far reading has come. */
+export async function connectionOf(who: { browser: Browser }, connection: string) {
+  const answer = await who.browser.json(`/api/connections/${connection}`);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  return answer.body as { id: string; parts: Part[]; spaces: { id: string; name: string; personal: boolean }[] };
+}
+
+type Part = {
+  kind: string;
+  via: string;
+  allowed: boolean;
+  reading: { began: string; reached: string } | null;
+  neverRead: { sender?: string; folder?: string; by?: string | null; at?: string }[] | null;
+  done: { operation: string; agent: string; at: string; link: string }[];
+  signature?: unknown;
+};
+
+/** The parts of a person's connections used in a space, such as a mailbox and its calendar, as each connection's page has them. */
+export async function partsIn(who: { browser: Browser }, space: string): Promise<Part[]> {
+  const ids = [...new Set((await placesOf(who, space)).map((place) => place.connection.id))];
+  return (await Promise.all(ids.map((id) => connectionOf(who, id)))).flatMap((page) => page.parts);
+}
+
+/** Homing's list with a service of its own for each of these test connectors, such as ledger, as if Homing came with them. */
+export function listingWith(...connectors: { id: string; name: string }[]): Catalog {
+  return { ...catalog, entries: [...catalog.entries, ...connectors.map(({ id, name }) => ({ id, name, kind: 'more', what: name, native: id, docs: null, mark: null }))] };
+}
 
 /** Imports an export as the app does: sends it to be previewed, imports that, and waits until it's in. Returns the new space. */
 export async function importAgain(who: Member, zip: Uint8Array<ArrayBuffer>, name: string): Promise<string> {

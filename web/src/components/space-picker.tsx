@@ -8,17 +8,19 @@ import { inOrder, type SpaceSummary } from '@/lib/spaces';
 const many = 12;
 
 /**
- * Your spaces as a list to tick, in the sidebar's order, each with where it sits, such as "In Acme".
- * Archived ones are left out, and so are any the caller leaves out, such as where something is used
- * already. Past twelve, a field finds one by name.
+ * Your spaces as a list to tick, in the sidebar's order, each with where it sits, such as "In Acme",
+ * and your personal space saying only you are there. Archived ones are left out, and so are any the
+ * caller leaves out, such as where something is used already. Past twelve, a field finds one by name.
  */
-export function SpacePicker({ spaces, leaveOut = [], chosen, onChange, label }: {
+export function SpacePicker({ spaces, leaveOut = [], chosen, onChange, label, on = 'card' }: {
   spaces: SpaceSummary[];
   leaveOut?: string[];
   chosen: string[];
   onChange: (chosen: string[]) => void;
   /** What the list is for, for screen readers. */
   label: string;
+  /** The surface the list sits on, which a row steps away from when hovered. */
+  on?: 'card' | 'muted';
 }) {
   const [typed, setTyped] = useState('');
   const byId = new Map(spaces.map((space) => [space.id, space]));
@@ -35,7 +37,7 @@ export function SpacePicker({ spaces, leaveOut = [], chosen, onChange, label }: 
           placeholder={`Find one of ${offered.length} spaces`}
           value={typed}
           onChange={(event) => setTyped(event.target.value)}
-          className={cn('mb-1 h-10 w-full rounded-full bg-muted px-4 text-base outline-none placeholder:text-muted-foreground', focusRing)}
+          className={cn('mb-1 h-10 w-full rounded-full px-4 text-base outline-none placeholder:text-muted-foreground', on === 'card' ? 'bg-muted' : 'bg-card', focusRing)}
         />
       )}
       <ul className="flex flex-col">
@@ -43,14 +45,16 @@ export function SpacePicker({ spaces, leaveOut = [], chosen, onChange, label }: 
           const above = space.parentId ? byId.get(space.parentId) : undefined;
           return (
             <li key={space.id}>
-              <label className="-mx-2 flex min-h-11 cursor-pointer items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-muted">
+              <label className={cn('-mx-2 flex min-h-11 cursor-pointer items-center gap-3 rounded-lg px-2 py-1.5', on === 'card' ? 'hover:bg-muted' : 'hover:bg-card/60')}>
                 <Checkbox
                   checked={chosen.includes(space.id)}
                   onCheckedChange={(checked) => onChange(checked ? [...chosen, space.id] : chosen.filter((id) => id !== space.id))}
                 />
                 <span className="flex min-w-0 flex-col">
                   <span className={cn('text-base [overflow-wrap:anywhere]', chosen.includes(space.id) && 'font-semibold')}>{nameOf(space)}</span>
-                  {above && <span className="text-sm text-muted-foreground">In {above.personal ? 'your personal space' : above.name}</span>}
+                  {above ? (
+                    <span className="text-sm text-muted-foreground">In {above.personal ? 'your personal space' : above.name}</span>
+                  ) : space.personal && <span className="text-sm text-muted-foreground">Only you are there</span>}
                 </span>
               </label>
             </li>

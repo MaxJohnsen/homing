@@ -70,7 +70,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
     : `${data.service} ${chosen || kinds.length === 0 ? 'account' : listed(kinds.map((kind) => kindSaid[kind] ?? kind))}`;
   const trip = (space?: string) =>
     chosen?.more && data.provider ? `/connections/${data.provider}/more?${new URLSearchParams({ connection: data.id, kind: chosen.kind, ...(space && { space }) })}` : undefined;
-  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? (data.entry?.name ?? 'the service') : data.vendor, chosen?.places, trip(choose))[notice]);
+  const shown = notice && ((service && serviceNotices[notice]) || notices(service ? (data.entry?.name ?? 'the service') : data.vendor, chosen?.places, trip(choose), listed(data.spaces.map(spaceNamed)))[notice]);
   const show = (kind: string) => {
     setCurrent(kind);
     // The address keeps the part, so the back button and a reload show it again.
@@ -126,7 +126,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
       <div className="flex flex-col gap-4 min-[1180px]:grid min-[1180px]:grid-cols-[minmax(0,1fr)_300px] min-[1180px]:items-start min-[1180px]:gap-6">
         <div className="order-2 flex min-w-0 flex-col gap-4 min-[1180px]:order-none">
           {chosen ? (
-            <Chosen data={data} spaces={spaces} kind={chosen} choose={choose} landed={choosingNext.includes(notice) && notice !== undefined} requested={notice === 'requested'} trip={trip} actions={actions} />
+            <Chosen data={data} spaces={spaces} kind={chosen} choose={choose} landed={choose !== undefined || (notice !== undefined && choosingNext.includes(notice))} requested={notice === 'requested'} trip={trip} actions={actions} />
           ) : data.spaces.length === 0 ? (
             <Unused data={data} spaces={spaces} actions={actions} />
           ) : partShown && (
@@ -213,7 +213,7 @@ function Parts({ data, part, place, connected, signsIn, actions }: { data: Conne
   const id = `part-${part.kind}`;
   const done = part.done.length > 0 && (
     <Card id={`${id}-done`} title="Done for you lately" fold={`The last on ${dateOf(part.done[0].at)}`}>
-      <DoneLately place={place} done={part.done} bare />
+      <DoneLately place={place} done={part.done} />
     </Card>
   );
   if (part.kind === 'mailbox') {
@@ -223,18 +223,18 @@ function Parts({ data, part, place, connected, signsIn, actions }: { data: Conne
       <>
         {connected && (
           <Card id={`${id}-learning`} title="Learning">
-            <AskToLearn place={place} bare />
+            <AskToLearn place={place} />
           </Card>
         )}
         {part.neverRead && (
           <Card id={`${id}-never`} title="Never read" fold={[folders && `${folders} ${folders === 1 ? 'folder' : 'folders'}`, senders && `${senders} ${senders === 1 ? 'sender' : 'senders'}`].filter(Boolean).join(' and ') || 'Nothing'}>
-            <NeverRead place={place} list={part.neverRead} change={actions?.neverRead} bare />
+            <NeverRead place={place} list={part.neverRead} change={actions?.neverRead} />
           </Card>
         )}
         {/* Only once you let Homing act for you there, since before that it writes no mail there. */}
         {part.signature !== undefined && connected && data.acting === true && (
           <Card id={`${id}-signature`} title="Signature" fold={part.signature ? 'Saved' : 'None yet'}>
-            <Signature place={place} actions={actions} bare />
+            <Signature place={place} actions={actions} />
           </Card>
         )}
         {done}
@@ -261,7 +261,7 @@ function Parts({ data, part, place, connected, signsIn, actions }: { data: Conne
         {signsIn || !actions ? (
           <p className="text-base">Homing asks {data.entry?.name ?? 'its server'} what it can do once you sign in again.</p>
         ) : (
-          <ServiceTools place={place} service={data.entry?.name ?? null} actions={actions} bare />
+          <ServiceTools place={place} service={data.entry?.name ?? null} actions={actions} />
         )}
       </Card>
     );
@@ -323,7 +323,6 @@ function Chosen({ data, spaces, kind, choose, landed, requested, trip, actions }
               open={landed && choose === space.id}
               requested={requested}
               trip={trip(space.id)}
-              inline
               actions={actions && { ...actions.parts, ...actions.choosing(space.id) }}
             />
           )}
