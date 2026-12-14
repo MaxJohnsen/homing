@@ -12,6 +12,7 @@
 import { readFileSync } from 'node:fs';
 import * as z from 'zod';
 import type { Connector, Connectors } from './connectors.ts';
+import { sameServer } from './service.ts';
 
 /** How Homing is a client of a server's authorization server, as probe found it: by its client metadata document, or by registering. */
 const client = z.enum(['metadata-document', 'registration']);
@@ -85,4 +86,15 @@ export function resolve(entry: Entry, connectors: Connectors): { connector: Conn
   const servers = serversOf(entry);
   const service = connectors.get('service');
   return servers.length > 0 && service?.ready ? { connector: service, servers } : undefined;
+}
+
+/**
+ * The entry a connection is under, listed on this Homing or not: the one naming its connector, or,
+ * for one through the service connector, the one whose MCP server it reaches, however its address is
+ * spelled. So a connection made through a service's MCP server stays under its entry after Homing
+ * gains a connector for it.
+ */
+export function entryOf(catalog: Catalog, connection: { provider: string; tenant: string }): Entry | undefined {
+  if (connection.provider !== 'service') return catalog.entries.find((one) => one.native === connection.provider);
+  return catalog.entries.find((one) => serversOf(one).some((server) => sameServer(server.mcp, connection.tenant)));
 }

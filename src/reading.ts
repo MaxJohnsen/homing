@@ -131,7 +131,7 @@ async function placeNamed(s: Session, broker: Broker, named: string | undefined)
     return places.find((place) => place.address.toLowerCase() === wanted) ?? { refused: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' };
   }
   if (places.length === 1) return places[0];
-  if (places.length === 0) return { refused: 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.', refusal: 'not found' };
+  if (places.length === 0) return { refused: 'The user has no mailbox connected to Homing that can be read in order. They connect one in Connections, in Homing.', refusal: 'not found' };
   return { refused: `The user has ${places.length} mailboxes connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.`, refusal: 'bad input' };
 }
 

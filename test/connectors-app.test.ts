@@ -393,10 +393,10 @@ describe('connecting to Ledger connects nothing when it doesn’t finish', () =>
     const started = new URL((await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/ledger`, {})).body.url as string);
     const elsewhere = new URL('/connections/microsoft/callback', homing.url);
     elsewhere.search = new URLSearchParams({ code: 'x', state: started.searchParams.get('state')! }).toString();
-    assert.equal((await ana.browser.fetch(elsewhere.pathname + elsewhere.search)).headers.get('location'), '/account?connection=expired');
+    assert.equal((await ana.browser.fetch(elsewhere.pathname + elsewhere.search)).headers.get('location'), '/connections?connection=expired');
     // And it's used up, so it doesn't work at Ledger's own address afterwards either.
     const back = new URL(ledger.signIn(started.toString(), ledger.account('Ana', ['Acme AS'])));
-    assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), '/account?connection=expired');
+    assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), '/connections?connection=expired');
     assert.equal(microsoft.asked.codes, 0);
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count, 0);
     // A system this Homing has no connector for isn't offered at all.
@@ -404,8 +404,8 @@ describe('connecting to Ledger connects nothing when it doesn’t finish', () =>
   });
 });
 
-test('a connector can’t be called what Homing’s own references start with, or what another connector is called', () => {
-  for (const id of ['page', 'item', 'space', 'source', 'proposal', 'task', 'mail', 'microsoft', 'Ledger', 'a']) {
+test('a connector can’t be called what Homing’s own references start with, Connections’ page for adding one, or what another connector is called', () => {
+  for (const id of ['page', 'item', 'space', 'source', 'proposal', 'task', 'mail', 'add', 'microsoft', 'Ledger', 'a']) {
     assert.throws(() => connectorsFor({}, [{ ...ledger.connector, id }]), new RegExp(`A connector can't be called ${id}\\.`), id);
   }
   assert.ok(connectorsFor({}, [ledger.connector]).has('ledger'));

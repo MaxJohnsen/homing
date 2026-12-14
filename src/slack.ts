@@ -119,6 +119,8 @@ export function slackConnector(settings?: SlackSettings, id = 'slack'): Connecto
       signIn: (attempt) => signInAddress(set(), attempt),
       redeem: (answer) => redeem(set(), answer),
       account: (grant) => accountOf(set(), grant),
+      // The account's chat: everything it reaches there.
+      own: ({ account }) => [{ kind: 'chat', resource: account }],
       refresh: (kept) => refresh(set(), kept),
       notice: (error) => {
         if (!(error instanceof SlackRefused)) return undefined;
@@ -199,7 +201,7 @@ export async function refresh(settings: SlackSettings, kept: string): Promise<To
  * Who the account is, as Slack says: its workspace's host as its address, such as acme.slack.com, and
  * the person's name, once one list of their conversations shows reading works. It reads no message.
  */
-async function accountOf(settings: SlackSettings, grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[] }> {
+async function accountOf(settings: SlackSettings, grant: Grant): Promise<{ address: string; name: string | null }> {
   const token = grant.tokens.access;
   const who = await call(settings, 'auth.test', {}, { token });
   if (who.team_id !== grant.tenant || who.user_id !== grant.account) throw new SlackUnreachable('auth.test');
@@ -211,7 +213,7 @@ async function accountOf(settings: SlackSettings, grant: Grant): Promise<{ addre
       if (!Array.isArray(body.channels)) throw new SlackUnreachable('users.conversations');
     }),
   ]);
-  return { address, name: personIn(me.user)?.name ?? null, places: [{ kind: 'chat', resource: grant.account }] };
+  return { address, name: personIn(me.user)?.name ?? null };
 }
 
 /** A message's id in Homing: its conversation, and its ts, after its thread's for a reply, such as C07A1B2C3/1796389320.000100. */

@@ -1,17 +1,18 @@
 // Services (spec §7): another system reached through its own MCP server, such as Linear's or
-// Notion's, which a person adds to a space by the server's address and signs in to on its own page.
-// It's one connector, with one kind of place, a service, whose resource is the server's address.
-// What's particular to each server is found by asking it, as the MCP specification's authorization
-// says: the 401 that names its protected resource metadata (RFC 9728), the authorization server's
-// metadata (RFC 8414 or OpenID Connect discovery), then the authorization code flow with PKCE, the
-// resource it's for (RFC 8707) and the issuer it comes back from (RFC 9207). Homing introduces itself
-// with a client metadata document at HOMING_URL/oauth/client.json, as a public client. A server that
-// takes only clients registered with it, and lets Homing register itself (RFC 7591), gets a
-// registration from this Homing, which everyone who connects there uses; one that offers neither
-// can't be connected. Every request goes through the guarded fetch (guard.ts), the server's own and
-// those to every address its metadata names. An MCP server doesn't say which account signed in, so
-// the person names what they add, and has one connection to each server, however its address is
-// written. Its sign-in page, which the person is shown, its token endpoint and where Homing registers
+// Notion's, which a person connects from Homing's list (catalog.ts) or by the server's address, and
+// signs in to on its own page. It's one connector, with one kind of place, a service, whose resource
+// is the server's address. What's particular to each server is found by asking it, as the MCP
+// specification's authorization says: the 401 that names its protected resource metadata (RFC 9728),
+// the authorization server's metadata (RFC 8414 or OpenID Connect discovery), then the authorization
+// code flow with PKCE, the resource it's for (RFC 8707) and the issuer it comes back from (RFC 9207).
+// Homing introduces itself with a client metadata document at HOMING_URL/oauth/client.json, as a
+// public client. A server that takes only clients registered with it, and lets Homing register itself
+// (RFC 7591), gets a registration from this Homing, which everyone who connects there uses; one that
+// offers neither can't be connected. Every request goes through the guarded fetch (guard.ts), the
+// server's own and those to every address its metadata names. An MCP server doesn't say which account
+// signed in, so each connection goes by the person's name for it, and one more to a server they have
+// is another account there; the same server under another spelling of its address is never connected
+// again. Its sign-in page, which the person is shown, its token endpoint and where Homing registers
 // must all be on its authorization server's own site, so a code, and a secret, go only to whoever
 // runs the site they signed in at. The authorization server a person signed in at is kept, with the
 // attempt and then sealed with the tokens: a code is redeemed, and a refresh token used, only while
@@ -195,9 +196,9 @@ const oauthCodes = new Set([
 ]);
 
 /**
- * A service as a connector: any MCP server a person adds by its address. Its connection's tenant is
- * the server's address, its account empty, as a person has one for each server, and its one place
- * the server, by the person's own name for it.
+ * A service as a connector: any MCP server a person connects. Its connection's tenant is the server's
+ * address, its account empty for a person's first there and a random word for each after (Homing's
+ * shared code tells them apart), and its one place the server, by the person's own name for it.
  * What it can do, and asking it, come through its kind.
  */
 export function serviceConnector(settings: ServiceSettings): Connector {
@@ -335,7 +336,7 @@ export function serviceConnector(settings: ServiceSettings): Connector {
         if (!at) throw new ServiceRefused('no address');
         const held = keptAt(kept);
         const now = await stillAt(at, held);
-        // One connection to each server: none for a resource the person has under another spelling of its address, such as with a query.
+        // None for a resource the person has under another spelling of its address, such as with a query.
         if (taken.some((address) => checkResourceAllowed({ requestedResource: address, configuredResource: now.resource }))) throw new ServiceRefused('connected already');
         const signedIn: SignedInAt = { issuer: now.issuer, resource: now.resource, ...(held?.client && { client: held.client }) };
         const proven = await provenAt(now.metadata, signedIn.client);
@@ -344,14 +345,15 @@ export function serviceConnector(settings: ServiceSettings): Connector {
             exchangeAuthorization(now.issuer, { metadata: now.metadata, ...proven, authorizationCode: code, iss: issuer ?? undefined, codeVerifier: verifier, redirectUri, resource: now.resource, fetchFn: fetch }),
           ),
         );
-        // The server doesn't say which account signed in: the person has one connection to each server's address.
+        // The server doesn't say which account signed in, so which connection it is comes from what the person started.
         return { tenant: at, account: '', username: null, scopes: [], tokens: tokensOf(tokens, signedIn) };
       },
       account: async (grant) => {
         // Speaking MCP to it with the token, in either era, shows it's the server it says.
         await translated(() => speaks(fetch, grant.tenant, grant.tokens.access));
-        return { address: shownAddress(grant.tenant), name: null, places: [{ kind: 'service', resource: grant.tenant }] };
+        return { address: shownAddress(grant.tenant), name: null };
       },
+      own: ({ tenant }) => [{ kind: 'service', resource: tenant }],
       refresh: async (kept, _scopes, at) => {
         if (!at) throw new ServiceRefused('no address');
         // The refresh token, the authorization server it's for, which it goes only to, and the client it was issued to.

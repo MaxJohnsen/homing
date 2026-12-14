@@ -2,7 +2,8 @@
 // installed its app anywhere yet. Ana presses Connect GitHub once: she signs in on GitHub's page, and
 // since the app reaches nothing she can read, GitHub's install page follows, where she installs it on
 // her own account, and she comes back to Acme's Connections with the list of repositories to add. With
-// the app installed already, connecting is the sign-in alone. Letting Homing into more repositories
+// the app installed already, connecting is the sign-in alone. Connected from Homing's list, it lands on
+// its own page instead, choosing for the space it started in. Letting Homing into more repositories
 // goes to the same page and back. Cara, a member of an organization she doesn't own, sends its owners
 // a request there, and comes back told so. A callback or a return Homing didn't start for that person
 // connects nothing, and what GitHub sends back is never taken at its word. GitHub is a stand-in
@@ -143,6 +144,31 @@ test('letting Homing into more repositories goes to GitHub’s page and back, an
   assert.equal((await ana.browser.fetch(`/connections/slack/more?space=${acme}&kind=repository`)).headers.get('location'), null);
 });
 
+test('connected from Homing’s list, GitHub lands on its own page with the list to choose from, for the space it started in, and its page lets Homing into more and back', async () => {
+  const { ana, cara, acme, accounts } = await world();
+  const notes = github.repository(accounts.ana.login, 'notes', [accounts.ana]);
+  const drafts = github.repository(accounts.ana.login, 'drafts', [accounts.ana]);
+  const started = await ana.browser.json('/api/connections/start', { entry: 'github', space: acme });
+  assert.deepEqual([started.status, started.body.asListed], [200, true]);
+  // Its repositories are what's used in a space, so there's nothing to use it in as a whole, and it lands on its page, choosing for Acme.
+  const next = await follow(ana, github.signIn(started.body.url, accounts.ana));
+  const [connection] = await connectionsOf(ana);
+  assert.equal(await follow(ana, github.installPage(next, accounts.ana, accounts.ana.login, [notes])), `/connections/${connection.id}?connection=connected&choose=${acme}`);
+  const used = await ana.browser.json(`/api/connections/${connection.id}/spaces`, { spaces: [acme] });
+  assert.deepEqual([used.status, used.body.message], [409, 'Choose the repositories to use in each space.']);
+  assert.deepEqual((await ana.browser.json(`/api/connections/${connection.id}`)).body.chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
+
+  // From its page, letting Homing into more goes to GitHub and back there, for a space or none.
+  const more = async (query: Record<string, string>) => location(await ana.browser.fetch(`/connections/github/more?${new URLSearchParams({ connection: connection.id, kind: 'repository', ...query })}`));
+  assert.equal(await follow(ana, github.installPage(await more({ space: acme }), accounts.ana, accounts.ana.login, [notes, drafts])), `/connections/${connection.id}?connection=more&choose=${acme}`);
+  assert.equal(await follow(ana, github.installPage(await more({}), accounts.ana, accounts.ana.login, [notes, drafts])), `/connections/${connection.id}?connection=more`);
+  assert.deepEqual(await offered(ana, acme, connection.id), [`${accounts.ana.login}/drafts`, `${accounts.ana.login}/notes`]);
+  // Only for a connection of hers, and a space she can open: Cara's trip for Ana's connection, or Ana's for Cara's space, lands on Homing's start.
+  assert.equal(location(await cara.browser.fetch(`/connections/github/more?${new URLSearchParams({ connection: connection.id, kind: 'repository' })}`)), '/');
+  const elsewhere = await as(cara, (s) => createSpace(s, { name: 'Cara’s own' }));
+  assert.equal(await more({ space: elsewhere }), '/');
+});
+
 test('Cara, who doesn’t own Acme’s organization, sends its owners a request on GitHub’s page and is told so, and its repositories come once Ben installs it', async () => {
   const { cara, acme, accounts, org } = await world();
   const handbook = github.repository(org, 'handbook', [accounts.cara, accounts.ben]);
@@ -165,7 +191,7 @@ test('a callback with someone else’s state, a code GitHub issued for another c
 
   // Cara starts connecting and gets a code for her account; the link back, opened in Ana's browser, connects no one.
   const caras = await follow(ana, github.signIn(await pressConnect(cara, acme), accounts.cara));
-  assert.equal(caras, '/account?connection=expired');
+  assert.equal(caras, '/connections?connection=expired');
   // Ana's own state, with a code GitHub issued for a challenge that isn't Homing's, such as from a sign-in page someone else made.
   const hers = new URL(await pressConnect(ana, acme));
   hers.searchParams.set('code_challenge', 'x'.repeat(43));
@@ -173,7 +199,7 @@ test('a callback with someone else’s state, a code GitHub issued for another c
   // A code with no state at all.
   const bare = new URL(github.signIn(await pressConnect(ana, acme), accounts.ben));
   bare.searchParams.delete('state');
-  assert.equal(await follow(ana, bare.toString()), '/account?connection=expired');
+  assert.equal(await follow(ana, bare.toString()), '/connections?connection=expired');
   assert.deepEqual([(await connectionsOf(ana)).length, (await connectionsOf(cara)).length], [0, 0]);
 
   // A return from GitHub's install page Homing didn't send her on lands on Homing's start, saying nothing.
@@ -210,7 +236,7 @@ test('a return from GitHub in another of Ana’s sign-in sessions, or after the 
   // A sign-in ten minutes old.
   const signIn = await pressConnect(ana, acme);
   await authDb`update auth.verification set "expiresAt" = now() - interval '1 minute' where identifier = ${`homing-connect:${new URL(signIn).searchParams.get('state')}`}`;
-  assert.equal(await follow(ana, github.signIn(signIn, accounts.ana)), '/account?connection=expired');
+  assert.equal(await follow(ana, github.signIn(signIn, accounts.ana)), '/connections?connection=expired');
   assert.equal((await connectionsOf(ana)).length, 0);
 });
 

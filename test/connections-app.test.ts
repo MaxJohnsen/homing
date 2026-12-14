@@ -161,10 +161,10 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     const before = await connectionsOfAna();
     const callback = new URL(microsoft.signIn(await start(ana, acme), work('Ana')));
     callback.searchParams.set('state', 'made-up-state-that-homing-never-gave-anyone');
-    assert.equal(await back(ana, callback.toString()), '/account?connection=expired');
+    assert.equal(await back(ana, callback.toString()), '/connections?connection=expired');
     // Without being signed in, the browser that comes back gets nothing either.
     const stranger = { browser: new Browser(homing.url) };
-    assert.equal(await back(stranger, microsoft.signIn(await start(ana, acme), work('Ana'))), '/account?connection=expired');
+    assert.equal(await back(stranger, microsoft.signIn(await start(ana, acme), work('Ana'))), '/connections?connection=expired');
     assert.equal(await connectionsOfAna(), before);
   });
 
@@ -173,12 +173,12 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     // Ana signed in on another device: an attempt started here doesn't finish there.
     const elsewhere = new Browser(homing.url);
     assert.equal((await elsewhere.signIn(ana.browser.passkeys)).status, 200);
-    assert.equal(await back({ browser: elsewhere }, microsoft.signIn(await start(ana, acme), work('Ana'))), '/account?connection=expired');
+    assert.equal(await back({ browser: elsewhere }, microsoft.signIn(await start(ana, acme), work('Ana'))), '/connections?connection=expired');
 
     const callback = microsoft.signIn(await start(ana, acme), work('Ana'));
-    assert.equal(await back(cara, callback), '/account?connection=expired');
+    assert.equal(await back(cara, callback), '/connections?connection=expired');
     // And the attempt is used up, so it doesn't work for Ana afterwards either.
-    assert.equal(await back(ana, callback), '/account?connection=expired');
+    assert.equal(await back(ana, callback), '/connections?connection=expired');
     assert.equal(await connectionsOfAna(), before);
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${cara.id}`)[0].count, 0);
   });
@@ -190,7 +190,7 @@ describe('a sign-in that isn’t this person’s attempt, now, connects nothing'
     assert.equal(await back(ana, first), `/spaces/${acme}/connections?connection=connected`);
     const redeemed = microsoft.asked.codes;
     // Opening the same address again: the attempt is used up, so Homing doesn't even try the code.
-    assert.equal(await back(ana, first), '/account?connection=expired');
+    assert.equal(await back(ana, first), '/connections?connection=expired');
     assert.equal(microsoft.asked.codes, redeemed);
 
     // The same answer twice at once: the attempt is used up by whichever comes first.
@@ -315,7 +315,8 @@ test('Ana’s assistant can’t read or use her credentials, or connect anything
   await assert.rejects(as(claude, (s) => s.tx`select * from credentials_of(${place.connection.id}::uuid)`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select * from credentials`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select keep_credentials(${place.connection.id}::uuid, '\\x00', null, null)`), refused);
-  await assert.rejects(as(claude, (s) => s.tx`select connect_account(${acme}::uuid, 'microsoft', 't', 'a', 'x@acme.test', null, '{Mail.Read}')`), refused);
+  await assert.rejects(as(claude, (s) => s.tx`select connect_account('microsoft', 't', 'a', 'x@acme.test', null, '{Mail.Read}')`), refused);
+  await assert.rejects(as(claude, (s) => s.tx`select rename_connection(${place.connection.id}::uuid, 'Mine')`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select add_place(${acme}::uuid, ${place.connection.id}::uuid, 'mailbox', 'x')`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select remove_place(${place.id}::uuid)`), refused);
   await assert.rejects(as(claude, (s) => s.tx`select revoke_connection(${place.connection.id}::uuid)`), refused);
@@ -445,7 +446,7 @@ test('two sign-ins with the same account at once make one connection and one pla
   // As Microsoft's callback keeps them: the account, then its mailbox, in one transaction.
   const keep = (s: Parameters<Parameters<typeof as>[1]>[0]) => s.tx<{ connectionId: string; placeId: string }[]>`
     with connection as (
-      select connect_account(${acme}::uuid, 'microsoft', ${account.tenant}, ${account.oid}, ${account.address}, null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as id
+      select connect_account('microsoft', ${account.tenant}, ${account.oid}, ${account.address}, null, ${s.tx.array(['User.Read', 'Mail.Read'])}::text[]) as id
     )
     select id as connection_id, add_place(${acme}::uuid, id, 'mailbox', ${account.oid}) as place_id from connection
   `;

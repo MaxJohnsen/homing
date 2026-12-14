@@ -144,8 +144,10 @@ export function githubConnector(settings: GitHubSettings): Connector {
       account: async (grant) => {
         const user = await whoIs(settings, grant.tokens.access);
         if (String(user.id) !== grant.account) throw new GitHubRefused('another_account');
-        return { address: user.login, name: user.name, places: [], reachesNone: await reachesNone(settings, grant.tokens.access) };
+        return { address: user.login, name: user.name, reachesNone: await reachesNone(settings, grant.tokens.access) };
       },
+      // Nothing of its own: the person chooses its repositories.
+      own: () => [],
       // GitHub gives a new refresh token each time, and the one used works no more.
       refresh: (kept) => token(settings, { grant_type: 'refresh_token', refresh_token: kept }),
       // A code used before, or one that expired, as when the page is opened again.

@@ -1569,7 +1569,7 @@ describe('following one subject forward: mailbox.list with about is a look that 
     // Someone with no mailbox connected is told so, as for a stretch.
     const { ben } = await world();
     const bens = await (await assistantOf(ben)).open();
-    assert.equal((await look(bens, 'Fjordline')).text, 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.');
+    assert.equal((await look(bens, 'Fjordline')).text, 'The user has no mailbox connected to Homing that can be read in order. They connect one in Connections, in Homing.');
     await bens.close();
     await session.close();
   });

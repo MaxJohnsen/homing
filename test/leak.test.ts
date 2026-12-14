@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
-import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, placesIn, removePlace, revokeConnection } from '../src/connections.ts';
+import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, doneIn, placesIn, removeFrom, removePlace, renameConnection, revokeConnection, useIn } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
 import { catalogFor, choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
@@ -289,6 +289,20 @@ for (const [layer, sql] of [
           assert.equal(await removePlace(s, target.connection.calendar), false);
           assert.equal(await revokeConnection(s, target.connection.id), false);
         }, sql);
+        // Nor finds the other's connection by its id, or what Homing did through it, nor uses it in a space, removes it from
+        // one or renames it, nor uses their own in the other's space: add_place refuses that, as for a space that doesn't exist.
+        await as(me, async (s) => {
+          assert.deepEqual(await connectionsOf(s, target.connection.id), []);
+          assert.deepEqual(await doneIn(s, [target.connection.place, target.connection.calendar]), []);
+        }, sql);
+        await as({ ...me, direct: true }, async (s) => {
+          assert.equal(await useIn(s, connectorsFor({}), target.connection.id, [intruder.space]), 'none');
+          assert.equal(await removeFrom(s, target.connection.id, target.space), false);
+        }, sql);
+        await assert.rejects(as({ ...me, direct: true }, (s) => renameConnection(s, target.connection.id, 'Mine'), sql), refused);
+        for (const space of [target.space, crypto.randomUUID()]) {
+          await assert.rejects(as({ ...me, direct: true }, (s) => useIn(s, connectorsFor({}), intruder.connection.id, [space]), sql), refused);
+        }
         await assert.rejects(
           accessToken({ sql, vault: vault('a-secret-that-is-long-enough-to-seal-with'), connectors: connectorsFor({}) }, me.id, target.connection.id),
           (error) => error instanceof ConnectionUnusable && error.reason === 'gone',
@@ -331,7 +345,7 @@ for (const [layer, sql] of [
       await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
       const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
         const [{ connection }] = await s.tx<{ connection: string }[]>`
-          select connect_account(${acmeSpace}::uuid, 'github', 'github.com', ${crypto.randomUUID()}, 'ana-acme', 'Ana', '{contents:read}') as connection
+          select connect_account('github', 'github.com', ${crypto.randomUUID()}, 'ana-acme', 'Ana', '{contents:read}') as connection
         `;
         const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'repository', '4242', 'acme/handbook') as place`;
         await s.tx`select keep_credentials(${connection}::uuid, ${Buffer.from('sealed refresh token of ana-acme')}, null, null)`;
@@ -411,7 +425,7 @@ for (const [layer, sql] of [
       const keys = vault('a-secret-that-is-long-enough-to-seal-with');
       const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
         const [{ connection }] = await s.tx<{ connection: string }[]>`
-          select connect_account(${acmeSpace}::uuid, 'service', ${server}, '', 'leak.service.test/mcp', 'Acme’s Linear', '{}') as connection
+          select connect_account('service', ${server}, '', 'leak.service.test/mcp', 'Acme’s Linear', '{}') as connection
         `;
         const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'service', ${server}, 'Acme’s Linear') as place`;
         const tokens = linear.issue();
@@ -424,7 +438,7 @@ for (const [layer, sql] of [
       const broker = { sql, vault: keys, connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: guardFor(() => [linear]), sql, vault: keys } }) };
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
-      assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, name: 'Acme’s Linear' }]);
+      assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, account: '', name: 'Acme’s Linear' }]);
       // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
       const fingerprint = 'a'.repeat(64);
       await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
@@ -736,7 +750,12 @@ describe('straight against the database', () => {
           insert into places (connection_id, space_id, private_to, kind, resource) values (${connection}, ${target.space}, ${me.id}, 'mailbox', 'x')
         `), refused);
       }
-      await assert.rejects(as({ ...me, direct: true }, (s) => s.tx`select connect_account(${target.space}::uuid, 'microsoft', 't', 'a', 'x@x.test', null, '{Mail.Read}')`), refused);
+      // Nor connect an account or rename one but in Homing itself, never through an assistant, nor rename the other's there either.
+      for (const principal of [{ ...me, agent: 'Claude' }, { ...me, direct: true as const, agent: 'Claude' }, me]) {
+        await assert.rejects(as(principal, (s) => s.tx`select connect_account('microsoft', 't', 'a', 'x@x.test', null, '{Mail.Read}')`), refused);
+        await assert.rejects(as(principal, (s) => s.tx`select rename_connection(${intruder.connection.id}::uuid, 'Mine')`), refused);
+      }
+      await assert.rejects(as({ ...me, direct: true }, (s) => s.tx`select rename_connection(${target.connection.id}::uuid, 'Mine')`), refused);
       // Nor add a place through the other's connection, even in their own space, or through their own in the other's space.
       await assert.rejects(as({ ...me, direct: true }, (s) => s.tx`select add_place(${intruder.space}::uuid, ${target.connection.id}::uuid, 'mailbox', 'x')`), refused);
       await assert.rejects(as({ ...me, direct: true }, (s) => s.tx`select add_place(${target.space}::uuid, ${intruder.connection.id}::uuid, 'mailbox', 'x')`), refused);
@@ -1188,7 +1207,7 @@ async function mailbox(who: { id: string }, space: string, address: string) {
   return as({ person: who.id, direct: true }, async (s) => {
     const account = crypto.randomUUID();
     const [{ connectionId }] = await s.tx<{ connectionId: string }[]>`
-      select connect_account(${space}::uuid, 'microsoft', ${crypto.randomUUID()}, ${account}, ${address}, null, ${s.tx.array(['User.Read', 'Mail.Read', 'Mail.ReadWrite', 'Mail.Send', 'Calendars.ReadWrite'])}::text[]) as connection_id
+      select connect_account('microsoft', ${crypto.randomUUID()}, ${account}, ${address}, null, ${s.tx.array(['User.Read', 'Mail.Read', 'Mail.ReadWrite', 'Mail.Send', 'Calendars.ReadWrite'])}::text[]) as connection_id
     `;
     const [{ placeId }] = await s.tx<{ placeId: string }[]>`select add_place(${space}::uuid, ${connectionId}::uuid, 'mailbox', ${account}) as place_id`;
     // They let Homing act for them, which brought their calendar.
@@ -1426,6 +1445,60 @@ describe('through the app’s endpoints', () => {
     ]);
   });
 
+  test('nobody finds, renames, uses, removes or disconnects another client’s connection, nor uses their own where they can’t open, and Homing’s list and what waits hold only their own', async () => {
+    // Each one's mailbox needs them, so what waits has one to show.
+    const both = [ana.connection.id, ben.connection.id];
+    await admin`update connections set status = 'needs attention' where id in ${admin(both)}`;
+    try {
+      for (const [intruder, target] of [[ben, ana], [ana, ben]]) {
+        const seen: unknown[] = [];
+        // Asked of the other's, the answer is the same as for something that doesn't exist.
+        const same = async ([path, body]: [string, Record<string, unknown>?], [nowhere, nothing]: [string, Record<string, unknown>?]) => {
+          const tried = await intruder.browser.json(path, body);
+          const missing = await intruder.browser.json(nowhere, nothing);
+          assert.deepEqual([tried.status, tried.body], [missing.status, missing.body], path);
+          assert.equal(tried.status, 404, path);
+          seen.push(tried.body);
+        };
+        const theirs = target.connection.id;
+        const nobodys = crypto.randomUUID();
+        await same([`/api/connections/${theirs}`], [`/api/connections/${nobodys}`]);
+        await same([`/api/connections/${theirs}/name`, { name: 'Mine' }], [`/api/connections/${nobodys}/name`, { name: 'Mine' }]);
+        for (const space of [intruder.space, target.space]) {
+          await same([`/api/connections/${theirs}/spaces`, { spaces: [space] }], [`/api/connections/${nobodys}/spaces`, { spaces: [space] }]);
+          await same([`/api/connections/${theirs}/spaces/${space}/remove`, {}], [`/api/connections/${nobodys}/spaces/${space}/remove`, {}]);
+        }
+        await same([`/api/connections/${theirs}/disconnect`, {}], [`/api/connections/${nobodys}/disconnect`, {}]);
+        await same(['/api/connections/start', { again: theirs }], ['/api/connections/start', { again: nobodys }]);
+        // Their own, in the other's space, as in one that doesn't exist; and the same for starting there, or Homing's list for it.
+        await same([`/api/connections/${intruder.connection.id}/spaces`, { spaces: [target.space] }], [`/api/connections/${intruder.connection.id}/spaces`, { spaces: [nobodys] }]);
+        await same([`/api/connections/${intruder.connection.id}/spaces/${target.space}/remove`, {}], [`/api/connections/${intruder.connection.id}/spaces/${nobodys}/remove`, {}]);
+        await same(['/api/connections/start', { entry: 'linear', space: target.space }], ['/api/connections/start', { entry: 'linear', space: nobodys }]);
+        await same([`/api/catalog?space=${target.space}`], [`/api/catalog?space=${nobodys}`]);
+        // Homing's list, their connections and what waits name only their own.
+        const listed = (await intruder.browser.json('/api/catalog')).body;
+        const yours = [...listed.entries.flatMap((entry: { yours: { id: string }[] }) => entry.yours), ...listed.others].map((one: { id: string }) => one.id);
+        assert.deepEqual(yours, [intruder.connection.id]);
+        const waiting = (await intruder.browser.json('/api/waiting')).body;
+        assert.deepEqual(waiting.connections.map((one: { id: string; needs: string }) => [one.id, one.needs]), [[intruder.connection.id, 'sign in']]);
+        const own = (await intruder.browser.json(`/api/connections/${intruder.connection.id}`)).body;
+        assert.deepEqual(own.spaces.map((space: { id: string }) => space.id), [intruder.space]);
+        seen.push(listed, waiting, own, (await intruder.browser.json('/api/connections')).body);
+        assert.doesNotMatch(JSON.stringify(seen), new RegExp(`${target.connection.address}|${target.connection.id}|${target.connection.place}|${target.connection.calendar}|${target.space}`));
+      }
+      // Nothing of either changed: still connected, by the same name, used where it was.
+      const after = await admin`select c.id, c.name, c.revoked_at, p.space_id, p.removed_at from connections c join places p on p.connection_id = c.id where c.id in ${admin(both)} order by c.connected_at, p.kind`;
+      assert.deepEqual(after.map((row) => [row.id, row.name, row.revokedAt, row.spaceId, row.removedAt]), [
+        [ana.connection.id, null, null, ana.space, null],
+        [ana.connection.id, null, null, ana.space, null],
+        [ben.connection.id, null, null, ben.space, null],
+        [ben.connection.id, null, null, ben.space, null],
+      ]);
+    } finally {
+      await admin`update connections set status = 'connected' where id in ${admin(both)}`;
+    }
+  });
+
   test('a colleague in the same space finds nothing private to someone else', async () => {
     // Cara works with Ana on her client, so she sees its shared side, and only that.
     const cara = await member(homing.url, 'Cara');
@@ -1470,11 +1543,20 @@ describe('through the app’s endpoints', () => {
     // Ana's mailbox, connected in the space they share, isn't there for Cara: not listed, not counted, not hers to remove.
     assert.deepEqual((await get(`/api/spaces/${ana.space}/connections`)).places, []);
     assert.deepEqual((await get('/api/connections')).connections, []);
-    for (const path of [`/api/places/${ana.connection.place}/remove`, `/api/places/${ana.connection.calendar}/remove`, `/api/connections/${ana.connection.id}/revoke`]) {
+    for (const path of [`/api/places/${ana.connection.place}/remove`, `/api/places/${ana.connection.calendar}/remove`, `/api/connections/${ana.connection.id}/revoke`, `/api/connections/${ana.connection.id}/disconnect`, `/api/connections/${ana.connection.id}/spaces/${ana.space}/remove`]) {
       const answer = await cara.browser.json(path, {});
       assert.equal(answer.status, 404, path);
       seen.push(answer.body);
     }
+    // Nor its page, nor using it in the space they share, nor renaming it, nor finding it in Homing's list for that space or among what waits.
+    for (const [path, body] of [[`/api/connections/${ana.connection.id}`], [`/api/connections/${ana.connection.id}/spaces`, { spaces: [ana.space] }], [`/api/connections/${ana.connection.id}/name`, { name: 'Mine' }]] as const) {
+      const answer = await cara.browser.json(path, body);
+      assert.equal(answer.status, 404, path);
+      seen.push(answer.body);
+    }
+    const offered = await get(`/api/catalog?space=${ana.space}`);
+    assert.deepEqual([...offered.entries.flatMap((entry: { yours: unknown[] }) => entry.yours), ...offered.others], []);
+    assert.deepEqual((await get('/api/waiting')).connections, []);
     for (const query of [ana.connection.address, 'mailbox', 'calendar', 'Microsoft']) await get(`/api/search?q=${encodeURIComponent(query)}`);
     assert.doesNotMatch(JSON.stringify(seen), new RegExp(`${ana.connection.address}|${ana.connection.id}|${ana.connection.place}|${ana.connection.calendar}`));
     // The overview Cara sees is the shared one, and Ana's own stays hers.
@@ -2004,16 +2086,16 @@ async function assertUntouched() {
   const proposals = await admin`select state from proposals where id in ${admin([acme.proposal.id, beta.proposal.id])}`;
   assert.deepEqual(proposals.map((row) => row.state), ['open', 'open']);
   const connections = await admin`
-    select c.address, c.status, c.revoked_at, p.removed_at, encode(k.refresh_token, 'escape') as sealed
+    select c.address, c.name, c.status, c.revoked_at, p.space_id, p.removed_at, encode(k.refresh_token, 'escape') as sealed
     from connections c join places p on p.connection_id = c.id join credentials k on k.connection_id = c.id
     where c.id in ${admin([acme.connection.id, beta.connection.id])} order by c.connected_at, p.kind
   `;
-  // Each one's calendar, then their mailbox.
-  assert.deepEqual(connections.map((row) => [row.address, row.status, row.revokedAt, row.removedAt, row.sealed]), [
-    ['ana@acme.test', 'connected', null, null, 'sealed refresh token of ana@acme.test'],
-    ['ana@acme.test', 'connected', null, null, 'sealed refresh token of ana@acme.test'],
-    ['ben@beta.test', 'connected', null, null, 'sealed refresh token of ben@beta.test'],
-    ['ben@beta.test', 'connected', null, null, 'sealed refresh token of ben@beta.test'],
+  // Each one's calendar, then their mailbox, in their own client's space alone, by the name Microsoft gave none.
+  assert.deepEqual(connections.map((row) => [row.address, row.name, row.status, row.revokedAt, row.spaceId, row.removedAt, row.sealed]), [
+    ['ana@acme.test', null, 'connected', null, acme.space, null, 'sealed refresh token of ana@acme.test'],
+    ['ana@acme.test', null, 'connected', null, acme.space, null, 'sealed refresh token of ana@acme.test'],
+    ['ben@beta.test', null, 'connected', null, beta.space, null, 'sealed refresh token of ben@beta.test'],
+    ['ben@beta.test', null, 'connected', null, beta.space, null, 'sealed refresh token of ben@beta.test'],
   ]);
   const tasks = await admin`select title, done_at, private_to is null as shared from tasks where id in ${admin([...acme.tasks, ...beta.tasks])} order by created_at`;
   assert.deepEqual(tasks.map((row) => [row.title, row.doneAt, row.shared]), [

@@ -11,6 +11,7 @@ import { AccessDenied, withPrincipal, type Principal, type Sql } from './db.ts';
 import { emails, type Mailer } from './email.ts';
 import { createInvite, findInvite, newTicket } from './invites.ts';
 import { handleAppApi } from './app-api.ts';
+import type { Catalog } from './catalog.ts';
 import type { Connectors } from './connectors.ts';
 import { addDocument, alreadySaid, documentBytes, DocumentRefused, fileText, problemSaid, type Problem, type Uploads } from './documents.ts';
 import { quoted } from './framing.ts';
@@ -38,6 +39,8 @@ export interface App {
   vault: Vault;
   /** The systems people connect to, such as Microsoft 365, set up or not. */
   connectors: Connectors;
+  /** The services Homing offers by name, each reached by a connector of its own or its MCP server. */
+  catalog: Catalog;
   /** Homing's own model, for learning, if it has one. */
   model?: Model;
   /** Links to send a document's file to, once each. */
@@ -297,9 +300,13 @@ function spaceAsSet(value: unknown): { name?: string; who?: Who; in?: string | n
 
 const dist = new URL('../web/dist/app/', import.meta.url);
 
-/** The pages outside the app, and the app's own screens. Each one loads the same single-page app. */
+/**
+ * The pages outside the app, and the app's own screens. Each one loads the same single-page app.
+ * Connections has the person's own list, adding one, from Homing's list of services or by address,
+ * each connection's page, and where it's used.
+ */
 const pages = new Set(['/sign-in', '/setup', '/join', '/connect', '/recover', '/', '/waiting', '/account', '/admin']);
-const screens = /^\/(search|changes|spaces\/new|spaces\/import|spaces\/[0-9a-f-]{36}(\/(pages|collections|sources|rules|skills|tasks|members|connections|settings))?|(pages|sources|proposals|skills)\/[0-9a-f-]{36})$/i;
+const screens = /^\/(search|changes|spaces\/new|spaces\/import|spaces\/[0-9a-f-]{36}(\/(pages|collections|sources|rules|skills|tasks|members|connections|settings))?|(pages|sources|proposals|skills)\/[0-9a-f-]{36}|connections(\/add(\/[a-z0-9-]+)?|\/[0-9a-f-]{36}(\/where)?)?)$/i;
 
 const types: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
