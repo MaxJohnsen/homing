@@ -478,6 +478,26 @@ test('read of a service with input is refused in one sentence, and lists nothing
   assert.deepEqual(linear.asked, []);
 });
 
+test('a service named by the start of its tools’ references, service:…, is read and searched as by place:…, and as another connector’s it’s none', async () => {
+  const { place, claude } = await connected();
+  const listed = await claude.call('read', { ref: `place:${place}` });
+  assert.ok(!listed.failed, listed.text);
+  assert.deepEqual(await claude.call('read', { ref: `service:${place}` }), listed);
+  const found = await claude.call('search', { place: `place:${place}`, query: 'issue' });
+  assert.ok(!found.failed, found.text);
+  assert.deepEqual(await claude.call('search', { place: `service:${place}`, query: 'issue' }), found);
+  linear.reset();
+  assert.deepEqual(await claude.call('read', { ref: `microsoft:${place}` }), {
+    failed: true,
+    text: 'There is no service with that reference that you can see. A place:… reference that `context` names for a service lists what it can do.',
+  });
+  assert.deepEqual(await claude.call('search', { place: `microsoft:${place}`, query: 'issue' }), {
+    failed: true,
+    text: 'There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….',
+  });
+  assert.deepEqual(linear.asked, []);
+});
+
 test('what Ana accepted holds in every place of the same service: one added here later, and one added again after she removed it', async () => {
   const { ana, acme, place, claude } = await connected();
   assert.equal((await accept(ana, place, 'get_issue', 'reads')).status, 200);

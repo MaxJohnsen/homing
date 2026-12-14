@@ -201,6 +201,65 @@ describe('organizing mail at once', () => {
     await close(w);
   });
 
+  test('ten emails are filed and marked four at a time, in about a third of the time one after another takes, and answered in the order given', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, place } = w;
+    const invoices = Array.from({ length: 11 }, (_, one) => microsoft.deliver(account, { from: gunnar, subject: `Invoice ${one + 1}`, html: '<p>The invoice.</p>', at: new Date(Date.UTC(2026, 11, 2, 9, one)) }));
+    const [alone, ...ten] = invoices;
+    const deleted = microsoft.deliver(account, { from: gunnar, subject: 'Deleted', html: '<p>Deleted.</p>', at: new Date('2026-12-02T08:00:00Z') });
+    microsoft.deleteInOutlook(account, deleted);
+    microsoft.deliver(account, { from: gunnar, subject: 'Older', html: '<p>Older</p>', at: new Date('2026-11-01T09:00:00Z'), folder: 'Clients/Northwind' });
+    const done = "Done at once in the user's mailbox, as they would, and recorded for them with you as the assistant. Each email keeps its reference.";
+    const timed = async (emails: string[], action: string, input: Record<string, unknown>) => {
+      microsoft.atOnce.delete(account.oid);
+      const started = performance.now();
+      const answer = await claude.act(action, { emails: emails.map((id) => (id.startsWith('microsoft:') ? id : ref(id))), ...input });
+      return { ...answer, took: performance.now() - started, atOnce: microsoft.atOnce.get(account.oid) };
+    };
+    // In another order than they arrived.
+    const shuffled = [...ten.slice(0, 5).reverse(), ...ten.slice(5)];
+    // Each of Graph's answers takes a while, as it does.
+    microsoft.slow(account, 150);
+    try {
+      // Once Homing knows the mailbox's folders, one email alone takes as long as each took in turn.
+      assert.ok(!(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' })).failed);
+      const one = await timed([alone], 'mail.move', { to: 'archive' });
+      const filed = await timed(shuffled, 'mail.move', { to: 'archive' });
+      assert.equal(filed.text, [done, ...shuffled.map((id) => `- ${ref(id)}: moved to "Archive".`)].join('\n'));
+      assert.ok(filed.took < one.took * 5, `ten took ${Math.round(filed.took)} ms, one ${Math.round(one.took)} ms`);
+      assert.equal(filed.atOnce, 4);
+      assert.ok(ten.every((id) => microsoft.email(account, id)?.wellKnown === 'archive'));
+
+      // Marking the same, each with its own outcome where it was named: one that isn't there any more says so, and one named twice is done once.
+      const named = [...shuffled.slice(0, 4), deleted, ...shuffled.slice(4, 8), `${ref(shuffled[0])}#40`];
+      const marked = await timed(named, 'mail.mark', { read: true, flag: 'flagged' });
+      assert.equal(
+        marked.text,
+        [
+          done,
+          ...named.slice(0, -1).map((id) =>
+            id === deleted
+              ? `- ${ref(id)}: That email isn't in the user's mailbox ${account.address} any more, or it moved to an archive. Search for it again.`
+              : `- ${ref(id)}: marked as read, and flagged.`,
+          ),
+        ].join('\n'),
+      );
+      assert.equal(marked.atOnce, 4);
+
+      // And filing into a folder of hers by its path, once Homing knows the folders it never files into.
+      assert.ok(!(await claude.act('mail.move', { emails: [ref(alone)], to: 'Clients/Northwind' })).failed);
+      const northwind = await timed(shuffled, 'mail.move', { to: 'Clients/Northwind' });
+      assert.equal(northwind.text, [done, ...shuffled.map((id) => `- ${ref(id)}: moved to "Northwind".`)].join('\n'));
+      assert.equal(northwind.atOnce, 4);
+    } finally {
+      microsoft.slow(account, 0);
+    }
+    // Each is recorded on its own, with Claude and the email.
+    const uses = await admin<{ item: string }[]>`select item from connection_uses where place_id = ${place} and operation = 'mail.mark' and agent = 'Claude' and item is not null`;
+    assert.deepEqual(uses.map((use) => use.item).toSorted(), shuffled.slice(0, 8).toSorted());
+    await close(w);
+  });
+
   test('an email on the never-read list can’t be replied to, forwarded, moved or marked', async () => {
     const w = await world();
     const { account, ref, claude } = w;
@@ -227,6 +286,57 @@ describe('organizing mail at once', () => {
     }
     assert.equal(microsoft.asked.changes, changes, 'nothing was changed');
     assert.deepEqual([microsoft.email(account, spam)?.wellKnown, microsoft.email(account, spam)?.read], ['inbox', undefined]);
+    await close(w);
+  });
+});
+
+describe('when Microsoft asks Homing to wait a few seconds', () => {
+  test('a read waits and asks once more itself; a change is never asked twice, and without time to wait, or refused again, it answers as before', async () => {
+    const w = await world();
+    const { account, budget, ref, claude } = w;
+    const asked = (pattern: RegExp) => microsoft.requestsOf(account).filter((one) => pattern.test(one)).length;
+    const email = /^GET \/v1\.0\/me\/messages\/[^/]+$/;
+    const wait = (doing: string) => `Microsoft didn't answer for the user's mailbox ${account.address}${doing}. Try again later. Microsoft asked Homing to wait 2 seconds, so ask again after that.`;
+    let before = asked(email);
+    const read = await claude.call('read', { ref: ref(budget) });
+    assert.ok(read.text.includes('Northwind budget 2027'), read.text);
+    const reads = asked(email) - before;
+
+    // Asked too often once: Homing waits the two seconds itself, asks again, and the assistant gets the email.
+    microsoft.outage(account, 429, 2, { only: email, times: 1 });
+    before = asked(email);
+    let started = performance.now();
+    assert.deepEqual(await claude.call('read', { ref: ref(budget) }), read);
+    assert.ok(performance.now() - started >= 2000);
+    assert.equal(asked(email) - before, reads + 1);
+
+    // Refused again after the wait: the assistant is told how long, as before, and Homing asked twice, not more.
+    microsoft.outage(account, 503, 2, { only: email, times: 2 });
+    before = asked(email);
+    const again = await claude.call('read', { ref: ref(budget) });
+    assert.deepEqual(again, { failed: true, text: wait('') });
+    assert.equal(asked(email) - before, 2);
+
+    // A search by words has no time to wait, so it answers at once, as before.
+    const search = /^GET \/v1\.0\/me\/messages$/;
+    microsoft.outage(account, 429, 2, { only: search, times: 1 });
+    before = asked(search);
+    started = performance.now();
+    const found = await claude.call('search', { query: 'budget' });
+    assert.ok(found.text.endsWith(`Microsoft didn't answer for the user's mailbox ${account.address}, so this leaves it out. Try again later.`), found.text);
+    assert.ok(performance.now() - started < 2000);
+    assert.equal(asked(search) - before, 1);
+
+    // Moving it changes the mailbox, so it's never asked twice: it stays where it is, and the assistant is told how long to wait.
+    const move = /^POST \/v1\.0\/me\/messages\/[^/]+\/move$/;
+    microsoft.outage(account, 429, 2, { only: move, times: 1 });
+    before = asked(move);
+    assert.deepEqual(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' }), { failed: true, text: `Nothing changed.\n- ${ref(budget)}: ${wait('')}` });
+    assert.equal(asked(move) - before, 1);
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'inbox');
+    // Once Microsoft answers, it moves.
+    assert.ok(!(await claude.act('mail.move', { emails: [ref(budget)], to: 'archive' })).failed);
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'archive');
     await close(w);
   });
 });

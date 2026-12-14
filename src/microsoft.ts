@@ -13,6 +13,7 @@
 
 import { createHash, createPrivateKey, randomUUID, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt, SignJWT } from 'jose';
 import {
   calendar, daysIn, eventFound, eventItem, fingerprintOf, hasChange, shownOf, startPassed, waitingDays, waitsOf,
@@ -525,6 +526,8 @@ interface Mailbox extends Asking {
   sent(): Promise<string | null>;
   /** The ids of the folders drafts wait in and go out from, Drafts and the Outbox; MicrosoftUnreachable when Graph doesn't give them. */
   draftFolders(): Promise<{ drafts: string; outbox: string }>;
+  /** The ids of the folders Homing never moves an email into, those of them the mailbox has. */
+  closed(): Promise<Set<string>>;
   /**
    * A folder by its well-known name or its id, with its name, or undefined when Graph doesn't have
    * it: read once, and remembered by its id while the mailbox's folders are, so placing an email in
@@ -563,9 +566,10 @@ interface Folder {
  * What Homing remembers of a mailbox's folders for ten minutes, so it reads each once in that time,
  * not for each email or use: each folder by its id, the top of the mailbox, which the four the
  * never-read list starts with are in, with their names, the folder of what its owner sent, the
- * folders drafts wait in and go out from, and what Graph refused Outlook's last-verb mark beside,
- * so it's asked for once in that time. A folder renamed or moved meanwhile shows once it's
- * forgotten. Of a hundred mailboxes at most, the oldest forgotten first, 2,000 folders each.
+ * folders drafts wait in and go out from, those Homing never moves an email into, and what Graph
+ * refused Outlook's last-verb mark beside, so it's asked for once in that time. A folder renamed or
+ * moved meanwhile shows once it's forgotten. Of a hundred mailboxes at most, the oldest forgotten
+ * first, 2,000 folders each.
  */
 interface Known {
   until: number;
@@ -573,6 +577,8 @@ interface Known {
   sent?: Promise<string | null>;
   /** The ids of Drafts and the Outbox, which never change, as a draft is checked against them. */
   where?: Promise<{ drafts: string; outbox: string }>;
+  /** The ids of the folders Homing never moves an email into, which never change either, as a move is checked against them. */
+  closed?: Promise<Set<string>>;
   folders: Map<string, Promise<Folder | undefined>>;
   unmarked: Set<Beside>;
 }
@@ -592,17 +598,39 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
   return known;
 }
 
-/** Graph as the place's owner, for one use, which asks at most so many times. */
+/**
+ * The longest Graph may ask Homing to wait, in seconds, for Homing to wait and ask once more itself,
+ * and how much of the use's time limit, in milliseconds, it leaves the request after the wait.
+ */
+const waitsAtMost = 10;
+const leftToAsk = 2_000;
+
+/**
+ * Graph as the place's owner, for one use, which asks at most so many times. When Graph asks Homing
+ * to wait a few seconds before asking something that changes nothing, and the use's time limit holds
+ * the wait and the request, Homing waits and asks once more. A change is never asked twice.
+ */
 async function asking(settings: MicrosoftSettings, access: Access): Promise<Asking> {
   const token = await access.token();
   let asked = 0;
+  const again = async (ask: () => Promise<Record<string, unknown>>) => {
+    try {
+      return await ask();
+    } catch (error) {
+      const wait = error instanceof MicrosoftUnreachable ? error.retryAfter : undefined;
+      if (!wait || wait > waitsAtMost || access.left() < wait * 1000 + leftToAsk) throw error;
+      await delay(wait * 1000, undefined, { signal: access.signal }).catch(() => Promise.reject(error));
+      if (++asked > mostRequests) throw error;
+      return ask();
+    }
+  };
   const get = async (path: string, prefer: string[] = [immutableIds]) => {
     if (++asked > mostRequests) throw new AskedEnough();
-    return graph(settings, token, path, { prefer, signal: access.signal });
+    return again(() => graph(settings, token, path, { prefer, signal: access.signal }));
   };
   const post = async (path: string, body: unknown) => {
     if (++asked > mostRequests) throw new AskedEnough();
-    return graph(settings, token, path, { body, signal: access.signal });
+    return again(() => graph(settings, token, path, { body, signal: access.signal }));
   };
   const change = async (method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown) => {
     if (++asked > mostRequests) throw new AskedEnough();
@@ -630,6 +658,11 @@ async function mailboxOf(
       if (typeof body?.id !== 'string') throw new MicrosoftUnreachable('Graph');
       return body.id;
     })).then(([drafts, outbox]) => ({ drafts, outbox })));
+  // Drafts, the Outbox and Junk Email, read once while they're remembered, as many as the mailbox has.
+  const closed = () =>
+    (known.closed ??= Promise.all(neverInto.map((name) => get(`/v1.0/me/mailFolders/${name}?$select=id`).catch(gone))).then(
+      (shut) => new Set(shut.flatMap((folder) => (typeof folder?.id === 'string' ? [folder.id] : []))),
+    ));
   return {
     get,
     post,
@@ -638,6 +671,7 @@ async function mailboxOf(
     where: whereIn(get, known, namesFolders(never), unplaced),
     sent: () => sent().catch((error) => ((known.sent = undefined), Promise.reject(error))),
     draftFolders: () => draftFolders().catch((error) => ((known.where = undefined), Promise.reject(error))),
+    closed: () => closed().catch((error) => ((known.closed = undefined), Promise.reject(error))),
     folder: async (name) => {
       const body = await get(`/v1.0/me/mailFolders/${encodeURIComponent(name)}?$select=id,displayName,parentFolderId`).catch(gone);
       if (!body) return undefined;
@@ -1569,8 +1603,7 @@ async function folderTo(box: Mailbox, to: Destination): Promise<{ id: string; na
     if (!folder || typeof folder.id !== 'string') return { refused: `the mailbox has no ${to === 'deleted' ? 'Deleted Items' : to === 'archive' ? 'Archive' : 'Inbox'} folder` };
     return { id: folder.id, name: folderIn(folder).name };
   }
-  const shut = await Promise.all(neverInto.map((name) => box.get(`/v1.0/me/mailFolders/${name}?$select=id`).catch(gone)));
-  const closed = new Set(shut.flatMap((folder) => (typeof folder?.id === 'string' ? [folder.id] : [])));
+  const closed = await box.closed();
   const { on, missing } = await walk(box, to.path);
   if (on.some((folder) => closed.has(folder.id))) return { refused: 'Homing never moves an email into Drafts, Outbox or Junk Email, or a folder in them' };
   if (missing || !on.length) return { refused: `there's no folder ${quoted(to.path.join('/'))} in the mailbox, and Homing doesn't make folders` };

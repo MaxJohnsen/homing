@@ -119,6 +119,27 @@ test('small things without a subject go on the space’s notes, and evidence can
   await anas.close();
 });
 
+test('a source from outside Homing, such as a web page or a file on the user’s computer, needs its excerpt, as remember’s input says, up to 20,000 characters', async () => {
+  const { acmeRef, assistants } = await clients();
+  const anas = await session(assistants.ana);
+  const { tools } = await anas.client.listTools();
+  const { sources } = tools.find((tool) => tool.name === 'remember')!.inputSchema.properties as { sources: { description: string } };
+  assert.match(sources.description, / Anything else, such as a web page or a file on the user's computer, needs the words it rests on as its excerpt, up to 20,000 characters\.$/);
+
+  // As it says: without its excerpt nothing is saved, nor with one longer than that, and with one up to that it's kept.
+  for (const reference of ['https://www.northwind.test/pricing', '~/Projects/acme/notes.md']) {
+    assert.deepEqual(await anas.call('remember', { space: acmeRef, text: 'Northwind raises its prices in January', sources: [{ reference }] }), {
+      failed: true,
+      text: "Nothing was saved: give each source the words it rests on as its excerpt, or the reference of something Homing read, such as an email's.",
+    });
+  }
+  const pricing = (excerpt: string) => anas.call('remember', { space: acmeRef, text: 'Northwind raises its prices in January', sources: [{ reference: 'https://www.northwind.test/pricing', excerpt }] });
+  assert.equal((await pricing(`Prices rise in January. ${'.'.repeat(19_977)}`)).failed, true);
+  const kept = await pricing(`Prices rise in January. ${'.'.repeat(19_976)}`);
+  assert.ok(!kept.failed, kept.text);
+  await anas.close();
+});
+
 test('replacing shared knowledge updates only your own view, and keeps the earlier version', async () => {
   const { ana, acme, acmeRef, assistants } = await clients();
   // Ana's assistant wrote it, and she shared it.

@@ -413,8 +413,8 @@ export class MicrosoftStandIn {
   private readonly refusals = new Map<string, { error: string; number: number }>();
   /** Each account's mailbox, by the account's object id. */
   private readonly mailboxes = new Map<string, Mailbox>();
-  /** Accounts whose mailbox Graph can't serve for now, by the status it answers with, and how long it says to wait. */
-  private readonly outages = new Map<string, { status: number; retryAfter?: number }>();
+  /** Accounts whose mailbox Graph can't serve for now, by the status it answers with, how long it says to wait, to which requests, and how many more times. */
+  private readonly outages = new Map<string, { status: number; retryAfter?: number; only: RegExp; times: number }>();
   /** Accounts whose mailbox answers slowly, by how many milliseconds. */
   private readonly slowness = new Map<string, number>();
   /** Accounts whose mailbox answers badly, how, and to which requests. */
@@ -770,9 +770,13 @@ export class MicrosoftStandIn {
     this.mailboxOf(account).pageCap = most;
   }
 
-  /** Graph can't serve the account's mailbox for now, as in an outage, or when it's asked too often, or serves it again with 0. */
-  outage(account: Account, status = 503, retryAfter?: number) {
-    if (status) this.outages.set(account.oid, { status, retryAfter });
+  /**
+   * Graph can't serve the account's mailbox for now, as in an outage, or when it's asked too often, or
+   * serves it again with 0: for the requests that match, as "POST /v1.0/me/messages/…/move", so many
+   * times, and then serves it again.
+   */
+  outage(account: Account, status = 503, retryAfter?: number, { only = /./, times = Infinity }: { only?: RegExp; times?: number } = {}) {
+    if (status) this.outages.set(account.oid, { status, retryAfter, only, times });
     else this.outages.delete(account.oid);
   }
 
@@ -939,7 +943,8 @@ export class MicrosoftStandIn {
         return { status: 200, body: { id: held.account.oid, displayName: held.account.name, mail: held.account.address, userPrincipalName: held.account.address } };
       }
       const outage = this.outages.get(held.account.oid);
-      if (outage) {
+      if (outage?.only.test(`${method} ${url.pathname}`)) {
+        if (--outage.times <= 0) this.outages.delete(held.account.oid);
         return {
           status: outage.status,
           body: { error: { code: outage.status === 429 ? 'TooManyRequests' : 'ServiceUnavailable' } },

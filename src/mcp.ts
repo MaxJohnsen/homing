@@ -639,7 +639,8 @@ const rememberInput = z.object({
       'Where it came from, such as a document, and the words it rests on. ' +
         "For something Homing read in the user's places, such as an email (microsoft:…), a message (slack:…) or a file in a repository (github:…), give its reference: Homing reads it itself. " +
         "Of an email or a message it keeps who it's from, when, and the sentences with the words you quote, or its opening. " +
-        'Of a file it keeps its path, the commit and the sentences with the words you quote, and nothing without them.',
+        'Of a file it keeps its path, the commit and the sentences with the words you quote, and nothing without them. ' +
+        "Anything else, such as a web page or a file on the user's computer, needs the words it rests on as its excerpt, up to 20,000 characters.",
     ),
 });
 
@@ -781,9 +782,9 @@ export function mcpServer(
       const days = from === undefined && until === undefined ? undefined : spanOf(from, until, answerZone());
       if (days && 'refused' in days) return refusedWith(days.refused, days.refusal);
       if (query === undefined && !days) return refusedWith('Say what to look for: words as query, or days as from and until.', 'bad input');
-      // Only one place, as an answer that goes on names it: the user's own, or nothing, whoever's it is.
-      const id = place === undefined ? undefined : placeIdOf(place);
-      const only = id === undefined ? undefined : await withPrincipal(sql, principal, async (s) => (await placesFor(s, undefined, id))[0]);
+      // Only one place, as an answer that goes on names it, or as its items' references start: the user's own, or nothing, whoever's it is.
+      const named = place === undefined ? undefined : placeIdOf(broker.connectors, place);
+      const only = named === undefined ? undefined : await withPrincipal(sql, principal, (s) => placeNamedBy(s, named));
       if (place !== undefined && !only) return refusedWith('There is no place with that reference that you can see. Give it as an answer of `search` names it, such as place:….', 'not found');
       // A service finds among its tools by words, and has nothing listed by days.
       if (only && kindOf(links.connectors.get(only.connector), only.kind)?.catalog) {
@@ -833,7 +834,7 @@ export function mcpServer(
     },
     recorded(inZone(async ({ ref, input }) => {
       // A service lists what it can do, and a tool in it is read, or asked, live, as the user.
-      const service = placeIdOf(ref);
+      const service = placeIdOf(broker.connectors, ref);
       if (service && input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, not with the service itself: `read` it alone to list its tools.', 'bad input');
       if (service) return readService(sql, broker, principal, links, service);
       const connector = connectorOf(broker.connectors, ref);
@@ -3355,8 +3356,22 @@ async function betweenIn(sql: Sql, broker: Broker, principal: AgentPrincipal, sp
   }
 }
 
-/** A place's id, from its reference, place:…, as a search by days names it to go on; undefined when it isn't one. */
-const placeIdOf = (value: string) => /^place:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(value.trim())?.[1]?.toLowerCase();
+/**
+ * A place's id, from its reference, place:…, as a search by days names it to go on, or from the start
+ * its items' references share, such as microsoft:…, with that connector; undefined when it's neither.
+ */
+function placeIdOf(connectors: Connectors, value: string): { id: string; connector?: string } | undefined {
+  const [, start, id] = /^([a-z][a-z0-9]*):([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(value.trim()) ?? [];
+  const named = start?.toLowerCase();
+  if (named === 'place') return { id: id.toLowerCase() };
+  return named !== undefined && connectors.has(named) ? { id: id.toLowerCase(), connector: named } : undefined;
+}
+
+/** The user's own place a reference names, and only one of the connector it names, if it does; undefined for anyone else's. */
+async function placeNamedBy(s: Session, named: { id: string; connector?: string }): Promise<Place | undefined> {
+  const [place] = await placesFor(s, undefined, named.id);
+  return place && (named.connector ?? place.connector) === place.connector ? place : undefined;
+}
 
 /** A place's reference, which a search by days names to go on in it alone. */
 const placeRef = (place: Pick<Place, 'place'>) => `place:${place.place}`;
@@ -3571,13 +3586,13 @@ const serviceSaid = (place: Place) => `the user's service ${placeName(place)}`;
 const serverSaid = (place: Place) => `its MCP server at ${plainLine(shownAddress(place.resource))}`;
 
 /**
- * What one of the user's services can do, as its server lists it now, by its place:… reference,
- * grouped by whether a tool runs at once, each on one line, or names only past about 8,000
+ * What one of the user's services can do, as its server lists it now, by its place:… reference, or
+ * service:…, grouped by whether a tool runs at once, each on one line, or names only past about 8,000
  * characters, saying how to find by words. Anyone else's, or a place that isn't a service, gets the
  * same answer as one that doesn't exist.
  */
-async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, links: Links, id: string): Promise<CallToolResult> {
-  const place = await withPrincipal(sql, principal, async (s) => (await placesFor(s, undefined, id))[0]);
+async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, links: Links, named: { id: string; connector?: string }): Promise<CallToolResult> {
+  const place = await withPrincipal(sql, principal, (s) => placeNamedBy(s, named));
   if (!place || !kindOf(broker.connectors.get(place.connector), place.kind)?.catalog) {
     return refusedWith('There is no service with that reference that you can see. A place:… reference that `context` names for a service lists what it can do.', 'not found');
   }
@@ -4448,10 +4463,32 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
   }
 }
 
+/** How many emails filing or marking acts on at once: four, as Graph takes requests for one mailbox. */
+const organizedAtOnce = 4;
+
 /**
- * Files or marks emails in the user's mailbox at once, as the user, each by its reference, in turn,
- * each recorded with the assistant and the email. One on the never-read list, or that isn't there,
- * is left as it is, and says so.
+ * fn for each item, in their order, so many at once, the next starting as one is done, and none
+ * once stop says so of what one gave. What each gave, in their order; nothing for those never started.
+ */
+async function inTurn<T, R>(items: T[], most: number, fn: (item: T) => Promise<R>, stop: (given: R) => boolean): Promise<(R | undefined)[]> {
+  const given: (R | undefined)[] = [];
+  let next = 0;
+  let stopped = false;
+  const one = async () => {
+    for (let at = next++; at < items.length && !stopped; at = next++) {
+      const got = await fn(items[at]);
+      given[at] = got;
+      if (stop(got)) stopped = true;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(most, items.length) }, one));
+  return given;
+}
+
+/**
+ * Files or marks emails in the user's mailbox at once, as the user, each by its reference, four at a
+ * time, each recorded with the assistant and the email, and answered in the order given. One on the
+ * never-read list, or that isn't there, is left as it is, and says so.
  */
 async function organizeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.move' | 'mail.mark', input: unknown): Promise<CallToolResult> {
   try {
@@ -4467,29 +4504,41 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
     } else if (asked.read === undefined && !asked.flag) {
       throw new Refused('Say what to mark: read, flag, or both. Nothing changed.', 'bad input');
     }
-    const lines: string[] = [];
+    // Each email once, however its reference names it, such as by a place in its text, or why it's none of the user's.
+    const emails: ({ place: Place; id: string; reference: string } | { value: string; why: Refused })[] = [];
     const seen = new Set<string>();
+    for (const value of [...new Set(asked.emails.map((email) => email.trim()))]) {
+      try {
+        const { place, id } = await mailboxOfEmail(broker, principal, value);
+        const reference = referenceTo(place, id);
+        if (!seen.has(reference)) emails.push({ place, id, reference });
+        seen.add(reference);
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        emails.push({ value, why: error });
+      }
+    }
+    const act = async ({ place, id }: { place: Place; id: string }) =>
+      to
+        ? actIn<{ email: string; to: Destination }, { folder: string } | { refused: string } | 'withheld' | undefined>(broker, principal, place, 'move', { email: id, to }, action)
+        : actIn<{ email: string } & Marks, { marked: Marks } | 'withheld' | undefined>(broker, principal, place, 'mark', { email: id, read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined }, action);
+    // A folder it can't go to is the same for all of them, so none starts once one can't go there.
+    const cantGo = (acted: Awaited<ReturnType<typeof act>> | undefined) => acted !== undefined && 'done' in acted && typeof acted.done === 'object' && 'refused' in acted.done;
+    const outcomes = await inTurn(emails, organizedAtOnce, async (email) => ('why' in email ? undefined : act(email)), cantGo);
+    const lines: string[] = [];
     let done = 0;
     // Why the first one left as it is was, which is why the call was refused when none was done.
     let first: Refusal | undefined;
-    for (const value of [...new Set(asked.emails.map((email) => email.trim()))]) {
-      let email: { place: Place; id: string };
-      try {
-        email = await mailboxOfEmail(broker, principal, value);
-      } catch (error) {
-        if (!(error instanceof Refused)) throw error;
-        first ??= error.refusal;
-        lines.push(`- ${plainLine(value)}: ${error.message}`);
+    for (const [at, email] of emails.entries()) {
+      if ('why' in email) {
+        first ??= email.why.refusal;
+        lines.push(`- ${plainLine(email.value)}: ${email.why.message}`);
         continue;
       }
-      const { place, id } = email;
-      const reference = referenceTo(place, id);
-      // Each email once, however its reference names it, such as by a place in its text.
-      if (seen.has(reference)) continue;
-      seen.add(reference);
-      const acted = to
-        ? await actIn<{ email: string; to: Destination }, { folder: string } | { refused: string } | 'withheld' | undefined>(broker, principal, place, 'move', { email: id, to }, action)
-        : await actIn<{ email: string } & Marks, { marked: Marks } | 'withheld' | undefined>(broker, principal, place, 'mark', { email: id, read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined }, action);
+      const { place, reference } = email;
+      const acted = outcomes[at];
+      // Never started, after one whose folder it can't go to.
+      if (!acted) break;
       if ('problem' in acted) {
         first ??= problemRefusal(acted.problem);
         lines.push(`- ${reference}: ${actingProblem(links, place, acted.problem, acted.retryAfter)}`);
@@ -5361,11 +5410,11 @@ async function listWhere(
     reach = { ...zone, from: fromTheStart, until, given: asked.until !== undefined };
   }
   // Only the user's own places, as everywhere: with place, the one it names, or none, whoever's it is.
-  const id = asked.place === undefined ? undefined : placeIdOf(asked.place);
+  const given = asked.place === undefined ? undefined : placeIdOf(broker.connectors, asked.place);
   let found: { places: Place[]; spaces: Space[] };
   try {
     found = await withPrincipal(sql, principal, async (s) => ({
-      places: asked.place !== undefined ? (id === undefined ? [] : await placesFor(s, undefined, id)) : await placesFor(s, asked.space === undefined ? undefined : await spaceIdOf(s, asked.space)),
+      places: asked.place !== undefined ? [given && (await placeNamedBy(s, given))].filter((one) => one !== undefined) : await placesFor(s, asked.space === undefined ? undefined : await spaceIdOf(s, asked.space)),
       spaces: await listSpaces(s),
     }));
   } catch (error) {

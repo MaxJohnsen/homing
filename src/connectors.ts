@@ -470,8 +470,9 @@ export interface Access {
   connection: string;
   /** A current token. Homing records the use before the first, and refreshes it when it needs to. */
   token(): Promise<string>;
-  /** Homing's time limit, which the connector stops at. */
+  /** Homing's time limit, which the connector stops at, and how many milliseconds of it are left. */
   signal: AbortSignal;
+  left(): number;
   /** What's never read in the place, for a kind that has the list, which the connector withholds wherever it reads it. */
   neverRead?: NeverRead;
   /** Records the item an action acted on there, once the system did it, and a link to it in the system's own app, if there is one. */
