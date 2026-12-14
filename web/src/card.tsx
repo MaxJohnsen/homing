@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useRef, useState } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import { ApprovalCard, type Done } from '@/approval-card';
@@ -7,9 +7,9 @@ import type { ProposalData } from '@/lib/proposals';
 import './card.css';
 
 // Inside Claude, the card shows the proposal the assistant just made and lets the person decide
-// it, or shows nothing for an answer that has none, such as most of what `read` gives. It reaches
-// Homing only through the assistant, with tools the model can't see. Outside an assistant, the dev
-// server's /card-preview shows it as built, on sample data.
+// it, or shows nothing for an answer that has none, such as filing an email. It reaches Homing only
+// through the assistant, with tools the model can't see. Outside an assistant, the dev server's
+// /card-preview shows it as built, on sample data.
 
 type Shown = { proposal?: ProposalData };
 
@@ -20,20 +20,19 @@ function Card() {
   const [proposal, setProposal] = useState<ProposalData>();
   const [message, setMessage] = useState<string>();
   const [done, setDone] = useState<Done>();
-  // An answer with nothing for the card, such as what `read` gives, shows no card at all.
+  // An answer with nothing for the card, such as filing an email, shows no card at all.
   const [nothing, setNothing] = useState(false);
-  // Whether the call was a `read`, by what it was asked with, as the host says.
-  const reading = useRef(false);
 
   useEffect(() => {
-    app.ontoolinput = (input) => void (reading.current = typeof input.arguments?.ref === 'string');
     // The host can draw the card again later, so it always asks Homing how things stand now.
     app.ontoolresult = async (result) => {
-      const { proposal: id, done } = (result.structuredContent ?? {}) as { proposal?: string; done?: Done };
+      const { proposal: id, done, quiet } = (result.structuredContent ?? {}) as { proposal?: string; done?: Done; quiet?: boolean };
+      // What a service's tool answered is for the assistant to tell, whether it worked or not.
+      if (quiet) return void setNothing(true);
       // A change that needed no decision, such as a new space, shows what was done. A refused one, that nothing changed.
       if (done) setDone(done);
       if (!id && !done) {
-        if (result.isError && !reading.current) setMessage('Nothing changed in Homing.');
+        if (result.isError) setMessage('Nothing changed in Homing.');
         else setNothing(true);
       }
       if (!id) return;

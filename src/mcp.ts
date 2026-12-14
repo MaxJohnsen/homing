@@ -497,11 +497,19 @@ const documentKeepInput = z.strictObject({
   replaces: text().optional().describe("A document of the user's this is a newer version of, such as source:…"),
 }).describe("For document.keep: keeps a text attachment of an email in the user's mailbox whole, as a document. Homing fetches it itself; it never goes through you");
 
+const serviceRunInput = z.strictObject({
+  tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
+  input: z.record(z.string(), z.unknown()).describe(`The tool's arguments, as \`read\` of the tool gives its input, at most ${argumentsMost.toLocaleString('en-US')} characters as JSON`),
+}).describe(
+  "For service.run: runs a tool in the user's service, as the user. One they let run at once runs now, and its answer comes as `read` with input gives it. " +
+    'Any other waits for them to run exactly that call or not, on a card',
+);
+
 /** What `act` offers. */
 const actions = [
   'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
   'mailbox.list', 'mailbox.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
-  'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'document.add', 'document.keep',
+  'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'service.run', 'document.add', 'document.keep',
 ] as const;
 
 /** Each action's own input. */
@@ -533,6 +541,7 @@ const actionInputs: Record<(typeof actions)[number], z.ZodType> = {
   'calendar.update': calendarUpdateInput,
   'calendar.cancel': calendarCancelInput,
   'calendar.respond': calendarRespondInput,
+  'service.run': serviceRunInput,
   'document.add': documentAddInput,
   'document.keep': documentKeepInput,
 };
@@ -653,7 +662,7 @@ const actInput = z.object({
   input: z.union([
     guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
     mailboxListInput, neverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput,
-    calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, documentAddInput, documentKeepInput, z.record(z.string(), z.unknown()),
+    calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, serviceRunInput, documentAddInput, documentKeepInput, z.record(z.string(), z.unknown()),
   ]),
 });
 
@@ -690,16 +699,23 @@ export function askedOf(name: string, input: unknown, connectors?: Connectors): 
   const tool = Object.hasOwn(toolInputs, name) ? name : 'unknown';
   const asked = shapeOf(input, tool === 'search' && connectors ? searchInputFor(connectors) : toolInputs[tool], inputNames);
   // A service's tool's arguments are its server's, so by default (shape) only how many there are is kept, never their names or
-  // values. With ASSISTANT_CALLS=full, the record keeps them whole, with the service's answer, as every call's, for 30 days.
-  const args = typeof input === 'object' && input !== null ? (input as Record<string, unknown>).input : undefined;
-  if (tool === 'read' && asked && typeof asked === 'object' && !Array.isArray(asked) && !('chars' in asked) && args !== undefined) {
-    asked.input = typeof args === 'object' && args !== null && !Array.isArray(args) ? { other: Object.keys(args).length } : 'other';
-  }
+  // values, as `read` and service.run give them. With ASSISTANT_CALLS=full, the record keeps them whole, with the service's answer,
+  // as every call's, for 30 days.
+  const counted = (shape: Shape, given: unknown) => {
+    const args = typeof given === 'object' && given !== null ? (given as Record<string, unknown>).input : undefined;
+    if (shape && typeof shape === 'object' && !Array.isArray(shape) && !('chars' in shape) && args !== undefined) {
+      shape.input = typeof args === 'object' && args !== null && !Array.isArray(args) ? { other: Object.keys(args).length } : 'other';
+    }
+  };
+  if (tool === 'read') counted(asked, input);
   if (tool !== 'act') return { tool, action: null, asked };
   const { action, input: given } = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
   const known = typeof action === 'string' && (Object.hasOwn(actionInputs, action) || action === 'calendar.list') ? action : action === undefined ? null : 'unknown';
   // The action's input, shaped by that action's own fields.
-  if (asked && typeof asked === 'object' && !Array.isArray(asked) && !('chars' in asked) && given !== undefined) asked.input = shapeOf(given, actionInputs[known as keyof typeof actionInputs], inputNames);
+  if (asked && typeof asked === 'object' && !Array.isArray(asked) && !('chars' in asked) && given !== undefined) {
+    asked.input = shapeOf(given, actionInputs[known as keyof typeof actionInputs], inputNames);
+    if (known === 'service.run') counted(asked.input, given);
+  }
   return { tool, action: known, asked };
 }
 
@@ -831,12 +847,10 @@ export function mcpServer(
         'Reads a space, a page, an item with its history, a source, or a proposal and whether it was approved, by its reference. ' +
         'A document opens a stretch at a time, and its answer says how to go on. ' +
         "A microsoft:… reference opens an email live in the user's mailbox, with its thread, or an event in their calendar, a slack:… reference a message in their chat, with its thread, " +
-        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks: ' +
-        "one the user hasn't let run at once waits for them to run that call or not, as a proposal.",
+        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks if the user lets it run at once; ' +
+        '`act` service.run asks them to run any other.',
       inputSchema: readInput,
       annotations: { readOnlyHint: true },
-      // A call that waits for the user shows on the card, as what `act` proposes does.
-      ...(card && { _meta: { ui: { resourceUri: approvalCard }, [RESOURCE_URI_META_KEY]: approvalCard } }),
     },
     recorded(inZone(async ({ ref, input }) => {
       // A service lists what it can do, and a tool in it is read, or asked, live, as the user.
@@ -844,7 +858,7 @@ export function mcpServer(
       if (service && input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, not with the service itself: `read` it alone to list its tools.', 'bad input');
       if (service) return readService(sql, broker, principal, links, service);
       const connector = connectorOf(broker.connectors, ref);
-      if (connector && Object.values(connector.kinds).some((kind) => kind.catalog)) return readTool(broker, principal, links, ref, input, card);
+      if (connector && Object.values(connector.kinds).some((kind) => kind.catalog)) return readTool(broker, principal, links, ref, input);
       if (input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, as `read` of the service gives it.', 'bad input');
       if (connector) return readConnected(broker, principal, links, ref);
       // An email that waits is looked at first, so one the user took over in Outlook says so, and one they approved, left unsettled,
@@ -912,6 +926,7 @@ export function mcpServer(
         'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before.\n' +
         '- Mail, in a mailbox `context` names: mail.send, mail.reply and mail.forward write an email as a draft, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
         '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
+        '- Services, whose tools `read` of the service lists: service.run runs one with its arguments, at once if the user lets it, and otherwise once they run that exact call.\n' +
         '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject; mailbox.never_read adds a sender or a folder Homing never reads, only when the user says so.\n' +
         "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
         "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
@@ -940,6 +955,8 @@ export function mcpServer(
       // And events are made, changed, cancelled and answered in the calendar itself.
       if (action === 'calendar.free') return freeAction(broker, principal, links, input);
       if (action === 'calendar.create' || action === 'calendar.update' || action === 'calendar.cancel' || action === 'calendar.respond') return eventAction(broker, principal, links, action, input, card);
+      // And a service's tool is run in the service, as the user.
+      if (action === 'service.run') return runAction(broker, principal, links, input, card);
       // An email's attachment is fetched live too, as the user, and kept as their document.
       if (action === 'document.keep') return keepAction(broker, principal, links, input);
       return answer((s) => {
@@ -3097,7 +3114,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   // What can't go or run any more, such as an event changed in Outlook, an email Homing can't check or a tool changed since, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : proposal.action === 'run tool' && proposal.state === 'open' ? proposal.result : null;
   if (cant && proposal.action === 'run tool') {
-    return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, \`read\` it with input again.`;
+    return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, give \`act\` service.run the call again.`;
   }
   if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
   // A plan with a change that can no longer be made can't be approved as it is.
@@ -3687,7 +3704,7 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
     ...(leftOut ? [`It lists ${counting(leftOut)} more that Homing leaves out, by a name Homing doesn't take or that two tools share, or an input or a description too large.`] : []),
     `To ask one that runs at once, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
     `The user accepts a tool that only reads, or allows one that changes something to run at once, in Homing, at ${links.connections(place.space)}. ` +
-      'Until then, asking one with `input` runs nothing: that call waits for them to run it or not.',
+      'Until then, `act` service.run with the tool and its arguments asks them to run that one call or not.',
   ];
   const groups = (line: (tool: Tool) => string, join: string) => [
     ...(now.length ? ['', `## Run at once: the user accepted them (${now.length})`, now.map(line).join(join)] : []),
@@ -3736,17 +3753,27 @@ async function findTools(broker: Broker, principal: AgentPrincipal, links: Links
   };
 }
 
+/** A call to a tool in one of the user's services: the service, the tool's name, and its arguments, given as input or carried by its reference. */
+interface ToolCall {
+  place: Place;
+  name: string;
+  args: Record<string, unknown> | undefined;
+  carried: boolean;
+}
+
 /**
- * A tool in one of the user's services, by its reference: alone, its whole description and input;
- * with input, or with arguments its reference carries, Homing asks the server, and for a tool that
- * runs at once gives the answer fenced, with a reference that asks the same again. Any other tool
- * the server lists now waits for the user, as a proposal of exactly that call.
+ * The call a tool's reference makes, with input or the arguments it carries, in one of the user's
+ * services, or why it isn't one. Anyone else's reference, or one that doesn't exist, gets the same
+ * answer. Only `read` takes a reference that carries arguments.
  */
-async function readTool(broker: Broker, principal: AgentPrincipal, links: Links, value: string, input: Record<string, unknown> | undefined, card: boolean): Promise<CallToolResult> {
+async function toolCalled(broker: Broker, principal: AgentPrincipal, value: string, input: Record<string, unknown> | undefined, carrying: boolean): Promise<ToolCall | CallToolResult> {
   const ref = parseReference(broker.connectors, value);
   const shape = `A tool's reference looks like service:…:<name>, as \`read\` of the service gives it.`;
-  if (!ref || ref.at !== undefined) return refusedWith(`"${plainLine(value.trim())}" isn't a reference. ${shape}`, 'bad input');
+  if (!ref || ref.at !== undefined || !Object.values(broker.connectors.get(ref.connector)?.kinds ?? {}).some((kind) => kind.catalog)) {
+    return refusedWith(`"${plainLine(value.trim())}" isn't a tool's reference. ${shape}`, 'bad input');
+  }
   const [name, carried] = ref.id.split(':');
+  if (carried !== undefined && !carrying) return refusedWith('service.run takes the tool alone, such as service:…:<name>, with its arguments as input.', 'bad input');
   if (carried !== undefined && input !== undefined) return refusedWith('That reference asks with its own arguments already: give it without input, or the tool alone with input.', 'bad input');
   let args = input;
   if (carried !== undefined) {
@@ -3755,18 +3782,72 @@ async function readTool(broker: Broker, principal: AgentPrincipal, links: Links,
     } catch {
       args = undefined;
     }
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return refusedWith(`"${plainLine(value.trim())}" isn't a reference. ${shape}`, 'bad input');
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return refusedWith(`"${plainLine(value.trim())}" isn't a tool's reference. ${shape}`, 'bad input');
   }
   const place = await placeNamed(broker, principal, ref);
   if (!place) return refusedWith('There is no tool with that reference that you can see.', 'not found');
   if (place.removed) return refusedWith(capitalize(problemText(broker.connectors, place, 'removed', 'reading')), 'not found');
-  const tool = `${place.connector}:${place.place}:${name}`;
+  return { place, name, args, carried: carried !== undefined };
+}
+
+/**
+ * A tool in one of the user's services, by its reference: alone, its whole description and input;
+ * with input, or with arguments its reference carries, Homing asks the server, and for a tool that
+ * runs at once gives the answer fenced, with a reference that asks the same again. Any other tool
+ * the server lists now runs nothing, and the answer says why, and that service.run asks the user.
+ */
+async function readTool(broker: Broker, principal: AgentPrincipal, links: Links, value: string, input: Record<string, unknown> | undefined): Promise<CallToolResult> {
+  const call = await toolCalled(broker, principal, value, input, true);
+  if ('content' in call) return call;
+  const { place, name, args } = call;
   if (args === undefined) return describeTool(broker, principal, links, place, name);
+  const tool = `${place.connector}:${place.place}:${name}`;
+  const same = call.carried ? `and input ${plainLine(canonical(args))}` : 'and the same input';
+  return askService(broker, principal, links, { place, name, args }, (listed) =>
+    refusedWith(`${whyItWaits(place, listed, links)} \`act\` service.run with tool ${tool} ${same} asks the user, who decides on a card or at the link it gives.`, 'waiting for the user'),
+  );
+}
+
+/**
+ * Runs a tool in one of the user's services with these arguments, for service.run (spec §7): one
+ * that runs at once runs now, as the user, and answers as `read` with input does. Any other the
+ * server lists now waits for the user, as a proposal of exactly that call, on the card or the page.
+ */
+async function runAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
+  let asked: z.infer<typeof serviceRunInput>;
+  try {
+    asked = inputFor('service.run', serviceRunInput, input);
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message, error.refusal);
+    throw error;
+  }
+  const call = await toolCalled(broker, principal, asked.tool, asked.input, false);
+  if ('content' in call) return call;
+  const answer = await askService(broker, principal, links, { place: call.place, name: call.name, args: asked.input }, (listed) => proposeCall(broker, principal, links, call.place, listed, asked.input, card));
+  // Anything but a proposal leaves the card out: what a service did, or may have done, is for the assistant to say, never Homing's "Nothing changed".
+  const proposed = (answer.structuredContent as { proposal?: unknown } | undefined)?.proposal;
+  return proposed || !card ? answer : { ...answer, structuredContent: { ...(answer.structuredContent as Record<string, unknown> | undefined), quiet: true } };
+}
+
+/**
+ * Asks a tool in one of the user's services with these arguments, live, as the user: a tool that
+ * runs at once runs, and its answer comes fenced, with a reference that asks the same again. For one
+ * the server lists now that doesn't run at once, it runs nothing, and waits answers, with the tool as
+ * the server lists it.
+ */
+async function askService(
+  broker: Broker,
+  principal: AgentPrincipal,
+  links: Links,
+  { place, name, args }: { place: Place; name: string; args: Record<string, unknown> },
+  waits: (listed: Tool) => CallToolResult | Promise<CallToolResult>,
+): Promise<CallToolResult> {
+  const tool = `${place.connector}:${place.place}:${name}`;
   const asked = canonical(args);
   // Counted as characters, each of which its reference holds in at most four bytes.
   const characters = Array.from(asked).length;
-  if (characters > argumentsMost) return refusedWith(`Those arguments are ${counting(characters)} characters as JSON. A call that runs at once takes at most ${counting(argumentsMost)}: ask for less.`, 'too much');
-  // The tool as the server lists it now, as the call found it, for proposing the call when it doesn't run at once.
+  if (characters > argumentsMost) return refusedWith(`Those arguments are ${counting(characters)} characters as JSON. A tool's call takes at most ${counting(argumentsMost)}: ask for less.`, 'too much');
+  // The tool as the server lists it now, as the call found it, for what to answer when it doesn't run at once.
   let listed: Tool | undefined;
   const answer = await askTool(broker, principal, place, name, args, { runs: (tool) => ((listed = tool), runsAtOnce(place, tool)) });
   const service = serviceSaid(place);
@@ -3774,7 +3855,7 @@ async function readTool(broker: Broker, principal: AgentPrincipal, links: Links,
     switch (answer.problem) {
       case 'changed':
         // The gate saw the tool before it said no.
-        if (listed) return proposeCall(broker, principal, links, place, listed, args, card);
+        if (listed) return waits(listed);
       // falls through
       case 'not listed':
         return refusedWith(`${capitalize(service)} doesn't offer ${name} now. \`read\` place:${place.place} lists what it offers.`, 'not found');
@@ -3911,7 +3992,7 @@ async function describeTool(broker: Broker, principal: AgentPrincipal, links: Li
   const reference = `${place.connector}:${place.place}:${name}`;
   const runs = runsAtOnce(place, tool)
     ? `It runs at once: the user ${tool.onlyReads ? 'accepted it, as its server marks it as only reading' : 'allowed it, though it changes something'}. To ask it, \`read\` ${reference} with its arguments as \`input\`, at most ${counting(argumentsMost)} characters as JSON.`
-    : `${whyItWaits(place, tool, links)} Asked with \`input\`, that call waits for them to run it or not.`;
+    : `${whyItWaits(place, tool, links)} \`act\` service.run with ${reference} and its arguments asks them to run that call or not.`;
   return {
     content: [{
       type: 'text',

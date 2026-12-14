@@ -1,11 +1,12 @@
 // What waits for the person in a service (spec §7): Ana connected Acme's Linear and let none of
-// its tools run at once. When her assistant asks one with arguments, the call waits for her, as a
-// proposal of exactly that call, and Linear is asked nothing. On the card in the conversation, or in
-// Homing, she runs it once, always allows it, or declines it. Running it runs exactly what she was
-// shown, once, only while Linear lists the tool as it was, and when Homing can't tell whether it ran,
-// it says so and never runs it again. Her assistant learns how it ended, and what Linear answered,
-// from the proposal, and that answer is gone a day later. Only she decides: never her assistant, and
-// never Cara, her colleague in Acme, who sees nothing of it. The server is a stand-in (test/service.ts).
+// its tools run at once. When her assistant asks to run one, with `act` service.run, the call waits
+// for her, as a proposal of exactly that call, and Linear is asked nothing; `read` runs only what
+// runs at once, and says so. On the card in the conversation, or in Homing, she runs it once, always
+// allows it, or declines it. Running it runs exactly what she was shown, once, only while Linear lists
+// the tool as it was, and when Homing can't tell whether it ran, it says so and never runs it again.
+// Her assistant learns how it ended, and what Linear answered, from the proposal, and that answer is
+// gone a day later. Only she decides: never her assistant, and never Cara, her colleague in Acme, who
+// sees nothing of it. The server is a stand-in (test/service.ts).
 
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
@@ -13,7 +14,7 @@ import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, until, type Member } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { guardFor, ServiceStandIn, type StandInTool } from './service.ts';
 
@@ -91,11 +92,12 @@ async function assistantOf(who: Member) {
 
 type World = Awaited<ReturnType<typeof connected>>;
 
-/** Ana's assistant asks a tool of her Linear with these arguments, and what Homing answered, with the proposal it shows on the card, if it made one. */
+/** Ana's assistant asks to run a tool of her Linear with these arguments, and what Homing answered, with the proposal it shows on the card, if it made one. */
 async function ask(w: World, tool: string, input: Record<string, unknown>) {
-  const result = await w.claude.client.callTool({ name: 'read', arguments: { ref: `service:${w.place}:${tool}`, input } });
+  const result = await w.claude.client.callTool({ name: 'act', arguments: { action: 'service.run', input: { tool: `service:${w.place}:${tool}`, input } } });
   const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n').replace(/^Days and times here are in [^\n]+\n\n/, '');
-  return { failed: Boolean(result.isError), text, proposal: (result.structuredContent as { proposal?: string } | undefined)?.proposal };
+  const structured = result.structuredContent as { proposal?: string; quiet?: boolean } | undefined;
+  return { failed: Boolean(result.isError), text, proposal: structured?.proposal, quiet: structured?.quiet === true };
 }
 
 /** The proposal as the card shows it now, which Ana decides on. */
@@ -118,17 +120,17 @@ test('a tool that changes something, asked before Ana allowed it, waits for her 
   const w = await connected();
   const { ana, acme, place, claude } = w;
   const asked = await ask(w, 'save_issue', issue);
-  assert.equal(asked.failed, false, asked.text);
+  assert.deepEqual([asked.failed, asked.quiet], [false, false], asked.text);
   assert.ok(asked.text.startsWith('save_issue changes something in the user\'s service "Acme’s Linear", or its server doesn\'t say it only reads, so it doesn\'t run at once'), asked.text);
   assert.ok(asked.text.includes(`Nothing has run: the call waits for the user to run it or not (proposal:${asked.proposal}). Homing shows them exactly this call in a card here`), asked.text);
   assert.ok(asked.text.includes(`/proposals/${asked.proposal}`), asked.text);
   // Linear was asked only what it lists, never to run it.
   assert.deepEqual(linear.called, []);
   assert.ok(linear.asked.length > 0);
-
-  // `read` shows the card for it, as `act` does.
-  const { tools } = await claude.client.listTools();
-  assert.deepEqual(tools.find((tool) => tool.name === 'read')?._meta?.ui, { resourceUri: 'ui://homing/approval.html' });
+  // The record of the call keeps how many arguments it was asked with, never what they are, though Homing has an input called title too.
+  const recorded = () => admin<{ asked: Record<string, unknown> }[]>`select asked from assistant_calls where private_to = ${ana.id} and tool = 'act'`;
+  await until(async () => (await recorded()).length > 0);
+  assert.deepEqual((await recorded())[0].asked, { action: 'service.run', input: { tool: 'service', input: { other: 3 } } });
 
   // The card and the page show exactly the call: the tool, the service, its arguments as given, what Linear says it does, and that it changes something.
   const shown = await shownOnCard(w, asked.proposal!);
@@ -147,6 +149,69 @@ test('a tool that changes something, asked before Ana allowed it, waits for her 
   assert.ok(read.includes('Waiting for the user to run it or not, until'), read);
   assert.ok(read.endsWith('Nothing has run.'), read);
   assert.deepEqual(linear.called, []);
+  await close(w);
+});
+
+test('read runs only what Ana lets run at once: for any other tool it proposes nothing, asks Linear nothing, and says service.run asks her', async () => {
+  const w = await connected();
+  const { ana, acme, place, claude } = w;
+  const read = await claude.client.callTool({ name: 'read', arguments: { ref: `service:${place}:save_issue`, input: issue } });
+  const text = read.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+  assert.deepEqual([read.isError, read.structuredContent], [true, undefined]);
+  assert.equal(
+    text,
+    `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing, at ${new URL(`/spaces/${acme}/connections`, homing.url)}. ` +
+      `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card or at the link it gives.`,
+  );
+  // A reference that carries its arguments names them, for service.run to take.
+  const carried = `service:${place}:save_issue:${Buffer.from('{"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"}').toString('base64url')}`;
+  assert.ok(
+    (await claude.call('read', { ref: carried })).text.endsWith(`\`act\` service.run with tool service:${place}:save_issue and input {"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"} asks the user, who decides on a card or at the link it gives.`),
+  );
+  assert.deepEqual(linear.called, []);
+  assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
+
+  // So only `act` shows the card: `read`, which assistants call most, has none for the client to fetch.
+  const { tools } = await claude.client.listTools();
+  assert.deepEqual(tools.find((tool) => tool.name === 'read')?._meta ?? {}, {});
+  assert.deepEqual(tools.find((tool) => tool.name === 'act')?._meta?.ui, { resourceUri: 'ui://homing/approval.html' });
+  await close(w);
+});
+
+test('service.run of a tool Ana accepted runs it at once, answers as read with input does, and proposes nothing', async () => {
+  const w = await connected();
+  const { ana, place, claude } = w;
+  const listed = (await ana.browser.json(`/api/places/${place}/tools`)).body.tools as { name: string; fingerprint: string }[];
+  const fingerprint = listed.find((tool) => tool.name === 'get_issue')!.fingerprint;
+  assert.equal((await ana.browser.json(`/api/places/${place}/tools`, { tool: 'get_issue', fingerprint, runs: 'reads' })).status, 200);
+
+  const ran = await ask(w, 'get_issue', { id: 'WEB-41' });
+  // The card shows nothing for it: what Linear answered is the assistant's to tell.
+  assert.deepEqual([ran.failed, ran.proposal, ran.quiet], [false, undefined, true]);
+  const again = `service:${place}:get_issue:${Buffer.from('{"id":"WEB-41"}').toString('base64url')}`;
+  assert.ok(ran.text.startsWith(`# Answer from the user's service "Acme’s Linear"\n${again}, asked live through Homing at `), ran.text);
+  assert.ok(ran.text.includes('```answer\n{"id":"WEB-41","title":"B2: book the review with Cara","status":"In Progress"}\n```'), ran.text);
+  assert.deepEqual(linear.called, ['get_issue']);
+  assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
+  const read = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
+  const whenever = (said: string) => said.replace(/asked live through Homing at [^\n]+? What's fenced/, '');
+  assert.equal(whenever(ran.text), whenever(read.text));
+  await close(w);
+});
+
+test('service.run takes a tool and its arguments as read does, with the same limits, and runs nothing it refuses', async () => {
+  const w = await connected();
+  const { ana, place, claude } = w;
+  const run = (tool: string, input: Record<string, unknown>) => claude.call('act', { action: 'service.run', input: { tool, input } });
+  const carried = `service:${place}:save_issue:${Buffer.from('{"team":"WEB"}').toString('base64url')}`;
+  assert.deepEqual(await run(carried, issue), { failed: true, text: 'service.run takes the tool alone, such as service:…:<name>, with its arguments as input.' });
+  assert.deepEqual(await run(`microsoft:${place}:save_issue`, issue), { failed: true, text: `"microsoft:${place}:save_issue" isn't a tool's reference. A tool's reference looks like service:…:<name>, as \`read\` of the service gives it.` });
+  assert.deepEqual(await run(`service:${crypto.randomUUID()}:save_issue`, issue), { failed: true, text: 'There is no tool with that reference that you can see.' });
+  const long = await run(`service:${place}:save_issue`, { team: 'WEB', title: 'x'.repeat(2_000) });
+  assert.ok(long.failed && long.text.startsWith('Those arguments are 2,025 characters as JSON.'), long.text);
+  assert.equal((await claude.call('act', { action: 'service.run', input: { tool: `service:${place}:save_issue` } })).failed, true);
+  assert.deepEqual([linear.called, linear.asked.length], [[], 0]);
+  assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
   await close(w);
 });
 
@@ -285,7 +350,7 @@ test('her assistant can’t run, allow or decide the call, in any way, but can w
   await chatgpt.connect(ana.browser);
   const other = await chatgpt.open();
   await assert.rejects(other.client.callTool({ name: 'decide', arguments: { proposal: id, approve: true, shown: shown.run.shown } }), /Tool decide not found/);
-  const linked = (await other.call('read', { ref: `service:${place}:save_issue`, input: issue })).text;
+  const linked = (await other.call('act', { action: 'service.run', input: { tool: `service:${place}:save_issue`, input: issue } })).text;
   assert.ok(linked.includes('Give them this link to see it and run it or not in Homing:') && !linked.includes('card'), linked);
   await other.close();
   const [{ state }] = await admin<{ state: string }[]>`select state from proposals where id = ${id}`;
