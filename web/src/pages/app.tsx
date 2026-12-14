@@ -29,7 +29,7 @@ import { ImportSpace, type ImportPreviewData } from '@/screens/import-space';
 import { NewSpace } from '@/screens/new-space';
 import { Members, Space, SpaceSettings, type ConversionData, type MemberActions, type ShareSpaceActions } from '@/screens/space';
 import { Connections, type ConnectionActions } from '@/screens/connections';
-import { connectionNotices, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
+import { connectionNotices, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SetUpProblem, type SpaceConnectionsData, type SuggestedSignature } from '@/lib/connections';
 import { Tasks, type TaskActions, type TasksData } from '@/screens/tasks';
 import { Waiting } from '@/screens/waiting';
 
@@ -298,8 +298,9 @@ function memberActions(spaceId: string): MemberActions {
   };
 }
 
-/** Which service's page the person went to, so what happened there is said in its words when they're back. */
+/** Which service's page the person went to, so what happened there is said in its words when they're back, and with an app they set up, which workspace it's for. */
 const connectingKey = 'homing-connecting';
+const connectingAtKey = 'homing-connecting-at';
 
 /** Connecting something in a space on its own page, such as Microsoft's, and removing it, then showing the space's connections as they are now. */
 function connectionActions(spaceId: string): ConnectionActions {
@@ -314,6 +315,31 @@ function connectionActions(spaceId: string): ConnectionActions {
         }
         location.assign(url);
       } catch (error) {
+        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+      }
+    },
+    ownApp: async (service, ask) => {
+      try {
+        const { url } = await api<{ url: string }>(`/api/spaces/${spaceId}/connections/${service}`, 'registration' in ask ? { registration: ask.registration } : ask);
+        try {
+          sessionStorage.setItem(connectingKey, service);
+          if ('at' in ask && ask.at) sessionStorage.setItem(connectingAtKey, ask.at);
+        } catch {
+          // Without it, what happened is said in Microsoft's words.
+        }
+        location.assign(url);
+      } catch (error) {
+        // One that was forgotten meanwhile, or set up elsewhere, shows as it is now.
+        if (error instanceof ApiError && error.status === 409) await reload(`/api/spaces/${spaceId}/connections`);
+        return { field: error instanceof ApiError && (error.field === 'clientId' || error.field === 'clientSecret') ? error.field : undefined, message: error instanceof Error ? error.message : 'Something went wrong. Try again.' } satisfies SetUpProblem;
+      }
+    },
+    forget: async (registrationId) => {
+      try {
+        await api(`/api/registrations/${registrationId}/forget`, {});
+        await reload(`/api/spaces/${spaceId}/connections`);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) await reload(`/api/spaces/${spaceId}/connections`);
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },
@@ -446,17 +472,18 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
   const connections = useLoad<SpaceConnectionsData>(view === 'connections' ? `/api/spaces/${id}/connections` : '');
   // What happened on the service's page, said once, and not again after a reload.
   const [notice] = useState(() => connectionNotices.find((name) => name === new URLSearchParams(location.search).get('connection')));
-  const [from] = useState(() => {
+  const [[from, at]] = useState(() => {
     try {
-      return sessionStorage.getItem(connectingKey) ?? undefined;
+      return [sessionStorage.getItem(connectingKey) ?? undefined, sessionStorage.getItem(connectingAtKey) ?? undefined];
     } catch {
-      return undefined;
+      return [undefined, undefined];
     }
   });
   useEffect(() => {
     if (notice) history.replaceState(null, '', location.pathname);
     try {
       sessionStorage.removeItem(connectingKey);
+      sessionStorage.removeItem(connectingAtKey);
     } catch {
       // Nothing to forget.
     }
@@ -480,7 +507,7 @@ function SpacePage({ id, view }: { id: string; view: SpaceView }) {
           {view === 'tasks' && failed(tasks.error) && <LoadFailed paths={[`/api/spaces/${id}/tasks`]} />}
           {view === 'tasks' && tasks.data && <Tasks space={space} data={tasks.data} actions={taskActions(id)} />}
           {view === 'connections' && failed(connections.error) && <LoadFailed paths={[`/api/spaces/${id}/connections`]} />}
-          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} from={from} actions={connectionActions(id)} />}
+          {view === 'connections' && connections.data && <Connections space={space} data={connections.data} notice={notice} from={from} at={at} actions={connectionActions(id)} />}
           {view === 'settings' && <SpaceSettings space={space} rename={renameSpace(id)} share={shareSpace(id)} archive={archiveSpace(id)} modelProcessing={modelProcessing(id)} />}
         </Space>
       )}

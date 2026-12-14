@@ -1,12 +1,21 @@
 // A stand-in for Slack's sign-in and Web API, which are outside Homing. It keeps
 // Slack's side of the rules Homing relies on, kind or not, as Slack documents
-// them and as others saw them on real workspaces. One app, made from a
-// manifest, whose user scopes are all a sign-in may ask for. A code works once,
-// for ten minutes, for the address it was issued to, and only with the app's
-// client id and secret. A sign-in gives a user's token for one workspace, with
-// what that account allowed before and now, which never ends unless the app's
-// token rotation was turned on, until the person removes the app. It can be an
-// install for a whole Enterprise organization instead.
+// them and as others saw them on real workspaces. It holds several apps, each
+// made in one workspace from the manifest in the link Homing gives, with its
+// own client id and secret, whose redirect addresses and user scopes are all a
+// sign-in may use. An app that isn't distributed is authorized only in its own
+// workspace: anywhere else Slack sends the person back with
+// invalid_team_for_non_distributed_app, unless the stand-in is lenient, which
+// lets one through as an install outside its workspace, so Homing's own check
+// is tested. Where a workspace approves apps first, a sign-in with an app its
+// owners haven't approved becomes a request and gives no code. A code works
+// once, for ten minutes, for the address it was issued to, and only with its
+// app's client id and secret: regenerating the secret refuses the old one, and
+// deleting the app refuses its id and revokes every token it gave. A sign-in
+// gives a user's token for one workspace, with what that account allowed
+// before and now, which never ends unless the app's token rotation was turned
+// on, until the person removes the app. It can be an install for a whole
+// Enterprise organization instead.
 //
 // Every method takes a form, and those Slack lists only with forms ignore a
 // JSON body, answering as if nothing was sent. A token goes in the
@@ -44,7 +53,8 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { SlackSettings } from '../src/slack.ts';
+import { parse } from 'yaml';
+import type { Browser } from './browser.ts';
 
 /** A workspace: its id, and its address's first part, such as acme for acme.slack.com. */
 export interface Workspace {
@@ -97,6 +107,19 @@ export interface Post {
   more?: Record<string, unknown>;
 }
 
+/** An app someone made in a workspace, with what its Basic Information shows. */
+export interface App {
+  clientId: string;
+  clientSecret: string;
+  workspace: Workspace;
+  /** Its manifest's user scopes and redirect addresses, which are all a sign-in with it may use. */
+  scopes: string[];
+  redirects: string[];
+  /** Whether its token rotation was turned on, which can't be undone. */
+  rotates: boolean;
+  deleted: boolean;
+}
+
 /**
  * How Slack answers a request badly, with a 200 all the same: not as JSON, without what the method
  * documents, or, for history and a thread, with no message on a page that goes on.
@@ -144,20 +167,18 @@ const cursorTo = (ts: string) => Buffer.from(`next_ts:${ts.replace('.', '')}`).t
 const cursorAt = (cursor: string): string | undefined => /^next_ts:(\d+)$/.exec(Buffer.from(cursor, 'base64').toString('latin1'))?.[1];
 
 export class SlackStandIn {
-  readonly clientId = `${randomDigits(11)}.${randomDigits(12)}`;
-  readonly clientSecret = randomBytes(16).toString('hex');
-  /** The user scopes of the app's manifest, which are all a sign-in may ask for. */
-  readonly manifest: string[];
-  /** Whether the app's token rotation was turned on, which can't be undone. */
-  readonly rotates: boolean;
-  /** Whether the app is installed outside the workspace it was made in, which lowers Slack's limits. */
-  readonly unlisted: boolean;
   /** What it was asked, by method, and codes redeemed. */
   readonly asked: Record<string, number> = {};
-  /** Every token and code it handed out, so tests can look for them where they mustn't be. */
+  /** Every token, code and client secret it handed out, so tests can look for them where they mustn't be. */
   readonly issued: string[] = [];
-  private readonly codes = new Map<string, { person: Person; redirectUri: string; scopes: string[]; expiresAt: number; used: boolean; enterprise: boolean }>();
-  private readonly tokens = new Map<string, { person: Person; scopes: string[]; revoked: boolean }>();
+  /** Whether an app may be authorized outside the workspace it was made in, which Slack refuses. */
+  lenient = false;
+  private readonly apps = new Map<string, App>();
+  /** Workspaces that approve apps first, with the apps their owners approved. */
+  private readonly approving = new Map<string, Set<string>>();
+  private readonly codes = new Map<string, { app: App; person: Person; redirectUri: string; scopes: string[]; expiresAt: number; used: boolean; enterprise: boolean }>();
+  /** Each token, with the app that gave it, if any, and whether that app was outside the person's workspace, which lowers Slack's limits. */
+  private readonly tokens = new Map<string, { person: Person; scopes: string[]; revoked: boolean; app?: App; unlisted: boolean }>();
   /** What each person allowed the app, which adds up across sign-ins. */
   private readonly consent = new Map<string, string[]>();
   private readonly people = new Map<string, Person>();
@@ -184,12 +205,6 @@ export class SlackStandIn {
   private server?: Server;
   url!: string;
 
-  constructor({ manifest = defaultManifest, rotates = false, unlisted = false }: { manifest?: string[]; rotates?: boolean; unlisted?: boolean } = {}) {
-    this.manifest = manifest;
-    this.rotates = rotates;
-    this.unlisted = unlisted;
-  }
-
   async start(): Promise<this> {
     this.server = createServer((req, res) => {
       void this.handle(req).then(
@@ -210,9 +225,52 @@ export class SlackStandIn {
     return new Promise((resolve) => this.server?.close(resolve));
   }
 
-  /** Homing's settings for this stand-in's app. */
-  settings(): SlackSettings {
-    return { clientId: this.clientId, clientSecret: this.clientSecret, site: this.url };
+  /**
+   * Someone opens the page Homing links to, chooses this workspace and presses Create: an app made
+   * from the manifest in the link, as YAML, with its user scopes and redirect addresses, and token
+   * rotation as the manifest has it, unless they turned it on after. Its Client ID and Client Secret,
+   * as Basic Information shows them.
+   */
+  createApp(workspace: Workspace, page: string, { rotates = false }: { rotates?: boolean } = {}): App {
+    const link = new URL(page);
+    if (link.origin !== 'https://api.slack.com' || link.pathname !== '/apps' || link.searchParams.get('new_app') !== '1') throw new Error(`That isn't Slack's page for a new app: ${page}`);
+    const manifest = parse(link.searchParams.get('manifest_yaml') ?? '') as { oauth_config?: { redirect_urls?: string[]; scopes?: { user?: string[]; bot?: string[] } }; settings?: { token_rotation_enabled?: boolean } };
+    if (manifest.oauth_config?.scopes?.bot?.length) throw new Error('The manifest asks for a bot.');
+    const app: App = {
+      clientId: `${randomDigits(13)}.${randomDigits(13)}`,
+      clientSecret: randomBytes(16).toString('hex'),
+      workspace,
+      scopes: manifest.oauth_config?.scopes?.user ?? [],
+      redirects: manifest.oauth_config?.redirect_urls ?? [],
+      rotates: rotates || manifest.settings?.token_rotation_enabled === true,
+      deleted: false,
+    };
+    this.apps.set(app.clientId, app);
+    this.issued.push(app.clientSecret);
+    return app;
+  }
+
+  /** The app's creator regenerates its Client Secret: the old one is refused from then on. Returns the new one. */
+  regenerate(app: App): string {
+    app.clientSecret = randomBytes(16).toString('hex');
+    this.issued.push(app.clientSecret);
+    return app.clientSecret;
+  }
+
+  /** The app's creator deletes it: its id is refused, and every token it gave is revoked. */
+  deleteApp(app: App) {
+    app.deleted = true;
+    for (const token of this.tokens.values()) if (token.app === app) token.revoked = true;
+  }
+
+  /** A workspace's owners turn on approving apps first, so members' sign-ins with an app they haven't approved become requests. */
+  approvesApps(workspace: Workspace) {
+    this.approving.set(workspace.id, this.approving.get(workspace.id) ?? new Set());
+  }
+
+  /** A workspace's owners approve an app someone requested. */
+  approve(workspace: Workspace, app: App) {
+    this.approving.get(workspace.id)?.add(app.clientId);
   }
 
   /** A workspace, such as acme for acme.slack.com. */
@@ -359,20 +417,30 @@ export class SlackStandIn {
    * The person signs in on Slack's page at this address and allows the app what it asks for, adding to
    * what they allowed it before, or, with enterprise, installs it for their whole Enterprise
    * organization: where Slack sends their browser back to, with a code and the state. With without,
-   * Slack grants less than was asked for.
+   * Slack grants less than was asked for. An app made in another workspace sends them back with
+   * invalid_team_for_non_distributed_app, unless the stand-in is lenient. Where the workspace approves
+   * apps first and its owners haven't approved this one, the person sends them a request instead, and
+   * nothing comes back to Homing: that throws.
    */
   signIn(address: string, person: Person, { enterprise = false, expired = false, without = [] }: { enterprise?: boolean; expired?: boolean; without?: string[] } = {}): string {
     const asked = new URL(address).searchParams;
     const scopes = (asked.get('user_scope') ?? '').split(',').filter(Boolean);
-    if (new URL(address).pathname !== '/oauth/v2/authorize' || asked.get('client_id') !== this.clientId || asked.has('scope') || scopes.some((scope) => !this.manifest.includes(scope))) {
+    const app = this.apps.get(asked.get('client_id') ?? '');
+    const redirect = asked.get('redirect_uri') ?? '';
+    if (new URL(address).pathname !== '/oauth/v2/authorize' || !app || app.deleted || !app.redirects.includes(redirect) || asked.has('scope') || scopes.some((scope) => !app.scopes.includes(scope))) {
       throw new Error(`Slack wouldn't sign in for ${address}`);
     }
-    const allowed = [...new Set([...(this.consent.get(person.id) ?? []), ...scopes])].filter((scope) => !without.includes(scope));
-    this.consent.set(person.id, allowed);
+    const back = new URL(redirect);
+    if (app.workspace.id !== person.workspace.id && !this.lenient) {
+      back.search = new URLSearchParams({ error: 'invalid_team_for_non_distributed_app', state: asked.get('state')! }).toString();
+      return back.toString();
+    }
+    if (this.approving.get(person.workspace.id)?.has(app.clientId) === false) throw new Error('Slack sent the workspace’s owners a request to approve the app.');
+    const allowed = [...new Set([...(this.consent.get(`${app.clientId} ${person.id}`) ?? []), ...scopes])].filter((scope) => !without.includes(scope));
+    this.consent.set(`${app.clientId} ${person.id}`, allowed);
     const code = `${randomDigits(10)}.${randomDigits(12)}.${randomBytes(16).toString('hex')}`;
     this.issued.push(code);
-    this.codes.set(code, { person, redirectUri: asked.get('redirect_uri')!, scopes: allowed, expiresAt: Date.now() + (expired ? -1000 : 10 * 60_000), used: false, enterprise });
-    const back = new URL(asked.get('redirect_uri')!);
+    this.codes.set(code, { app, person, redirectUri: redirect, scopes: allowed, expiresAt: Date.now() + (expired ? -1000 : 10 * 60_000), used: false, enterprise });
     back.search = new URLSearchParams({ code, state: asked.get('state')! }).toString();
     return back.toString();
   }
@@ -385,11 +453,11 @@ export class SlackStandIn {
     return back.toString();
   }
 
-  /** A token for the person, as the app's Install App page gives its creator one, by default with every scope of the manifest. */
-  tokenFor(person: Person, scopes = this.manifest): string {
+  /** A token for the person, as an app's Install App page gives its creator one, by default with every scope of Homing's manifest. */
+  tokenFor(person: Person, scopes = defaultManifest): string {
     const token = `xoxp-${randomDigits(12)}-${randomDigits(12)}-${randomBytes(16).toString('hex')}`;
     this.issued.push(token);
-    this.tokens.set(token, { person, scopes: [...scopes], revoked: false });
+    this.tokens.set(token, { person, scopes: [...scopes], revoked: false, unlisted: false });
     return token;
   }
 
@@ -443,7 +511,7 @@ export class SlackStandIn {
     const key = `${workspace.id} ${method}`;
     const now = Date.now();
     const recent = (this.recent.get(key) ?? []).filter((at) => at > now - 60_000);
-    const most = this.limits[method] ?? (this.unlisted && /^conversations\.(history|replies)$/.test(method) ? 1 : tiers[method]);
+    const most = this.limits[method] ?? (held.unlisted && /^conversations\.(history|replies)$/.test(method) ? 1 : tiers[method]);
     if (recent.length >= most) return { status: 429, body: { ok: false, error: 'ratelimited' }, headers: { ...headers, 'retry-after': String(Math.max(1, Math.ceil(((recent[0] ?? now) + 60_000 - now) / 1000))) } };
     this.recent.set(key, [...recent, now]);
     const refused = this.refusals.get(key);
@@ -459,33 +527,34 @@ export class SlackStandIn {
     return { status: 200, body: answer, headers };
   }
 
-  /** oauth.v2.access: a code, used up, for this app, its client id and secret and the address it was issued to. */
+  /** oauth.v2.access: a code, used up, for the app it was issued for, with that app's client id and secret, and the address it was issued to. */
   private access(req: IncomingMessage, args: Record<string, string>): Record<string, unknown> {
     const basic = /^Basic (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
     const [id, secret] = basic ? Buffer.from(basic, 'base64').toString().split(':').map(decodeURIComponent) : [args.client_id, args.client_secret];
-    if (id !== this.clientId) return { ok: false, error: 'invalid_client_id' };
-    if (secret !== this.clientSecret) return { ok: false, error: 'bad_client_secret' };
+    const app = this.apps.get(id ?? '');
+    if (!app || app.deleted) return { ok: false, error: 'invalid_client_id' };
+    if (secret !== app.clientSecret) return { ok: false, error: 'bad_client_secret' };
     const code = this.codes.get(args.code ?? '');
-    if (!code || code.used || code.expiresAt < Date.now()) return { ok: false, error: 'invalid_code' };
+    if (!code || code.used || code.expiresAt < Date.now() || code.app !== app) return { ok: false, error: 'invalid_code' };
     code.used = true;
     if (args.redirect_uri !== code.redirectUri) return { ok: false, error: 'bad_redirect_uri' };
-    const rotating = this.rotates ? 'xoxe.' : '';
+    const rotating = app.rotates ? 'xoxe.' : '';
     const token = `${rotating}xoxp-${randomDigits(12)}-${randomDigits(12)}-${randomBytes(16).toString('hex')}`;
     this.issued.push(token);
-    this.tokens.set(token, { person: code.person, scopes: code.scopes, revoked: false });
+    this.tokens.set(token, { person: code.person, scopes: code.scopes, revoked: false, app, unlisted: app.workspace.id !== code.person.workspace.id });
     const user = {
       id: code.person.id,
       scope: code.scopes.join(','),
       access_token: token,
       token_type: 'user',
-      ...(this.rotates && { refresh_token: `xoxe-1-${randomBytes(16).toString('hex')}`, expires_in: 43200 }),
+      ...(app.rotates && { refresh_token: `xoxe-1-${randomBytes(16).toString('hex')}`, expires_in: 43200 }),
     };
     if (code.enterprise) return { ok: true, app_id: 'A0HOMING', authed_user: user, team: null, enterprise: { id: `E${randomId()}` }, is_enterprise_install: true };
     return { ok: true, app_id: 'A0HOMING', authed_user: user, team: { id: code.person.workspace.id }, enterprise: null, is_enterprise_install: false };
   }
 
   /** A method's answer for the token's person, or its refusal, as Slack gives it with a 200. */
-  private answer(method: string, held: { person: Person; scopes: string[] }, args: Record<string, string>): Record<string, unknown> {
+  private answer(method: string, held: { person: Person; scopes: string[]; unlisted: boolean }, args: Record<string, string>): Record<string, unknown> {
     const me = held.person;
     const missing = (needed: string) => ({ ok: false, error: 'missing_scope', needed, provided: held.scopes.join(',') });
     const has = (scope: string) => held.scopes.includes(scope);
@@ -525,7 +594,7 @@ export class SlackStandIn {
         if (method === 'conversations.members') return this.page('members', [...kept.members], args, (id) => id);
         // A bound that isn't a time as Slack keeps one, to the millionth of a second at most.
         for (const bound of ['latest', 'oldest'] as const) if (args[bound] !== undefined && !/^\d+(\.\d{1,6})?$/.test(args[bound])) return { ok: false, error: `invalid_ts_${bound}` };
-        return method === 'conversations.history' ? this.history(kept, args) : this.replies(kept, args);
+        return method === 'conversations.history' ? this.history(kept, args, held.unlisted) : this.replies(kept, args, held.unlisted);
       }
     }
     return { ok: false, error: 'unknown_method' };
@@ -548,7 +617,7 @@ export class SlackStandIn {
    * between oldest and latest, each left out unless inclusive, from where a cursor names. The last
    * page has no response_metadata; a cursor cut short gives an empty page; a garbled one is refused.
    */
-  private history(kept: Kept, args: Record<string, string>): Record<string, unknown> {
+  private history(kept: Kept, args: Record<string, string>, unlisted: boolean): Record<string, unknown> {
     const own = kept.messages.filter((message) => message.thread_ts === undefined || message.thread_ts === message.ts || message.subtype === 'thread_broadcast');
     let listed = this.window(own, args).reverse();
     if (args.cursor) {
@@ -557,7 +626,7 @@ export class SlackStandIn {
       const start = listed.findIndex((message) => message.ts.replace('.', '') === at);
       listed = start < 0 ? [] : listed.slice(start);
     }
-    const limit = this.limited(args.limit, 100, 999);
+    const limit = this.limited(args.limit, 100, 999, unlisted);
     const page = listed.slice(0, limit).map((message) => this.shown(kept, message));
     const next = listed[limit];
     return { ok: true, messages: page, has_more: next !== undefined, pin_count: 0, ...(args.latest && { latest: args.latest }), ...(next && { response_metadata: { next_cursor: cursorTo(next.ts) } }) };
@@ -568,7 +637,7 @@ export class SlackStandIn {
    * latest, from where a cursor names. A ts that's a reply gives its thread. A ts that isn't there,
    * or a line nobody can answer, such as who joined, is thread_not_found.
    */
-  private replies(kept: Kept, args: Record<string, string>): Record<string, unknown> {
+  private replies(kept: Kept, args: Record<string, string>, unlisted: boolean): Record<string, unknown> {
     const asked = this.messageIn(kept, args.ts ?? '');
     if (!asked || asked.subtype === 'channel_join' || asked.subtype === 'channel_leave') return { ok: false, error: 'thread_not_found' };
     const thread = typeof asked.thread_ts === 'string' ? asked.thread_ts : asked.ts;
@@ -581,7 +650,7 @@ export class SlackStandIn {
       const start = replies.findIndex((message) => message.ts.replace('.', '') === at);
       replies = start < 0 ? [] : replies.slice(start);
     }
-    const limit = this.limited(args.limit, 1000, 1000);
+    const limit = this.limited(args.limit, 1000, 1000, unlisted);
     const listed = [...(args.cursor ? [] : [parent]), ...replies];
     const page = listed.slice(0, limit).map((message) => this.shown(kept, message));
     const next = listed[limit];
@@ -605,9 +674,9 @@ export class SlackStandIn {
   }
 
   /** How many a page holds: as asked within Slack's bounds, or its default, and at most 15 outside the app's own workspace. */
-  private limited(asked: string | undefined, fallback: number, most: number): number {
+  private limited(asked: string | undefined, fallback: number, most: number, unlisted: boolean): number {
     const limit = Number(asked) > 0 && Number(asked) <= most ? Number(asked) : fallback;
-    return this.unlisted ? Math.min(limit, 15) : limit;
+    return unlisted ? Math.min(limit, 15) : limit;
   }
 
   /** A message as Slack gives it, with what it says of its thread when it began one. */
@@ -618,7 +687,22 @@ export class SlackStandIn {
   }
 }
 
-/** The user scopes of the manifest in docs/deployment.md. */
+/**
+ * Someone sets up Slack for a workspace from a space's Connections, as Homing guides them: they open
+ * the page Homing links to, create the app there, paste its Client ID and Client Secret, and go to
+ * sign in, all in one request. The app, and the address of Slack's sign-in page Homing sends them to.
+ */
+export async function setUpSlack(slack: SlackStandIn, browser: Browser, space: string, workspace: Workspace, options: { rotates?: boolean } = {}): Promise<{ app: App; url: string }> {
+  const { body } = await browser.json(`/api/spaces/${space}/connections`);
+  const page = (body.connectors as { id: string; byPerson?: { setUp?: { page: string } } }[]).find((connector) => connector.id === 'slack')?.byPerson?.setUp?.page;
+  if (!page) throw new Error('Connections offer no way to set up Slack.');
+  const app = slack.createApp(workspace, page, options);
+  const started = await browser.json(`/api/spaces/${space}/connections/slack`, { clientId: app.clientId, clientSecret: app.clientSecret });
+  if (started.status !== 200) throw new Error(`Setting up Slack failed: ${JSON.stringify(started.body)}`);
+  return { app, url: started.body.url as string };
+}
+
+/** The user scopes of Homing's manifest. */
 const defaultManifest = [
   'channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read',
   'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read',

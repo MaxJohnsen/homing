@@ -106,13 +106,41 @@ export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string 
 /**
  * A service this Homing is set up to reach: its connector, its name, whose page signing in is on, and
  * the kinds of place you choose there among those your account reaches, such as repositories, with
- * whether you let Homing reach more of them on the service's own page.
+ * whether you let Homing reach more of them on the service's own page. For one where each person sets
+ * up the app Homing signs in as, such as Slack, what one is made in, such as a workspace, and in a
+ * space, the apps you may sign in with and how to set up another.
  */
 export interface ConnectorData {
   id: string;
   name: string;
   vendor: string;
   chosen: { kind: string; place: string; places: string; more: boolean }[];
+  byPerson?: { tenant: { one: string; many: string }; registrations?: RegistrationData[]; setUp?: SetUpData };
+}
+
+/** An app you set up at a service, by the workspace a sign-in showed it's for, such as acme.slack.com, or waiting for its first sign-in. Never its Client ID or secret. */
+export interface RegistrationData {
+  id: string;
+  address: string | null;
+  waiting: boolean;
+}
+
+/**
+ * Setting up an app at a service, in its words: its page with what to fill in already filled in, what
+ * you copy back from it and where you find that there, and what Homing may then do.
+ */
+export interface SetUpData {
+  page: string;
+  clientId: string;
+  clientSecret: string;
+  where: string;
+  may: string;
+}
+
+/** Why an app you set up wasn't saved, and about which field. */
+export interface SetUpProblem {
+  field?: 'clientId' | 'clientSecret';
+  message: string;
 }
 
 /** One of your accounts that reaches places you choose, such as repositories, wherever it's used, and which kinds. */
@@ -131,7 +159,6 @@ export interface PlaceToChooseData {
 /** A space's Connections: yours there, what this Homing can connect, and your accounts that reach places you choose. */
 export interface SpaceConnectionsData {
   microsoft: boolean;
-  slack?: boolean;
   connectors: ConnectorData[];
   /** Whether you can connect another system here by its MCP server's address. */
   services?: boolean;
@@ -148,18 +175,19 @@ export interface AccountConnectionData extends ConnectionData {
 
 export interface ConnectedAccountsData {
   microsoft: boolean;
-  slack?: boolean;
   connectors: ConnectorData[];
   connections: AccountConnectionData[];
 }
 
 /**
  * What happened when you came back from signing in with a service, such as Microsoft, or from its
- * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve.
+ * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve. With
+ * an app someone set up, such as for Slack: an account in another workspace than the app's, or the
+ * service not accepting the app.
  */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization' | 'more' | 'requested';
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'another-workspace' | 'app' | 'organization' | 'more' | 'requested';
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization', 'more', 'requested'];
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'another-workspace', 'app', 'organization', 'more', 'requested'];
 
 /** Where a service signs you in, as its MCP server names it, which Homing says before you go there: the page's host, and going there. */
 export interface ServiceSignIn {

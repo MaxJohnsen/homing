@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { abilitiesOf, addressedConnections, ConnectionUnusable, ConnectRefused, connectionsOf, kindOf, placesIn, removePlace, revokeConnection, startConnecting, Unanswered, type Connection } from './connections.ts';
+import { abilitiesOf, addressedConnections, ConnectionUnusable, ConnectRefused, connectionsOf, kindOf, placesIn, registrationSealedFor, removePlace, revokeConnection, startConnecting, Unanswered, type Connection } from './connections.ts';
 import type { Connector, Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
@@ -65,7 +65,6 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
   const noItem = { message: 'There’s nothing here that you can change.' };
   const noRule = { message: 'There’s no rule here that you can change.' };
   const microsoft = app.connectors.get('microsoft')?.ready ?? false;
-  const slack = app.connectors.get('slack')?.ready ?? false;
   const looksAfter = async () =>
     (await read((s) => s.tx<{ instanceAdmin: boolean }[]>`select instance_admin from people where id = ${person}::uuid`))[0]?.instanceAdmin ?? false;
 
@@ -1075,7 +1074,10 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           const found = await placesIn(s, route.id);
           // A mailbox's signature, which only its owner sees, here.
           const signatures = new Map(await Promise.all(found.filter((place) => place.kind === 'mailbox').map(async (place) => [place.id, await signatureOf(s, place.id)] as const)));
-          return { found, signatures, connections: await connectionsOf(s) };
+          // The apps the person set up at a system where each sets up their own, such as Slack.
+          const registrations = new Map(await Promise.all([...app.connectors.values()].filter((connector) => connector.ready && connector.auth.byPerson).map(async (connector) =>
+            [connector.id, [...await s.tx<{ id: string; address: string | null; waiting: boolean }[]>`select id, address, waiting from registrations_usable(${connector.id})`]] as const)));
+          return { found, signatures, registrations, connections: await connectionsOf(s) };
         });
         if (!here) return answer(res, 404, noSpace);
         const { found, signatures } = here;
@@ -1083,16 +1085,15 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const accounts = [...new Set(found.map((place) => place.connection.id))];
         const kindAt = (place: (typeof found)[number]) => Object.keys(app.connectors.get(place.connection.provider)?.kinds ?? {}).indexOf(place.kind);
         found.sort((a, b) => accounts.indexOf(a.connection.id) - accounts.indexOf(b.connection.id) || kindAt(a) - kindAt(b));
-        const connectors = connectorsData(app.connectors);
+        const connectors = connectorsData(app.connectors, { home: app.url, registrations: here.registrations });
         // Whether a person can add another system by its MCP server's address here.
         const services = [...app.connectors.values()].some((connector) => connector.auth.addressed && connector.ready);
         json(res, 200, {
           microsoft,
-          slack,
           connectors,
           services,
-          // Whoever looks after Homing is told how to set it up; nobody else is offered anything that can't work.
-          looksAfter: !connectors.length && (await looksAfter()),
+          // Whoever looks after Homing is told how to set it up, while it reaches no system its settings set up; nobody else is offered anything that can't work.
+          looksAfter: !connectors.some((connector) => !connector.byPerson) && (await looksAfter()),
           places: found.map((place) => ({
             id: place.id,
             kind: place.kind,
@@ -1266,6 +1267,30 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (!connector) return answer(res, 404, { message: 'Not found.' });
         const body = await readJson(req);
         const again = typeof body.again === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.again) ? body.again.toLowerCase() : undefined;
+        // A system where each person sets up the app Homing signs in as, such as Slack: one they chose, or one they set up just now,
+        // checked for its shape only and kept, its secret sealed for them at once, before they go to sign in with it.
+        let registration = typeof body.registration === 'string' && new RegExp(`^${uuid}$`, 'i').test(body.registration) ? body.registration.toLowerCase() : undefined;
+        const byPerson = connector.auth.byPerson;
+        if (byPerson && !again && !registration && (body.clientId !== undefined || body.clientSecret !== undefined)) {
+          const pasted = (field: 'clientId' | 'clientSecret', { label, shape }: { label: string; shape: RegExp }) => {
+            // What a copy picks up around it, such as a line break, and nothing else.
+            const value = typeof body[field] === 'string' ? body[field].replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') : '';
+            if (hides(value) || /[\p{Cc}\p{Z}]/u.test(value)) return { field, message: `That has a hidden character or a space in it. Copy the ${label} from ${byPerson.where} again.` };
+            if (!shape.test(value)) return { field, message: `That isn’t a ${label} from ${connector.vendor}. Copy it from ${byPerson.where}.` };
+            return value;
+          };
+          const clientId = pasted('clientId', byPerson.id);
+          if (typeof clientId !== 'string') return answer(res, 400, clientId);
+          const clientSecret = pasted('clientSecret', byPerson.secret);
+          if (typeof clientSecret !== 'string') return answer(res, 400, clientSecret);
+          registration = await write(async (s) => {
+            if (!(await spaceView(s, route.id))) return undefined;
+            const sealed = app.vault.seal(clientSecret, registrationSealedFor(person, connector.id, clientId));
+            const [{ kept }] = await s.tx<{ kept: string }[]>`select keep_registration(${connector.id}, ${clientId}, ${sealed}) as kept`;
+            return kept;
+          });
+          if (!registration) return answer(res, 404, noSpace);
+        }
         // A system the person names by its address, such as a service's MCP server: the address, and their own name for it, on one line.
         let named: { at?: string; name?: string } = {};
         if (connector.auth.addressed) {
@@ -1306,7 +1331,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         }
         try {
           // Letting Homing act for them asks for more, on the system's own page, only when the person asks.
-          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true, ...named });
+          const address = await startConnecting(app, { person, session: session.session.id }, route.id, connector, { again, act: body.act === true, ...named, registration });
           if (!address) return answer(res, 404, noSpace);
           // For a system found at an address, where it signs people in, which the person sees before going there.
           json(res, 200, { url: address.toString(), ...(connector.auth.addressed && { signInAt: address.host, ...(named.at && { server: shownAddress(named.at) }) }) });
@@ -1314,6 +1339,14 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           if (error instanceof ConnectRefused) return answer(res, 409, { ...(connector.auth.addressed && !again && { field: 'address' }), message: error.message });
           throw error;
         }
+        break;
+      }
+
+      case 'forget registration': {
+        if (!(await write((s) => s.tx<{ forgot: boolean }[]>`select forget_registration(${route.id}::uuid) as forgot`))[0].forgot) {
+          return answer(res, 404, { message: 'There’s no app of yours to forget here.' });
+        }
+        json(res, 200, {});
         break;
       }
 
@@ -1328,7 +1361,6 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         const spaces = new Map(found.spaces.map((space) => [space.id, space]));
         json(res, 200, {
           microsoft,
-          slack,
           connectors: connectorsData(app.connectors),
           connections: found.connections.map((connection) => ({
             ...connectionData(app.connectors, connection),
@@ -1467,10 +1499,29 @@ function connectionData(connectors: Connectors, connection: Connection) {
  * name and whose page signing in is on, with the kinds of place a person chooses there, as Homing
  * words them, and whether they can let Homing reach more of them on the system's own page.
  */
-function connectorsData(connectors: Connectors) {
+function connectorsData(connectors: Connectors, here?: { home: URL; registrations: ReadonlyMap<string, readonly { id: string; address: string | null; waiting: boolean }[]> }) {
   return [...connectors.values()]
     .filter((connector) => connector.ready && !connector.auth.addressed)
-    .map((connector) => ({ id: connector.id, name: connector.name, vendor: connector.vendor, chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })) }));
+    .map((connector) => {
+      const byPerson = connector.auth.byPerson;
+      return {
+        id: connector.id,
+        name: connector.name,
+        vendor: connector.vendor,
+        chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })),
+        // Where each person sets up the app Homing signs in as: the apps they may sign in with, never a client or a secret, and
+        // in a space, how to set up another, in the system's words.
+        ...(byPerson && {
+          byPerson: {
+            tenant: byPerson.tenant,
+            ...(here && {
+              registrations: here.registrations.get(connector.id) ?? [],
+              setUp: { page: byPerson.page(here.home).toString(), clientId: byPerson.id.label, clientSecret: byPerson.secret.label, where: byPerson.where, may: byPerson.may },
+            }),
+          },
+        }),
+      };
+    });
 }
 
 /** The kinds of place a person chooses among those their account reaches, in a system this Homing is set up to reach. */
@@ -1551,7 +1602,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'connect'; id: string; connector: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'forget registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1634,6 +1685,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['set signature', `/api/places/${uuid}/signature`],
       ['accept tool', `/api/places/${uuid}/tools`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
+      ['forget registration', `/api/registrations/${uuid}/forget`],
       ['document link', `/api/spaces/${uuid}/documents/link`],
       ['remove document', `/api/sources/${uuid}/remove`],
       ['restore document', `/api/sources/${uuid}/restore`],

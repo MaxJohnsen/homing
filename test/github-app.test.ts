@@ -122,8 +122,8 @@ test('Ana connects GitHub in Acme, adds acme/handbook, and her assistant reads t
 
   // The space's Connections shows the repository by its name, through her GitHub account.
   const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
-  assert.deepEqual(listed.connectors.map((connector: { id: string; vendor: string }) => [connector.id, connector.vendor]), [['github', 'GitHub']]);
-  assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
+  assert.deepEqual(listed.connectors.map((connector: { id: string; vendor: string }) => [connector.id, connector.vendor]), [['slack', 'Slack'], ['github', 'GitHub']]);
+  assert.deepEqual(listed.connectors[1].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
   assert.deepEqual(listed.places.map((shown: { kind: string; name: string; connection: { service: string; vendor: string; can: string[] } }) => [shown.kind, shown.name, shown.connection.service, shown.connection.vendor, shown.connection.can]), [
     ['repository', `${org}/handbook`, 'GitHub', 'GitHub', ['read the repositories you add']],
   ]);
@@ -800,9 +800,10 @@ test('without its settings, GitHub isn’t offered and nothing about it shows', 
   try {
     const ana = await member(without.url, 'Ana');
     const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
+    // Only Slack, whose app each person sets up.
     const listed = await ana.browser.json(`/api/spaces/${acme}/connections`);
-    assert.deepEqual([listed.body.connectors, listed.body.choosing], [[], []]);
-    assert.deepEqual((await ana.browser.json('/api/connections')).body.connectors, []);
+    assert.deepEqual([listed.body.connectors.map((connector: { id: string }) => connector.id), listed.body.choosing], [['slack'], []]);
+    assert.deepEqual((await ana.browser.json('/api/connections')).body.connectors.map((connector: { id: string }) => connector.id), ['slack']);
     assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/github`, {})).status, 404);
     // Nor is there anywhere for GitHub to send anyone back to.
     assert.equal((await ana.browser.fetch('/connections/github/callback?code=x&state=y')).headers.get('location'), null);

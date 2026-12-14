@@ -17,7 +17,7 @@ import { Assistant, testAssistants } from './assistant.ts';
 import { GitHubStandIn } from './github.ts';
 import { admin, as, db, member, type Member } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
-import { SlackStandIn } from './slack.ts';
+import { setUpSlack, SlackStandIn } from './slack.ts';
 import { inTestDatabase } from './reset.ts';
 
 let microsoft: MicrosoftStandIn;
@@ -30,7 +30,7 @@ before(async () => {
   microsoft = await new MicrosoftStandIn().start();
   slack = await new SlackStandIn().start();
   github = await new GitHubStandIn().start();
-  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), slack: slack.settings(), github: github.settings(), ...testAssistants });
+  homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: microsoft.settings(), slackSite: slack.url, github: github.settings(), ...testAssistants });
 });
 
 after(async () => {
@@ -143,8 +143,8 @@ test('a conversation that touches every tool tells Ana’s assistant every day a
   const launch = slack.channel(workspace, 'acme-launch', [inSlack, caraInSlack], { private: true });
   const said = slack.post(launch, { user: caraInSlack, text: 'The review is at eleven.', at: at('2027-01-04T08:30:00') });
   slack.post(launch, { user: inSlack, text: 'See you there.', thread: said, at: at('2027-01-04T09:30:00') });
-  const started = await ana.browser.json(`/api/spaces/${acme}/connections/slack`, {});
-  const callback = new URL(slack.signIn(started.body.url as string, inSlack));
+  const started = await setUpSlack(slack, ana.browser, acme, workspace);
+  const callback = new URL(slack.signIn(started.url, inSlack));
   assert.equal((await ana.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
   const [{ id: chat }] = await admin<{ id: string }[]>`select p.id from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and c.provider = 'slack' and p.removed_at is null`;
   const message = await ask('read', { ref: `slack:${chat}:${launch}/${said}` });

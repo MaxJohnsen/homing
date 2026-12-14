@@ -65,7 +65,7 @@ import { admin, as, authDb, db, importAgain, importInto, member, person, refused
 import { inTestDatabase } from './reset.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
-import { SlackStandIn, type Person as SlackPerson } from './slack.ts';
+import { setUpSlack, SlackStandIn, type App as SlackApp, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
 import { addDocument, DocumentRefused, documentOf, documentsIn, documentText, removedIn, searchDocuments, setDocumentRemoved, versionsOf } from '../src/documents.ts';
 
@@ -2058,6 +2058,9 @@ describe('through a document', () => {
   });
 });
 
+/** The apps someone set up, oldest first, by id, as only the database's owner reads them. */
+const registrationsOf = async (who: { id: string }) => (await admin<{ id: string }[]>`select id from registrations where person_id = ${who.id} order by registered_at, id`).map((row) => row.id);
+
 describe('through a chat', () => {
   // Ana connected her Slack in Acme, only for her, and Ben his at Beta, each workspace its own, and
   // each one's assistant kept a fact citing a message there. Each tries to find, read, use and remove
@@ -2067,7 +2070,7 @@ describe('through a chat', () => {
   let slack: SlackStandIn;
   let homing: Homing;
   let ana: Member, ben: Member, cara: Member;
-  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson; source: string };
+  let anas: { space: string; connection: string; place: string; message: string; person: SlackPerson; source: string; app: SlackApp };
   let bens: typeof anas;
 
   const connectSlack = async (who: Member, name: string) => {
@@ -2076,8 +2079,9 @@ describe('through a chat', () => {
     const person = slack.person(workspace, `${who.name} at ${name}`);
     const channel = slack.channel(workspace, `${name.toLowerCase()}-launch`, [person], { private: true });
     const ts = slack.post(channel, { user: person, text: `${name} launches on 1 March.` });
-    const started = await who.browser.json(`/api/spaces/${space}/connections/slack`, {});
-    const callback = new URL(slack.signIn(started.body.url as string, person));
+    // Each sets up Slack for their own workspace, with an app of their own.
+    const { app, url } = await setUpSlack(slack, who.browser, space, workspace);
+    const callback = new URL(slack.signIn(url, person));
     assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
     const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
       select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack'
@@ -2090,12 +2094,12 @@ describe('through a chat', () => {
     assert.ok(!saved.failed, saved.text);
     await claude.close();
     const [{ source }] = await admin<{ source: string }[]>`select id as source from sources where read_through = ${connection}`;
-    return { space, connection, place, message: `${channel}/${ts}`, person, source };
+    return { space, connection, place, message: `${channel}/${ts}`, person, source, app };
   };
 
   before(async () => {
     slack = await new SlackStandIn().start();
-    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slack: slack.settings(), ...testAssistants });
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slackSite: slack.url, ...testAssistants });
     [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
     anas = await connectSlack(ana, 'Acme');
     bens = await connectSlack(ben, 'Beta');
@@ -2107,7 +2111,7 @@ describe('through a chat', () => {
     await slack.close();
   });
 
-  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ slack: slack.settings() }) });
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ slack: slack.url }) });
 
   test('nobody finds, reads or uses someone else’s, through Homing, with or without row-level security', async () => {
     for (const [intruder, target, own] of [[ben, anas, bens], [ana, bens, anas]] as const) {
@@ -2189,13 +2193,74 @@ describe('through a chat', () => {
     assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
     assert.equal((await ben.browser.json(`/api/places/${anas.place}/remove`, {})).status, 404);
     assert.equal((await ben.browser.json(`/api/connections/${anas.connection}/revoke`, {})).status, 404);
-    // Signing in again for her connection is a sign-in of his own: it isn't tied to hers, so his account comes back connected.
-    const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: anas.connection });
+    // Signing in again for her connection, or with her app, is the same as for one that doesn't exist, and never her app; for his own, it's his.
+    const noApp = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: crypto.randomUUID() });
+    assert.equal(noApp.status, 409);
+    for (const ask of [{ again: anas.connection }, { registration: (await registrationsOf(ana))[0] }]) {
+      assert.deepEqual(await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, ask), noApp);
+    }
+    const again = await ben.browser.json(`/api/spaces/${bens.space}/connections/slack`, { again: bens.connection });
+    assert.equal(new URL(again.body.url as string).searchParams.get('client_id'), bens.app.clientId);
     const back = new URL(slack.signIn(again.body.url as string, bens.person));
     assert.equal((await ben.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${bens.space}/connections?connection=connected`);
     assert.deepEqual((await ben.browser.json('/api/connections')).body.connections.map((connection: { id: string }) => connection.id), [bens.connection]);
     const [stored] = await admin`select c.status, c.revoked_at, p.removed_at from connections c join places p on p.connection_id = c.id where c.id = ${anas.connection}`;
     assert.deepEqual(stored, { status: 'connected', revokedAt: null, removedAt: null });
+  });
+
+  test('an app someone set up is theirs alone: nobody else’s Connections say anything of it, and nobody else signs in with it, forgets it or reads it', async () => {
+    // Ana's colleague Cara in Acme, Ben at Beta, and Ana, each in a Homing of their own people, so the answers are theirs alone.
+    const [dana, cleo, bo] = [await member(homing.url, 'Dana'), await member(homing.url, 'Cleo'), await member(homing.url, 'Bo')];
+    const acme = await as({ ...dana, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+    await as({ ...dana, direct: true }, (s) => addMember(s, acme, cleo.id));
+    const beta = await as({ ...bo, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const answers = async () => Promise.all([
+      ...[[cleo, acme], [cleo, cleo.personalSpaceId], [bo, beta], [bo, acme]].map(async ([who, space]) => (await (who as Member).browser.fetch(`/api/spaces/${space}/connections`)).text()),
+      ...[cleo, bo].map(async (who) => (await who.browser.fetch('/api/connections')).text()),
+    ]);
+    const before = await answers();
+    // Dana sets up Slack for Acme's workspace and connects, and sets up another app that waits for its first sign-in.
+    const workspace = slack.workspace('acme-own');
+    const { url, app } = await setUpSlack(slack, dana.browser, acme, workspace);
+    const back = new URL(slack.signIn(url, slack.person(workspace, 'Dana Ek')));
+    assert.equal((await dana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+    await setUpSlack(slack, dana.browser, acme, slack.workspace('acme-other'));
+    const [connected, waiting] = await registrationsOf(dana);
+    assert.deepEqual(await answers(), before);
+
+    // Nobody else signs in with it, through the app or the database, or forgets it.
+    const noApp = await cleo.browser.json(`/api/spaces/${acme}/connections/slack`, { registration: crypto.randomUUID() });
+    for (const registration of [connected, waiting]) {
+      assert.deepEqual(await cleo.browser.json(`/api/spaces/${acme}/connections/slack`, { registration }), noApp);
+      assert.equal((await cleo.browser.json(`/api/registrations/${registration}/forget`, {})).status, 404);
+      for (const who of [cleo, bo]) {
+        for (const sql of [db, admin]) {
+          assert.deepEqual([...await as(who, (s) => s.tx`select * from registration_for_sign_in(${registration}::uuid)`, sql)], []);
+          assert.deepEqual([...await as(who, (s) => s.tx`select * from registrations_usable('slack')`, sql)], []);
+        }
+        assert.equal((await as({ ...who, direct: true }, (s) => s.tx`select forget_registration(${registration}::uuid) as forgot`))[0].forgot, false);
+        await assert.rejects(as({ ...who, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${workspace.id}, 'acme-own.slack.com')`), refused);
+      }
+    }
+    assert.equal((await admin`select count(*)::int as count from registrations where person_id = ${dana.id}`)[0].count, 2);
+
+    // Homing's role reads and writes none of it, and an assistant uses none of it, not even its owner's.
+    const claude: Principal = { person: dana.id, agent: 'Claude' };
+    for (const who of [dana, { ...dana, direct: true as const }, claude]) {
+      await assert.rejects(as(who, (s) => s.tx`select * from registrations`), refused);
+      await assert.rejects(as(who, (s) => s.tx`insert into registrations (provider, origin, person_id, client_id, auth_method, client_secret) values ('slack', 'person', ${dana.id}, '1.2', 'client_secret_basic', '\\x00')`), refused);
+      await assert.rejects(as(who, (s) => s.tx`update registrations set client_id = '1.2' where person_id = ${dana.id}`), refused);
+    }
+    for (const query of [
+      (s: Session) => s.tx`select keep_registration('slack', ${app.clientId}, ${Buffer.from('sealed')})`,
+      (s: Session) => s.tx`select * from registrations_usable('slack')`,
+      (s: Session) => s.tx`select * from registration_for_sign_in(${connected}::uuid)`,
+      (s: Session) => s.tx`select registration_signed_in(${waiting}::uuid, ${workspace.id}, 'acme-own.slack.com')`,
+      (s: Session) => s.tx`select forget_registration(${waiting}::uuid)`,
+    ]) {
+      await assert.rejects(as(claude, query), refused);
+    }
+    assert.equal((await admin`select count(*)::int as count from registrations where person_id = ${dana.id}`)[0].count, 2);
   });
 
   test('straight against the database: nobody reads, adds to, uses or takes someone else’s', async () => {

@@ -13,6 +13,7 @@ import { connectorsFor } from '../src/connectors.ts';
 import { authDatabaseUrl } from '../src/db.ts';
 import { createPage, readItem, writeItem } from '../src/knowledge.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
+import { setUpPage } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
@@ -547,16 +548,24 @@ test('an export holds nothing of a connection', async () => {
 });
 
 test('without Microsoft set up, whoever looks after Homing is told, and nobody is offered what can’t work', async () => {
-  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, slack: null, logRequests: false });
+  const plain = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, logRequests: false });
   try {
     const dan = await member(plain.url, 'Dan');
     const eve = await member(plain.url, 'Eve');
     await admin`update people set instance_admin = true where id = ${dan.id}`;
     const forDan = await dan.browser.json(`/api/spaces/${dan.personalSpaceId}/connections`);
     const forEve = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections`);
-    // Only a service, by its MCP server's address, which needs nothing set up.
-    assert.deepEqual(forDan.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: true, places: [], choosing: [] });
-    assert.deepEqual(forEve.body, { microsoft: false, slack: false, connectors: [], services: true, looksAfter: false, places: [], choosing: [] });
+    // Only Slack, whose app each person sets up, and a service, by its MCP server's address, which need nothing set up.
+    const slack = {
+      id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [],
+      byPerson: {
+        tenant: { one: 'workspace', many: 'workspaces' },
+        registrations: [],
+        setUp: { page: setUpPage(plain.url).toString(), clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials', may: 'Homing may then read your messages when your assistant asks, and posts nothing.' },
+      },
+    };
+    assert.deepEqual(forDan.body, { microsoft: false, connectors: [slack], services: true, looksAfter: true, places: [], choosing: [] });
+    assert.deepEqual(forEve.body, { microsoft: false, connectors: [slack], services: true, looksAfter: false, places: [], choosing: [] });
     const started = await eve.browser.json(`/api/spaces/${eve.personalSpaceId}/connections/microsoft`, {});
     assert.equal(started.status, 409);
     assert.equal((await eve.browser.fetch('/connections/microsoft/callback?code=x&state=y')).status, 404);

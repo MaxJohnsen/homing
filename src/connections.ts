@@ -12,7 +12,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fromNodeHeaders } from 'better-auth/node';
 import postgres from 'postgres';
-import type { Access, Connector, Connectors, NeverRead, PlaceKind, Tokens } from './connectors.ts';
+import type { Access, Client, Connector, Connectors, NeverRead, PlaceKind, Tokens } from './connectors.ts';
 import { personOf, withPrincipal, type Session, type Sql } from './db.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
 import { SealBroken, type Vault } from './vault.ts';
@@ -502,6 +502,8 @@ interface Attempt {
   at?: string;
   name?: string;
   kept?: string;
+  /** For a system where a person registers the app, the registration it signs in with, never its secret, which is asked for again on coming back. */
+  registration?: string;
   /** The permissions it asked the system for, and of them, those that let Homing act. */
   scopes: string[];
   acting: string[];
@@ -521,6 +523,24 @@ const signInErrors = new Set([
   'login_required', 'account_selection_required', 'invalid_request_uri', 'invalid_request_object', 'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
 ]);
 
+/** A registration as signing in reads it, for its owner alone, its secret still sealed. */
+interface Registered {
+  provider: string;
+  clientId: string;
+  clientSecret: Uint8Array;
+  tenant: string | null;
+  owner: string;
+}
+
+/** A registration of the person's, or one they may use, as signing in reads it, or undefined for anything else, as for one that doesn't exist. */
+async function registrationFor(s: Session, connector: Connector, id: string): Promise<Registered | undefined> {
+  const [found] = await s.tx<Registered[]>`select * from registration_for_sign_in(${id}::uuid)`;
+  return found?.provider === connector.id ? found : undefined;
+}
+
+/** Where a registration's secret is sealed, which it's bound to: its owner, its system and its client. */
+export const registrationSealedFor = (person: string, provider: string, client: string) => `registration ${person} ${provider} ${client} secret`;
+
 /**
  * Starts connecting an account in a space, such as a Microsoft 365 mailbox: the address of the
  * system's sign-in page, for this attempt only, or undefined when the person can't open the space.
@@ -529,26 +549,40 @@ const signInErrors = new Set([
  * connection that has it, so signing in again keeps it wherever the system still grants it. For a
  * system the person names by its address, such as a service, they give the address and their name
  * for it, and signing in again keeps both; finding its sign-in page asks the system, which may refuse
- * with a reason to show them.
+ * with a reason to show them. For one where a person registers the app, such as Slack, it signs in
+ * with the registration they chose, or, signing in again, their own for the connection's workspace;
+ * without one, it says to set the system up for that workspace again.
  */
 export async function startConnecting(
   app: App,
   who: { person: string; session: string },
   spaceId: string,
   connector: Connector,
-  { again, act = false, at, name }: { again?: string; act?: boolean; at?: string; name?: string } = {},
+  { again, act = false, at, name, registration }: { again?: string; act?: boolean; at?: string; name?: string; registration?: string } = {},
 ): Promise<URL | undefined> {
+  const byPerson = connector.auth.byPerson;
   const found = await withPrincipal(app.sql, { person: who.person }, async (s) => {
     if (!(await spaceView(s, spaceId))) return undefined;
-    if (!again) return {};
-    const [connection] = await s.tx<{ id: string; tenant: string; account: string; address: string; name: string | null; scopes: string[] }[]>`
-      select id, tenant, account, address, name, scopes from connections
-      where id = ${again}::uuid and person_id = ${who.person}::uuid and provider = ${connector.id} and revoked_at is null
-    `;
-    return connection ? { again: connection } : {};
+    const [connection] = again
+      ? await s.tx<{ id: string; tenant: string; account: string; address: string; name: string | null; scopes: string[] }[]>`
+          select id, tenant, account, address, name, scopes from connections
+          where id = ${again}::uuid and person_id = ${who.person}::uuid and provider = ${connector.id} and revoked_at is null
+        `
+      : [];
+    if (!byPerson) return { again: connection };
+    // Signing in again uses their own registration for the connection's workspace.
+    const chosen = connection
+      ? (await s.tx<{ id: string; tenant: string | null }[]>`select id, tenant from registrations_usable(${connector.id})`).find((one) => one.tenant === connection.tenant)?.id
+      : registration;
+    return { again: connection, registered: chosen ? await registrationFor(s, connector, chosen) : undefined, registration: chosen };
   });
   if (!found) return undefined;
   if (!connector.ready) throw new ConnectRefused(`${connector.name} isn’t set up on this Homing.`);
+  if (byPerson && !found.registered) {
+    throw new ConnectRefused(found.again
+      ? `There’s no ${connector.name} app of yours for ${found.again.address} any more. Set up ${connector.name} for the ${byPerson.tenant.one} again, under Connect ${connector.name}.`
+      : `Choose an app, or set up ${connector.name} for a ${byPerson.tenant.one}.`);
+  }
   const addressed = connector.auth.addressed ? (found.again ? { at: found.again.tenant, name: found.again.name ?? undefined } : { at, name }) : {};
   if (connector.auth.addressed && (!addressed.at || !addressed.name)) throw new ConnectRefused('Give the server’s address and a name for it.');
   const acting = act || connector.acting?.some((scope) => found.again?.scopes.includes(scope)) ? (connector.acting ?? []) : [];
@@ -567,6 +601,7 @@ export async function startConnecting(
     nonce,
     again: found.again && { connection: found.again.id, tenant: found.again.tenant, account: found.again.account },
     ...addressed,
+    ...('registration' in found && { registration: found.registration }),
     scopes,
     acting,
     insists,
@@ -582,6 +617,7 @@ export async function startConnecting(
       scopes,
       at: addressed.at,
       ...(connector.auth.addressed && { askAgain: () => app.serviceLimit(who.person) }),
+      ...('registered' in found && found.registered && { client: { id: found.registered.clientId, tenant: found.registered.tenant } }),
     });
     page = signIn instanceof URL ? signIn : signIn.page;
     if (!(signIn instanceof URL)) attempt.kept = signIn.kept;
@@ -654,11 +690,27 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     // Its code, so whoever runs Homing sees a mistake in setting it up, such as redirect_uri_mismatch. From a system at an address
     // someone else chose, only a code OAuth and OpenID Connect define, never other words the system put there.
     const said = connector.auth.addressed ? (signInErrors.has(error) ? error : 'other') : error.replace(/[^\w.-]/g, '').slice(0, 60);
+    // One the connector has words for, such as an app made in another workspace than the account's.
+    const notice = connector.auth.addressed ? undefined : connector.auth.notice?.(said);
     if (!declined) console.error(`connections: ${connector.vendor} didn’t sign in (${said})`);
-    return back(!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined');
+    return back(notice ?? (!declined ? 'failed' : attempt.insists ? 'not-allowed' : 'declined'));
   }
   const code = query.get('code');
   if (!code) return back('failed');
+  // For a system where a person registers the app, the registration the attempt signs in with, asked for again, as its owner
+  // keeps it now: forgotten meanwhile, it connects nothing. Its secret is opened here, for redeeming the code alone.
+  let client: Client | undefined;
+  if (connector.auth.byPerson) {
+    const registered = attempt.registration && (await withPrincipal(app.sql, { person: attempt.person }, (s) => registrationFor(s, connector, attempt.registration!)));
+    if (!registered) return back('expired');
+    try {
+      client = { id: registered.clientId, secret: app.vault.open(registered.clientSecret, registrationSealedFor(registered.owner, connector.id, registered.clientId)), tenant: registered.tenant };
+    } catch (error) {
+      if (!(error instanceof SealBroken)) throw error;
+      console.error(`connections: a ${connector.vendor} app someone set up didn’t open with HOMING_SECRET, so it needs pasting again`);
+      return back('app');
+    }
+  }
 
   try {
     // For a system the person named by its address, the addresses of their other connections to it.
@@ -666,10 +718,15 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
       ? (await withPrincipal(app.sql, { person: attempt.person }, (s) => addressedConnections(s, connector.id))).map((one) => one.tenant).filter((tenant) => tenant !== attempt.at)
       : undefined;
     const redeemed = await connector.auth.redeem({
-      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept, taken,
+      code, verifier: attempt.verifier, redirectUri: callbackAddress(app, connector), nonce: attempt.nonce, scopes: attempt.scopes, at: attempt.at, issuer: query.get('iss'), kept: attempt.kept, taken, client,
     });
     // A system that doesn't say which account signed in: the one the person added, by its address.
     const grant = connector.auth.addressed ? { ...redeemed, tenant: attempt.at ?? '' } : redeemed;
+    // An account in another workspace than the app's, which the system should have refused: nothing is kept, and its token is dropped.
+    if (client?.tenant != null && grant.tenant !== client.tenant) {
+      console.error(`connections: a ${connector.vendor} account came back from another ${connector.auth.byPerson!.tenant.one} than its app’s, so nothing was connected`);
+      return back('another-workspace');
+    }
     // Signing in again with another account fixes nothing, and connects nothing new either.
     if (attempt.again && (grant.tenant !== attempt.again.tenant || grant.account !== attempt.again.account)) return back('another-account');
     // Only what this attempt asked for, and what the account's connection holds already, as when it's connected in
@@ -686,7 +743,12 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
     // Acting is whole or not at all: granted less of it, as after part was withdrawn, the connection keeps reading.
     const scopes = acts ? asked : asked.filter((scope) => !acting.includes(scope));
     const account = await connector.auth.account({ ...grant, scopes });
-    await withPrincipal(app.sql, { person: attempt.person, direct: true }, async (s) => {
+    const kept = await withPrincipal(app.sql, { person: attempt.person, direct: true }, async (s) => {
+      // The registration's workspace, from its first sign-in, which a later one must keep to.
+      if (client && attempt.registration) {
+        const [{ signedIn }] = await s.tx<{ signedIn: boolean }[]>`select registration_signed_in(${attempt.registration}::uuid, ${grant.tenant}, ${account.address}) as signed_in`;
+        if (!signedIn) return false;
+      }
       const [{ id }] = await s.tx<{ id: string }[]>`
         select connect_account(
           ${attempt.space}::uuid, ${connector.id}, ${grant.tenant}, ${grant.account}, ${account.address}, ${attempt.name ?? account.name}, ${s.tx.array(scopes)}::text[]
@@ -704,7 +766,9 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
         }
       }
       await keepTokens(s, app.vault, id, grant.tokens);
+      return true;
     });
+    if (!kept) return back('another-workspace');
     // An account that reaches none of the places a person chooses there yet goes on to where they let Homing reach some, and comes back here.
     const kind = Object.entries(connector.kinds).find(([, one]) => one.discover && one.more)?.[0];
     if (account.reachesNone && kind) {
@@ -722,6 +786,11 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   } catch (error) {
     const meaning = connector.refused(error);
     if (meaning === 'try later') return back('unreachable');
+    // The app a person set up, which is theirs to fix, never this Homing's settings.
+    if (meaning === 'homing settings' && client) {
+      console.error(`connections: ${connector.vendor} didn’t accept an app someone set up (${messageOf(error)})`);
+      return back('app');
+    }
     if (meaning) {
       console.error(meaning === 'homing settings' ? configurationProblem(connector, error) : `connections: connecting a ${connector.vendor} account failed (${messageOf(error)})`);
       return back(connector.auth.notice?.(error) ?? 'failed');

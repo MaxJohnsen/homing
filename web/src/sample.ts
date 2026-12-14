@@ -93,7 +93,26 @@ export const sampleAccount: AccountData = {
 
 // What a Homing can be set up to reach, as the app lists it: Microsoft 365, Slack, and GitHub, whose repositories you choose.
 const microsoftSetUp: ConnectorData = { id: 'microsoft', name: 'Microsoft 365', vendor: 'Microsoft', chosen: [] };
-const slackSetUp: ConnectorData = { id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [] };
+/** Slack, where each person sets up the app Homing signs in as, from the page Homing fills in for this Homing. */
+const slackSetUp: ConnectorData = {
+  id: 'slack', name: 'Slack', vendor: 'Slack', chosen: [],
+  byPerson: {
+    tenant: { one: 'workspace', many: 'workspaces' },
+    registrations: [],
+    setUp: {
+      page: 'https://api.slack.com/apps?new_app=1&manifest_yaml=display_information%3A%0A%20%20name%3A%20Homing%0A',
+      clientId: 'Client ID',
+      clientSecret: 'Client Secret',
+      where: 'Basic Information, App Credentials',
+      may: 'Homing may then read your messages when your assistant asks, and posts nothing.',
+    },
+  },
+};
+
+/** Slack with the apps Ana set up: acme.slack.com's, which she signed in with, or one waiting for its first sign-in. */
+const slackWith = (...registrations: NonNullable<NonNullable<ConnectorData['byPerson']>['registrations']>): ConnectorData => ({ ...slackSetUp, byPerson: { ...slackSetUp.byPerson!, registrations } });
+const acmeApp = { id: 'app-acme', address: 'acme.slack.com', waiting: false };
+const newApp = { id: 'app-new', address: null, waiting: true };
 const githubSetUp: ConnectorData = {
   id: 'github', name: 'GitHub', vendor: 'GitHub',
   chosen: [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }],
@@ -145,11 +164,16 @@ export const sampleWebSignature: SuggestedSignature = {
 /** A signature Ana wrote as text. */
 export const samplePlainSignature: SignatureData = { text: 'Ana Berg\nProject manager, Acme AS\n+47 912 34 567', html: null, images: [] };
 
-// Ana's mailbox, and her Slack in Acme's workspace, which reads her messages, on a Homing that can connect both.
+// Ana's mailbox, and before she sets up Slack for a workspace.
+export const sampleSlackNone: SpaceConnectionsData = { ...sampleConnections, connectors: [microsoftSetUp, slackSetUp] };
+
+// The same, once she set up an app in Slack, which waits for her first sign-in, as when the workspace approves apps first.
+export const sampleSlackWaiting: SpaceConnectionsData = { ...sampleConnections, connectors: [microsoftSetUp, slackWith(newApp)] };
+
+// Ana's mailbox, and her Slack in Acme's workspace, through the app she set up there, which reads her messages.
 export const sampleSlack: SpaceConnectionsData = {
   ...sampleConnections,
-  slack: true,
-  connectors: [microsoftSetUp, slackSetUp],
+  connectors: [microsoftSetUp, slackWith(acmeApp)],
   places: [
     sampleConnections.places[0],
     {

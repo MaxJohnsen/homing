@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { cn } from 'cn';
-import { Check, Copy, Hash, Lock, Plug, X } from 'lucide-react';
+import { Check, Copy, ExternalLink, Hash, Lock, Plug, X } from 'lucide-react';
 import { OnlyYou } from '@/components/only-you';
 import { readingMarked, readingTools } from '@/lib/service-tools';
 import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceStep, ServiceToolData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
+import type { AccountConnectionData, ChoosingData, ConnectedAccountsData, ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, PlaceData, PlaceToChooseData, RegistrationData, SavedSignature, ServiceSignIn, ServiceStep, ServiceToolData, ServiceToolsData, SetUpProblem, SignatureData, SpaceConnectionsData, SuggestedSignature } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
 
@@ -17,6 +17,14 @@ import type { SpaceData } from '@/lib/spaces';
 export interface ConnectionActions {
   /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
   connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
+  /**
+   * At a service where you set up the app Homing signs in as, such as Slack: sends you to sign in with
+   * one of yours, by the workspace it's for, or keeps one you just set up from what you copied there
+   * and sends you to sign in with it, in one go. Or why not, and about which field.
+   */
+  ownApp: (service: string, ask: { registration: string; at: string | null } | { clientId: string; clientSecret: string }) => Promise<SetUpProblem | undefined>;
+  /** Forgets an app you set up. Connections made with it stay. */
+  forget: (registrationId: string) => Promise<string | undefined>;
   /**
    * Asks to connect a service here: by the address of its MCP server and your name for it, which
    * comes to where you'll sign in, or the service of yours there already; one of yours added here
@@ -51,9 +59,10 @@ const inlineLink = cn('rounded-sm font-semibold text-primary-ink hover:underline
 
 /**
  * Said once, after coming back from the service's page, such as Microsoft's, which may be one whose
- * places you choose next, such as repositories, with where you let Homing reach more of them.
+ * places you choose next, such as repositories, with where you let Homing reach more of them, or one
+ * where you set up the app, such as Slack, in its words, with the workspace it's for, where known.
  */
-const notices = (vendor: string, chosen?: string, more?: string): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
+const notices = (vendor: string, chosen?: string, more?: string, own?: { connector: ConnectorData; at?: string }): Record<ConnectionNotice, { text: ReactNode; problem: boolean }> => ({
   connected: { text: chosen ? `Connected. Only you see it. Now choose the ${chosen} Homing may read here.` : 'Connected. Only you see it.', problem: false },
   declined: {
     text: vendor === 'Slack'
@@ -69,6 +78,14 @@ const notices = (vendor: string, chosen?: string, more?: string): Record<Connect
   unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
   'no-mailbox': { text: 'That account has no mailbox Homing can read, so nothing was connected. Sign in with the account you use for email.', problem: true },
   'another-account': { text: `You signed in with another ${vendor} account, so nothing changed. Sign in again with the account that needs you.`, problem: true },
+  'another-workspace': {
+    text: `Nothing was connected: the ${vendor} account you signed in with isn’t in ${own?.at ?? `the ${own?.connector.byPerson?.tenant.one ?? 'workspace'} the app was made in`}.`,
+    problem: true,
+  },
+  app: {
+    text: `${vendor} didn’t accept the app’s ${own?.connector.byPerson?.setUp?.clientId ?? 'Client ID'}, ${own?.connector.byPerson?.setUp?.clientSecret ?? 'Client Secret'} or settings, so nothing was connected. Whoever set it up can paste them again.`,
+    problem: true,
+  },
   organization: { text: 'Slack installed Homing for a whole Enterprise organization, which Homing doesn’t take, so nothing was connected. Connect your account in one workspace.', problem: true },
   more: { text: `Back from ${vendor}. Choose the ${chosen} Homing may read here.`, problem: false },
   requested: {
@@ -98,11 +115,18 @@ const choosingNext: (ConnectionNotice | undefined)[] = ['connected', 'more', 're
  * connecting it. What you connect is only yours, even in a space others share, so nobody else
  * sees it here, or that it's there.
  */
-export function Connections({ space, data, notice, from, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; from?: string; actions?: ConnectionActions }) {
-  // Said in the words of the service the person went to, or when the browser didn't keep which, the one where you let Homing reach more, or Microsoft's.
-  const went = data.connectors.find((connector) => connector.id === from) ?? (notice === 'more' || notice === 'requested' ? data.connectors.find((connector) => connector.chosen.some((kind) => kind.more)) : undefined);
+export function Connections({ space, data, notice, from, at, actions }: { space: SpaceData; data: SpaceConnectionsData; notice?: ConnectionNotice; from?: string; at?: string; actions?: ConnectionActions }) {
+  // Said in the words of the service the person went to, or when the browser didn't keep which, the one where you let Homing reach more, or set up the app, or Microsoft's.
+  const went = data.connectors.find((connector) => connector.id === from)
+    ?? (notice === 'more' || notice === 'requested' ? data.connectors.find((connector) => connector.chosen.some((kind) => kind.more)) : undefined)
+    ?? (notice === 'another-workspace' || notice === 'app' ? data.connectors.find((connector) => connector.byPerson) : undefined);
   const reached = went?.chosen.find((kind) => kind.more);
-  const shown = notice && ((from === 'service' && serviceNotices[notice]) || notices(went?.vendor ?? 'Microsoft', went?.chosen.length ? placesOf(went) : undefined, went && reached ? moreAddress(went.id, space, reached.kind) : undefined)[notice]);
+  const shown = notice && ((from === 'service' && serviceNotices[notice]) || notices(
+    went?.vendor ?? 'Microsoft',
+    went?.chosen.length ? placesOf(went) : undefined,
+    went && reached ? moreAddress(went.id, space, reached.kind) : undefined,
+    went?.byPerson ? { connector: went, at } : undefined,
+  )[notice]);
   return (
     <div className="flex max-w-2xl flex-col gap-10">
       <Section
@@ -126,7 +150,7 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
       </Section>
       {data.connectors.map((connector) =>
         connector.id === 'microsoft' ? <Connect key={connector.id} space={space} first={!data.places.some((place) => place.kind === 'mailbox')} connect={actions?.connect} />
-        : connector.id === 'slack' ? <ConnectSlack key={connector.id} space={space} connect={actions?.connect} />
+        : connector.byPerson?.setUp ? <ConnectOwnApp key={connector.id} space={space} connector={connector} actions={actions} />
         : connector.chosen.length > 0 && (
           <ChoosePlaces
             key={connector.id}
@@ -140,7 +164,9 @@ export function Connections({ space, data, notice, from, actions }: { space: Spa
         ),
       )}
       {data.services && <AddService space={space} first={!data.places.some((place) => place.kind === 'service')} ask={actions?.service} />}
-      {data.connectors.length === 0 && (!data.services || data.looksAfter) && <NotSetUp looksAfter={data.looksAfter} services={Boolean(data.services)} />}
+      {(data.looksAfter || (data.connectors.length === 0 && !data.services)) && (
+        <NotSetUp looksAfter={data.looksAfter} others={[...data.connectors.map((connector) => connector.name), ...(data.services ? ['a service by its MCP server'] : [])]} />
+      )}
     </div>
   );
 }
@@ -818,43 +844,205 @@ function Connect({ space, first, connect }: { space: SpaceData; first: boolean; 
   );
 }
 
+/** "Only for me" in the private tint, saying who can't see what you connect here. */
+function OnlyForMe({ space, nobody }: { space: SpaceData; nobody?: string }) {
+  return (
+    <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
+      <span className="flex items-center gap-2 text-base font-semibold">
+        <Lock aria-hidden="true" className="size-4 text-private-foreground" />
+        Only for me
+      </span>
+      <span className="pl-6 text-sm text-muted-foreground">
+        {nobody ?? (space.private ? 'Nobody else can see it.' : `Nobody else in ${space.name} can see it, what Homing reads from it, or that it’s connected.`)}
+      </span>
+    </div>
+  );
+}
+
 /**
- * Connecting your Slack account here, only for you, on Slack's own page: your chat, which Homing reads
- * when your assistant asks.
+ * Connecting your account at a service where each person sets up the app Homing signs in as, such as
+ * Slack, only for you: the apps you set up, each by the workspace it's for, and setting one up for
+ * another workspace, in three steps opened in place, on the service's own page and here, ending on
+ * its sign-in page. Every word is the service's own.
  */
-function ConnectSlack({ space, connect }: { space: SpaceData; connect?: ConnectionActions['connect'] }) {
+function ConnectOwnApp({ space, connector, actions }: { space: SpaceData; connector: ConnectorData; actions?: ConnectionActions }) {
+  const { tenant, registrations = [], setUp } = connector.byPerson!;
+  const [open, setOpen] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  const title = `Set up ${connector.name} for ${registrations.length ? 'another' : 'a'} ${tenant.one}`;
+  return (
+    <Section title={`Connect ${connector.name}`} tone="raised" description={`Sign in on ${connector.vendor}’s own page with an app made for your ${tenant.one}. ${setUp!.may}`}>
+      <OnlyForMe space={space} />
+      {registrations.length > 0 && (
+        <ul className="flex flex-col gap-2">
+          {registrations.map((registration) => <OwnApp key={registration.id} connector={connector} registration={registration} actions={actions} />)}
+        </ul>
+      )}
+      {!open && (
+        <div>
+          <Button ref={opener} variant="outline" size="lg" className={cn(wrapsLabel, 'min-h-11 w-full text-base sm:w-auto sm:px-5')} onClick={() => setOpen(true)}>
+            {title}
+          </Button>
+        </div>
+      )}
+      {open && (
+        <SetUpSteps
+          connector={connector}
+          title={title}
+          go={actions?.ownApp}
+          cancel={() => {
+            setOpen(false);
+            requestAnimationFrame(() => opener.current?.focus());
+          }}
+        />
+      )}
+    </Section>
+  );
+}
+
+/**
+ * An app you set up, by the workspace it's for, with Connect, or waiting for its first sign-in, with
+ * Sign in. Forgetting it asks first, in place, saying your connection stays.
+ */
+function OwnApp({ connector, registration, actions }: { connector: ConnectorData; registration: RegistrationData; actions?: ConnectionActions }) {
+  const [forgetting, setForgetting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
+  const opener = useRef<HTMLButtonElement>(null);
+  const { address } = registration;
+  const which = address ?? `your new ${connector.name} app`;
   const go = async () => {
-    if (!connect) return;
+    if (!actions) return;
     setBusy(true);
     setProblem(undefined);
-    const answer = await connect(undefined, false, 'slack');
-    // On its way to Slack, the page stays busy until it's gone.
+    const answer = await actions.ownApp(connector.id, { registration: registration.id, at: address });
+    // On its way to the service, the row stays busy until it's gone.
+    if (answer) {
+      setProblem(answer.message);
+      setBusy(false);
+    }
+  };
+  const forget = async () => {
+    if (!actions) return;
+    setBusy(true);
+    const answer = await actions.forget(registration.id);
+    setBusy(false);
+    setProblem(answer);
+  };
+  return (
+    <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
+      <div className="flex items-start gap-3">
+        <span className="pt-1"><ServiceMark provider={connector.id} /></span>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{address ?? `Your ${connector.name} app`}</span>
+          <span className="text-sm text-pretty text-muted-foreground">
+            {registration.waiting
+              ? `Waiting for your first sign-in. If your ${connector.byPerson!.tenant.one} approves apps first, ${connector.vendor} sent its owners a request: sign in once they approve.`
+              : `Set up by you. If you delete the app in ${connector.vendor}, forget it here too.`}
+          </span>
+        </div>
+      </div>
+      {actions && !forgetting && (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" disabled={busy} onClick={go}>{registration.waiting ? `Sign in to ${connector.name}` : 'Connect'}</Button>
+          <Button ref={opener} variant="outline" size="sm" disabled={busy} onClick={() => setForgetting(true)}>Forget</Button>
+        </div>
+      )}
+      {actions && forgetting && (
+        <div role="group" aria-label={`Forget ${which}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
+          <p className="text-sm text-pretty">
+            {address
+              ? `Homing forgets the app for ${address}. Your connection made with it stays, and works until ${connector.vendor} stops it. To sign in there again, set up ${connector.name} for the ${connector.byPerson!.tenant.one} again.`
+              : `Homing forgets this app. To connect, set up ${connector.name} for your ${connector.byPerson!.tenant.one} again.`}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => {
+              setForgetting(false);
+              requestAnimationFrame(() => opener.current?.focus());
+            }}>Keep it</Button>
+            <Button variant="destructive" size="sm" disabled={busy} onClick={forget}>Forget the app</Button>
+          </div>
+        </div>
+      )}
+      {busy && !problem && !forgetting && <p role="status" className="text-sm text-muted-foreground">Opening {connector.vendor}’s sign-in…</p>}
+      {problem && <FieldError>{problem}</FieldError>}
+    </li>
+  );
+}
+
+/**
+ * Setting up an app at the service, in three numbered steps: creating it on the service's own page,
+ * with everything filled in, in a new tab; copying back what identifies it, which Homing checks only
+ * for its shape and keeps sealed; and signing in with it, which saves it and goes there in one go.
+ */
+function SetUpSteps({ connector, title, go, cancel }: { connector: ConnectorData; title: string; go?: ConnectionActions['ownApp']; cancel: () => void }) {
+  const setUp = connector.byPerson!.setUp!;
+  const tenant = connector.byPerson!.tenant.one;
+  const [clientId, setClientId] = useState('');
+  const [clientSecret, setClientSecret] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<SetUpProblem>();
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!go) return;
+    setBusy(true);
+    setProblem(undefined);
+    const answer = await go(connector.id, { clientId, clientSecret });
+    // On its way to the service, the steps stay busy until the page is gone.
     if (answer) {
       setProblem(answer);
       setBusy(false);
     }
   };
+  const step = 'flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-sm font-semibold text-primary-ink';
   return (
-    <Section title="Connect Slack" tone="raised" description="Sign in on Slack’s own page, in the workspace this Homing’s Slack app is for. Homing may then read your messages when your assistant asks, and posts nothing.">
-      <div className="flex flex-col gap-0.5 rounded-xl bg-private/40 px-4 py-3">
-        <span className="flex items-center gap-2 text-base font-semibold">
-          <Lock aria-hidden="true" className="size-4 text-private-foreground" />
-          Only for me
-        </span>
-        <span className="pl-6 text-sm text-muted-foreground">
-          {space.private ? 'Nobody else can see it.' : `Nobody else in ${space.name} can see it, what Homing reads from it, or that it’s connected.`}
-        </span>
-      </div>
-      <div>
-        <Button variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy} onClick={go}>
-          <ServiceMark provider="slack" />Connect Slack
+    <form role="group" aria-label={title} className="flex flex-col gap-5 rounded-xl bg-muted p-4" onSubmit={submit} noValidate>
+      <ol className="flex flex-col gap-5">
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>1</span>
+          <div className="flex min-w-0 flex-col gap-2">
+            <span className="text-base font-semibold">Create the app in {connector.vendor}.</span>
+            <span className="text-sm text-pretty text-muted-foreground">
+              {connector.vendor} opens with everything filled in. Choose your {tenant} and press Create. You need to be a full member there, not a guest.
+            </span>
+            <a href={setUp.page} target="_blank" rel="noreferrer" className={cn('inline-flex w-fit items-center gap-1.5', inlineLink)}>
+              Open {connector.vendor}<ExternalLink aria-hidden="true" className="size-4" />
+            </a>
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>2</span>
+          <div className="flex min-w-0 flex-1 flex-col gap-3">
+            <span className="text-base font-semibold">Under {setUp.where}, copy these here.</span>
+            <Field data-invalid={problem?.field === 'clientId' || undefined}>
+              <FieldLabel htmlFor={`${connector.id}-client-id`}>{setUp.clientId}</FieldLabel>
+              <Input id={`${connector.id}-client-id`} autoComplete="off" spellCheck={false} className="h-11" value={clientId} maxLength={200} onChange={(event) => setClientId(event.target.value)} aria-invalid={problem?.field === 'clientId' || undefined} aria-describedby={problem?.field === 'clientId' ? `${connector.id}-client-id-problem` : undefined} disabled={busy} />
+              {problem?.field === 'clientId' && <FieldError id={`${connector.id}-client-id-problem`}>{problem.message}</FieldError>}
+            </Field>
+            <Field data-invalid={problem?.field === 'clientSecret' || undefined}>
+              <FieldLabel htmlFor={`${connector.id}-client-secret`}>{setUp.clientSecret}</FieldLabel>
+              <Input id={`${connector.id}-client-secret`} type="password" autoComplete="off" spellCheck={false} className="h-11" value={clientSecret} maxLength={200} onChange={(event) => setClientSecret(event.target.value)} aria-invalid={problem?.field === 'clientSecret' || undefined} aria-describedby={problem?.field === 'clientSecret' ? `${connector.id}-client-secret-problem` : undefined} disabled={busy} />
+              {problem?.field === 'clientSecret' && <FieldError id={`${connector.id}-client-secret-problem`}>{problem.message}</FieldError>}
+            </Field>
+          </div>
+        </li>
+        <li className="flex gap-3">
+          <span aria-hidden="true" className={step}>3</span>
+          <div className="flex min-w-0 flex-col gap-2">
+            <span className="text-base font-semibold">Sign in to {connector.name}.</span>
+            <span className="text-sm text-pretty text-muted-foreground">Only you can use this app.</span>
+          </div>
+        </li>
+      </ol>
+      <div className="flex flex-col gap-2 sm:flex-row-reverse sm:justify-end">
+        <Button type="submit" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy || !clientId.trim() || !clientSecret.trim()}>
+          Sign in to {connector.name}
         </Button>
+        <Button type="button" variant="outline" size="lg" className="h-11 w-full text-base sm:w-auto sm:px-5" disabled={busy} onClick={cancel}>Cancel</Button>
       </div>
-      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening Slack’s sign-in…</p>}
-      {problem && <FieldError>{problem}</FieldError>}
-    </Section>
+      {busy && !problem && <p role="status" className="text-sm text-muted-foreground">Opening {connector.vendor}’s sign-in…</p>}
+      {problem && !problem.field && <FieldError>{problem.message}</FieldError>}
+    </form>
   );
 }
 
@@ -1176,13 +1364,16 @@ function ServiceMark({ provider }: { provider?: string }) {
   return <Plug aria-hidden="true" className="size-4 text-muted-foreground" />;
 }
 
-/** Without Microsoft set up, whoever looks after Homing learns how, and nobody is offered what can't work. */
-function NotSetUp({ looksAfter, services }: { looksAfter: boolean; services: boolean }) {
+/**
+ * Without Microsoft set up, whoever looks after Homing learns how, with what people can connect until
+ * then, such as Slack, and nobody is offered what can't work.
+ */
+function NotSetUp({ looksAfter, others }: { looksAfter: boolean; others: string[] }) {
   if (!looksAfter) {
     return <p className="text-base">Nothing can be connected on this Homing yet. Whoever looks after it can set up Microsoft 365.</p>;
   }
   return (
-    <Section title="Microsoft 365 isn’t set up yet" tone="raised" description={`To let people connect their Microsoft 365 or Outlook.com mailbox, register this Homing with Microsoft and add its settings. Until then, ${services ? 'people can connect only a service, by its MCP server' : 'nobody can connect anything here'}.`}>
+    <Section title="Microsoft 365 isn’t set up yet" tone="raised" description={`To let people connect their Microsoft 365 or Outlook.com mailbox, register this Homing with Microsoft and add its settings. Until then, ${others.length ? `people can connect only ${listed(others)}` : 'nobody can connect anything here'}.`}>
       <a href={deploymentGuide} target="_blank" rel="noreferrer" className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
         How to set it up
       </a>

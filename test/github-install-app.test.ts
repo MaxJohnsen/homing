@@ -128,7 +128,7 @@ test('letting Homing into more repositories goes to GitHub’s page and back, an
 
   // The space's Connections offers the trip for repositories, whose page Homing makes when she sets out.
   const listed = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body;
-  assert.deepEqual(listed.connectors[0].chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
+  assert.deepEqual(listed.connectors.find((connector: { id: string }) => connector.id === 'github').chosen, [{ kind: 'repository', place: 'repository', places: 'repositories', more: true }]);
 
   const page = new URL(await setOut(ana, acme));
   assert.equal(page.origin + page.pathname, `${github.url}/apps/homing-test/installations/new`);
