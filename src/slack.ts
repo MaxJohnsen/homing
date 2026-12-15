@@ -585,27 +585,55 @@ const organizationOf = (member: Record<string, unknown>) => {
 /**
  * Those of the workspace's people a message can go to by their name: people whose account works, as
  * Slack says plainly, never an app, a bot, Slackbot, a deactivated account, the person themselves or
- * anyone without a name; each with their names as Slack keeps them, which a name is matched against
- * exactly, and whether they're from another organization than the person.
+ * anyone without a name; each with their names as Slack keeps them, and whether they're from another
+ * organization than the person.
  */
 function writable(members: Record<string, unknown>[], me: string): Listed[] {
   const mine = members.find((member) => member.id === me);
   const organization = mine && organizationOf(mine);
   return members.flatMap((member): Listed[] => {
-    const { id, deleted, is_bot: bot, is_app_user: app, is_stranger: stranger, profile, real_name: realName } = member;
-    if (typeof id !== 'string' || !/^[UW][A-Z0-9]{1,40}$/.test(id) || id === 'USLACKBOT' || id === me) return [];
-    if (deleted !== false || bot === true || app === true) return [];
-    const { display_name: display, real_name: full, title } = (typeof profile === 'object' && profile !== null ? profile : {}) as Record<string, unknown>;
-    const names = { display: typeof display === 'string' ? display : '', full: typeof full === 'string' && full ? full : typeof realName === 'string' ? realName : '' };
-    if (!oneLine(names.display) && !oneLine(names.full)) return [];
-    const titled = typeof title === 'string' ? Array.from(oneLine(title)).slice(0, nameLength).join('') : '';
+    const one = addressable(member);
+    if (!one || one.id === me) return [];
     const theirs = organizationOf(member);
-    return [{ id, ...names, title: titled || null, external: stranger === true || Boolean(organization && theirs && theirs !== organization) }];
+    return [{ ...one, external: member.is_stranger === true || Boolean(organization && theirs && theirs !== organization) }];
   });
 }
 
-/** Someone by the name the chat shows: the one they chose, or else their full name, on one line, without characters that hide or turn text around. */
-const shownName = (one: Listed) => Array.from(oneLine(one.display) || oneLine(one.full)).slice(0, nameLength).join('');
+/**
+ * Someone as users.list or users.info gives them, if a message can go to them by their name: an
+ * account that works, as Slack says plainly, never an app, a bot, Slackbot or anyone without a name;
+ * by Slack's id, their names as Slack keeps them and their title.
+ */
+function addressable(member: Record<string, unknown>): Omit<Listed, 'external'> | null {
+  const { id, deleted, is_bot: bot, is_app_user: app, profile, real_name: realName } = member;
+  if (typeof id !== 'string' || !/^[UW][A-Z0-9]{1,40}$/.test(id) || id === 'USLACKBOT') return null;
+  if (deleted !== false || bot === true || app === true) return null;
+  const { display_name: display, real_name: full, title } = (typeof profile === 'object' && profile !== null ? profile : {}) as Record<string, unknown>;
+  const names = { display: typeof display === 'string' ? display : '', full: typeof full === 'string' && full ? full : typeof realName === 'string' ? realName : '' };
+  if (!oneLine(names.display) && !oneLine(names.full)) return null;
+  return { id, ...names, title: typeof title === 'string' ? shortLine(title) || null : null };
+}
+
+/** A name, or a title, on one line, without characters that hide or turn text around, at most so long. */
+const shortLine = (value: string) => Array.from(oneLine(value)).slice(0, nameLength).join('');
+
+/**
+ * Someone by the names the chat shows: the one they chose, or else their full name; and their full
+ * name beside it, where it's another under the fold, or null.
+ */
+function shownOf(one: Pick<Listed, 'display' | 'full'>): { name: string; full: string | null } {
+  const name = shortLine(one.display) || shortLine(one.full);
+  const full = shortLine(one.full);
+  return { name, full: full && folded(full) !== folded(name) ? full : null };
+}
+
+/**
+ * A name as Homing matches it, as someone says it, by voice too: in one Unicode form, compatible
+ * characters as their plain ones, in lower case, without joiners or other characters that hide or
+ * turn text around, with single spaces. Names that are the same under it are one name, so one that
+ * only looks like another is the same name; a letter from another script that looks the same isn't.
+ */
+export const folded = (name: string) => oneLine(oneLine(name.replace(/[\u200c\u200d]/g, '')).normalize('NFKC')).toLowerCase();
 
 /** Where a list goes on, as Slack documents it: only its cursor says there's more. */
 function cursorIn(body: Record<string, unknown>): string | undefined {
@@ -1126,15 +1154,15 @@ type Refusal = Extract<MessageAsked, { refused: string }>;
  * never-read list is withheld. Nothing is written.
  */
 async function toPerson(use: Using, access: Access, asked: ToSend, person: Listed): Promise<MessageAsked | 'withheld'> {
+  const { name, full } = shownOf(person);
   const direct = await directWith(use, person.id);
   if (direct === 'cut') {
     return {
-      refused: `Homing couldn't look through all the user's direct messages in ${asked.from}, as there are more than it lists at once, so it can't tell whether they have one with ${quoted(shownName(person))}. Nothing waits.`,
+      refused: `Homing couldn't look through all the user's direct messages in ${asked.from}, as there are more than it lists at once, so it can't tell whether they have one with ${quoted(name)}. Nothing waits.`,
       refusal: 'not found',
     };
   }
   if (direct && neverReadConversation(direct, access.neverRead)) return 'withheld';
-  const name = shownName(person);
   return {
     message: {
       from: asked.from,
@@ -1143,7 +1171,7 @@ async function toPerson(use: Using, access: Access, asked: ToSend, person: Liste
       thread: null,
       where: { sort: 'direct message', people: [{ name, address: null }] },
       people: 2,
-      person: { id: person.id, name, title: person.title, external: person.external, starts: direct === null },
+      person: { id: person.id, name, full, title: person.title, external: person.external, starts: direct === null },
       answers: null,
       text: asked.text,
     },
@@ -1172,10 +1200,11 @@ async function directWith(use: Using, person: string): Promise<string | null | '
 }
 
 /**
- * Where a name points: a channel the person is in, or someone in the workspace, each by their name
- * exactly as Slack shows it; only a channel with # before it, and only someone with @. Or why Homing
- * won't write there: nothing has that name, or both a channel and someone do, or more than one
- * channel or person shows it, or there are more of either than Homing looks through.
+ * Where a name points: a channel the person is in, by its name exactly as Slack shows it, or someone
+ * in the workspace, by their name under the fold or their id; only a channel with # before it, and
+ * only someone with @. Or why Homing won't write there: nothing has that name, or both a channel and
+ * someone do, or more than one channel or person shows it, or there are more of either than Homing
+ * looks through.
  */
 async function placeNamed(use: Using, name: string, from: string): Promise<{ channel: string } | { person: Listed } | Refusal> {
   const only = name.startsWith('#') ? 'channel' : name.startsWith('@') ? 'person' : undefined;
@@ -1205,27 +1234,29 @@ async function placeNamed(use: Using, name: string, from: string): Promise<{ cha
     return { refused: `The user isn't in a channel called ${shown} in ${from}. Give its name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`, refusal: 'not found' };
   }
   if (only === 'person') {
-    return { refused: `Nobody Homing can write to in ${from} shows the name ${shown}. Give their name exactly as Slack shows it, without characters that hide text. Nothing waits.`, refusal: 'not found' };
+    return { refused: `Nobody Homing can write to in ${from} shows the name ${shown}. Give the name they show in Slack, or their full name. Nothing waits.`, refusal: 'not found' };
   }
   return {
-    refused: `The user isn't in a channel called ${shown} in ${from}, and nobody Homing can write to there shows that name. Give a channel's or a person's name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`,
+    refused: `The user isn't in a channel called ${shown} in ${from}, and nobody Homing can write to there shows that name. Give a channel's name exactly as Slack shows it, without characters that hide text, a person's name as Slack shows it or their full name, or answer a message by its reference. Nothing waits.`,
     refusal: 'not found',
   };
 }
 
 /**
- * Someone in the workspace a message can go to, by the name they chose to show or their full name,
- * exactly as Slack keeps it, or by Slack's id for them, never one that differs by a character that
- * hides or turns text around: or none, or cut when there's nobody by it among more people than Homing
- * looks through; or why Homing won't write to them, as several show that name, which it lists with
- * what tells them apart, or there may be another past those it looked through.
+ * Someone in the workspace a message can go to: by Slack's id for them, first and only; or by the
+ * name they chose to show or their full name, under the fold, so a name that differs only in case,
+ * form or a hidden character is theirs too. Or none, or cut when there's nobody by it among more
+ * people than Homing looks through; or why Homing won't write to them: several show that name, which
+ * it lists with what tells them apart, or with nothing that does, or there may be another past those
+ * it looked through.
  */
 async function personNamed(use: Using, wanted: string, from: string): Promise<Listed | 'none' | 'cut' | Refusal> {
   const { people, cut } = await use.everyone();
-  const names = (one: Listed) => [one.display, one.full].filter(Boolean);
-  const exact = people.filter((one) => one.id === wanted || names(one).includes(wanted));
-  if (!exact.length) return cut ? 'cut' : 'none';
-  const alike = people.filter((one) => !exact.includes(one) && names(one).some((named) => oneLine(named) === oneLine(wanted)));
+  const byId = people.find((one) => one.id === wanted);
+  if (byId) return byId;
+  const name = folded(wanted);
+  const all = name ? people.filter((one) => [one.display, one.full].some((named) => named && folded(named) === name)) : [];
+  if (!all.length) return cut ? 'cut' : 'none';
   const shown = JSON.stringify(oneLine(wanted));
   if (cut) {
     return {
@@ -1233,11 +1264,21 @@ async function personNamed(use: Using, wanted: string, from: string): Promise<Li
       refusal: 'bad input',
     };
   }
-  const all = [...exact, ...alike];
   if (all.length === 1) return all[0];
-  const told = all.map((one) => `- ${addresseeSaid({ name: shownName(one), title: one.title, external: one.external })}${one.title ? '' : ', without a title'}: to "@${one.id}"`);
+  // What the user is told them apart by: their names, title and organization, under the fold, so two that only look different aren't.
+  const told = all.map((one) => {
+    const { name, full } = shownOf(one);
+    return { one, said: { name, full, title: one.title, external: one.external }, by: JSON.stringify([folded(name), folded(full ?? ''), folded(one.title ?? ''), one.external]) };
+  });
+  if (new Set(told.map((one) => one.by)).size < told.length) {
+    return {
+      refused: `${all.length} people in ${from} show the name ${shown}, and some of them have the same name, full name, title and organization, so Homing can't tell them apart: the user can write to them in Slack. Nothing waits.`,
+      refusal: 'bad input',
+    };
+  }
+  const lines = told.map(({ one, said }) => `- ${addresseeSaid(said)}${one.title ? '' : ', without a title'}: to "@${one.id}"`);
   return {
-    refused: `${all.length} people in ${from} show the name ${shown}, so Homing can't tell which one is meant:\n${told.join('\n')}\nAsk the user which one they mean, then write to that one by what follows "to". Nothing waits.`,
+    refused: `${all.length} people in ${from} show the name ${shown}, so Homing can't tell which one is meant:\n${lines.join('\n')}\nAsk the user which one they mean, then write to that one by what follows "to". Nothing waits.`,
     refusal: 'bad input',
   };
 }
@@ -1324,11 +1365,16 @@ function keep<T>(kept: Map<string, T>, shown: string, value: T) {
  * direct message the person has with them now, as the list of their direct messages says, or none
  * yet, which opens nothing. Why it can't go, when Slack says the message it answers is gone, or no
  * longer finds the conversation for the person, or the conversation is on their never-read list, said
- * as it was when they pressed Send, since Homing never checks it again. Slack not answering, or asking
- * Homing to wait, throws, so the message still waits and nothing was posted; so does a token Slack
- * refused, which is renewed and asked again.
+ * as it was when they pressed Send, since Homing never checks it again; so is why it can't go to
+ * someone by their name, as Slack says of them then. Slack not answering, or asking Homing to wait,
+ * throws, so the message still waits and nothing was posted; so does a token Slack refused, which is
+ * renewed and asked again.
  */
 async function newestBefore(use: Using, held: OutgoingMessage, newest: Map<string, Newest>): Promise<string | undefined> {
+  if (held.person) {
+    const gone = await personGone(use, held.person);
+    if (gone) return gone;
+  }
   let last: Newest;
   try {
     let conversation = held.conversation;
@@ -1344,6 +1390,31 @@ async function newestBefore(use: Using, held: OutgoingMessage, newest: Map<strin
     throw error;
   }
   keep(newest, held.shown, last);
+  return undefined;
+}
+
+/**
+ * Why a message can't go to someone by their name any more, as Slack says of them as the person
+ * presses Send, asked then and never from what Homing remembers: their account is gone or deactivated,
+ * Slack no longer shows them, they're not someone Homing writes to, or they show another name, full
+ * name or title than the message showed. Undefined when they're as it showed them.
+ */
+async function personGone(use: Using, person: Addressee): Promise<string | undefined> {
+  const method = 'users.info';
+  let body: Record<string, unknown>;
+  try {
+    body = await use.call(method, { user: person.id });
+  } catch (error) {
+    if (error instanceof SlackRefused && (error.code === 'user_not_found' || error.code === 'user_not_visible')) return `When you pressed Send, Slack no longer showed you ${person.name}, so nothing was sent.`;
+    throw error;
+  }
+  const user = body.user;
+  if (typeof user !== 'object' || user === null || (user as { id?: unknown }).id !== person.id) throw new SlackUnreachable(method);
+  if ((user as { deleted?: unknown }).deleted === true) return `When you pressed Send, ${person.name}’s account in Slack was deactivated, so nothing was sent.`;
+  const now = addressable(user as Record<string, unknown>);
+  if (!now) return `When you pressed Send, Slack no longer said ${person.name} was someone Homing writes to, so nothing was sent.`;
+  const shown = shownOf(now);
+  if (shown.name !== person.name || shown.full !== person.full || now.title !== person.title) return `When you pressed Send, ${person.name} showed another name or title in Slack than this message did, so nothing was sent.`;
   return undefined;
 }
 

@@ -254,13 +254,15 @@ export interface OutgoingMessage {
 
 /**
  * Someone a message goes to by their name, in a direct message, as Homing found them when it was
- * proposed: by the system's id, the name the chat shows, their title, whether they're from another
- * organization, and whether the person had no conversation with them yet, so sending it starts one.
- * Homing opens the conversation only as it's sent, and the system gives the one there is, if any.
+ * proposed: by the system's id, the name the chat shows, their full name where it's another, their
+ * title, whether they're from another organization, and whether the person had no conversation with
+ * them yet, so sending it starts one. Homing opens the conversation only as it's sent, and the system
+ * gives the one there is, if any.
  */
 export interface Addressee {
   id: string;
   name: string;
+  full: string | null;
   title: string | null;
   external: boolean;
   starts: boolean;
@@ -335,9 +337,10 @@ function whereSaid(where: Conversation): string {
   return `in a ${where.sort} with ${inList(where.people.map(nameOf)) || 'nobody else'}`;
 }
 
-/** Someone a message goes to by their name, for an assistant: "Ben Moe" ("Designer"), of another organization. */
-export function addresseeSaid(person: Pick<Addressee, 'name' | 'title' | 'external'>): string {
-  return `${quoted(person.name)}${person.title ? ` (${quoted(person.title)})` : ''}${person.external ? ', of another organization' : ''}`;
+/** Someone a message goes to by their name, for an assistant: "Ben" (full name "Ben Moe", title "Designer"), of another organization. */
+export function addresseeSaid(person: Pick<Addressee, 'name' | 'full' | 'title' | 'external'>): string {
+  const more = [person.full && `full name ${quoted(person.full)}`, person.title && `title ${quoted(person.title)}`].filter(Boolean);
+  return `${quoted(person.name)}${more.length ? ` (${more.join(', ')})` : ''}${person.external ? ', of another organization' : ''}`;
 }
 
 /**
@@ -391,7 +394,7 @@ function messageCard(message: OutgoingMessage) {
     people: message.people,
     answers: message.answers,
     goes: (message.thread === null ? 'conversation' : message.answers?.reply ? 'its thread' : 'under it') as 'conversation' | 'its thread' | 'under it',
-    person: message.person ? { name: message.person.name, title: message.person.title, external: message.person.external, starts: message.person.starts } : null,
+    person: message.person ? { name: message.person.name, full: message.person.full, title: message.person.title, external: message.person.external, starts: message.person.starts } : null,
     text: message.text,
   };
 }
@@ -421,14 +424,14 @@ export function messageAsked(send: MessageCard, assistant: string, zone: string)
 
 /**
  * Where a message goes, as the question says it: "“acme-launch”, a private channel. About 40 people
- * are in it, some from another organization."; or to someone by their name, with their title and
- * where they are: "Ben Moe, Designer, in acme.slack.com. You have no conversation with Ben Moe yet:
- * this starts one."
+ * are in it, some from another organization."; or to someone by their name, with their full name
+ * where it's another, their title and where they are: "Ben (Ben Moe), Designer, in acme.slack.com.
+ * You have no conversation with Ben yet: this starts one."
  */
 function toAsked(send: MessageCard): string {
   const { where, person } = send;
   if (person) {
-    const who = `${person.name}${person.title ? `, ${person.title}` : ''}${person.external ? ', from another organization' : `, in ${send.from}`}`;
+    const who = `${person.name}${person.full ? ` (${person.full})` : ''}${person.title ? `, ${person.title}` : ''}${person.external ? ', from another organization' : `, in ${send.from}`}`;
     return person.starts ? `${who}. You have no conversation with ${person.name} yet: this starts one.` : `your direct message with ${who}.`;
   }
   if (where.sort !== 'channel') return `your ${where.sort} with ${inList(where.people.map(personAsked)) || 'nobody else'}.`;

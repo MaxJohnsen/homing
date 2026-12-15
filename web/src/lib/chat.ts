@@ -28,8 +28,8 @@ export interface MessageSendData extends Sending {
   answers: { by: ChatPerson | null; at: string | null; edited: boolean; reply: boolean; text: string } | null;
   /** Where in the conversation it goes: in the thread under the message it answers, in that message's thread, or outside any thread. */
   goes: 'under it' | 'its thread' | 'conversation';
-  /** For a message to someone by their name: who, their title, whether they're from another organization, and whether it starts your first conversation with them. */
-  person: { name: string; title: string | null; external: boolean; starts: boolean } | null;
+  /** For a message to someone by their name: who, their full name where it's another, their title, whether they're from another organization, and whether it starts your first conversation with them. */
+  person: { name: string; full: string | null; title: string | null; external: boolean; starts: boolean } | null;
   text: string;
 }
 

@@ -1,11 +1,12 @@
 // Issue #192, the maintainer's answers, point 2: Ana, who let Homing act for her in Slack, asks her
 // assistant to send Ben a message, by his name (spec §6, §10). The card shows exactly who, with his
-// title and workspace, and that it starts a conversation with him. Slack is asked only what reading
-// asks until she presses Send: then it opens the direct message and posts once, the post last. A name
-// two people show sends nothing and names both, told apart; an app, a bot, a deactivated account and
-// a name that differs by a hidden character aren't found. An answer lost after the opening is settled
-// by looking in that conversation, never by posting again. Slack is a stand-in that keeps Slack's
-// side of the rules.
+// full name, title and workspace, and that it starts a conversation with him. Slack is asked only what
+// reading asks until she presses Send: then it looks at him again, opens the direct message and posts
+// once, the post last. A name is matched under the fold, as said by voice; a name two people show
+// sends nothing and names both, told apart, or says Homing can't tell them apart; an app, a bot,
+// Slackbot and a deactivated account aren't found. An answer lost after the opening is settled by
+// looking in that conversation, never by posting again. Slack is a stand-in that keeps Slack's side of
+// the rules.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -137,7 +138,7 @@ test('Ana sees on the card that it starts a conversation with Ben Moe, presses S
   assert.match(
     answer.text,
     new RegExp(
-      `^Wrote a message for the user's chat ${address.replace(/\./g, '\\.')}, to "Ben Moe" \\("Product designer"\\), in a new direct message, which sending it starts\\. ` +
+      `^Wrote a message for the user's chat ${address.replace(/\./g, '\\.')}, to "Ben Moe" \\(full name "Benjamin Moe", title "Product designer"\\), in a new direct message, which sending it starts\\. ` +
         `Nothing has been posted: it waits for the user to send it \\(proposal:${id}\\) until [^.]+\\. Homing shows them the exact message in a card here, to send or not\\.`,
     ),
   );
@@ -146,13 +147,13 @@ test('Ana sees on the card that it starts a conversation with Ben Moe, presses S
   assert.deepEqual(changed.sort(), ['users.conversations', 'users.list']);
   assert.equal(directWith(w, w.people.ben), undefined);
 
-  // The card shows exactly who, by name, title and workspace, and that it starts a conversation with him.
+  // The card shows exactly who, by name, full name, title and workspace, and that it starts a conversation with him.
   const card = (await claude.card('approval', { proposal: id })).proposal!;
   const { shown, ...send } = card.send;
   assert.deepEqual(send, {
     what: 'message', from: address, personal: false, link: null, app: 'Slack',
     where: { sort: 'direct message', people: [{ name: 'Ben Moe', address: null }] }, people: 2, answers: null, goes: 'conversation',
-    person: { name: 'Ben Moe', title: 'Product designer', external: false, starts: true },
+    person: { name: 'Ben Moe', full: 'Benjamin Moe', title: 'Product designer', external: false, starts: true },
     text: 'Hi Ben, could you bring the new checkout flow on Thursday?', outcome: null, endedAt: null, problem: null,
   });
   // Home and context say it goes to Ben, and context says a message can go to someone by their name.
@@ -162,7 +163,7 @@ test('Ana sees on the card that it starts a conversation with Ben Moe, presses S
   assert.ok(context.includes('Claude wants to send a message to "Ben Moe", "Hi Ben, could you bring the new checkout flow on Thursday?"'), context);
   assert.ok(context.includes('`act` message.send writes a message there, in a channel by its name, to someone by their name or in answer to a message by its reference'), context);
   const waits = (await claude.call('read', { ref: `proposal:${id}` })).text;
-  assert.ok(waits.includes('to "Ben Moe" ("Product designer"), in a new direct message, which sending it starts'), waits);
+  assert.ok(waits.includes('to "Ben Moe" (full name "Benjamin Moe", title "Product designer"), in a new direct message, which sending it starts'), waits);
   // The page, opened and looked at again, opens nothing either.
   assert.equal((await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal.send.person.starts, true);
   assert.equal(opens(), asked['conversations.open'] ?? 0);
@@ -204,7 +205,7 @@ test('a name two people show sends nothing and names both, told apart, and the u
     failed: true,
     text:
       `2 people in ${w.address} show the name "Ben Moe", so Homing can't tell which one is meant:\n` +
-      `- "Ben Moe" ("Product designer"): to "@${w.people.ben.id}"\n` +
+      `- "Ben Moe" (full name "Benjamin Moe", title "Product designer"): to "@${w.people.ben.id}"\n` +
       `- "Ben Moe", of another organization, without a title: to "@${other.id}"\n` +
       'Ask the user which one they mean, then write to that one by what follows "to". Nothing waits.',
   });
@@ -213,29 +214,104 @@ test('a name two people show sends nothing and names both, told apart, and the u
   // The user meant the one from another organization, which the card says.
   const id = await proposed(w, { to: `@${other.id}`, text: 'Hi Ben.' });
   const card = (await w.claude.card('approval', { proposal: id })).proposal!;
-  assert.deepEqual(card.send.person, { name: 'Ben Moe', title: null, external: true, starts: true });
+  assert.deepEqual(card.send.person, { name: 'Ben Moe', full: null, title: null, external: true, starts: true });
   await w.claude.close();
 });
 
-test('a name with a hidden character, an app, a bot, a deactivated account and someone Slack won’t show aren’t found, and nothing waits', async () => {
+test('an app, a bot, Slackbot, a deactivated account, someone Slack won’t show and the user aren’t found, and nothing waits', async () => {
   const w = await world();
-  slack.person(w.workspace, 'Cara​ Lund');
   slack.person(w.workspace, 'Deploy Bot', { bot: true });
   slack.person(w.workspace, 'Linear', { app: true });
   slack.person(w.workspace, 'Old Ben', { deleted: true });
   slack.person(w.workspace, 'Hidden Hanna', { hidden: true });
   const asked = { ...slack.asked };
-  const nobody = (name: string) => `Nobody Homing can write to in ${w.address} shows the name "${name}". Give their name exactly as Slack shows it, without characters that hide text. Nothing waits.`;
-  assert.deepEqual(await w.claude.send({ to: '@Ben​ Moe', text: 'Hi.' }), { failed: true, text: nobody('Ben Moe') });
-  for (const name of ['Deploy Bot', 'Linear', 'Old Ben', 'Hidden Hanna', 'Ana Berg']) assert.deepEqual(await w.claude.send({ to: `@${name}`, text: 'Hi.' }), { failed: true, text: nobody(name) });
+  const nobody = (name: string) => `Nobody Homing can write to in ${w.address} shows the name "${name}". Give the name they show in Slack, or their full name. Nothing waits.`;
+  // Slack lists Slackbot among the workspace's people, and doesn't call it a bot.
+  for (const name of ['Deploy Bot', 'Linear', 'Old Ben', 'Hidden Hanna', 'Ana Berg', 'Slackbot', 'USLACKBOT']) assert.deepEqual(await w.claude.send({ to: `@${name}`, text: 'Hi.' }), { failed: true, text: nobody(name) });
   // Without @, the same, and nor is a channel by that name.
-  assert.equal((await w.claude.send({ to: 'Old Ben', text: 'Hi.' })).text, `The user isn't in a channel called "Old Ben" in ${w.address}, and nobody Homing can write to there shows that name. Give a channel's or a person's name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`);
-  // Cara's name, which another shows with a hidden character, is two people.
-  assert.match((await w.claude.send({ to: 'Cara Lund', text: 'Hi.' })).text, /^2 people in .+ show the name "Cara Lund"/);
-  // Ben is found by his full name too.
-  assert.ok(proposalIn((await w.claude.send({ to: 'Benjamin Moe', text: 'Hi.' })).text));
+  assert.equal((await w.claude.send({ to: 'Old Ben', text: 'Hi.' })).text, `The user isn't in a channel called "Old Ben" in ${w.address}, and nobody Homing can write to there shows that name. Give a channel's name exactly as Slack shows it, without characters that hide text, a person's name as Slack shows it or their full name, or answer a message by its reference. Nothing waits.`);
   assert.equal(opens(), asked['conversations.open'] ?? 0);
-  assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 1);
+  assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
+  await w.claude.close();
+});
+
+test('a name is matched as said, in any case, form or with hidden characters, and the names that are then the same are several', async () => {
+  const w = await world();
+  const lower = slack.person(w.workspace, 'ben', { realName: 'Ben Lund' });
+  const upper = slack.person(w.workspace, 'Ben', { realName: 'Ben Berg' });
+  const composed = slack.person(w.workspace, 'José Ruiz', { title: 'Chef' });
+  const decomposed = slack.person(w.workspace, 'José Ruiz');
+  slack.person(w.workspace, 'Cara‍ Lund');
+  const asked = { ...slack.asked };
+  // As an assistant writes what the user said: "ben moe" is the one Ben Moe, and so is his name with a hidden character in it, and his full name.
+  for (const to of ['ben moe', '@BEN  MOE', 'Ben​ Moe', 'benjamin moe']) {
+    const card = (await w.claude.card('approval', { proposal: await proposed(w, { to, text: 'Hi.' }) })).proposal!;
+    assert.equal(card.send.person.name, 'Ben Moe', to);
+  }
+  // "ben" and "Ben" are the same name, so either is several.
+  for (const to of ['ben', 'Ben']) {
+    assert.deepEqual(await w.claude.send({ to, text: 'Hi.' }), {
+      failed: true,
+      text:
+        `2 people in ${w.address} show the name "${to}", so Homing can't tell which one is meant:\n` +
+        `- "ben" (full name "Ben Lund"), without a title: to "@${lower.id}"\n` +
+        `- "Ben" (full name "Ben Berg"), without a title: to "@${upper.id}"\n` +
+        'Ask the user which one they mean, then write to that one by what follows "to". Nothing waits.',
+    });
+  }
+  // José Ruiz, composed or not, is one name, shown by two people.
+  for (const to of ['José Ruiz', 'José Ruiz', 'josé ruiz']) {
+    assert.deepEqual(await w.claude.send({ to, text: 'Hi.' }), {
+      failed: true,
+      text:
+        `2 people in ${w.address} show the name "${to}", so Homing can't tell which one is meant:\n` +
+        `- "José Ruiz" (title "Chef"): to "@${composed.id}"\n` +
+        `- "José Ruiz", without a title: to "@${decomposed.id}"\n` +
+        'Ask the user which one they mean, then write to that one by what follows "to". Nothing waits.',
+    });
+  }
+  // Cara Lund and Cara Lund with a joiner are one name, and nothing else tells them apart.
+  for (const to of ['Cara Lund', 'Cara‍ Lund']) {
+    assert.deepEqual(await w.claude.send({ to, text: 'Hi.' }), {
+      failed: true,
+      text: `2 people in ${w.address} show the name "${to}", and some of them have the same name, full name, title and organization, so Homing can't tell them apart: the user can write to them in Slack. Nothing waits.`,
+    });
+  }
+  assert.equal(opens(), asked['conversations.open'] ?? 0);
+  assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 4);
+  await w.claude.close();
+});
+
+test('people who show the same name are told apart by their full names, or Homing says it can’t tell them apart; and the card shows a full name that differs', async () => {
+  const w = await world();
+  slack.person(w.workspace, 'Sam');
+  slack.person(w.workspace, 'Sam');
+  const holm = slack.person(w.workspace, 'Alex', { realName: 'Alex Holm' });
+  const berg = slack.person(w.workspace, 'Alex', { realName: 'Alex Berg' });
+  const kim = slack.person(w.workspace, 'Kim', { realName: 'Kim Berg' });
+  // Two "Sam"s, without a title, are the same in everything Homing can show, so it offers no one to choose.
+  const sams = await w.claude.send({ to: 'Sam', text: 'Hi.' });
+  assert.deepEqual(sams, {
+    failed: true,
+    text: `2 people in ${w.address} show the name "Sam", and some of them have the same name, full name, title and organization, so Homing can't tell them apart: the user can write to them in Slack. Nothing waits.`,
+  });
+  // Two "Alex"s are told apart by their full names.
+  assert.deepEqual(await w.claude.send({ to: 'Alex', text: 'Hi.' }), {
+    failed: true,
+    text:
+      `2 people in ${w.address} show the name "Alex", so Homing can't tell which one is meant:\n` +
+      `- "Alex" (full name "Alex Holm"), without a title: to "@${holm.id}"\n` +
+      `- "Alex" (full name "Alex Berg"), without a title: to "@${berg.id}"\n` +
+      'Ask the user which one they mean, then write to that one by what follows "to". Nothing waits.',
+  });
+  // Kim's card, page and `read` show her full name beside the name she shows.
+  const id = await proposed(w, { to: 'Kim', text: 'Hi Kim.' });
+  const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+  assert.deepEqual(card.send.person, { name: 'Kim', full: 'Kim Berg', title: null, external: false, starts: true });
+  assert.deepEqual((await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal.send.person, card.send.person);
+  assert.ok((await w.claude.call('read', { ref: `proposal:${id}` })).text.includes('to "Kim" (full name "Kim Berg"), in a new direct message'));
+  assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+  assert.deepEqual(anasIn(w, directWith(w, kim)!).map((raw) => raw.text), ['Hi Kim.']);
   await w.claude.close();
 });
 
@@ -324,12 +400,82 @@ test('Slack refusing to open the conversation, or not answering, posts nothing a
   slack.refuse(w.workspace, 'conversations.open', 'fatal_error', { once: true });
   const one = await sendOnCard(w, unanswered);
   assert.deepEqual([one.proposal!.send.outcome, one.proposal!.send.problem], ['refused', 'Slack didn’t open the conversation with them, so it wasn’t posted']);
-  w.people.cara.deleted = true;
+  // Deactivated just after Homing looked at her as Ana pressed Send.
+  slack.refuse(w.workspace, 'conversations.open', 'user_disabled', { once: true });
   const two = await sendOnCard(w, gone);
   assert.deepEqual([two.proposal!.send.outcome, two.proposal!.send.problem], ['refused', 'that person’s account is deactivated']);
   assert.equal(posts(), before);
   assert.deepEqual([directWith(w, w.people.ben), directWith(w, w.people.cara)], [undefined, undefined]);
+  await w.claude.close();
+});
+
+test('Slack answering the opening with a conversation with someone else posts nothing there', async () => {
+  const w = await world();
+  const cara = slack.direct(w.people.ana, w.people.cara);
+  const id = await proposed(w, { to: 'Ben Moe', text: 'Only for Ben.' });
+  const before = posts();
+  slack.openNextAs = cara;
+  const sent = await sendOnCard(w, id);
+  assert.deepEqual([sent.proposal!.send.outcome, sent.proposal!.send.problem], ['refused', 'Slack didn’t open the conversation with them, so it wasn’t posted']);
+  assert.equal(posts(), before);
+  assert.deepEqual(anasIn(w, cara), []);
+  assert.equal(directWith(w, w.people.ben), undefined);
+  await w.claude.close();
+});
+
+test('Send looks at the person again: Ben renamed or deactivated since it was proposed sends nothing, and it waits only to be declined', async () => {
+  const w = await world();
+  const [renamed, deactivated] = [await proposed(w, { to: 'Ben Moe', text: 'Renamed.' }), await proposed(w, { to: 'Cara Lund', text: 'Deactivated.' })];
+  w.people.ben.displayName = 'Benny';
+  w.people.cara.deleted = true;
+  for (const [id, said] of [
+    [renamed, 'When you pressed Send, Ben Moe showed another name or title in Slack than this message did, so nothing was sent.'],
+    [deactivated, 'When you pressed Send, Cara Lund’s account in Slack was deactivated, so nothing was sent.'],
+  ]) {
+    const asked = { ...slack.asked };
+    const people = slack.asked['users.list'];
+    const sent = await w.claude.card('decide', { proposal: id, approve: true, shown: (await w.claude.card('approval', { proposal: id })).proposal!.send.shown });
+    assert.deepEqual([sent.failed, sent.text], [true, said]);
+    assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: said });
+    // Slack was asked about them once, directly, and nothing was opened or posted.
+    assert.equal(slack.asked['users.info'], (asked['users.info'] ?? 0) + 1);
+    assert.equal(slack.asked['users.list'], people);
+    for (const method of ['conversations.open', 'chat.postMessage']) assert.equal(slack.asked[method] ?? 0, asked[method] ?? 0, method);
+    const read = (await w.claude.call('read', { ref: `proposal:${id}` })).text;
+    assert.ok(read.includes(`It can't be sent: ${said} It waits for the user only to decline it, until `) && read.includes('Nothing has been sent. If the user still wants it sent, propose it again.'), read);
+  }
+  assert.deepEqual([directWith(w, w.people.ben), directWith(w, w.people.cara)], [undefined, undefined]);
   w.people.cara.deleted = false;
+  await w.claude.close();
+});
+
+test('with more people than Homing looks through, a name before or past the cut and an id past it find nobody, and a channel by its name is found', async () => {
+  const w = await world();
+  // Ten pages of two: Slackbot, Ana, Cara, Ben and sixteen more, and then Lars.
+  slack.peoplePage = 2;
+  try {
+    for (let n = 1; n <= 16; n++) slack.person(w.workspace, `Person ${n}`);
+    const lars = slack.person(w.workspace, 'Lars Late');
+    slack.channel(w.workspace, 'launch', [w.people.ana, w.people.cara]);
+    const asked = { ...slack.asked };
+    assert.deepEqual(await w.claude.send({ to: 'Ben Moe', text: 'Hi.' }), {
+      failed: true,
+      text: `Homing couldn't look through everyone in ${w.address}, as there are more people than it lists at once, so it can't tell that only one shows the name "Ben Moe". Nothing waits.`,
+    });
+    for (const to of ['Lars Late', `@${lars.id}`]) {
+      assert.deepEqual(await w.claude.send({ to, text: 'Hi.' }), {
+        failed: true,
+        text: `Homing couldn't look through everyone in ${w.address}, as there are more people than it lists at once, so it can't tell who shows the name "${to.replace(/^@/, '')}", or that only one does. Nothing waits.`,
+      });
+    }
+    // Ten pages, read once.
+    assert.equal(slack.asked['users.list'], (asked['users.list'] ?? 0) + 10);
+    assert.equal((await w.claude.card('approval', { proposal: await proposed(w, { to: 'launch', text: 'Hi all.' }) })).proposal!.send.where.name, 'launch');
+    // An id is only ever one person's.
+    assert.equal((await w.claude.card('approval', { proposal: await proposed(w, { to: `@${w.people.ben.id}`, text: 'Hi.' }) })).proposal!.send.person.name, 'Ben Moe');
+  } finally {
+    slack.peoplePage = 999;
+  }
   await w.claude.close();
 });
 
@@ -360,7 +506,7 @@ test('Ben, whose direct message with Ana is on her never-read list, is refused b
   await w.claude.close();
 });
 
-test('the question in the conversation says who, and that it starts a conversation with them', async () => {
+test('the question in the conversation says who, by their full name too, and that it starts a conversation with them', async () => {
   const w = await world();
   const code = await assistantOf(w.ana, { capabilities: { elicitation: { form: {} } }, versionNegotiation: { mode: 'auto' } }, 'claude-code');
   const asked: string[] = [];
@@ -372,7 +518,7 @@ test('the question in the conversation says who, and that it starts a conversati
   assert.deepEqual(asked, [[
     `Send this message as you in ${w.address}?`,
     'Claude wrote it for you as a new message.',
-    `To: Ben Moe, Product designer, in ${w.address}. You have no conversation with Ben Moe yet: this starts one.`,
+    `To: Ben Moe (Benjamin Moe), Product designer, in ${w.address}. You have no conversation with Ben Moe yet: this starts one.`,
     'Its text:\n> Hi Ben.',
     'It isn’t in Slack until you send it.',
     'Only you can send it, and Claude can’t do it for you. It goes once, exactly as shown.',

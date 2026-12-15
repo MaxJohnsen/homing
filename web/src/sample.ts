@@ -1054,11 +1054,11 @@ export const directMessageProposal: ProposalData = {
   id: 'send-direct-message',
   send: {
     ...sampleSlackSend,
-    where: { sort: 'direct message', people: [{ name: 'Ben Moe', address: null }] },
+    where: { sort: 'direct message', people: [{ name: 'Ben', address: null }] },
     people: 2,
     answers: null,
     goes: 'conversation',
-    person: { name: 'Ben Moe', title: 'Product designer', external: false, starts: true },
+    person: { name: 'Ben', full: 'Ben Moe', title: 'Product designer', external: false, starts: true },
     text: 'Hi Ben, the Northwind design review moved to Thursday 19 December, 10:00. Could you bring the new checkout flow?',
   },
 };

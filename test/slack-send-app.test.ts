@@ -452,7 +452,7 @@ test('a name that differs by a hidden character, two that look the same, and a c
   slack.channel(w.workspace, 'board', [w.people.cara]);
   const asked = { ...slack.asked };
   const notIn = (name: string) =>
-    `The user isn't in a channel called "${name}" in ${w.address}, and nobody Homing can write to there shows that name. Give a channel's or a person's name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`;
+    `The user isn't in a channel called "${name}" in ${w.address}, and nobody Homing can write to there shows that name. Give a channel's name exactly as Slack shows it, without characters that hide text, a person's name as Slack shows it or their full name, or answer a message by its reference. Nothing waits.`;
   assert.deepEqual(await w.claude.send({ to: 'acme-ops', text: 'Hi.' }), { failed: true, text: notIn('acme-ops') });
   assert.deepEqual(await w.claude.send({ to: 'acme\u200b-launch', text: 'Hi.' }), { failed: true, text: notIn('acme-launch') });
   assert.deepEqual(await w.claude.send({ to: 'board', text: 'Hi.' }), { failed: true, text: notIn('board') });

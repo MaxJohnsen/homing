@@ -97,14 +97,15 @@ function MessageShown({ send, settled = false }: { send: MessageSendData; settle
 }
 
 /**
- * Someone a message goes to by their name, each word from outside isolated: "Ben Moe, Designer, in
- * acme.slack.com. You have no conversation with Ben Moe yet: this starts one.", or "Your direct
- * message with Ben Moe, Designer, from another organization."
+ * Someone a message goes to by their name, with their full name where it's another, each word from
+ * outside isolated: "Ben (Ben Moe), Designer, in acme.slack.com. You have no conversation with Ben
+ * yet: this starts one.", or "Your direct message with Ben Moe, Designer, from another organization."
  */
 function PersonShown({ send, person }: { send: MessageSendData; person: NonNullable<MessageSendData['person']> }) {
   const who = (
     <>
       <bdi>{person.name}</bdi>
+      {person.full && <> (<bdi>{person.full}</bdi>)</>}
       {person.title && <>, <bdi>{person.title}</bdi></>}
       {person.external ? ', from another organization' : <>, in <bdi>{send.from}</bdi></>}
     </>

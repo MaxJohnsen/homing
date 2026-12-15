@@ -525,7 +525,7 @@ const messageSendInput = z.strictObject({
   chat: text().max(320).optional().describe("The chat's address, as `context` gives it, such as acme.slack.com. Leave it out when the user has one, or when to is a message's reference"),
   to: text().max(500).describe(
     "Where it goes: a message's reference, as `read` gives it, to answer that message, in its thread in a channel; a channel the user is in, by its name exactly as the chat shows it, to post there outside any thread; " +
-      'or someone, by their name exactly as the chat shows it, to write to them in a direct message, which sending it starts if they have none. Put # before a channel or @ before a person when both have the name',
+      'or someone, by the name the chat shows for them or their full name, in any case, to write to them in a direct message, which sending it starts if they have none. Put # before a channel or @ before a person when both have the name',
   ),
   // Never trimmed: what the user approves is exactly what goes.
   text: z.string().max(50_000).describe(

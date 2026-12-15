@@ -68,8 +68,10 @@
 //
 // Opening a direct message, with conversations.open and im:write, gives the
 // one two people have, or starts one, which both then list; it refuses someone
-// it doesn't know, can't show or who is deactivated. The workspace's list of
-// people holds deactivated accounts, bots and apps' users too, as Slack's does.
+// it doesn't know, can't show or who is deactivated. A test can have its next
+// answer give another conversation. The workspace's list of people holds
+// deactivated accounts, bots, apps' users and Slackbot too, as Slack's does,
+// Slackbot as USLACKBOT and not a bot; a test can lower how many a page holds.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -242,6 +244,10 @@ export class SlackStandIn {
   private readonly refusals = new Map<string, { error: string; once: boolean }>();
   /** The direct messages conversations.open started, by id, in order. */
   readonly opened: string[] = [];
+  /** A conversation the next conversations.open answers with, whoever it was asked for. */
+  openNextAs?: string;
+  /** The most a page of the workspace's list of people holds, which a test can lower. */
+  peoplePage = 999;
   /** Posts it stored, in order, with who posted, where, and what they notified: mentions and @channel, @here or @everyone. */
   readonly posted: { conversation: string; ts: string; text: string; notified: string[] }[] = [];
   /** What a conversation, or a thread in one by `<conversation> <ts>`, forbids posting. */
@@ -686,6 +692,9 @@ export class SlackStandIn {
     if (other.id === me.id) return { ok: false, error: 'not_enough_users' };
     if (other.hidden) return { ok: false, error: 'user_not_visible' };
     if (other.deleted) return { ok: false, error: 'user_disabled' };
+    const instead = this.openNextAs && this.conversations.get(this.openNextAs);
+    this.openNextAs = undefined;
+    if (instead) return { ok: true, no_op: true, already_open: true, channel: { ...conversationOf(instead), user: [...instead.members].find((id) => id !== me.id) ?? me.id, is_open: true } };
     const existing = [...this.conversations.values()].find((one) => one.sort === 'im' && one.members.has(me.id) && one.members.has(other.id));
     const id = existing?.id ?? this.direct(me, other);
     if (!existing) this.opened.push(id);
@@ -737,8 +746,9 @@ export class SlackStandIn {
       }
       case 'users.list': {
         if (!has('users:read')) return missing('users:read');
-        const everyone = [...this.people.values()].filter((one) => one.workspace.id === me.workspace.id && !one.hidden);
-        return this.page('members', everyone, args, userOf);
+        const everyone: (Person | 'slackbot')[] = ['slackbot', ...[...this.people.values()].filter((one) => one.workspace.id === me.workspace.id && !one.hidden)];
+        const limit = String(Math.min(Number(args.limit) || 100, this.peoplePage));
+        return this.page('members', everyone, { ...args, limit }, (one) => (one === 'slackbot' ? slackbotIn(me.workspace) : userOf(one)));
       }
       case 'users.conversations': {
         const types = (args.types ?? 'public_channel').split(',');
@@ -896,6 +906,11 @@ const defaultManifest = [
 function inbound(text: string): string {
   const linked = text.replace(/<[^<>]*>|(https?:\/\/[^\s<>]+)/g, (whole: string, link: string | undefined) => (link ? `<${link}>` : whole));
   return linked.replace(/\p{Extended_Pictographic}(?:\ufe0f)?/gu, (emoji) => `:${emojiNames[emoji.replace('\ufe0f', '')] ?? 'emoji'}:`);
+}
+
+/** Slackbot as Slack lists it in a workspace's people: USLACKBOT, which Slack doesn't call a bot. */
+function slackbotIn(workspace: Workspace): Record<string, unknown> {
+  return { id: 'USLACKBOT', team_id: workspace.id, name: 'slackbot', deleted: false, real_name: 'Slackbot', is_bot: false, is_app_user: false, profile: { real_name: 'Slackbot', display_name: 'Slackbot' } };
 }
 
 /** Someone as users.info gives them: only what their profile has, and, for someone of another organization, little. */

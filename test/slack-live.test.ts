@@ -64,8 +64,8 @@ test('the live check answers each question, and prints no name, id, word of a me
     'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
     'assistant.search.context: unknown_method',
     'todos.list: unknown_method',
-    'users.list: 3 on its first page of 200; next_cursor set: no; you among them: yes',
-    'users.list: deleted given: 3, true: 0; is_bot given: 3, true: 0; is_app_user true: 0; Slackbot listed: no',
+    'users.list: 4 on its first page of 200; next_cursor set: no; you among them: yes',
+    'users.list: deleted given: 4, true: 0; is_bot given: 4, true: 0; is_app_user true: 0; Slackbot listed: yes',
     'users.list: is_stranger true: 0; another team_id than yours: 0; enterprise_user given: 0; profile.title given: 0, not empty: 0',
     "users.conversations with direct messages: each says is_im: yes; each says who it's with: 1 of 1",
   ]) {
