@@ -196,7 +196,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
     what: 'message', from: address, personal: false, link: null, app: 'Slack',
     where: { sort: 'channel', name: 'acme-launch', private: true, shared: true }, people: 40,
     answers: { by: { name: 'Cara Lund', address: null }, at: new Date(Number(review.split('.')[0]) * 1000).toISOString(), edited: true, reply: false, text: 'Review moved to 19 December. Can everyone make it?' },
-    goes: 'under it', text: 'Thanks Cara, the 19th works for me.', draft: null, outcome: null, endedAt: null, problem: null,
+    goes: 'under it', person: null, text: 'Thanks Cara, the 19th works for me.', draft: null, outcome: null, endedAt: null, problem: null,
   });
   // Home lists it by where it goes, with its text, and so does context.
   const [waiting] = (await w.ana.browser.json('/api/waiting')).body.waiting;
@@ -206,7 +206,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
   // Reading it while it waits shows its text, set apart, as the card does, so a later conversation knows what waits.
   const waits = (await claude.call('read', { ref: `proposal:${id}` })).text;
   assert.ok(waits.includes('\n\nIts text:\n> Thanks Cara, the 19th works for me.\n\nproposal:'), waits);
-  assert.ok(context.includes('`act` message.send writes a message there, in a channel by its name or in answer to a message by its reference, which the user sends only by approving it on a card'), context);
+  assert.ok(context.includes('`act` message.send writes a message there, in a channel by its name, to someone by their name or in answer to a message by its reference, which the user sends only by approving it on a card'), context);
 
   // Send posts it once, as Ana, in Cara's thread.
   const sent = await sendOnCard(w, id);
@@ -462,10 +462,16 @@ test('a name that differs by a hidden character, two that look the same, and a c
   slack.channel(w.workspace, 'de\u200bsign', [w.people.ana]);
   slack.channel(w.workspace, 'board', [w.people.cara]);
   const asked = { ...slack.asked };
-  const notIn = (name: string) => `The user isn't in a channel called "${name}" in ${w.address}. Give its name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`;
+  const notIn = (name: string) =>
+    `The user isn't in a channel called "${name}" in ${w.address}, and nobody Homing can write to there shows that name. Give a channel's name exactly as Slack shows it, without characters that hide text, a person's name as Slack shows it or their full name, or answer a message by its reference. Nothing waits.`;
   assert.deepEqual(await w.claude.send({ to: 'acme-ops', text: 'Hi.' }), { failed: true, text: notIn('acme-ops') });
   assert.deepEqual(await w.claude.send({ to: 'acme\u200b-launch', text: 'Hi.' }), { failed: true, text: notIn('acme-launch') });
   assert.deepEqual(await w.claude.send({ to: 'board', text: 'Hi.' }), { failed: true, text: notIn('board') });
+  // With its #, only a channel.
+  assert.deepEqual(await w.claude.send({ to: '#board', text: 'Hi.' }), {
+    failed: true,
+    text: `The user isn't in a channel called "board" in ${w.address}. Give its name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`,
+  });
   assert.deepEqual(await w.claude.send({ to: 'design', text: 'Hi.' }), {
     failed: true,
     text: `More than one channel the user is in in ${w.address} shows the name "design", so Homing can't tell which one is meant. Answer a message there by its reference instead. Nothing waits.`,

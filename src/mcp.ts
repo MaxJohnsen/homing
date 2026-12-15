@@ -524,13 +524,14 @@ const documentKeepInput = z.strictObject({
 const messageSendInput = z.strictObject({
   chat: text().max(320).optional().describe("The chat's address, as `context` gives it, such as acme.slack.com. Leave it out when the user has one, or when to is a message's reference"),
   to: text().max(500).describe(
-    "Where it goes: a message's reference, as `read` gives it, to answer that message, in its thread in a channel; or a channel the user is in, by its name exactly as the chat shows it, to post there outside any thread",
+    "Where it goes: a message's reference, as `read` gives it, to answer that message, in its thread in a channel; a channel the user is in, by its name exactly as the chat shows it, to post there outside any thread; " +
+      'or someone, by the name the chat shows for them or their full name, in any case, to write to them in a direct message, which sending it starts if they have none. Put # before a channel or @ before a person when both have the name',
   ),
   // Never trimmed: what the user approves is exactly what goes.
   text: z.string().max(50_000).describe(
     "What it says, as plain text, exactly as it goes, at most 4,000 characters. It mentions nobody: write names as plain text. The chat's own marks, such as *bold*, show as the chat shows them",
   ),
-}).describe("For message.send: a message as the user, in a channel or in answer to a message. Only the user sends it, on a card, never you. To change one that waits for the user, withdraw it and write it again");
+}).describe("For message.send: a message as the user, in a channel, to someone or in answer to a message. Only the user sends it, on a card, never you. To change one that waits for the user, withdraw it and write it again");
 
 const serviceRunInput = z.strictObject({
   tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
@@ -4591,7 +4592,7 @@ const actionsSaid: Record<string, string> = {
  * it does, as context says it after that, once the system allows sending there.
  */
 const sendingSaid: Record<string, string> = {
-  chat: '`act` message.send writes a message there, in a channel by its name or in answer to a message by its reference, which the user sends only by approving it on a card',
+  chat: '`act` message.send writes a message there, in a channel by its name, to someone by their name or in answer to a message by its reference, which the user sends only by approving it on a card',
 };
 
 /** What a kind of place is reached through, as context says it after the place's name, where that's more than its connection. */
@@ -5004,8 +5005,8 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
 
 /**
  * Writes a message for the user's chat as a proposal they approve (spec §6), asking the chat only what
- * reading asks, and posting nothing: in a channel they're in, by its name, or in answer to a message
- * by its reference, where an answer goes. Text Homing doesn't write is refused before the chat is
+ * reading asks, and posting nothing: in a channel they're in, by its name, to someone by their name,
+ * or in answer to a message by its reference, where an answer goes. Text Homing doesn't write is refused before the chat is
  * asked anything, and then nothing waits.
  */
 async function messageAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
@@ -5025,7 +5026,7 @@ async function messageAction(broker: Broker, principal: AgentPrincipal, links: L
       const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'chat', 'send', asked.chat));
       if ('refused' in found) return refusedWith(found.refused, found.refusal);
       place = found;
-      to = { channel: asked.to };
+      to = { name: asked.to };
     }
     // Recorded as reading: nothing is written there before the user sends it.
     const acted = await actIn<ToSend, MessageAsked | 'withheld'>(broker, principal, place, 'send', { to, text, from: place.address }, 'read');

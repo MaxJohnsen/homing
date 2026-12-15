@@ -83,7 +83,9 @@ function MessageShown({ send, settled = false }: { send: MessageSendData; settle
         <div className="flex flex-col gap-0.5">
           <dt className="text-sm text-muted-foreground">To</dt>
           <dd className="min-w-0 text-base break-words">
-            {where.sort === 'channel' ? (
+            {send.person ? (
+              <PersonShown send={send} person={send.person} />
+            ) : where.sort === 'channel' ? (
               <>{where.name === null ? 'A channel without a name' : <>“<bdi>{where.name}</bdi>”, a {where.private ? 'private ' : ''}channel</>}.{count && ` ${count}`}</>
             ) : (
               <>Your {where.sort} with {people(where.people)}.</>
@@ -101,12 +103,33 @@ function MessageShown({ send, settled = false }: { send: MessageSendData; settle
           </div>
         )}
       </dl>
-      <p className="text-sm text-muted-foreground">{goes(send)}</p>
+      {!send.person && <p className="text-sm text-muted-foreground">{goes(send)}</p>}
       <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
         <figcaption className="text-sm text-muted-foreground">Its text</figcaption>
         <blockquote className="max-w-prose text-base leading-relaxed break-words whitespace-pre-wrap [unicode-bidi:isolate]">{send.text}</blockquote>
       </figure>
     </div>
+  );
+}
+
+/**
+ * Someone a message goes to by their name, with their full name where it's another, each word from
+ * outside isolated: "Ben (Ben Moe), Designer, in acme.slack.com. You have no conversation with Ben
+ * yet: this starts one.", or "Your direct message with Ben Moe, Designer, from another organization."
+ */
+function PersonShown({ send, person }: { send: MessageSendData; person: NonNullable<MessageSendData['person']> }) {
+  const who = (
+    <>
+      <bdi>{person.name}</bdi>
+      {person.full && <> (<bdi>{person.full}</bdi>)</>}
+      {person.title && <>, <bdi>{person.title}</bdi></>}
+      {person.external ? ', from another organization' : <>, in <bdi>{send.from}</bdi></>}
+    </>
+  );
+  return person.starts ? (
+    <>{who}. You have no conversation with <bdi>{person.name}</bdi> yet: this starts one.</>
+  ) : (
+    <>Your direct message with {who}.</>
   );
 }
 

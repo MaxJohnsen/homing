@@ -233,24 +233,43 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
  * A message an assistant writes in the person's chat, as a send proposal holds it (spec §6): the chat
  * it goes from, by its address, and the system's own app, by its name, where the person finds it;
  * where it goes, by the system's ids for the conversation and for the thread it goes in, if any, and
- * as Homing words the conversation, with how many people are in it, where the system said; the
+ * as Homing words the conversation, with how many people are in it, where the system said; for a
+ * message to someone by their name, who, and the conversation is null while they have none yet; the
  * message it answers, as Homing read it, if it answers one; its text, exactly as it goes; what
  * sending it checks it against; when it was proposed; and the newest message where it goes then, by
- * the system's id, which tells what came there since, by the system's own clock. A message proposed
- * before Homing kept that has none, and can't be checked.
+ * the system's id, which tells what came there since, by the system's own clock: none in a direct
+ * message there was none of yet, where everything came since. A message proposed before Homing kept
+ * that has none either, and can't be checked.
  */
 export interface OutgoingMessage {
   from: string;
   app: string;
-  conversation: string;
+  conversation: string | null;
   thread: string | null;
   where: Conversation;
   people: number | null;
+  person?: Addressee;
   answers: Answered | null;
   text: string;
   shown: string;
   at: string;
   newest?: string;
+}
+
+/**
+ * Someone a message goes to by their name, in a direct message, as Homing found them when it was
+ * proposed: by the system's id, the name the chat shows, their full name where it's another, their
+ * title, whether they're from another organization, and whether the person had no conversation with
+ * them yet, so sending it starts one. Homing opens the conversation only as it's sent, and the system
+ * gives the one there is, if any.
+ */
+export interface Addressee {
+  id: string;
+  name: string;
+  full: string | null;
+  title: string | null;
+  external: boolean;
+  starts: boolean;
 }
 
 /**
@@ -328,13 +347,21 @@ function whereSaid(where: Conversation): string {
   return `in a ${where.sort} with ${inList(where.people.map(nameOf)) || 'nobody else'}`;
 }
 
+/** Someone a message goes to by their name, for an assistant: "Ben" (full name "Ben Moe", title "Designer"), of another organization. */
+export function addresseeSaid(person: Pick<Addressee, 'name' | 'full' | 'title' | 'external'>): string {
+  const more = [person.full && `full name ${quoted(person.full)}`, person.title && `title ${quoted(person.title)}`].filter(Boolean);
+  return `${quoted(person.name)}${more.length ? ` (${more.join(', ')})` : ''}${person.external ? ', of another organization' : ''}`;
+}
+
 /**
- * Where a message waiting to be sent goes, for an assistant: the conversation, and the thread under
- * the message it answers, or in that message's thread, or outside any thread, with when that message
- * was written, in the answer's time zone.
+ * Where a message waiting to be sent goes, for an assistant: to someone by their name, in a new
+ * direct message or the one they have; or the conversation, and the thread under the message it
+ * answers, or in that message's thread, or outside any thread, with when that message was written,
+ * in the answer's time zone.
  */
 export function messageGoes(message: OutgoingMessage): string {
-  const { answers } = message;
+  const { answers, person } = message;
+  if (person) return `to ${addresseeSaid(person)}, ${person.starts ? 'in a new direct message, which sending it starts' : 'in the direct message the user has with them'}`;
   const of = answers && `${nameOf(answers.by)}'s message${answers.at ? ` of ${when(new Date(answers.at))}` : ''}`;
   const thread = !answers ? ', outside any thread' : message.thread === null ? `, in answer to ${of}, outside any thread` : answers.reply ? `, in the thread of ${of}` : `, in the thread under ${of}`;
   return `${whereSaid(message.where)}${thread}`;
@@ -353,8 +380,8 @@ export function messageWords(message: OutgoingMessage): SendWords {
   const answeredOver = "the message it answers was changed or deleted since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.";
   return {
     card: (draft) => messageCard(message, draft),
-    // Proposed before Homing kept the newest message where it goes, there's nothing to tell what came since by.
-    unchecked: message.newest ? undefined : 'Homing can’t check this message any more, so it won’t send it. Ask your assistant to write it again.',
+    // Proposed before Homing kept the newest message where it goes, there's nothing to tell what came since by, but in a direct message there was none of.
+    unchecked: message.newest || message.conversation === null ? undefined : 'Homing can’t check this message any more, so it won’t send it. Ask your assistant to write it again.',
     taken: { sent: 'You wrote there yourself, so Homing won’t send it.', kept: answered, gone: answered },
     takenOver: {
       sent: "the user wrote there themselves since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.",
@@ -400,6 +427,7 @@ function messageCard(message: OutgoingMessage, draft: Unsent | null) {
     // What it's checked against stays with the proposal.
     answers: message.answers && { by: message.answers.by, at: message.answers.at, edited: message.answers.edited, reply: message.answers.reply, text: message.answers.text },
     goes: (message.thread === null ? 'conversation' : message.answers?.reply ? 'its thread' : 'under it') as 'conversation' | 'its thread' | 'under it',
+    person: message.person ? { name: message.person.name, full: message.person.full, title: message.person.title, external: message.person.external, starts: message.person.starts } : null,
     text: message.text,
   };
 }
@@ -419,16 +447,26 @@ export function messageAsked(send: MessageCard, assistant: string, zone: string)
     details: [
       `${assistant} wrote it for you as ${answered ? 'a reply' : 'a new message'}.`,
       `To: ${toAsked(send)}`,
-      answered ? `In answer to: ${answeredAsked(answered, zone)} ${goesAsked(send)}` : goesAsked(send),
+      // To someone by their name, the conversation is theirs, outside any thread.
+      ...(answered ? [`In answer to: ${answeredAsked(answered, zone)} ${goesAsked(send)}`] : send.person ? [] : [goesAsked(send)]),
       setApart('Its text', send.text),
       `It isn’t in ${send.app} until you send it.`,
     ],
   };
 }
 
-/** Where a message goes, as the question says it: "“acme-launch”, a private channel. About 40 people are in it, some from another organization." */
+/**
+ * Where a message goes, as the question says it: "“acme-launch”, a private channel. About 40 people
+ * are in it, some from another organization."; or to someone by their name, with their full name
+ * where it's another, their title and where they are: "Ben (Ben Moe), Designer, in acme.slack.com.
+ * You have no conversation with Ben yet: this starts one."
+ */
 function toAsked(send: MessageCard): string {
-  const { where } = send;
+  const { where, person } = send;
+  if (person) {
+    const who = `${person.name}${person.full ? ` (${person.full})` : ''}${person.title ? `, ${person.title}` : ''}${person.external ? ', from another organization' : `, in ${send.from}`}`;
+    return person.starts ? `${who}. You have no conversation with ${person.name} yet: this starts one.` : `your direct message with ${who}.`;
+  }
   if (where.sort !== 'channel') return `your ${where.sort} with ${inList(where.people.map(personAsked)) || 'nobody else'}.`;
   const name = where.name === null ? 'A channel without a name' : `“${where.name}”, a ${where.private ? 'private ' : ''}channel`;
   return `${name}.${peopleIn(send.people, where.shared)}`;

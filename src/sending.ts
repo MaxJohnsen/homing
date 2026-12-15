@@ -354,8 +354,10 @@ export async function lookAtSends(broker: Broker, person: string, wait = lookWai
     const ids = await withPrincipal(broker.sql, { person }, (s) => s.tx<{ id: string }[]>`
       select id from proposals
       where private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)}) and action = 'send' and state = 'open' and expires_at > now()
-        -- Only an email's draft and a message are taken over, and one Homing can't check isn't looked at.
-        and outcome is null and result is null and (change -> 'mail' ? 'shown' or change -> 'message' ? 'newest')
+        -- Only an email's draft and a message are taken over, and one Homing can't check isn't looked at: a message to someone
+        -- the person had no direct message with when it was proposed has no newest, and is.
+        and outcome is null and result is null
+        and (change -> 'mail' ? 'shown' or change -> 'message' ? 'newest' or (change -> 'message' ? 'person' and change #> '{message,conversation}' = 'null'::jsonb))
       order by created_at desc
       limit ${lookMost}
     `);

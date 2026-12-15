@@ -14,17 +14,19 @@
 // its markup made readable and people and conversations by name, which Homing
 // remembers for a while, withholds the conversations on the person's
 // never-read list, and posts what the person approved, escaped so it mentions
-// nobody, looking for it after an answer that never came rather than posting
-// again. What waits to be posted waits a day, and ends sooner once the person
-// wrote there themselves or the message it answers changed, which a look tells
-// on Slack's own clock, counting what others wrote there meanwhile. What's
-// about messaging in general is in chat.ts.
+// nobody, in a channel, in answer to a message, or to someone by their name,
+// opening the direct message with them only then, looking for it after an
+// answer that never came rather than posting again. What waits to be posted
+// waits a day, and ends sooner once the person wrote there themselves or the
+// message it answers changed, which a look tells on Slack's own clock,
+// counting what others wrote there meanwhile. What's about messaging in
+// general is in chat.ts.
 
 import { createHash } from 'node:crypto';
 import { stringify } from 'yaml';
-import { answerLands, chat, messageItem, messageRefused, messageWaits, neverReadConversation, openingOf, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
+import { addresseeSaid, answerLands, chat, messageItem, messageRefused, messageWaits, neverReadConversation, openingOf, type Addressee, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
 import type { Access, Action, Client, Connector, Grant, Item, NeverRead, Party, Sends, Sent, Since, Taken, Tokens } from './connectors.ts';
-import { oneLine } from './places.ts';
+import { oneLine, quoted } from './places.ts';
 import { stamped } from './times.ts';
 
 /**
@@ -150,6 +152,9 @@ const forADay = (token: string): Tokens => ({ access: token, refresh: token, exp
 export function slackConnector(site = 'https://slack.com'): Connector {
   // The names of people and conversations Homing remembers, for each connection.
   const memory = new Map<string, Known>();
+  // For a message to someone by their name, by what sending it checks it against: the direct message Slack opened for it, and,
+  // when that isn't the one it was proposed for, the newest message there just before the post.
+  const opened = new Map<string, Newest>();
   return {
     id: 'slack',
     name: 'Slack',
@@ -211,8 +216,8 @@ export function slackConnector(site = 'https://slack.com'): Connector {
           personal: () => false,
           taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory), access.resource, held, sending),
           check: async (access, held) => stillThere(await usingSlack(site, access, memory), held),
-          send: async (access, held) => post(site, access, memory, held),
-          went: async (access, held) => (held.newest ? lookFor(await usingSlack(site, access, memory), access.resource, held, held.newest) : undefined),
+          send: async (access, held) => post(site, access, memory, held, opened),
+          went: async (access, held) => wentWhere(await usingSlack(site, access, memory), access.resource, held, opened),
           refusal: postRefusal,
         } satisfies Sends<OutgoingMessage>,
       },
@@ -366,6 +371,7 @@ interface Known {
   people: Map<string, Person>;
   conversations: Map<string, Remembered>;
   absent: Set<string>;
+  directory?: Directory;
 }
 const knownFor = 10 * 60_000;
 const connectionsKnown = 100;
@@ -398,6 +404,7 @@ interface Using {
   conversation(id: string, listed?: Record<string, unknown>): Promise<Remembered | null>;
   counted(id: string): Promise<Remembered | null>;
   mention(id: string): Promise<Remembered | null>;
+  everyone(): Promise<Directory>;
 }
 
 /** How many are in a channel, as conversations.info with include_num_members says, or null where it doesn't. */
@@ -523,8 +530,116 @@ export async function usingSlack(site: string, access: Access, memory: Map<strin
       if (!cursor) break;
     }
   };
-  return { call: ask, person, people, conversation, counted, mention };
+  // Everyone a message can go to by their name, from the workspace's list of people, a page at a time, as many as Homing
+  // looks through, remembered as names are, and asked once in a use.
+  let listing: Promise<Directory> | undefined;
+  const everyone = () => {
+    if (known.directory) return Promise.resolve(known.directory);
+    listing ??= (async () => {
+      const members: Record<string, unknown>[] = [];
+      let cursor: string | undefined;
+      let cut = false;
+      for (let page = 0; ; page++) {
+        if (page === directoryPages) {
+          cut = true;
+          break;
+        }
+        const body = await ask('users.list', { limit: String(directoryPage), ...(cursor && { cursor }) });
+        if (!Array.isArray(body.members)) throw new SlackUnreachable('users.list');
+        members.push(...(body.members as unknown[]).filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null));
+        cursor = cursorIn(body);
+        if (!cursor) break;
+      }
+      const directory = { people: writable(members, access.resource), cut };
+      known.directory = directory;
+      return directory;
+    })();
+    return listing;
+  };
+  return { call: ask, person, people, conversation, counted, mention, everyone };
 }
+
+/**
+ * Someone in the workspace a message can go to by their name, as users.list gives them: by Slack's
+ * id, the name they chose to show and their full name, as Slack keeps them, their title, and whether
+ * they're from another organization.
+ */
+interface Listed {
+  id: string;
+  display: string;
+  full: string;
+  title: string | null;
+  external: boolean;
+}
+
+/** Everyone in the workspace a message can go to by their name, and whether there were more than Homing looks through. */
+interface Directory {
+  people: Listed[];
+  cut: boolean;
+}
+
+/** How many pages of the workspace's people Homing looks through at most for someone by their name, and how many each holds. */
+const directoryPages = 10;
+const directoryPage = 999;
+
+/** The organization someone belongs to, as users.list says: their Enterprise organization, or else their workspace. */
+const organizationOf = (member: Record<string, unknown>) => {
+  const enterprise = (member.enterprise_user as { enterprise_id?: unknown } | undefined)?.enterprise_id;
+  return typeof enterprise === 'string' && enterprise ? enterprise : typeof member.team_id === 'string' && member.team_id ? member.team_id : undefined;
+};
+
+/**
+ * Those of the workspace's people a message can go to by their name: people whose account works, as
+ * Slack says plainly, never an app, a bot, Slackbot, a deactivated account, the person themselves or
+ * anyone without a name; each with their names as Slack keeps them, and whether they're from another
+ * organization than the person.
+ */
+function writable(members: Record<string, unknown>[], me: string): Listed[] {
+  const mine = members.find((member) => member.id === me);
+  const organization = mine && organizationOf(mine);
+  return members.flatMap((member): Listed[] => {
+    const one = addressable(member);
+    if (!one || one.id === me) return [];
+    const theirs = organizationOf(member);
+    return [{ ...one, external: member.is_stranger === true || Boolean(organization && theirs && theirs !== organization) }];
+  });
+}
+
+/**
+ * Someone as users.list or users.info gives them, if a message can go to them by their name: an
+ * account that works, as Slack says plainly, never an app, a bot, Slackbot or anyone without a name;
+ * by Slack's id, their names as Slack keeps them and their title.
+ */
+function addressable(member: Record<string, unknown>): Omit<Listed, 'external'> | null {
+  const { id, deleted, is_bot: bot, is_app_user: app, profile, real_name: realName } = member;
+  if (typeof id !== 'string' || !/^[UW][A-Z0-9]{1,40}$/.test(id) || id === 'USLACKBOT') return null;
+  if (deleted !== false || bot === true || app === true) return null;
+  const { display_name: display, real_name: full, title } = (typeof profile === 'object' && profile !== null ? profile : {}) as Record<string, unknown>;
+  const names = { display: typeof display === 'string' ? display : '', full: typeof full === 'string' && full ? full : typeof realName === 'string' ? realName : '' };
+  if (!oneLine(names.display) && !oneLine(names.full)) return null;
+  return { id, ...names, title: typeof title === 'string' ? shortLine(title) || null : null };
+}
+
+/** A name, or a title, on one line, without characters that hide or turn text around, at most so long. */
+const shortLine = (value: string) => Array.from(oneLine(value)).slice(0, nameLength).join('');
+
+/**
+ * Someone by the names the chat shows: the one they chose, or else their full name; and their full
+ * name beside it, where it's another under the fold, or null.
+ */
+function shownOf(one: Pick<Listed, 'display' | 'full'>): { name: string; full: string | null } {
+  const name = shortLine(one.display) || shortLine(one.full);
+  const full = shortLine(one.full);
+  return { name, full: full && folded(full) !== folded(name) ? full : null };
+}
+
+/**
+ * A name as Homing matches it, as someone says it, by voice too: in one Unicode form, compatible
+ * characters as their plain ones, in lower case, without joiners or other characters that hide or
+ * turn text around, with single spaces. Names that are the same under it are one name, so one that
+ * only looks like another is the same name; a letter from another script that looks the same isn't.
+ */
+export const folded = (name: string) => oneLine(oneLine(name.replace(/[\u200c\u200d]/g, '')).normalize('NFKC')).toLowerCase();
 
 /** Where a list goes on, as Slack documents it: only its cursor says there's more. */
 function cursorIn(body: Record<string, unknown>): string | undefined {
@@ -978,9 +1093,9 @@ export function readable(text: string, names: Names): string {
   return read + decoded(text.slice(last));
 }
 
-/** What message.send asks of a chat: where the message goes, a message by its id or a channel by its name, and its text. */
+/** What message.send asks of a chat: where the message goes, a message by its id, or a channel or someone by their name, and its text. */
 export interface ToSend {
-  to: { message: string } | { channel: string };
+  to: { message: string } | { name: string };
   text: string;
   from: string;
 }
@@ -991,10 +1106,11 @@ const channelPage = 999;
 
 /**
  * A message as it would go, for the person to approve (spec §6), asking Slack only what reading asks,
- * and writing nothing: with a channel's name, the channels the person is in, and that channel, with
- * how many are in it; with a message's id, the message, its conversation and who it names, as `read`
- * asks. A text Homing doesn't write is refused before Slack is asked anything, and a conversation on
- * the person's never-read list is withheld, as reading it is.
+ * and writing nothing: with a name, the channels the person is in and the workspace's people, and
+ * then that channel, with how many are in it, or whether the person has a direct message with
+ * that someone, which Homing opens only as it's sent; with a message's id, the message, its
+ * conversation and who it names, as `read` asks. A text Homing doesn't write is refused before Slack
+ * is asked anything, and a conversation on the person's never-read list is withheld, as reading it is.
  */
 async function toSend(site: string, access: Access, memory: Map<string, Known>, asked: ToSend): Promise<MessageAsked | 'withheld'> {
   const refused = messageRefused(asked.text, escaped(asked.text));
@@ -1004,12 +1120,13 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
   let thread: string | null = null;
   let answers: OutgoingMessage['answers'] = null;
   let found: Item | undefined;
-  if ('channel' in asked.to) {
-    const named = await channelNamed(use, asked.to.channel, asked.from);
-    if (typeof named !== 'string') return named;
+  if ('name' in asked.to) {
+    const named = await placeNamed(use, asked.to.name, asked.from);
+    if ('refused' in named) return named;
+    if ('person' in named) return toPerson(use, access, asked, named.person);
     // A conversation on the never-read list is never written to, and nothing more is asked of it.
-    if (neverReadConversation(named, access.neverRead)) return 'withheld';
-    conversation = named;
+    if (neverReadConversation(named.channel, access.neverRead)) return 'withheld';
+    conversation = named.channel;
   } else {
     const read = await readMessage(use, asked.to.message, { related: false, never: access.neverRead });
     if (read === 'withheld') return read;
@@ -1039,7 +1156,7 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
     };
   }
   // The newest message where it goes now, by Slack's own clock, so a look later tells what came there since.
-  const newest = await newestWhere(use, { conversation, thread });
+  const newest = await newestWhere(use, conversation, thread);
   return {
     message: {
       from: asked.from,
@@ -1055,14 +1172,153 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
   };
 }
 
+/** Why Homing won't write a message, for the assistant, and which refusal that is. */
+type Refusal = Extract<MessageAsked, { refused: string }>;
+
+/**
+ * A message to someone by their name, as it would go: in the direct message the person has with them,
+ * if Slack lists one, or in a new one, which Homing opens only as it's sent. One on the person's
+ * never-read list is withheld. Nothing is written.
+ */
+async function toPerson(use: Using, access: Access, asked: ToSend, person: Listed): Promise<MessageAsked | 'withheld'> {
+  const { name, full } = shownOf(person);
+  const direct = await directWith(use, person.id);
+  if (direct === 'cut') {
+    return {
+      refused: `Homing couldn't look through all the user's direct messages in ${asked.from}, as there are more than it lists at once, so it can't tell whether they have one with ${quoted(name)}. Nothing waits.`,
+      refusal: 'not found',
+    };
+  }
+  if (direct && neverReadConversation(direct, access.neverRead)) return 'withheld';
+  return {
+    message: {
+      from: asked.from,
+      app: 'Slack',
+      conversation: direct,
+      thread: null,
+      where: { sort: 'direct message', people: [{ name, address: null }] },
+      people: 2,
+      person: { id: person.id, name, full, title: person.title, external: person.external, starts: direct === null },
+      answers: null,
+      text: asked.text,
+      // The newest message there now, so a look later tells what came since; a direct message there's none of yet has none.
+      ...(direct !== null && { newest: await newestWhere(use, direct, null) }),
+    },
+  };
+}
+
+/**
+ * The direct message the person has with someone, by its id, as the list of their direct messages
+ * says, which opens nothing: null when there's none, and cut when they have more than Homing looks
+ * through.
+ */
+async function directWith(use: Using, person: string): Promise<string | null | 'cut'> {
+  const method = 'users.conversations';
+  let cursor: string | undefined;
+  for (let page = 0; page < channelPages; page++) {
+    const body = await use.call(method, { types: 'im', limit: String(channelPage), ...(cursor && { cursor }) });
+    if (!Array.isArray(body.channels)) throw new SlackUnreachable(method);
+    for (const one of body.channels as unknown[]) {
+      const { id, user, is_im: direct } = (typeof one === 'object' && one !== null ? one : {}) as Record<string, unknown>;
+      if (typeof id === 'string' && conversationShape.test(id) && direct === true && user === person) return id;
+    }
+    cursor = cursorIn(body);
+    if (!cursor) return null;
+  }
+  return 'cut';
+}
+
+/**
+ * Where a name points: a channel the person is in, by its name exactly as Slack shows it, or someone
+ * in the workspace, by their name under the fold or their id; only a channel with # before it, and
+ * only someone with @. Or why Homing won't write there: nothing has that name, or both a channel and
+ * someone do, or more than one channel or person shows it, or there are more of either than Homing
+ * looks through.
+ */
+async function placeNamed(use: Using, name: string, from: string): Promise<{ channel: string } | { person: Listed } | Refusal> {
+  const only = name.startsWith('#') ? 'channel' : name.startsWith('@') ? 'person' : undefined;
+  const wanted = only ? name.slice(1) : name;
+  const shown = JSON.stringify(oneLine(wanted));
+  const channel = only === 'person' ? 'none' : await channelNamed(use, wanted, from);
+  let person = only === 'channel' ? 'none' : await personNamed(use, wanted, from);
+  // Nobody among the people Homing looked through, when there are more: nobody, beside a channel by that name, and otherwise can't tell.
+  if (person === 'cut') {
+    if (channel !== 'none') person = 'none';
+    else {
+      return {
+        refused: `Homing couldn't look through everyone in ${from}, as there are more people than it lists at once, so it can't tell who shows the name ${shown}, or that only one does. Nothing waits.`,
+        refusal: 'not found',
+      };
+    }
+  }
+  // A channel and someone by that name, each found; when either can't be told, why it can't.
+  if (channel !== 'none' && person !== 'none') {
+    if (typeof channel !== 'string') return channel;
+    if ('refused' in person) return person;
+    return { refused: `Both a channel and someone in ${from} show the name ${shown}. Write ${JSON.stringify(`#${oneLine(wanted)}`)} for the channel, or ${JSON.stringify(`@${oneLine(wanted)}`)} for the person. Nothing waits.`, refusal: 'bad input' };
+  }
+  if (channel !== 'none') return typeof channel === 'string' ? { channel } : channel;
+  if (person !== 'none') return 'refused' in person ? person : { person };
+  if (only === 'channel') {
+    return { refused: `The user isn't in a channel called ${shown} in ${from}. Give its name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`, refusal: 'not found' };
+  }
+  if (only === 'person') {
+    return { refused: `Nobody Homing can write to in ${from} shows the name ${shown}. Give the name they show in Slack, or their full name. Nothing waits.`, refusal: 'not found' };
+  }
+  return {
+    refused: `The user isn't in a channel called ${shown} in ${from}, and nobody Homing can write to there shows that name. Give a channel's name exactly as Slack shows it, without characters that hide text, a person's name as Slack shows it or their full name, or answer a message by its reference. Nothing waits.`,
+    refusal: 'not found',
+  };
+}
+
+/**
+ * Someone in the workspace a message can go to: by Slack's id for them, first and only; or by the
+ * name they chose to show or their full name, under the fold, so a name that differs only in case,
+ * form or a hidden character is theirs too. Or none, or cut when there's nobody by it among more
+ * people than Homing looks through; or why Homing won't write to them: several show that name, which
+ * it lists with what tells them apart, or with nothing that does, or there may be another past those
+ * it looked through.
+ */
+async function personNamed(use: Using, wanted: string, from: string): Promise<Listed | 'none' | 'cut' | Refusal> {
+  const { people, cut } = await use.everyone();
+  const byId = people.find((one) => one.id === wanted);
+  if (byId) return byId;
+  const name = folded(wanted);
+  const all = name ? people.filter((one) => [one.display, one.full].some((named) => named && folded(named) === name)) : [];
+  if (!all.length) return cut ? 'cut' : 'none';
+  const shown = JSON.stringify(oneLine(wanted));
+  if (cut) {
+    return {
+      refused: `Homing couldn't look through everyone in ${from}, as there are more people than it lists at once, so it can't tell that only one shows the name ${shown}. Nothing waits.`,
+      refusal: 'bad input',
+    };
+  }
+  if (all.length === 1) return all[0];
+  // What the user is told them apart by: their names, title and organization, under the fold, so two that only look different aren't.
+  const told = all.map((one) => {
+    const { name, full } = shownOf(one);
+    return { one, said: { name, full, title: one.title, external: one.external }, by: JSON.stringify([folded(name), folded(full ?? ''), folded(one.title ?? ''), one.external]) };
+  });
+  if (new Set(told.map((one) => one.by)).size < told.length) {
+    return {
+      refused: `${all.length} people in ${from} show the name ${shown}, and some of them have the same name, full name, title and organization, so Homing can't tell them apart: the user can write to them in Slack. Nothing waits.`,
+      refusal: 'bad input',
+    };
+  }
+  const lines = told.map(({ one, said }) => `- ${addresseeSaid(said)}${one.title ? '' : ', without a title'}: to "@${one.id}"`);
+  return {
+    refused: `${all.length} people in ${from} show the name ${shown}, so Homing can't tell which one is meant:\n${lines.join('\n')}\nAsk the user which one they mean, then write to that one by what follows "to". Nothing waits.`,
+    refusal: 'bad input',
+  };
+}
+
 /**
  * A channel the person is in, by its name exactly as Slack names it, never one that differs by a
- * character that hides or turns text around: or why Homing won't post there, as none has that name,
- * or another shows the same, or the person is in more channels than Homing looks through, where
- * another may show the same.
+ * character that hides or turns text around: or none, when no channel has that name; or why Homing
+ * won't post there, as another shows the same, or the person is in more channels than Homing looks
+ * through, where another may show the same.
  */
-async function channelNamed(use: Using, name: string, from: string): Promise<string | Extract<MessageAsked, { refused: string }>> {
-  const wanted = name.startsWith('#') ? name.slice(1) : name;
+async function channelNamed(use: Using, wanted: string, from: string): Promise<string | 'none' | Refusal> {
   const exact: string[] = [];
   let alike = 0;
   let cursor: string | undefined;
@@ -1091,16 +1347,13 @@ async function channelNamed(use: Using, name: string, from: string): Promise<str
   if (exact.length) {
     return { refused: `More than one channel the user is in in ${from} shows the name ${shown}, so Homing can't tell which one is meant. Answer a message there by its reference instead. Nothing waits.`, refusal: 'bad input' };
   }
-  return {
-    refused: `The user isn't in a channel called ${shown} in ${from}. Give its name exactly as Slack shows it, without characters that hide text, or answer a message by its reference. Nothing waits.`,
-    refusal: 'not found',
-  };
+  return 'none';
 }
 
 /** Text as Slack takes it to show as it is: &, < and > escaped, so nothing in it becomes a mention, a link's label or a date. */
 export const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-/** Slack didn't answer for the token Homing took just before the post, so nothing was posted. */
+/** Slack didn't answer for the token Homing took just before the post, or for the read before it, so nothing was posted. */
 class NotPosted extends Error {
   override name = 'NotPosted';
   constructor() {
@@ -1108,17 +1361,54 @@ class NotPosted extends Error {
   }
 }
 
+/** Slack didn't open the direct message a message goes in, refusing with its code, or not answering, so nothing was posted. */
+class NotOpened extends Error {
+  override name = 'NotOpened';
+  readonly code?: string;
+  constructor(code?: string) {
+    super('Slack didn’t open the direct message.');
+    this.code = code;
+  }
+}
+
+/** The most messages whose direct message Slack opened Homing remembers. */
+const postsKept = 1_000;
+
+/** The direct message Slack opened for a message, and the newest message there just before the post, when it isn't the one it was proposed for. */
+interface Newest {
+  conversation: string;
+  ts?: string;
+}
+
+/** Remembers what's kept by a message Homing posts, at most so many, the oldest forgotten first. */
+function keep<T>(kept: Map<string, T>, shown: string, value: T) {
+  kept.delete(shown);
+  if (kept.size >= postsKept) kept.delete(kept.keys().next().value!);
+  kept.set(shown, value);
+}
+
 /**
  * As the person approves a message, after Homing looked whether they answered there themselves (spec
  * §6): why it can't go, when Slack says the message it answers is gone, or no longer finds the
  * conversation for the person, or the conversation is on their never-read list, said as it was when
- * they pressed Send, since Homing never checks it again. Slack not answering, or asking Homing to
- * wait, throws, so the message still waits and nothing was posted; so does a token Slack refused,
- * which is renewed and asked again.
+ * they pressed Send, since Homing never checks it again; so is why it can't go to someone by their
+ * name, as Slack says of them then. For a message to someone by their name, the conversation is the
+ * direct message the person has with them now, as the list of their direct messages says, or none
+ * yet, which opens nothing. Slack not answering, or asking Homing to wait, throws, so the message
+ * still waits and nothing was posted; so does a token Slack refused, which is renewed and asked again.
  */
 async function stillThere(use: Using, held: OutgoingMessage): Promise<string | undefined> {
+  if (held.person) {
+    const gone = await personGone(use, held.person);
+    if (gone) return gone;
+  }
   try {
-    await newestWhere(use, held);
+    let conversation = held.conversation;
+    if (held.person) {
+      const direct = await directWith(use, held.person.id);
+      if (direct !== 'cut') conversation = direct;
+    }
+    if (conversation !== null) await newestWhere(use, conversation, held.thread);
   } catch (error) {
     if (error instanceof SlackWithheld) return 'When you pressed Send, the conversation was on your never-read list, so Homing sent nothing there.';
     if (error instanceof SlackRefused && error.code === 'thread_not_found') return 'When you pressed Send, the message it answers was gone from Slack, so nothing was sent.';
@@ -1129,51 +1419,130 @@ async function stillThere(use: Using, held: OutgoingMessage): Promise<string | u
 }
 
 /**
- * Posts what the person approved, once (spec §6), the one thing it asks Slack, since a token Slack
- * refuses runs it again once renewed. It goes escaped, so it mentions nobody, in its thread or the
- * conversation, and never also to the channel. Slack not answering for the token before the post
- * means nothing was posted. Once Slack answers, what it stored is compared with what was sent, and a
- * difference is logged, without either.
+ * Why a message can't go to someone by their name any more, as Slack says of them as the person
+ * presses Send, asked then and never from what Homing remembers: their account is gone or deactivated,
+ * Slack no longer shows them, they're not someone Homing writes to, or they show another name, full
+ * name or title than the message showed. Undefined when they're as it showed them.
  */
-async function post(site: string, access: Access, memory: Map<string, Known>, held: OutgoingMessage): Promise<Sent> {
-  let use: Using;
+async function personGone(use: Using, person: Addressee): Promise<string | undefined> {
+  const method = 'users.info';
+  let body: Record<string, unknown>;
   try {
-    use = await usingSlack(site, access, memory);
+    body = await use.call(method, { user: person.id });
   } catch (error) {
-    if (error instanceof SlackUnreachable || (error instanceof SlackRefused && !tokenRefused.has(error.code))) throw new NotPosted();
+    if (error instanceof SlackRefused && (error.code === 'user_not_found' || error.code === 'user_not_visible')) return `When you pressed Send, Slack no longer showed you ${person.name}, so nothing was sent.`;
     throw error;
   }
+  const user = body.user;
+  if (typeof user !== 'object' || user === null || (user as { id?: unknown }).id !== person.id) throw new SlackUnreachable(method);
+  if ((user as { deleted?: unknown }).deleted === true) return `When you pressed Send, ${person.name}’s account in Slack was deactivated, so nothing was sent.`;
+  const now = addressable(user as Record<string, unknown>);
+  if (!now) return `When you pressed Send, Slack no longer said ${person.name} was someone Homing writes to, so nothing was sent.`;
+  const shown = shownOf(now);
+  if (shown.name !== person.name || shown.full !== person.full || now.title !== person.title) return `When you pressed Send, ${person.name} showed another name or title in Slack than this message did, so nothing was sent.`;
+  return undefined;
+}
+
+/**
+ * Posts what the person approved, once (spec §6), the last thing it asks Slack, since a token Slack
+ * refuses runs it all again once renewed. For a message to someone by their name, Slack first opens
+ * the direct message with them, which gives the one there is, or a new one, and is safe to ask again;
+ * and where that isn't the conversation it was proposed for, Homing reads its newest message, which a
+ * look after no answer starts from. It goes escaped, so it mentions nobody, in its thread or
+ * the conversation, and never also to the channel. Slack not answering for the token, the opening or
+ * the read before the post means nothing was posted. Once Slack answers, what it stored is compared
+ * with what was sent, and a difference is logged, without either.
+ */
+async function post(site: string, access: Access, memory: Map<string, Known>, held: OutgoingMessage, opened: Map<string, Newest>): Promise<Sent> {
+  // Nothing was posted yet: any trouble but a token Slack refused, or a conversation on the never-read list, means it wasn't.
+  const before = <T>(work: () => Promise<T>) =>
+    work().catch((error: unknown) => {
+      if (error instanceof SlackUnreachable || error instanceof AskedEnough || (error instanceof SlackRefused && !tokenRefused.has(error.code))) throw new NotPosted();
+      throw error;
+    });
+  const use = await before(() => usingSlack(site, access, memory));
+  let conversation = held.conversation;
+  if (held.person) {
+    const direct = await openWith(use, held.person.id);
+    keep(opened, held.shown, { conversation: direct });
+    if (direct !== held.conversation) keep(opened, held.shown, { conversation: direct, ts: await before(() => newestWhere(use, direct, null)) });
+    conversation = direct;
+  }
+  if (conversation === null) throw new NotPosted();
   const method = 'chat.postMessage';
-  const answer = await use.call(method, { channel: held.conversation, text: escaped(held.text), ...(held.thread !== null && { thread_ts: held.thread }) });
+  const answer = await use.call(method, { channel: conversation, text: escaped(held.text), ...(held.thread !== null && { thread_ts: held.thread }) });
   // Posted, as far as Slack says, only with the ts of what it posted: without one, it's no answer.
   if (typeof answer.ts !== 'string' || !tsShape.test(answer.ts)) throw new SlackUnreachable(method);
   const stored = (answer.message as { text?: unknown } | undefined)?.text;
   if (typeof stored !== 'string' || !sameText(held.text, stored)) console.error('slack: what Slack stored of a message Homing posted differs from what it sent');
-  return sentAs(held, answer.ts);
+  return sentAs(conversation, held.thread, answer.ts);
+}
+
+/**
+ * Opens the direct message with someone, as conversations.open does, which gives the one the person
+ * has with them, or starts one: its id, once Slack says it's a direct message with them. Anything
+ * else, a refusal or no answer, means nothing was posted, except a token Slack refused, which is
+ * renewed and asked again.
+ */
+async function openWith(use: Using, person: string): Promise<string> {
+  let body: Record<string, unknown>;
+  try {
+    body = await use.call('conversations.open', { users: person, return_im: 'true' });
+  } catch (error) {
+    if (error instanceof SlackRefused && tokenRefused.has(error.code)) throw error;
+    throw new NotOpened(error instanceof SlackRefused ? error.code : undefined);
+  }
+  const { id, is_im: direct, user } = (typeof body.channel === 'object' && body.channel !== null ? body.channel : {}) as Record<string, unknown>;
+  if (typeof id !== 'string' || !conversationShape.test(id) || direct !== true || user !== person) throw new NotOpened();
+  return id;
 }
 
 /** What Homing posted, by its id, in its thread or the conversation, and no link. */
-function sentAs(held: OutgoingMessage, ts: string): Sent {
-  const id = held.thread !== null && held.thread !== ts ? `${held.conversation}/${held.thread}/${ts}` : `${held.conversation}/${ts}`;
+function sentAs(conversation: string, thread: string | null, ts: string): Sent {
+  const id = thread !== null && thread !== ts ? `${conversation}/${thread}/${ts}` : `${conversation}/${ts}`;
   return { id: slackIds.test(id) ? id : null, link: null };
 }
 
 /** The newest message where a message goes, by its ts, as Slack has it now: in its thread, or in the conversation outside threads, or none. */
-async function newestWhere(use: Using, held: Pick<OutgoingMessage, 'conversation' | 'thread'>): Promise<string> {
-  if (held.thread !== null) {
+async function newestWhere(use: Using, conversation: string, thread: string | null): Promise<string> {
+  if (thread !== null) {
     const method = 'conversations.replies';
-    const first = messagesIn(method, await use.call(method, { channel: held.conversation, ts: held.thread, limit: '1' })).messages[0];
-    if (first?.ts !== held.thread) throw new SlackUnreachable(method);
+    const first = messagesIn(method, await use.call(method, { channel: conversation, ts: thread, limit: '1' })).messages[0];
+    if (first?.ts !== thread) throw new SlackUnreachable(method);
     return typeof first.latest_reply === 'string' && tsShape.test(first.latest_reply) && order(first.latest_reply, first.ts) > 0 ? first.latest_reply : first.ts;
   }
   const method = 'conversations.history';
-  const page = messagesIn(method, await use.call(method, { channel: held.conversation, limit: '1' }));
+  const page = messagesIn(method, await use.call(method, { channel: conversation, limit: '1' }));
   if (!page.messages.length && page.next !== undefined) throw new SlackUnreachable(method);
   return page.messages[0]?.ts ?? '0.000000';
 }
 
 /** How many messages a look reads, newest first in a conversation, or oldest first in a thread. */
 const lookedAt = 100;
+
+/**
+ * Whether a message Homing posted went, by looking once where it goes, never by posting again. For a
+ * message to someone by their name, that's the direct message Slack opened for it, or, once Homing no
+ * longer knows that, the one the person has with them, as the list of their direct messages says; with
+ * none, Homing can't tell. It looks from the newest message there when it was proposed, which the
+ * proposal keeps; in a direct message Slack opened that isn't the one it was proposed for, from the
+ * newest there just before the post, or, once Homing no longer knows that, from the start of one there
+ * was none of when it was proposed. Otherwise Homing can't tell.
+ */
+async function wentWhere(use: Using, me: string, held: OutgoingMessage, opened: Map<string, Newest>): Promise<Sent | undefined> {
+  const last = opened.get(held.shown);
+  let conversation = last?.conversation ?? held.conversation;
+  if (conversation === null && held.person) {
+    const direct = await directWith(use, held.person.id);
+    conversation = direct === 'cut' ? null : direct;
+  }
+  if (conversation === null) return undefined;
+  const from = conversation === held.conversation ? held.newest : last?.conversation === conversation && last.ts !== undefined ? last.ts : held.conversation === null ? noneYet : undefined;
+  return from === undefined ? undefined : lookFor(use, me, conversation, held.thread, held.text, from);
+}
+
+/** Where a look starts in a direct message there was none of when a message to someone was proposed: before anything in it. */
+const noneYet = '0.000000';
 
 /**
  * Whether a message Homing posted went, by looking once where it goes, never by posting again (spec
@@ -1183,16 +1552,15 @@ const lookedAt = 100;
  * of those, since Homing posts once and a later one is the person's own; undefined when there's none,
  * as Homing can't tell.
  */
-async function lookFor(use: Using, me: string, held: OutgoingMessage, from: string): Promise<Sent | undefined> {
-  const thread = held.thread;
+async function lookFor(use: Using, me: string, conversation: string, thread: string | null, text: string, from: string): Promise<Sent | undefined> {
   const method = thread !== null ? 'conversations.replies' : 'conversations.history';
-  const page = messagesIn(method, await use.call(method, { channel: held.conversation, ...(thread !== null && { ts: thread }), oldest: from, limit: String(lookedAt) }));
+  const page = messagesIn(method, await use.call(method, { channel: conversation, ...(thread !== null && { ts: thread }), oldest: from, limit: String(lookedAt) }));
   const [first] = page.messages
     .filter((raw) => order(raw.ts, from) > 0 && raw.user === me && writerKind(raw) === 'person')
     .filter((raw) => whereItGoes(raw, thread))
-    .filter((raw) => typeof raw.text === 'string' && sameText(held.text, raw.text))
+    .filter((raw) => typeof raw.text === 'string' && sameText(text, raw.text))
     .sort((a, b) => order(a.ts, b.ts));
-  return first && sentAs(held, first.ts);
+  return first && sentAs(conversation, thread, first.ts);
 }
 
 /** Whether a message is where a message Homing posts goes: in its thread, but not the message that began it, or outside any thread. */
@@ -1215,10 +1583,27 @@ const tooMuchSince = 'So much was written there since that Homing couldn’t che
  * nothing, or undefined for nothing. Where Slack won't say, as for a conversation on the never-read
  * list, or one it no longer finds for the person, it says nothing either: Send then says why. A look
  * reads one page, and says there's more beyond it; as the person presses Send, it reads on, up to
- * pagesAtSend pages, and says why it can't go when it still didn't read all that came since.
+ * pagesAtSend pages, and says why it can't go when it still didn't read all that came since. For a
+ * message to someone the person had no direct message with when it was proposed, there's nothing to
+ * look at until there's one, as the list of their direct messages says, and then all of it came since.
  */
 async function takenWhere(use: Using, me: string, held: OutgoingMessage, sending = false): Promise<Taken | { since: Since } | { cant: string } | undefined> {
-  const { conversation, thread, newest, answers } = held;
+  const { thread, answers } = held;
+  let { conversation, newest } = held;
+  if (conversation === null) {
+    if (!held.person) return undefined;
+    let direct: string | null | 'cut';
+    try {
+      direct = await directWith(use, held.person.id);
+    } catch (error) {
+      if (error instanceof SlackRefused && error.code === 'channel_not_found') return undefined;
+      throw error;
+    }
+    if (direct === 'cut') return sending ? { cant: `Homing couldn’t look through all your direct messages to check whether you wrote to ${held.person.name} yourself, so nothing was sent.` } : undefined;
+    if (direct === null) return undefined;
+    conversation = direct;
+    newest = noneYet;
+  }
   if (!newest) return undefined;
   // The message it answers, when Homing kept what it says, and isn't the thread's first, which a thread always gives.
   const answered = answers?.id && answers.fingerprint !== undefined ? answers.id : undefined;
@@ -1362,10 +1747,27 @@ function refusedPost(code: string): string | undefined {
   return code.startsWith('restricted_action_') ? refusedPosts.restricted_action : undefined;
 }
 
+/** Slack's refusals to open a direct message, in plain words, besides the kinds of restricted_action; any other, or none, is said plainly. */
+const refusedOpens: Record<string, string> = {
+  user_not_found: 'Slack no longer finds that person for you',
+  user_disabled: 'that person’s account is deactivated',
+  user_not_visible: 'Slack doesn’t let you see that person',
+  invalid_user_combination: 'Slack lets you write to someone from another organization only once you share a channel with them',
+  missing_scope: 'Slack hasn’t allowed Homing to start a conversation as you: let Homing act for you in Connections, in Homing',
+};
+
+/** Why the direct message wasn't opened, by Slack's code for it, so nothing was posted. */
+function openRefusal(code: string | undefined): string {
+  if (code !== undefined && Object.hasOwn(refusedOpens, code)) return refusedOpens[code];
+  if (code !== undefined && (code === 'restricted_action' || code.startsWith('restricted_action_'))) return refusedPosts.restricted_action;
+  return 'Slack didn’t open the conversation with them, so it wasn’t posted';
+}
+
 /**
  * Why Slack didn't post a message, in plain words, only for what Homing knows means nothing was
- * posted: a refusal it documents as one, a token it refused, a 429, no answer for the token before
- * the post, or a conversation on the never-read list, which Homing refuses before asking Slack.
+ * posted: a refusal it documents as one, a token it refused, a 429, no answer for the token, the
+ * opening of a direct message or the read before the post, or a conversation on the never-read list,
+ * which Homing refuses before asking Slack.
  * Undefined for anything else, such as fatal_error, a 5xx, an error Homing doesn't know or no answer
  * in time, which Homing looks for instead.
  */
@@ -1373,6 +1775,7 @@ function postRefusal(error: unknown): string | undefined {
   // Refused before Slack was asked anything.
   if (error instanceof SlackWithheld) return 'the conversation is on your never-read list, so Homing sends nothing there';
   if (error instanceof NotPosted) return 'Slack didn’t answer just before Homing would have posted it, so it wasn’t posted';
+  if (error instanceof NotOpened) return openRefusal(error.code);
   if (error instanceof SlackUnreachable) return error.limited ? 'Slack asked Homing to wait before posting more, so it wasn’t posted' : undefined;
   return error instanceof SlackRefused ? refusedPost(error.code) : undefined;
 }
