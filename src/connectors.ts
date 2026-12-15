@@ -472,8 +472,6 @@ export interface SendWords {
 export interface SendAsked {
   question: string;
   details: string[];
-  /** For a kind whose owner changes its text here rather than in the system's own app, such as a message: its text, which the question offers to change before sending it. */
-  text?: string;
 }
 
 /**

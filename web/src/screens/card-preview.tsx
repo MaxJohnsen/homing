@@ -97,7 +97,8 @@ function Framed({ host, sample }: { host: string; sample?: Sample }) {
     let shown = sample && sample !== 'done' && sample !== 'refused' ? samples[sample] : proposal;
     const post = (message: Omit<Message, 'jsonrpc'>) => frame.current?.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*');
     const asked = (name: unknown, args: Record<string, unknown>) => {
-      if (name === 'approval') return { content: [], structuredContent: { proposal: shown } };
+      // One a newer one replaced opens that one, as Homing gives where.
+      if (name === 'approval') return { content: [], structuredContent: { proposal: shown, ...(shown.send?.replaced && { newer: `/proposals/${shown.send.replaced}` }) } };
       // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile, which made it Ana's.
       if (args.approve && sample === 'send-changed' && shown.state === 'open') {
         shown = changedSendProposal;

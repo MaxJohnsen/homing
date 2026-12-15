@@ -43,7 +43,7 @@ begin
   if current_person_id() is null or old.private_to is distinct from current_person_id() or old.action <> 'send' then
     raise exception 'only the person it''s for, or their assistant, replaces what they send' using errcode = 'insufficient_privilege';
   end if;
-  if old.replaced_by is not null or new.replaced_by is null or new.state <> 'withdrawn' or not exists (
+  if old.replaced_by is not null or new.replaced_by is null or old.state <> 'open' or new.state <> 'withdrawn' or not exists (
     select from proposals x
     where x.id = new.replaced_by and x.id <> old.id and x.private_to = old.private_to and x.place_id = old.place_id
       and x.action = 'send' and x.state = 'open' and x.created_at >= old.created_at

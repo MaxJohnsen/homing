@@ -2182,7 +2182,7 @@ export function proposalData(proposal: ProposalView) {
  * Something to send as its card and page show it: what goes, in its kind's words, and once
  * approved, how it ended, and the text the person set, if they changed it. While it waits, why it
  * can't be sent any more, if it can't, and what approving checks it against. One withdrawn for a
- * newer one for the same place says so.
+ * newer one for the same place says which.
  */
 function sendData(proposal: Proposal) {
   const outgoing = outgoingOf(proposal.change);
@@ -2199,8 +2199,8 @@ function sendData(proposal: Proposal) {
     ...(since && { since }),
     // The text the person set on the card as they sent it, for a kind they change there.
     ...(proposal.revised !== null && { revised: proposal.revised }),
-    // Withdrawn as a newer one for the same place replaced it.
-    ...(proposal.replacedBy !== null && { replaced: true }),
+    // Withdrawn as a newer one for the same place replaced it: that one, the person's own too.
+    ...(proposal.replacedBy !== null && { replaced: proposal.replacedBy }),
   };
 }
 

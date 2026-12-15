@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type { OutgoingEvent } from '../src/calendar.ts';
 import { authDatabaseUrl } from '../src/db.ts';
-import { proposeSend, sendAskedOf } from '../src/proposals.ts';
+import { proposeSend } from '../src/proposals.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
@@ -179,7 +179,7 @@ test('a send missing or taken over that its kind has no words for reads plainly,
   await claude.close();
 });
 
-test('an email and an invitation can’t be changed on the card, the page or in the conversation: their owner changes them in Outlook, and a text sent with them sends nothing', async () => {
+test('an email and an invitation can’t be changed on the card or the page: their owner changes them in Outlook, and a text sent with them sends nothing', async () => {
   const { ana, acme, account, calendar, email, claude } = await world();
   const reply = proposalIn((await claude.call('act', { action: 'mail.reply', input: { email, text: 'Agreed.' } })).text)!;
   const invitation = await as(ana, async (s) => (await proposeSend(s, {
@@ -192,8 +192,6 @@ test('an email and an invitation can’t be changed on the card, the page or in 
   })).id);
   for (const id of [reply, invitation]) {
     const { send } = ((await claude.client.callTool({ name: 'approval', arguments: { proposal: id } })).structuredContent as { proposal: { send: { shown: string } } }).proposal;
-    // The question in the conversation offers no text to change.
-    assert.equal(sendAskedOf(send, 'Claude', 'UTC')?.text, undefined, id);
     const onCard = await claude.client.callTool({ name: 'decide', arguments: { proposal: id, approve: true, shown: send.shown, text: 'Changed here.' } });
     assert.ok(onCard.isError && onCard.content.some((block) => block.type === 'text' && block.text === 'This can’t be changed here, so nothing was sent.'), JSON.stringify(onCard.content));
     const onPage = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: send.shown, text: 'Changed here.' });

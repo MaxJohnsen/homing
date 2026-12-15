@@ -41,8 +41,8 @@ const takenPlainly = 'It was taken over, so Homing won’t send it.';
 /** The person's own send proposal, as it stands, with what it holds, how Homing words it and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
   return withPrincipal(broker.sql, { person }, async (s) => {
-    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result' | 'draft' | 'change' | 'revised' | 'replacedBy'> & { placeId: string; state: Proposal['state'] })[]>`
-      select id, place_id, agent, outcome, outcome_at, result, draft, change, revised, replaced_by,
+    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'decidedIn' | 'outcome' | 'outcomeAt' | 'result' | 'draft' | 'change' | 'revised' | 'replacedBy'> & { placeId: string; state: Proposal['state'] })[]>`
+      select id, place_id, agent, decided_in, outcome, outcome_at, result, draft, change, revised, replaced_by,
              case when state = 'open' and expires_at <= now() then 'expired' else state end as state
       from proposals
       where id = ${proposalId}::uuid and action = 'send' and private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)})
@@ -160,7 +160,8 @@ export async function approveSend(
   const found = await sendOf(broker, person, proposalId);
   if (!found) return 'not a send';
   if (found.state === 'expired') throw new Undecidable('expired', 'This expired, so nothing was sent.');
-  if (found.state === 'withdrawn' && found.replacedBy) throw new Undecidable('decided', `${found.agent ?? 'Your assistant'} wrote a new one for the same place, so nothing was sent.`);
+  // The assistant that wrote the new one, which withdrew this one, whoever wrote this.
+  if (found.state === 'withdrawn' && found.replacedBy) throw new Undecidable('decided', `${found.decidedIn ?? 'Your assistant'} wrote a new one for the same place, so nothing was sent.`);
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
   if (found.state === 'taken over' && found.draft && found.draft !== 'discarded') throw new Undecidable('decided', found.words.taken?.[found.draft] ?? takenPlainly);
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');

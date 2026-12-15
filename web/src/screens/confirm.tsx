@@ -216,6 +216,12 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
                 Open {proposal.plan.space}
               </Link>
             )}
+            {/* The new one is yours too, so it opens here. */}
+            {proposal.send?.replaced && (
+              <Link href={`/proposals/${proposal.send.replaced}`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
+                Open the new one
+              </Link>
+            )}
             {suggestion?.created && (
               <Link href={`/spaces/${suggestion.created.id}`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
                 Open {suggestion.created.name}

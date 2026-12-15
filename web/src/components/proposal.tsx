@@ -35,9 +35,9 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
   /** Sharing a space from the personal tree: where it goes and what becomes of its rules, as the person is setting them. */
   share?: ShareChoice;
   onShareChange?: (choice: ShareChoice) => void;
-  /** For something to send whose text you change here, such as a message: the text as you're setting it, once you chose Change. */
+  /** For something to send whose text you change here, such as a message: the text as you're setting it, once you chose Change, until Cancel. */
   text?: string;
-  onTextChange?: (text: string) => void;
+  onTextChange?: (text: string | undefined) => void;
 }) {
   const { action, kind, rule, shared, personal, space } = proposal;
   if (action === 'convert') {
@@ -631,12 +631,12 @@ export interface SendView<Send extends SendData> {
 
 /**
  * Changing the text of something to send before you send it, for a kind you change here, such as a
- * message: the text as you're setting it, undefined until you chose Change, why it can't go, if
- * Homing said so, and whether it can be changed now.
+ * message: the text as you're setting it, undefined until you chose Change and again after Cancel,
+ * why it can't go, if Homing said so, and whether it can be changed now.
  */
 export interface TextEdit {
   text: string | undefined;
-  onChange(text: string): void;
+  onChange(text: string | undefined): void;
   problem?: string;
   disabled?: boolean;
 }

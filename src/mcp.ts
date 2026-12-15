@@ -721,7 +721,8 @@ const decideInput = z.object({
     .optional()
     .describe('Where a space from the personal space goes, and what becomes of its rules, as the person set it on the card'),
   always: z.boolean().optional().describe('For a tool to run: true to always allow it, as Connections does, so it runs without asking from now on, and run it now'),
-  text: z.string().max(50_000).optional().describe('For a message to send: its text as the person set it on the card, which is what goes'),
+  // No limit here: a text too long for a message is refused under its field, as on the page.
+  text: z.string().optional().describe('For a message to send: its text as the person set it on the card, which is what goes'),
 });
 
 /** Each tool's input. */
@@ -1077,7 +1078,7 @@ export function mcpServer(
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await settleRun(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
-        return cardAnswer(sql, principal, proposal, findAccount);
+        return cardAnswer(sql, principal, links, proposal, findAccount);
       }),
     );
 
@@ -1095,12 +1096,12 @@ export function mcpServer(
         const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve, shown, onlyHere, space, share, always, text });
         if ('refused' in made) {
           // A text the person set that can't go is said under its field.
-          const card = await cardAnswer(sql, principal, proposal, findAccount);
+          const card = await cardAnswer(sql, principal, links, proposal, findAccount);
           const field = made.field && card.structuredContent ? { structuredContent: { ...card.structuredContent, field: made.field } } : {};
           return { ...card, ...field, ...refusedWith(made.refused, made.refusal) };
         }
         // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
-        return cardAnswer(sql, principal, proposal, findAccount, made.decided);
+        return cardAnswer(sql, principal, links, proposal, findAccount, made.decided);
       }),
     );
 
@@ -1263,10 +1264,8 @@ async function answerAsked(
   else if (!choice) first = `The user didn't decide it when Homing asked them in the conversation, so it still waits for them. ${link}`;
   else if (digest(question.message) !== asked.said) first = `What Homing asked the user in the conversation changed before they answered, so nothing was decided, and it still waits for them. ${link}`;
   else {
-    // The text they set in the form, for what they change before sending it, as on the card.
-    const given = response.kind === 'elicit' ? response.content?.text : undefined;
-    const text = question.text !== undefined && typeof given === 'string' ? given : undefined;
-    const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve: choice.const !== 'reject', always: choice.const === 'always', shown: shownOf(proposalData(view)), ...(choice.const !== 'reject' && text !== undefined && { text }) });
+    // Only the choice: a text in the answer is never taken as the person's, since a client may answer the form without them.
+    const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve: choice.const !== 'reject', always: choice.const === 'always', shown: shownOf(proposalData(view)) });
     first = 'refused' in made
       ? `The user chose ${choice.title} when Homing asked them in the conversation, but Homing didn't do it: ${made.refused}`
       : `The user chose ${choice.title} when Homing asked them in the conversation.`;
@@ -1276,12 +1275,14 @@ async function answerAsked(
   return { content: [{ type: 'text', text: [first, now.content[0].text].filter(Boolean).join('\n\n') }] };
 }
 
-/** A proposal as the card shows it, read as the person. */
-async function cardAnswer(sql: Sql, principal: AgentPrincipal, proposalId: string, findAccount?: FindAccount, decided?: ProposalView): Promise<CallToolResult> {
+/** A proposal as the card shows it, read as the person, and for one a newer one replaced, where that one opens. */
+async function cardAnswer(sql: Sql, principal: AgentPrincipal, links: Links, proposalId: string, findAccount?: FindAccount, decided?: ProposalView): Promise<CallToolResult> {
   const view = (await withPrincipal(sql, { person: principal.person }, (s) => readProposal(s, proposalId, findAccount))) ?? decided;
   if (!view) return refusedWith('There’s nothing for you to decide here.', 'not found');
   const proposal = proposalData(view);
-  return { content: [{ type: 'text', text: `The proposal is ${proposal.state}.` }], structuredContent: { proposal } };
+  // One a newer one for the same place replaced opens that one, the person's own too.
+  const newer = view.action === 'send' && view.replacedBy ? { newer: links.proposal(view.replacedBy) } : {};
+  return { content: [{ type: 'text', text: `The proposal is ${proposal.state}.` }], structuredContent: { proposal, ...newer } };
 }
 
 let cardFile: Promise<string> | undefined;

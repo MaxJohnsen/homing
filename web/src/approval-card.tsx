@@ -63,9 +63,11 @@ export interface Done {
  * The approval shown inside the conversation. Same parts as the page, sized for a chat. A change
  * that needed no approval shows what was done instead.
  */
-export function ApprovalCard({ proposal, done, decide, onOpen, message: initialMessage }: {
+export function ApprovalCard({ proposal, done, newer, decide, onOpen, message: initialMessage }: {
   proposal?: ProposalData;
   done?: Done;
+  /** For one a newer one for the same place replaced, where that one opens in Homing. */
+  newer?: string;
   decide?: Decide;
   /** Opens a page of Homing's, outside the conversation. */
   onOpen?: (link: string) => void;
@@ -231,6 +233,12 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
             </div>
           </div>
           <SettledChange proposal={proposal} />
+          {/* The new one is yours too, so it opens here. */}
+          {proposal.send?.replaced && newer && onOpen && (
+            <div>
+              <Button variant="outline" className="h-10 px-4" onClick={() => onOpen(newer)}>Open the new one</Button>
+            </div>
+          )}
         </div>
       )}
     </section>

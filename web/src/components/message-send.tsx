@@ -78,8 +78,8 @@ function goes(send: MessageSendData): string {
  * conversation that is and about how many are in it, the message it answers, by who wrote it, when, in
  * your own time zone, and its opening, and where in that it goes, then its text, set apart, every
  * space as it goes, as you sent it once you did. While it waits, Change opens the text in a field,
- * and Send sends what the field says; why it can't go shows under the field. Every name and word from
- * outside is isolated, so none can turn the text around it.
+ * and Send sends what the field says; why it can't go shows under the field, and Cancel puts back the
+ * text as it was. Every name and word from outside is isolated, so none can turn the text around it.
  */
 function MessageShown({ send, settled = false, edit }: { send: MessageSendData; settled?: boolean; edit?: TextEdit }) {
   const { where, answers } = send;
@@ -126,7 +126,7 @@ function MessageShown({ send, settled = false, edit }: { send: MessageSendData; 
   );
 }
 
-/** The text in a field, as you change it before sending it, with why it can't go under it, which takes you to it. */
+/** The text in a field, as you change it before sending it, with why it can't go under it, which takes you to it, and Cancel, which closes it. */
 function TextField({ edit, text }: { edit: TextEdit; text: string }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
@@ -150,6 +150,7 @@ function TextField({ edit, text }: { edit: TextEdit; text: string }) {
         className="leading-relaxed"
       />
       {edit.problem && <FieldError id={`${id}-problem`}>{edit.problem}</FieldError>}
+      <Button variant="outline" size="sm" className="self-start" disabled={edit.disabled} onClick={() => edit.onChange(undefined)}>Cancel</Button>
     </div>
   );
 }

@@ -1074,7 +1074,7 @@ export const directMessageProposal: ProposalData = {
 };
 export const sentMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'sent', endedAt: '2026-12-04T14:10:00+01:00' } };
 // Claude wrote a new one for the same thread, which replaced this one.
-export const replacedMessageProposal: ProposalData = { ...messageProposal, state: 'withdrawn', withdrawnBy: 'Claude', send: { ...sampleSlackSend, replaced: true } };
+export const replacedMessageProposal: ProposalData = { ...messageProposal, state: 'withdrawn', withdrawnBy: 'Claude', send: { ...sampleSlackSend, replaced: '7d1c9a52-3e8b-4f06-9b2a-5c4e8f1d0a63' } };
 
 /** Why a message's text Ana changed on the sample can't go, as Homing says it: hidden characters, or longer than one message. */
 export function sampleTextRefused(text: string): string | undefined {

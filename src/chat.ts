@@ -234,8 +234,9 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
  * it goes from, by its address, and the system's own app, by its name, where the person finds it;
  * where it goes, by the system's ids for the conversation and for the thread it goes in, if any, and
  * as Homing words the conversation, with how many people are in it, where the system said; for a
- * message to someone by their name, who, and the conversation is null while they have none yet; the
- * message it answers, as Homing read it, if it answers one; its text, exactly as it goes; what
+ * message to someone by their name, who, and the conversation is null while they have none yet; for
+ * one in a direct message otherwise, the system's id for the other person there; the message it
+ * answers, as Homing read it, if it answers one; its text, exactly as it goes; what
  * sending it checks it against; when it was proposed; and the newest message where it goes then, by
  * the system's id, which tells what came there since, by the system's own clock: none in a direct
  * message there was none of yet, where everything came since. A message proposed before Homing kept
@@ -249,6 +250,7 @@ export interface OutgoingMessage {
   where: Conversation;
   people: number | null;
   person?: Addressee;
+  other?: string;
   answers: Answered | null;
   text: string;
   shown: string;
@@ -330,12 +332,14 @@ export function messageRevised(text: string, sent: string): string | undefined {
 
 /**
  * Where a message goes, as two messages for the same place share it (spec §6): its thread, or the
- * conversation outside threads, and for one to someone by their name, them, whether or not they had a
- * conversation yet. A new one for any of these replaces one that waits there.
+ * conversation outside threads, and for one in a direct message outside threads, the other person
+ * there, whether it goes to them by their name, before or after they had a conversation, or answers
+ * them there. A new one for any of these replaces one that waits there.
  */
 export function placesOf(message: OutgoingMessage): string[] {
   const where = message.conversation === null ? [] : [message.thread === null ? message.conversation : `${message.conversation}/${message.thread}`];
-  return message.person ? [...where, `@${message.person.id}`] : where;
+  const other = message.thread === null ? (message.person?.id ?? message.other) : undefined;
+  return other ? [...where, `@${other}`] : where;
 }
 
 /**
@@ -473,8 +477,6 @@ export function messageAsked(send: MessageCard, assistant: string, zone: string)
       setApart('Its text', send.text),
       `It isn’t in ${send.app} until you send it.`,
     ],
-    // A chat has no drafts Homing can write, so the person changes its text here.
-    text: send.text,
   };
 }
 

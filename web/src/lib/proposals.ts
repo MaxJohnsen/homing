@@ -214,8 +214,8 @@ export interface Sending {
   personal: boolean;
   /** Where it opens in its system's own app. */
   link: string | null;
-  /** Withdrawn as your assistant wrote a newer one for the same place. */
-  replaced?: true;
+  /** Withdrawn as your assistant wrote a newer one for the same place: that one, by its id. */
+  replaced?: string;
 }
 
 export type SendData = EmailSendData | EventSendData | MessageSendData;
@@ -595,7 +595,8 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   }
   const anyway = proposal.send && words?.sentAnyway?.(proposal.send);
   if (anyway) return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: anyway.heading, detail: `${state === 'withdrawn' ? `${withdrew}.` : ''} ${anyway.detail}`.trim() };
-  if (state === 'withdrawn' && proposal.send?.replaced) return { kind: 'gone', heading: 'Replaced', detail: `${assistant} wrote a new one for the same place, so nothing was sent.${left}` };
+  // The assistant that wrote the new one withdrew this one, whoever wrote this.
+  if (state === 'withdrawn' && proposal.send?.replaced) return { kind: 'gone', heading: 'Replaced', detail: `${proposal.withdrawnBy ?? 'Your assistant'} wrote a new one for the same place, so nothing was sent.${left}` };
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
   if (state === 'withdrawn' && action === 'run') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing ran.` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };

@@ -1172,6 +1172,8 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
       thread,
       where: at,
       people: where.sort === 'channel' ? where.members : people.length + 1,
+      // In a direct message, the other person there, so one to them by their name goes to the same place.
+      ...(where.sort === 'direct message' && where.people[0] && { other: where.people[0] }),
       answers,
       text: asked.text,
       newest,
