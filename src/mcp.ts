@@ -2078,7 +2078,9 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
     const proposal = await readProposal(s, id);
     if (!proposal) throw missing;
     holds('proposals', 1);
-    return [`${describeProposal(proposal)}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
+    // What waits nowhere else, such as a message's text, while it waits.
+    const shows = proposal.action === 'send' && proposal.state === 'open' ? sendWordsOf(proposal).shows : undefined;
+    return [`${describeProposal(proposal)}${shows ? `\n\n${shows}` : ''}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
   }
 
   if (kind === 'page') {

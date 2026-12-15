@@ -343,6 +343,8 @@ export function messageWords(message: OutgoingMessage): SendWords {
     card: () => messageCard(message),
     said: () => `Send a message as the user in their chat ${oneLine(message.from)}, ${messageGoes(message)}`,
     waiting: 'Nothing has been posted.',
+    // A chat keeps no draft of it, so a later conversation learns what waits only from here.
+    shows: setApart('Its text', message.text),
     unsent: () => 'Nothing was posted.',
     went: (named) => `it was posted, once.${named('message')}`,
     refused: "Nothing was posted. Tell the user; don't write it again unless they ask.",

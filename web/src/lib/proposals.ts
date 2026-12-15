@@ -419,7 +419,7 @@ export function wantsTo(
   const { assistant, action, kind, request } = proposal;
   if (action === 'send') {
     // A message says where it goes: "Claude wants to send a message in acme-launch".
-    const where = proposal.send && 'where' in proposal.send ? (proposal.send as MessageSendData).where : proposal.where;
+    const where = proposal.send?.what === 'message' ? (proposal.send as MessageSendData).where : proposal.where;
     return `${assistant} wants to send ${sendsSaid[proposal.send?.what ?? proposal.sends ?? 'email']}${where ? ` ${goesTo(where)}` : ''}`;
   }
   if (action === 'run') {

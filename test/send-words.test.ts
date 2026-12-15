@@ -41,7 +41,7 @@ const invitation = {
   allDay: false,
   days: null,
   zone: 'Europe/Oslo',
-  where: null,
+  where: 'Northwind, floor 3',
   teams: true,
   organizer: null,
   attendees: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.test', outside: true }],
@@ -172,7 +172,7 @@ test('the question asked in the conversation is each kind’s own, and a send ho
   const asked = (send: object | null) => questionOf(proposal(send as object, 'open', { request: null, member: null, run: null, include: null }) as never, 'Europe/Oslo');
   assert.ok(asked(email)!.message.startsWith('Send this email from ana.berg@acme.test?\n\nClaude wrote it for you as a new email.\n\n'));
   assert.ok(asked(email)!.message.includes('\n\nIt’s in your Drafts too.\n\n'));
-  assert.ok(asked(invitation)!.message.includes('\nWhen: Tue, Jan 12, 9:00 AM – 10:00 AM GMT+1\nTeams: With a Teams link\nTo: Gunnar Lie <gunnar@northwind.test> (Outside acme.test)\n'));
+  assert.ok(asked(invitation)!.message.includes('\nWhen: Tue, Jan 12, 9:00 AM – 10:00 AM GMT+1\nWhere: Northwind, floor 3\nTeams: With a Teams link\nTo: Gunnar Lie <gunnar@northwind.test> (Outside acme.test)\n'));
   assert.equal(asked(null), undefined);
   assert.equal(asked({ ...sending, what: 'note' }), undefined);
 });

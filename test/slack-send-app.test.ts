@@ -126,6 +126,12 @@ async function sendOnCard(w: World, id: string): Promise<Card> {
   return w.claude.card('decide', { proposal: id, approve: true, shown: shown.send.shown });
 }
 
+/** Ana presses Send on the card, which refuses: whether it failed, and what it said. */
+const refusedOnCard = async (w: World, id: string) => {
+  const { failed, text } = await sendOnCard(w, id);
+  return { failed, text };
+};
+
 /** Ana's assistant writes a reply, which waits for her: the proposal's id. */
 async function proposed(w: World, input: Record<string, unknown>): Promise<string> {
   const answer = await w.claude.send(input);
@@ -141,6 +147,30 @@ const posts = () => slack.asked['chat.postMessage'] ?? 0;
 
 /** The messages Ana's account has in a conversation, as Slack keeps them. */
 const anasIn = (w: World, conversation: string) => slack.messagesIn(conversation).filter((raw) => raw.user === w.people.ana.id);
+
+/** Slack takes one post a second in a conversation. */
+const aSecond = () => new Promise((resolve) => setTimeout(resolve, 1_000));
+
+/** When a message was written, by Slack's clock, in seconds. */
+const secondsOf = (ts: string) => Number(ts.split('.')[0]);
+
+/**
+ * Homing stopped right after marking Ana's message sending, which she approved so many seconds after
+ * a message there was written, by Slack's clock, and her assistant proposed an hour before that; so,
+ * started again, Homing knows nothing of where it goes as she approved it. Then `read` settles it.
+ */
+async function settledAfterRestart(w: World, id: string, after: string, seconds: number): Promise<void> {
+  await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`);
+  const proposedAt = new Date((secondsOf(after) - 3_600) * 1000).toISOString();
+  await admin`
+    update proposals set outcome_at = to_timestamp(${secondsOf(after) + seconds}), change = jsonb_set(change, '{message,at}', to_jsonb(${proposedAt}::text))
+    where id = ${id}
+  `;
+  await w.claude.call('read', { ref: `proposal:${id}` });
+}
+
+/** How a send that went nowhere Homing can tell ends. */
+const cantTell = { state: 'approved', outcome: 'unknown', result: null };
 
 test('Ana sees the card with the channel, about how many are in it and Cara’s message, presses Send, and one message by her is in Cara’s thread, which `read` opens', async () => {
   const w = await world();
@@ -176,6 +206,9 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
   assert.deepEqual([waiting.sends, waiting.where, waiting.text], ['message', { sort: 'channel', name: 'acme-launch', private: true, shared: true }, 'Thanks Cara, the 19th works for me.']);
   const context = (await claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
   assert.ok(context.includes('Claude wants to send a message in "acme-launch", "Thanks Cara, the 19th works for me."'), context);
+  // Reading it while it waits shows its text, set apart, as the card does, so a later conversation knows what waits.
+  const waits = (await claude.call('read', { ref: `proposal:${id}` })).text;
+  assert.ok(waits.includes('\n\nIts text:\n> Thanks Cara, the 19th works for me.\n\nproposal:'), waits);
   assert.ok(context.includes('`act` message.send writes a message there, in a channel by its name or in answer to a message by its reference, which the user sends only by approving it on a card'), context);
 
   // Send posts it once, as Ana, in Cara's thread.
@@ -254,17 +287,83 @@ describe('once', () => {
     await w.claude.close();
   });
 
-  test('a send left unfinished is settled by looking, never by posting', async () => {
+  test('a send left unfinished is settled by looking from a minute before Ana approved it, never by posting', async () => {
     const w = await world();
-    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Left unfinished.' });
-    // Homing stopped after marking it sending, and the message is there: as found, it went.
-    await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`);
-    const ts = slack.post(w.channel, { user: w.people.ana, text: 'Left unfinished.', thread: w.review, at: new Date(), more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
-    await admin`update proposals set outcome_at = now() - interval '3 minutes' where id = ${id}`;
     const before = posts();
-    await w.claude.call('read', { ref: `proposal:${id}` });
+    // Homing stopped after marking it sending, and the message is there, posted just after she approved it: as found, it went.
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Left unfinished.' });
+    const ts = slack.post(w.channel, { user: w.people.ana, text: 'Left unfinished.', thread: w.review, more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
+    await settledAfterRestart(w, id, ts, -30);
     assert.deepEqual(await stateOf(id), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${w.review}/${ts}`) });
+    // Ana wrote "On it." in the thread herself after it was proposed, and minutes before she approved the same text: that's
+    // hers, not what Homing posted, so Homing can't tell.
+    const onIt = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'On it.' });
+    const hers = slack.post(w.channel, { user: w.people.ana, text: 'On it.', thread: w.review });
+    await settledAfterRestart(w, onIt, hers, 5 * 60);
+    assert.deepEqual(await stateOf(onIt), cantTell);
     assert.equal(posts(), before);
+    await w.claude.close();
+  });
+
+  test('the look finds only Ana’s own message, where it goes, newer than where it stood as she approved it, and only with a reference', async () => {
+    const w = await world();
+    const before = posts();
+    // Ana wrote the same text in the thread before: an answer lost before Slack stored the post can't tell, and isn't hers.
+    slack.post(w.channel, { user: w.people.ana, text: 'Same again.', thread: w.review });
+    const again = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Same again.' });
+    slack.loseNextAnswer({ how: '503', stored: false });
+    assert.equal((await sendOnCard(w, again)).proposal!.send.outcome, 'unknown');
+    assert.deepEqual(await stateOf(again), cantTell);
+    // Cara wrote the same text in the thread after Ana approved it: that's Cara's.
+    const caras = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Same as Cara.' });
+    await settledAfterRestart(w, caras, slack.post(w.channel, { user: w.people.cara, text: 'Same as Cara.', thread: w.review }), -30);
+    assert.deepEqual(await stateOf(caras), cantTell);
+    // For the channel, outside any thread: Ana's same text in another thread, also sent to the channel, isn't it.
+    const other = slack.post(w.channel, { user: w.people.ben, text: 'Another topic.' });
+    const top = await proposed(w, { to: 'acme-launch', text: 'Not in a thread.' });
+    await settledAfterRestart(w, top, slack.post(w.channel, { user: w.people.ana, text: 'Not in a thread.', thread: other, broadcast: true }), -30);
+    assert.deepEqual(await stateOf(top), cantTell);
+    // For Cara's thread: Ana's same text at the channel's top level, or in another thread, isn't it.
+    const threaded = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Only in Cara’s thread.' });
+    const outside = slack.post(w.channel, { user: w.people.ana, text: 'Only in Cara’s thread.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Only in Cara’s thread.', thread: other });
+    await settledAfterRestart(w, threaded, outside, -30);
+    assert.deepEqual(await stateOf(threaded), cantTell);
+    // Slack saying ok without the ts of what it posted is no answer: Homing looks, and finds it, by its reference.
+    const noTs = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Without a ts.' });
+    const looked = slack.asked['conversations.replies'] ?? 0;
+    slack.loseNextAnswer({ how: 'without ts', stored: true });
+    assert.equal((await sendOnCard(w, noTs)).proposal!.send.outcome, 'sent');
+    const [found] = anasIn(w, w.channel).filter((raw) => raw.text === 'Without a ts.');
+    assert.deepEqual(await stateOf(noTs), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${w.review}/${found.ts}`) });
+    assert.equal(slack.asked['conversations.replies'], looked + 2);
+    assert.equal(posts(), before + 2);
+    await w.claude.close();
+  });
+
+  test('Slack not answering at the token check or the read before the post leaves the message waiting, posts nothing, and Send later sends it once', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Once Slack is back.' });
+    const before = posts();
+    const said = 'Slack didn’t answer, so nothing was sent. Try again in a moment.';
+    // The token is due for its daily check, and Slack is down.
+    await admin`update credentials set access_expires_at = now() - interval '1 minute' where connection_id = ${w.connection}`;
+    const checks = slack.asked['auth.test'] ?? 0;
+    slack.outage(w.workspace);
+    assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
+    assert.equal(slack.asked['auth.test'], checks + 1);
+    // The token works, and Slack is down for the read before the post.
+    await admin`update credentials set access_expires_at = now() + interval '1 day' where connection_id = ${w.connection}`;
+    const reads = slack.asked['conversations.replies'] ?? 0;
+    assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
+    assert.equal(slack.asked['conversations.replies'], reads + 1);
+    slack.outage(w.workspace, 0);
+    assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
+    assert.equal(posts(), before);
+    // Once Slack is back, Send sends it once.
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.equal(posts(), before + 1);
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => raw.text), ['Once Slack is back.']);
     await w.claude.close();
   });
 });
@@ -421,11 +520,46 @@ test('a conversation on Ana’s never-read list is never written to: proposing i
   assert.deepEqual(slack.asked, asked);
   assert.deepEqual(await w.claude.send({ to: 'acme-launch', text: 'Hi.' }), { failed: true, text: never });
   assert.equal(slack.asked['conversations.history'] ?? 0, asked['conversations.history'] ?? 0);
-  // The one that waited sends nothing, and Slack isn't asked for the conversation's messages either.
-  const sent = await sendOnCard(w, waiting);
-  assert.deepEqual([sent.proposal!.send.outcome, sent.proposal!.send.problem], ['refused', 'the conversation is on your never-read list, so Homing sends nothing there']);
+  // The one that waited sends nothing, and Slack isn't asked for the conversation's messages either: it waits only to be declined.
+  const said = 'The conversation is on your never-read list, so Homing sends nothing there. Nothing was sent.';
+  assert.deepEqual(await refusedOnCard(w, waiting), { failed: true, text: said });
+  assert.deepEqual(await stateOf(waiting), { state: 'open', outcome: null, result: said });
   assert.equal(slack.asked['chat.postMessage'] ?? 0, asked['chat.postMessage'] ?? 0);
   assert.equal(slack.asked['conversations.history'] ?? 0, asked['conversations.history'] ?? 0);
+  await w.claude.close();
+});
+
+test('without the permission to post at Send, Slack is asked nothing and the message still waits', async () => {
+  const w = await world();
+  const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Not allowed any more.' });
+  await admin`update connections set scopes = array_remove(scopes, 'chat:write') where id = ${w.connection}`;
+  const asked = { ...slack.asked };
+  assert.deepEqual(await refusedOnCard(w, id), {
+    failed: true,
+    text: `Slack hasn’t allowed Homing to send from ${w.address}. Let Homing act for you in Connections, in Homing, then send it. Nothing was sent.`,
+  });
+  assert.deepEqual(slack.asked, asked);
+  assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
+  await w.claude.close();
+});
+
+test('the card says how many are in a channel after Ana opened her never-read chooser, whose list of channels doesn’t say', async () => {
+  const w = await world();
+  const chooser = await w.ana.browser.json(`/api/places/${w.place}/never-read`);
+  assert.ok(JSON.stringify(chooser.body).includes('acme-launch'), JSON.stringify(chooser.body));
+  const id = await proposed(w, { to: 'acme-launch', text: 'Counted.' });
+  assert.equal((await w.claude.card('approval', { proposal: id })).proposal!.send.people, 40);
+  await w.claude.close();
+});
+
+test('a channel by its name, among more channels than Homing looks through, is refused, since another past those may show the same', async () => {
+  const w = await world();
+  for (let n = 0; n < 10_000; n++) slack.channel(w.workspace, `team-${n}`, [w.people.ana]);
+  assert.deepEqual(await w.claude.send({ to: 'acme-launch', text: 'Hi.' }), {
+    failed: true,
+    text: `Homing couldn't look through all the channels the user is in in ${w.address}, as there are more than it lists at once, so it can't tell that only one shows the name "acme-launch". Answer a message there by its reference, as \`read\` gives it, instead. Nothing waits.`,
+  });
+  assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
   await w.claude.close();
 });
 

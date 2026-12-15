@@ -62,7 +62,7 @@
 // workspace or a thread forbids, a message nobody can answer, and a missing
 // scope, and gives a 429 past one post a second in a channel. Its answer can be
 // lost after it stored the message, or before, as a dropped connection, an
-// HTML 503 or fatal_error. A second identical post makes a second message. An
+// HTML 503, fatal_error, or ok true without a ts. A second identical post makes a second message. An
 // app's manifest can gain a scope later; a token keeps what it had until its
 // person signs in again.
 
@@ -142,9 +142,9 @@ export interface App {
  */
 export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a cursor';
 
-/** How an answer to a post is lost: the connection dropped, an HTML 503, or fatal_error, after Slack stored the message or before. */
+/** How an answer to a post is lost: the connection dropped, an HTML 503, fatal_error, or ok true without a ts, after Slack stored the message or before. */
 export interface Lost {
-  how: 'dropped' | '503' | 'fatal_error';
+  how: 'dropped' | '503' | 'fatal_error' | 'without ts';
   stored: boolean;
 }
 
@@ -598,7 +598,7 @@ export class SlackStandIn {
       if (lost && !lost.stored) return this.lostAnswer(lost, headers);
       const answer = this.answer(method, held, args);
       if (answer.ok === true) this.lastPost.set(args.channel ?? '', now);
-      return lost ? this.lostAnswer(lost, headers) : { status: 200, body: answer, headers };
+      return lost ? this.lostAnswer(lost, headers, answer) : { status: 200, body: answer, headers };
     }
     const answer = this.answer(method, held, args);
     const bad = this.badly.get(workspace.id);
@@ -612,9 +612,10 @@ export class SlackStandIn {
   }
 
   /** An answer to a post, lost as it says. */
-  private lostAnswer(lost: Lost, headers: Record<string, string>): { status: number; body: unknown; headers?: Record<string, string> } {
+  private lostAnswer(lost: Lost, headers: Record<string, string>, answer?: Record<string, unknown>): { status: number; body: unknown; headers?: Record<string, string> } {
     if (lost.how === 'dropped') return { status: 200, body: dropped };
     if (lost.how === '503') return { status: 503, body: '<html><body><h1>Service Unavailable</h1></body></html>' };
+    if (lost.how === 'without ts') return { status: 200, body: { ok: true, ...(answer?.channel !== undefined && { channel: answer.channel }) }, headers };
     return { status: 200, body: { ok: false, error: 'fatal_error' }, headers };
   }
 

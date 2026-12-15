@@ -348,7 +348,12 @@ export interface Sends<Held = never> {
   needs: string[];
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  /**
+   * Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed
+   * meanwhile, or undefined when it can, asked as they approve it, just before it's marked sending. A
+   * kind may keep in memory what it found, such as the newest message where a message goes, which a
+   * look after no answer starts from. Not for what waits as a draft, which `taken` looks at.
+   */
   check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
   /**
    * For what waits as a draft, such as an email: whether its owner took it over in the system's own
@@ -364,9 +369,9 @@ export interface Sends<Held = never> {
    * Whether it went, by looking: what it sent once it shows; while it shows it didn't, why it counts as
    * not sent if it still hasn't an hour after its owner approved it, or null when even then Homing
    * can't tell, as for a draft on its way in the Outbox; or undefined when Homing can't tell now, as
-   * when it's gone.
+   * when it's gone. With when its owner approved it, which a look may start from.
    */
-  went(access: Access, held: Held): Promise<Sent | { waiting: string | null } | undefined>;
+  went(access: Access, held: Held, approved: Date): Promise<Sent | { waiting: string | null } | undefined>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
   refusal(error: unknown): string | undefined;
   /**
@@ -415,6 +420,8 @@ export interface SendWords {
   said(recipientsAtMost?: number): string;
   /** For an assistant, while it waits: that nothing has been sent, and where it waits meanwhile. */
   waiting: string;
+  /** For an assistant reading it while it waits, what it says that waits nowhere else, set apart as on its card, such as a message's text. */
+  shows?: string;
   /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
   unsent(draft: Unsent | null): string;
   /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". Without it, Homing says so plainly. */

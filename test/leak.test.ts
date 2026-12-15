@@ -2884,6 +2884,30 @@ describe('a message to send through a chat', () => {
     await slack.close();
   });
 
+  /**
+   * Ana reads her message by its id, and while it waits finds it by its words and among what waits,
+   * through Homing, with row-level security on and off; Cara and Ben, and their assistants, find none
+   * of it, ever.
+   */
+  const onlyAnas = async (id: string, waits: boolean) => {
+    for (const sql of [db, admin]) {
+      const hers = { person: ana.id, agent: 'Claude', clientId: 'claude' };
+      assert.equal((await as(hers, (s) => readProposal(s, id), sql))?.id, id);
+      assert.deepEqual((await as(hers, (s) => searchProposals(s, 'Thursday works'), sql)).map((one) => one.id), waits ? [id] : []);
+      assert.deepEqual((await as(hers, waitingFor, sql)).map((one) => one.id), waits ? [id] : []);
+      assert.deepEqual((await as(hers, (s) => openProposals(s, acme), sql)).map((one) => one.id), waits ? [id] : []);
+      for (const who of [cara, ben]) {
+        for (const principal of [{ person: who.id }, { person: who.id, agent: 'Claude', clientId: 'claude' }]) {
+          const said = `${who === cara ? 'Cara' : 'Ben'}${principal.agent ? '’s assistant' : ''}, ${sql === admin ? 'without' : 'with'} row-level security`;
+          assert.equal(await as(principal, (s) => readProposal(s, id), sql), undefined, said);
+          assert.deepEqual([...(await as(principal, (s) => searchProposals(s, 'Thursday works'), sql))], [], said);
+          assert.deepEqual([...(await as(principal, waitingFor, sql))], [], said);
+          assert.deepEqual([...(await as(principal, (s) => openProposals(s, who === cara ? acme : beta), sql))], [], said);
+        }
+      }
+    }
+  };
+
   test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
     const open = async (who: Member) => {
       const assistant = new Assistant(homing.url, assistants.claude);
@@ -2902,6 +2926,7 @@ describe('a message to send through a chat', () => {
     const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works for me.' } });
     const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
     assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
 
     // Neither reads, decides or withdraws it by its id, through their assistant or the app, any more than one that doesn't exist.
     const nobody = crypto.randomUUID();
@@ -2933,6 +2958,7 @@ describe('a message to send through a chat', () => {
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(slack.asked['chat.postMessage'], 1);
     assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
     for (const one of [claude, carasClaude, bensClaude]) await one.close();
   });
 });

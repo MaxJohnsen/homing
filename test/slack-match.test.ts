@@ -1,7 +1,8 @@
 // Telling a message Homing posted by its text, as Slack stores it (spec §6): after an answer that
 // never came, Homing looks for a message by the person whose text is the text sent, once Slack's
-// link wrapping and its escaping of &, < and > are undone, each emoji standing for whatever name
-// Slack gave it. Anything else Slack changed isn't the same text.
+// link wrapping and its escaping of &, < and > are undone, each run of emoji standing for those
+// emoji or whatever names Slack gave them. Anything else Slack changed isn't the same text, nor is a
+// message with a real mention. Telling takes time in step with the text.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -31,10 +32,41 @@ const table: [sent: string, stored: string, same: boolean][] = [
   ['*bold*', 'bold', false],
   ['Thanks Cara', 'Thanks Cara.', false],
   ['Thanks Cara', '', false],
+  // Only a link is unwrapped: a real mention, a conversation or @here is never plain text Homing sent.
+  ['ping @U0CARA', 'ping <@U0CARA>', false],
+  ['see general', 'see <#C0GENERAL|general>', false],
+  ['@here hi', '<!here> hi', false],
+  ['!here hi', '<!here> hi', false],
+  ['<!here> hi', '&lt;!here&gt; hi', true],
+  // A run of emoji is one run, however long, each as itself or as a name, in any mix.
+  ['🎉'.repeat(200), ':tada:'.repeat(200), true],
+  ['Great ' + '🎉'.repeat(200), 'Great ' + '🎉:tada:'.repeat(100), true],
+  ['🎉'.repeat(200) + ' done', ':tada:'.repeat(200) + ' other', false],
+  ['🎉'.repeat(200), ':tada:'.repeat(199) + ':tada', false],
+  ['👍🏽'.repeat(200), ':+1::skin-tone-4:'.repeat(200), true],
+  ['🎉🚀 shipped', ':tada::rocket: shipped', true],
+  ['🎉 and 🚀', ':tada: and', false],
 ];
 
 test('a message’s text as Slack stores it is the text Homing sent only once what Slack does on the way in is undone', () => {
   for (const [sent, stored, same] of table) assert.equal(sameText(sent, stored), same, `${JSON.stringify(sent)} as ${JSON.stringify(stored)}`);
+});
+
+test('telling takes time in step with the text, however its emoji and names are made, never time that grows faster', () => {
+  const most = 4_000;
+  const cases: [sent: string, stored: string][] = [
+    ['🎉'.repeat(200) + ' done', ':tada:'.repeat(200) + ' other'],
+    ['🎉'.repeat(1_000), ':tada:'.repeat(999) + ':tada'],
+    ['🎉a'.repeat(most / 3), ':tada:a'.repeat(most / 3) + 'b'],
+    ['🎉' + ':a'.repeat(most / 2), ':tada:' + ':a:'.repeat(most / 2)],
+    [Array.from({ length: most / 2 }, (_, n) => String.fromCodePoint(0x1f300 + (n % 700))).join('') + 'x', ':a:'.repeat(most / 2) + 'y'],
+    ['x'.repeat(most), '<https://acme.test|'.repeat(most / 20) + 'x'.repeat(most)],
+  ];
+  for (const [sent, stored] of cases) {
+    const started = performance.now();
+    assert.equal(sameText(sent, stored), false);
+    assert.ok(performance.now() - started < 250, `${sent.slice(0, 20)}… took ${performance.now() - started} ms`);
+  }
 });
 
 test('what Homing sends escapes &, < and >, and nothing else, so its own escaped form reads back as sent', () => {
