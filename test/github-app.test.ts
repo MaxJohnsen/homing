@@ -509,6 +509,30 @@ test('only repositories the app was installed on and Ana can read are offered, a
   assert.equal((await ana.browser.json(`/api/spaces/${acme}/connections/${crypto.randomUUID()}/repository`)).status, 404);
 });
 
+test('Remove from Acme stops Homing reading Acme’s repositories and keeps Website’s, and GitHub stays connected', async () => {
+  const { ana, acme, org, site, handbook, connection, place } = await world();
+  // Ana adds the site to Website, a space of her own.
+  const website = await as(ana, (s) => createSpace(s, { name: 'Website' }));
+  const added = await ana.browser.json(`/api/spaces/${website}/connections/${connection}/repository`, { resource: String(site.id) });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  const sitePlace = added.body.id as string;
+  github.commit(handbook, { 'README.md': 'Acme handbook\n' });
+  const claude = await assistantOf(ana);
+  for (const at of [place, sitePlace]) assert.ok(!(await claude.call('read', { ref: ref(at, '/') })).failed, at);
+
+  assert.equal((await ana.browser.json(`/api/connections/${connection}/spaces/${acme}/remove`, {})).status, 200);
+  const handbookRead = await claude.call('read', { ref: ref(place, 'README.md') });
+  assert.ok(handbookRead.failed, handbookRead.text);
+  const siteRead = await claude.call('read', { ref: ref(sitePlace, 'index.html') });
+  assert.ok(siteRead.text.includes('<h1>Acme</h1>'), siteRead.text);
+  // Its page has it in Website only, still connected, and Acme's Connections no longer lists it.
+  const page = (await ana.browser.json(`/api/connections/${connection}`)).body;
+  assert.deepEqual(page.spaces.map((space: { id: string; places: { name: string }[] }) => [space.id, space.places.map((one) => one.name)]), [[website, [`${org}/site`]]]);
+  assert.equal(page.status, 'connected');
+  assert.deepEqual((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.connections, []);
+  await claude.close();
+});
+
 test('an account that reaches 4,000 repositories lists as many as one use does, says the list is cut, and adds any of them', async () => {
   const { ana, acme, org, accounts, connection } = await world();
   const many = Array.from({ length: 4_000 }, (_, n) => github.repository(`${org}-big`, `service-${String(n).padStart(4, '0')}`, [accounts.ana]));

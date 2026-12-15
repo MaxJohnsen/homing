@@ -108,6 +108,7 @@ import {
   catalogFor,
   changedSince,
   runsAtOnce,
+  toolsWith,
   toolSaid,
   type Between,
   type Busy,
@@ -3992,15 +3993,7 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
 async function findTools(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, query: string): Promise<CallToolResult> {
   const offered = await catalogFor(broker, principal, place);
   if ('problem' in offered) return notAsked(broker, links, offered, 'searching');
-  const words = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  const scored = offered.catalog.tools
-    .map((tool) => {
-      const name = tool.name.toLowerCase();
-      const said = (tool.description ?? '').toLowerCase();
-      return { tool, score: words.reduce((sum, word) => sum + (name.includes(word) ? 2 : 0) + (said.includes(word) ? 1 : 0), 0) };
-    })
-    .filter((one) => one.score > 0)
-    .sort((a, b) => b.score - a.score);
+  const scored = toolsWith(offered.catalog.tools, query);
   if (scored.length === 0) return { content: [{ type: 'text', text: `No tool of ${serviceSaid(place)} has those words. \`read\` place:${place.place} lists them all.` }] };
   const shown = scored.slice(0, toolsFound);
   if (scored.length > shown.length) cutShort();
@@ -4010,7 +4003,7 @@ async function findTools(broker: Broker, principal: AgentPrincipal, links: Links
       text: [
         `## Tools of ${serviceSaid(place)} with those words`,
         `As ${serverSaid(place)} lists them now. ${serversOwn} \`read\` ${place.connector}:${place.place}:<name> gives one whole, and says whether it runs without asking.`,
-        ...shown.map(({ tool }) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs without asking' : '. Asks the user first')),
+        ...shown.map((tool) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs without asking' : '. Asks the user first')),
         ...(scored.length > shown.length ? [`${counting(scored.length - shown.length)} more have some of the words: give more of them to narrow it.`] : []),
       ].join('\n'),
     }],

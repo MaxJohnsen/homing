@@ -1515,6 +1515,32 @@ describe('offering an app to a space', () => {
     await closeAll(w);
   });
 
+  test('Slack’s page says whose app it signs in with: Ana’s own, offered to Acme or only hers, the one Ana offers Cara, and none once it’s gone', async () => {
+    const w = await world();
+    const { ana, cara, acme, people } = w;
+    const [app] = await registrationsOf(ana);
+    const appOf = async (who: Member, connection: string) => {
+      const page = await who.browser.json(`/api/connections/${connection}`);
+      assert.equal(page.status, 200, JSON.stringify(page.body));
+      return page.body.app;
+    };
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: null });
+    assert.equal((await offer(ana, app, acme)).status, 200);
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: 'Acme' });
+
+    // Cara connects with the app Ana offers Acme.
+    const started = await startConnecting(cara, 'slack', acme, { registration: app });
+    assert.equal(await back(cara, slack.signIn(started.body.url, people.cara)), `/spaces/${acme}/connections?connection=connected`);
+    const carasConnection = await connectionOf(cara);
+    assert.deepEqual(await appOf(cara, carasConnection), { mine: false, by: 'Ana', offered: 'Acme' });
+
+    // Once Ana stops offering it, Cara has no app left for the workspace, and Ana's is only hers.
+    assert.equal((await offer(ana, app, null)).status, 200);
+    assert.deepEqual(await appOf(cara, carasConnection), null);
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: null });
+    await closeAll(w);
+  });
+
   test('an offer holds while Ana can open the space: she sees it offered meanwhile and can stop it, it holds again once she can, and an attempt begun with it, or with an app she stopped offering or forgot, connects nothing', async () => {
     const [dana, ana, cara] = [await member(homing.url, 'Dana'), await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
     const acme = await as({ ...dana, direct: true }, async (s) => {

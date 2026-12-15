@@ -29,7 +29,7 @@ import {
   type PlaceOfConnection,
   type Starting,
 } from './connections.ts';
-import type { Connector, Connectors } from './connectors.ts';
+import type { Catalog as Offered, Connector, Connectors } from './connectors.ts';
 import { AccessDenied, personOf, withPrincipal, type Session } from './db.ts';
 import { exportSpace } from './export.ts';
 import { ImportRefused, importProgressOf, importsAgain, importSpace, preview as previewUpload, previewed, previewProgressOf, receive, turnNow, uploadTime, workFolder } from './import.ts';
@@ -40,7 +40,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
+import { catalogFor, choiceOf, choices, choosePlace, covers, entryName, grants, hides, listedOf, neverReadIn, noticedNow, oneLine, placesFor, placesToChoose, quoted, settling, standingOf, toolsWith, toolSaid, withoutHidden, type Place } from './places.ts';
 import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
@@ -1207,38 +1207,90 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'tools':
-      case 'accept tool': {
-        // One of the person's own services, in use, and what it can do as its server lists it now, as they look at it or accept a tool.
+      case 'accept tool':
+      case 'choose tools':
+      case 'follow later': {
+        // One of the person's own services, in use, and what it can do as its server lists it now, as they look at it, search it,
+        // choose what runs without asking, allow or take back tools, or let in tools it adds or changes later.
         const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
         if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.catalog) return answer(res, 404, { message: 'There’s no service of yours here.' });
-        // Accepting all a service's tools that only read, or allowing all that change something, names each, which for hundreds is more than most requests.
-        const body = route.name === 'accept tool' ? await readJson(req, 256 * 1024) : {};
-        // Taking one back asks the server nothing.
-        const offered = body.runs === null ? undefined : await catalogFor(app, { person }, place, { fresh: route.name === 'tools' && new URL(req.url ?? '/', 'http://homing').searchParams.has('fresh') });
-        if (route.name === 'tools' && offered) {
+        // The service by its name in Homing's list, or for one connected by address, its server.
+        const service = entryOf(app.catalog, { provider: place.connector, tenant: place.tenant })?.name ?? 'Its server';
+
+        if (route.name === 'tools') {
+          const asked = new URL(req.url ?? '/', 'http://homing').searchParams;
+          const query = asked.get('q');
+          // Searching reads the list Homing holds, so typing doesn't count toward how often Homing asks.
+          const offered = await catalogFor(app, { person }, place, query === null ? { fresh: asked.has('fresh') } : { again: true });
           if ('problem' in offered) {
-            if (offered.problem === 'busy') json(res, 200, { problem: 'busy', minutes: Math.max(1, Math.ceil(offered.wait / 60_000)) });
-            else json(res, 200, { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
+            json(res, 200, offered.problem === 'busy' ? { problem: 'busy', minutes: minutesOf(offered.wait) } : { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
             break;
           }
-          json(res, 200, {
-            // Each tool as its server lists it, its description's start on one line, and how the person took it: accepted, allowed, changed since, or not yet.
-            tools: offered.catalog.tools.map((tool) => ({
-              name: tool.name,
-              said: toolSaid(tool),
-              onlyReads: tool.onlyReads,
-              fingerprint: tool.fingerprint,
-              runs: runsAtOnce(place, tool) ? (place.accepted.find((one) => one.name === tool.name)?.runs ?? null) : null,
-              // How the person took it last, as it was then, which a changed one no longer runs as.
-              accepted: place.accepted.find((one) => one.name === tool.name)?.runs ?? null,
-              changed: changedSince(place, tool),
-            })),
-            leftOut: offered.catalog.leftOut,
-          });
+          if (query !== null) {
+            json(res, 200, { names: toolsWith(offered.catalog.tools, query.slice(0, 200)).map((tool) => tool.name) });
+            break;
+          }
+          // With later tools let in, as listing them noted what the server added or changed.
+          json(res, 200, toolsData(place.later ? ((await read(async (s) => (await placesFor(s, undefined, route.id))[0])) ?? place) : place, offered.catalog));
           break;
         }
-        // Accepting one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it;
-        // or accepting several that only read, allowing several that change something, or taking several back, at once, each as shown.
+
+        if (route.name === 'choose tools') {
+          const body = await readJson(req);
+          const choice = choices.find((one) => one === body.choice);
+          if (!choice) return answer(res, 400, { field: 'choice', message: 'Choose what runs without asking you.' });
+          // Nothing asks the server nothing.
+          if (choice === 'nothing') {
+            await write((s) => s.tx`select choose_tools(${place.place}::uuid, 'nothing', '{}'::text[], '{}'::text[], '{}'::boolean[])`);
+            json(res, 200, {});
+            break;
+          }
+          if (typeof body.listed !== 'string') return answer(res, 400, { message: 'Say which of its tools this page showed.' });
+          // The list asked fresh, so a choice takes exactly the tools the person was shown, or none.
+          const offered = await catalogFor(app, { person }, place, { fresh: true });
+          if ('problem' in offered) return answer(res, ...notChecked(offered, service, 'its tools'));
+          if (listedOf(offered.catalog.tools) !== body.listed) {
+            return answer(res, 409, { message: `${service} changed its tools since this page showed them, so nothing was allowed. This is the list as it is now.`, ...toolsData(place, offered.catalog) });
+          }
+          const covered = offered.catalog.tools.filter((tool) => covers(choice, tool));
+          await write((s) => s.tx`
+            select choose_tools(${place.place}::uuid, ${choice}, ${s.tx.array(covered.map((tool) => tool.name))}::text[],
+              ${s.tx.array(covered.map((tool) => tool.fingerprint))}::text[], ${s.tx.array(covered.map((tool) => tool.onlyReads))}::boolean[])
+          `);
+          json(res, 200, {});
+          break;
+        }
+
+        if (route.name === 'follow later') {
+          const body = await readJson(req);
+          if (typeof body.later !== 'boolean') return answer(res, 400, { field: 'later', message: 'Say whether tools it adds or changes later follow the choice.' });
+          const nothingToFollow = { message: 'Nothing runs without asking you now, so there’s nothing for later tools to follow. Choose What only reads or Everything first.' };
+          // Before the person first chooses, the choice the page showed is kept first, from the list Homing holds.
+          let settle: ReturnType<typeof settling>;
+          if (body.later && place.unasked === null) {
+            const offered = await catalogFor(app, { person }, place, { again: true });
+            if ('problem' in offered) return answer(res, ...notChecked(offered, service, 'its tools'));
+            settle = settling(place, offered.catalog.tools);
+          }
+          if (body.later && (settle?.choice ?? place.unasked) === 'nothing') return answer(res, 409, nothingToFollow);
+          try {
+            await write(async (s) => {
+              if (settle) await s.tx`select settle_choice(${place.place}::uuid, ${settle.choice}, ${s.tx.array(settle.asks)}::text[])`;
+              await s.tx`select follow_later(${place.place}::uuid, ${body.later as boolean})`;
+            });
+          } catch (error) {
+            // Nothing was chosen meanwhile.
+            if (error instanceof postgres.PostgresError && error.code === '23514') return answer(res, 409, nothingToFollow);
+            throw error;
+          }
+          json(res, 200, {});
+          break;
+        }
+
+        // Allowing one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it;
+        // or allowing several that only read, allowing several that change something, or taking several back, at once, each as shown. Allowing all
+        // of a service's tools of a kind names each, which for hundreds is more than most requests.
+        const body = await readJson(req, 256 * 1024);
         const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
         const several = Array.isArray(body.tools);
         const named = (several ? (body.tools as unknown[]) : [body]).map((one) => (one && typeof one === 'object' ? (one as Record<string, unknown>) : {}));
@@ -1247,9 +1299,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (runs === undefined || named.length === 0 || named.length > 1000 || !names.every((name) => typeof name === 'string') || !fingerprints.every((fingerprint) => typeof fingerprint === 'string') || new Set(names).size < names.length) {
           return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs without asking you.' });
         }
-        if (offered && 'problem' in offered && offered.problem === 'busy') {
-          const minutes = Math.max(1, Math.ceil(offered.wait / 60_000));
-          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` });
+        // Allowing asks the server for the list. Taking back doesn't need it, but the first change keeps the choice the page showed, from the
+        // list as Homing holds it, uncounted; without one, the tool is taken back all the same.
+        const offered = runs !== null ? await catalogFor(app, { person }, place) : place.unasked === null ? await catalogFor(app, { person }, place, { again: true }) : undefined;
+        if (runs !== null && offered && 'problem' in offered && offered.problem === 'busy') {
+          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutesSaid(offered.wait)}.` });
         }
         const listed = offered && 'catalog' in offered ? offered.catalog.tools : [];
         const changed = runs !== null && named.some(({ tool: name, fingerprint }) => {
@@ -1259,7 +1313,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (changed) {
           return answer(res, 409, { message: named.length === 1 ? 'That tool changed since this page showed it. Look at it again.' : 'Some of those tools changed since this page showed them. Look at them again.' });
         }
-        await write((s) => s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(names as string[])}::text[], ${s.tx.array(fingerprints as string[])}::text[], ${runs})`);
+        const settle = offered && 'catalog' in offered ? settling(place, offered.catalog.tools) : undefined;
+        await write(async (s) => {
+          if (settle) await s.tx`select settle_choice(${place.place}::uuid, ${settle.choice}, ${s.tx.array(settle.asks)}::text[])`;
+          await s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(names as string[])}::text[], ${s.tx.array(fingerprints as string[])}::text[], ${runs})`;
+        });
         json(res, 200, {});
         break;
       }
@@ -1343,7 +1401,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
               signature: kind === 'mailbox' ? await signatureOf(s, places[0].id) : undefined,
             })),
           );
-          return { connection, parts, spaces: await listSpaces(s) };
+          return { connection, parts, spaces: await listSpaces(s), app: await appOf(s, app.connectors, connection) };
         });
         if (!found) return answer(res, 404, noConnection);
         json(res, 200, connectionPage(app, found));
@@ -1678,6 +1736,23 @@ function partsByKind(connectors: Connectors, connection: { provider: string; pla
   return [...new Set(places.map((place) => place.kind))].map((kind) => ({ kind, places: places.filter((place) => place.kind === kind) }));
 }
 
+/** The app signing in again would use for a connection: whether it's the person's own, who set it up when it isn't, and the space it's offered to. */
+type AppOfConnection = { mine: boolean; by: string | null; offered: string | null };
+
+/**
+ * Where each person sets up the app Homing signs in as, such as Slack, the app signing in again would
+ * use for a connection's workspace: the person's own first, else one offered to them, as Sign in again
+ * chooses it, or null when none is left. Undefined for a system where nobody sets one up.
+ */
+async function appOf(s: Session, connectors: Connectors, connection: Pick<Connection, 'provider' | 'tenant'>): Promise<AppOfConnection | null | undefined> {
+  if (!connectors.get(connection.provider)?.auth.byPerson) return undefined;
+  const usable = await s.tx<{ tenant: string | null; mine: boolean; offeredBy: string | null; spaceName: string | null }[]>`
+    select tenant, mine, offered_by, space_name from registrations_usable(${connection.provider})
+  `;
+  const found = usable.find((one) => one.tenant === connection.tenant);
+  return found ? { mine: found.mine, by: found.offeredBy === null ? null : oneLine(found.offeredBy), offered: found.spaceName === null ? null : oneLine(found.spaceName) } : null;
+}
+
 /**
  * One connection's page, as its owner sees it: what it is, where it's listed, what it needs of them,
  * for a service its server's address, where each person sets up the app Homing signs in as, such as
@@ -1689,10 +1764,11 @@ function partsByKind(connectors: Connectors, connection: { provider: string; pla
  */
 function connectionPage(
   app: App,
-  { connection, parts, spaces }: {
+  { connection, parts, spaces, app: signsInWith }: {
     connection: Connection & { places: PlaceOfConnection[] };
     parts: { kind: string; places: PlaceOfConnection[]; done: Done[]; signature?: Awaited<ReturnType<typeof signatureOf>> }[];
     spaces: Space[];
+    app: AppOfConnection | null | undefined;
   },
 ) {
   const connector = app.connectors.get(connection.provider);
@@ -1700,8 +1776,9 @@ function connectionPage(
   return {
     ...yoursData(app, connection),
     server: connector?.auth.addressed ? shownAddress(connection.tenant) : null,
-    // Where each person sets up the app Homing signs in as, such as Slack, its words, for what's said on coming back.
-    ...(byPerson && { byPerson: { tenant: byPerson.tenant, clientId: byPerson.id.label, clientSecret: byPerson.secret.label } }),
+    // Where each person sets up the app Homing signs in as, such as Slack, its words, for what's said on coming back, and the app signing in
+    // again would use, or null when none is left for its workspace.
+    ...(byPerson && { byPerson: { tenant: byPerson.tenant, clientId: byPerson.id.label, clientSecret: byPerson.secret.label }, app: signsInWith ?? null }),
     chosen: chosenKinds(connector).map(({ kind, words, more }) => ({ kind, place: words.place, places: words.places, more: Boolean(more) })),
     spaces: spaces
       .filter((space) => connection.places.some((place) => place.spaceId === space.id))
@@ -1851,6 +1928,50 @@ function chosenKinds(connector: Connector | undefined) {
   return Object.entries(connector.kinds).flatMap(([kind, { discover, words, more }]) => (discover ? [{ kind, words, more }] : []));
 }
 
+/** How long until Homing asks a person's services again, in whole minutes, at least one. */
+const minutesOf = (wait: number) => Math.max(1, Math.ceil(wait / 60_000));
+const minutesSaid = (wait: number) => `${minutesOf(wait)} ${minutesOf(wait) === 1 ? 'minute' : 'minutes'}`;
+
+/**
+ * A service's tools as its page shows them: the choice it stands under and whether its owner chose it,
+ * whether later tools are let in, what stands for the list as shown, each tool as its server lists it,
+ * its description's start on one line, how it stands and why it asks first again, what Homing saw the
+ * server add or change in the last 30 days, and how many tools Homing leaves out.
+ */
+function toolsData(place: Place, { tools, leftOut }: Offered) {
+  const choice = choiceOf(place, tools);
+  return {
+    choice,
+    chosen: place.unasked !== null,
+    later: place.later,
+    listed: listedOf(tools),
+    tools: tools.map((tool) => {
+      const { runs, apart, why } = standingOf(place, tool, choice);
+      return {
+        name: tool.name,
+        said: toolSaid(tool),
+        onlyReads: tool.onlyReads,
+        fingerprint: tool.fingerprint,
+        runs: runs ? (tool.onlyReads ? 'reads' : 'changes') : null,
+        apart,
+        why,
+        // How the person took it last, as it was then, and whether it changed since, as the screen before the choice reads them.
+        accepted: place.accepted.find((one) => one.name === tool.name)?.runs ?? null,
+        changed: why === 'changed' || why === 'unmarked',
+      };
+    }),
+    noticed: noticedNow(place, tools).map(({ name, what, at }) => ({ name, what, at })),
+    leftOut,
+  };
+}
+
+/** Why Homing couldn't check a service's tools to change what runs, so nothing changed: asked too often, signed out, or not reached. */
+function notChecked(offered: { problem: string; wait?: number }, service: string, what: string): [number, { message: string }] {
+  if (offered.problem === 'busy') return [429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${what} now. Try again in ${minutesSaid(offered.wait ?? 0)}.` }];
+  if (offered.problem === 'needs attention' || offered.problem === 'withdrawn') return [409, { message: `Sign in to ${service} again first. Nothing changed.` }];
+  return [503, { message: `Homing couldn’t reach ${service} just now, so nothing changed. Try again in a moment.` }];
+}
+
 /**
  * Why the system couldn't list or add a place the person chooses, for the app: the account needs them
  * to sign in again, this Homing isn't set up for the system any more, or the system didn't answer, with
@@ -1923,7 +2044,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'remove from space'; id: string; space: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'offer registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'offer registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'choose tools' | 'follow later' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -2010,6 +2131,8 @@ function routeOf(method: string, path: string): Route | undefined {
       ['never read', `/api/places/${uuid}/never-read`],
       ['set signature', `/api/places/${uuid}/signature`],
       ['accept tool', `/api/places/${uuid}/tools`],
+      ['choose tools', `/api/places/${uuid}/tools/choice`],
+      ['follow later', `/api/places/${uuid}/tools/later`],
       ['revoke connection', `/api/connections/${uuid}/revoke`],
       ['forget registration', `/api/registrations/${uuid}/forget`],
       ['offer registration', `/api/registrations/${uuid}/offer`],
