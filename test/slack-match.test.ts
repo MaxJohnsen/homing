@@ -77,7 +77,8 @@ test('telling takes time in step with the text, however its emoji and names are 
   const stored = alike[799].repeat(8_000) + 'x';
   const started = performance.now();
   for (let n = 0; n < 100; n++) assert.equal(sameText(sent, stored), false);
-  assert.ok(performance.now() - started < 250, `800 emoji that start alike, in 100 messages, took ${performance.now() - started} ms`);
+  // About 85 ms on a laptop and 270 ms on CI; the scan that grew faster took 4.9 s on the laptop.
+  assert.ok(performance.now() - started < 1_500, `800 emoji that start alike, in 100 messages, took ${performance.now() - started} ms`);
 });
 
 test('what Homing sends escapes &, < and >, and nothing else, so its own escaped form reads back as sent', () => {
