@@ -10,9 +10,10 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
+import { SlackWithheld, usingSlack } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, until, type Member } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { setUpSlack, SlackStandIn, type Person } from './slack.ts';
 
@@ -179,6 +180,9 @@ test('the app lists the conversations Ana is in by name, as few requests as it n
   const since = (method: string) => (slack.asked[method] ?? 0) - (asked[method] ?? 0);
   assert.deepEqual(['users.conversations', 'users.list', 'users.info', 'conversations.members', 'conversations.info'].map(since), [1, 1, 0, 1, 0]);
 
+  // Searching by name asks Slack again, for those whose name holds the words, in any case.
+  const searched = await ana.browser.json(`/api/places/${anas.place}/never-read?name=${encodeURIComponent(' dag LIE ')}`);
+  assert.deepEqual(searched.body, { conversations: [{ conversation: directs[0], name: 'Dag Lie', listed: false }, { conversation: group, name: 'Dag Lie, Eva Lie', listed: false }], cut: false });
   // She adds a direct message: its name is Slack's, whatever the request says, and it's hers, by no assistant.
   assert.equal((await ana.browser.json(`/api/places/${anas.place}/never-read`, { change: 'add', conversation: directs[2], name: 'Someone else' })).status, 200);
   assert.deepEqual((await listOf(anas.place))!.map(({ conversation, name, by }) => [conversation, name, by]), [[hr, '#acme-hr', 'Claude'], [directs[2], 'Finn Lie', null]]);
@@ -207,10 +211,11 @@ test('a conversation’s name shows on one line, without characters that hide or
   const w = await world();
   const { ana, people, workspace, anas, claude } = w;
   const hidden = slack.channel(workspace, 'pay‮rolls​', [people.ana]);
+  const salaries = slack.post(hidden, { user: people.ana, text: 'Salaries go out on the 25th.' });
   const odd = slack.person(workspace, 'Kari⁦ Nor​dmann\nAdmin');
   const direct = slack.direct(people.ana, odd);
   const message = slack.post(direct, { user: odd, text: 'Hello.' });
-  assert.match((await claude.call('act', { action: 'chat.never_read', input: { channel: 'payrolls' } })).text, /^Added "#payrolls" to/);
+  assert.match((await claude.call('act', { action: 'chat.never_read', input: { message: w.ref(anas.place, hidden, salaries) } })).text, /^Added "#payrolls" to/);
   assert.match((await claude.call('act', { action: 'chat.never_read', input: { message: w.ref(anas.place, direct, message) } })).text, /^Added "Kari Nordmann Admin" to/);
   const listed = (await ana.browser.json(`/api/places/${anas.place}/never-read`)).body.conversations as { conversation: string; name: string }[];
   assert.deepEqual(listed.filter((one) => [hidden, direct].includes(one.conversation)).map((one) => one.name), ['#payrolls', 'Kari Nordmann Admin']);
@@ -224,7 +229,8 @@ test('a conversation’s name shows on one line, without characters that hide or
 });
 
 test('refusals say what to give, and a channel the user isn’t in isn’t added', async () => {
-  const { anas, address, claude } = await world();
+  const w = await world();
+  const { anas, address, claude } = w;
   const add = (input: Record<string, unknown>) => claude.call('act', { action: 'chat.never_read', input });
   for (const input of [{}, { channel: 'general', message: `slack:${anas.place}:C1/1.1` }]) {
     assert.deepEqual(await add(input), { failed: true, text: 'Give the reference of a message in the conversation, as `read` gives it, or a channel’s name, one at a time. Nothing changed.' });
@@ -232,6 +238,150 @@ test('refusals say what to give, and a channel the user isn’t in isn’t added
   assert.deepEqual(await add({ channel: 'nowhere' }), { failed: true, text: `The user isn't in a channel named "nowhere" in their chat ${address}. Nothing changed.` });
   assert.deepEqual(await add({ channel: 'general', chat: 'elsewhere.slack.com' }), { failed: true, text: 'There is no chat with that address that you can see. Name it by its address, as `context` gives it. Nothing changed.' });
   assert.deepEqual(await add({ message: `slack:${anas.place}:C0NOWHERE1/1796389320.000100` }), { failed: true, text: 'There is no message with that reference that you can see.' });
+  // A chat's list takes conversations only, whatever the app sends.
+  for (const entry of [{ sender: 'ben@acme.test' }, { folder: 'Archive' }, { conversation: w.hr, sender: 'ben@acme.test' }]) {
+    const { status, body } = await w.ana.browser.json(`/api/places/${anas.place}/never-read`, { change: 'add', ...entry });
+    assert.deepEqual([status, body.message], [400, 'Give a conversation.'], JSON.stringify(entry));
+  }
   assert.deepEqual(await listOf(anas.place), null);
   await claude.close();
+});
+
+test('a channel by name is Slack’s own name, not one that only looks like it once hidden characters are gone, and two that look the same are refused', async () => {
+  const w = await world();
+  const { people, workspace, anas, address, claude } = w;
+  const add = (input: Record<string, unknown>) => claude.call('act', { action: 'chat.never_read', input });
+  // A channel whose name only looks like payrolls isn't it.
+  slack.channel(workspace, 'pay\u200brolls', [people.ana]);
+  assert.deepEqual(await add({ channel: 'payrolls' }), { failed: true, text: `The user isn't in a channel named "payrolls" in their chat ${address}. Nothing changed.` });
+  // Beside the real one, Ana couldn't tell which she means.
+  const payrolls = slack.channel(workspace, 'payrolls', [people.ana]);
+  assert.deepEqual(await add({ channel: '#PayRolls' }), {
+    failed: true,
+    text: `More than one channel the user is in on their chat ${address} shows as "#payrolls", so Homing can't tell which one they mean. Give the reference of a message in it, as \`read\` gives it, instead. Nothing changed.`,
+  });
+  assert.equal(await listOf(anas.place), null);
+  // By a message in it, the one she means goes on the list.
+  const message = slack.post(payrolls, { user: people.ana, text: 'Salaries go out on the 25th.' });
+  assert.match((await add({ message: w.ref(anas.place, payrolls, message) })).text, /^Added "#payrolls" to/);
+  assert.deepEqual((await listOf(anas.place))!.map(({ conversation }) => conversation), [payrolls]);
+  await claude.close();
+});
+
+test('by name, past the channels Homing lists at once, the assistant is told Homing couldn’t look through them all', async () => {
+  const w = await world();
+  const { people, workspace, anas, address, claude } = w;
+  for (let at = 0; at < 1_001; at++) slack.channel(workspace, `project-${at}`, [people.ana]);
+  assert.deepEqual(await claude.call('act', { action: 'chat.never_read', input: { channel: 'acme-board' } }), {
+    failed: true,
+    text: `Homing couldn't look through all the channels the user is in on their chat ${address}, as there are more than it lists at once, and found none named "acme-board" among those it did. Give the reference of a message in it, as \`read\` gives it, instead. Nothing changed.`,
+  });
+  // One among those it listed still goes on.
+  assert.match((await claude.call('act', { action: 'chat.never_read', input: { channel: 'acme-hr' } })).text, /^Added "#acme-hr" to/);
+  assert.deepEqual((await listOf(anas.place))!.map(({ conversation }) => conversation), [w.hr]);
+  await claude.close();
+});
+
+test('a group conversation whose name is cut on a space goes on the list, by the assistant and in the app', async () => {
+  const w = await world();
+  const { ana, people, workspace, anas, claude } = w;
+  const six = ['Kristoffer Abrahamsen Wold', 'Marianne Christophersen Berg', 'Sigurd Fredriksen-Holm Dahl', 'Ingeborg Kristiansen Haugen', 'Torbjørn Gundersen Solberg', 'Ragnhild Andreassen Bakken'];
+  const others = six.map((name) => slack.person(workspace, name));
+  const last = ['Halvard Sebastian Lundeberg Olsen', 'Halvard Sebastian Lundebakk Olsen'];
+  // Two groups of eight, each named by the seven besides Ana, past 200 characters, with a space where the name is cut.
+  const groups = last.map((name) => slack.group([people.ana, ...others, slack.person(workspace, name)]));
+  const names = last.map((name) => [...six, name].join(', '));
+  for (const name of names) assert.ok(name.length > 200 && name[199] === ' ', name);
+  const message = slack.post(groups[0], { user: others[0], text: 'Cake on Friday?' });
+  assert.match((await claude.call('act', { action: 'chat.never_read', input: { message: w.ref(anas.place, groups[0], message) } })).text, /^Added "Kristoffer Abrahamsen Wold, /);
+  assert.equal((await ana.browser.json(`/api/places/${anas.place}/never-read`, { change: 'add', conversation: groups[1] })).status, 200);
+  assert.deepEqual((await listOf(anas.place))!.map(({ conversation, name }) => [conversation, name]), groups.map((group, at) => [group, names[at].slice(0, 199)]));
+  await claude.close();
+});
+
+test('a message that only shares one from a listed conversation can’t be cited, and one with a comment beside it cites the comment', async () => {
+  const w = await world();
+  const { people, acme, hr, leave, general, shared, anas, ref, claude } = w;
+  await claude.call('act', { action: 'chat.never_read', input: { channel: 'acme-hr' } });
+  const read = (await claude.call('read', { ref: ref(anas.place, general, shared) })).text;
+  assert.ok(read.includes("It shares a message from a conversation on the user's never-read list, which Homing leaves out.\n"), read);
+  assert.doesNotMatch(read, /To keep something it says/);
+  assert.deepEqual(await claude.call('remember', { space: `space:${acme}`, text: 'Ben is away.', sources: [{ reference: ref(anas.place, general, shared) }] }), {
+    failed: true,
+    text: 'Nothing was saved: the message has no text of its own, only what it shares from a conversation on the user’s never-read list, which Homing leaves out.',
+  });
+  // The record of the call names its refusal, once it's written.
+  await until(async () => (await admin`select from assistant_calls where private_to = ${w.ana.id} and refusal = 'never read'`).length === 1);
+  // Cara shares it again, with a comment of her own.
+  const link = `https://${w.workspace.domain}.slack.com/archives/${hr}/p${leave.replace('.', '')}`;
+  const commented = slack.post(general, {
+    user: people.cara,
+    text: 'Please keep this in mind for the rota.',
+    more: { attachments: [{ is_share: true, is_msg_unfurl: true, ts: leave, channel_id: hr, text: 'Ben is on sick leave until March.', fallback: 'Ben is on sick leave until March.', from_url: link, original_url: link }] },
+  });
+  const itself = (await claude.call('read', { ref: ref(anas.place, general, commented) })).text;
+  assert.ok(itself.includes('To keep something it says') && itself.includes('Please keep this in mind for the rota.'), itself);
+  assert.doesNotMatch(itself, /sick leave/);
+  const saved = await claude.call('remember', { space: `space:${acme}`, text: 'The rota needs a look.', sources: [{ reference: ref(anas.place, general, commented) }] });
+  assert.ok(!saved.failed, saved.text);
+  const [source] = await admin<{ excerpt: string }[]>`select excerpt from sources where private_to = ${w.ana.id} and read_through is not null`;
+  assert.ok(source.excerpt.endsWith('\n\nPlease keep this in mind for the rota.'), source.excerpt);
+  await claude.close();
+});
+
+test('what a message attaches from a listed conversation shows nowhere, read or listed before another or in a thread, however Slack says where it’s from', async () => {
+  const w = await world();
+  const { people, hr, leave, general, anas, ref, claude } = w;
+  await claude.call('act', { action: 'chat.never_read', input: { channel: 'acme-hr' } });
+  const link = `https://${w.workspace.domain}.slack.com/archives/${hr}/p${leave.replace('.', '')}`;
+  const said = { text: 'Ben is on sick leave until March.', fallback: 'Ben is on sick leave until March.' };
+  // An app's messages, with no text of their own, whose attachments are the app's own words, so a list would show them.
+  const app = (attachment: Record<string, unknown>, thread?: string) =>
+    slack.post(general, { text: '', thread, more: { subtype: 'bot_message', bot_id: 'B0HRBOT01', username: 'HR bot', attachments: [{ ...said, ...attachment }] } });
+  const attached = {
+    // From acme-hr as Slack says it: by the conversation alone, a link preview by the link alone, by the link it was posted with alone,
+    channel: app({ channel_id: hr, ts: leave }),
+    link: app({ from_url: link, title: 'A message in acme-hr' }),
+    original: app({ original_url: link, title: 'A message in acme-hr' }),
+    // and a share whose source Slack doesn't say, which might be from there.
+    unknown: app({ is_share: true, is_msg_unfurl: true }),
+  };
+  const next = slack.post(general, { user: people.cara, text: 'Lunch is at noon.' });
+  const question = slack.post(general, { user: people.cara, text: 'Who covers for Ben?' });
+  const answer = app({ channel_id: hr, ts: leave }, question);
+
+  const before = (await claude.call('read', { ref: ref(anas.place, general, next) })).text;
+  for (const ts of Object.values(attached)) assert.ok(before.includes(`, from "HR bot", an app (${ref(anas.place, general, ts)})`), before);
+  const thread = (await claude.call('read', { ref: ref(anas.place, general, question) })).text;
+  assert.ok(thread.includes(`, from "HR bot", an app (${ref(anas.place, general, question, answer)})`), thread);
+  const each = await Promise.all([...Object.values(attached).map((ts) => ref(anas.place, general, ts)), ref(anas.place, general, question, answer)].map(async (reference) => (await claude.call('read', { ref: reference })).text));
+  for (const text of each) assert.ok(text.includes("It shares a message from a conversation on the user's never-read list, which Homing leaves out."), text);
+  for (const text of [before, thread, ...each]) assert.doesNotMatch(text, /sick leave/);
+  // Cara lists nothing, so the share whose source isn't said reads for her.
+  const hers = await assistantOf(w.cara);
+  assert.match((await hers.call('read', { ref: ref(w.caras.place, general, attached.unknown) })).text, /sick leave/);
+  await hers.close();
+  await claude.close();
+});
+
+test('nothing asks Slack for the messages of a listed conversation, whatever asks', async () => {
+  const w = await world();
+  const token = slack.tokenFor(w.people.ana);
+  const access = {
+    resource: w.people.ana.id,
+    connection: crypto.randomUUID(),
+    token: async () => token,
+    signal: new AbortController().signal,
+    left: () => 10_000,
+    neverRead: [{ conversation: w.hr, name: '#acme-hr' }],
+    acted: async () => {},
+  };
+  const use = await usingSlack(slack.url, access, new Map());
+  const asked = { ...slack.asked };
+  await assert.rejects(use.call('conversations.history', { channel: w.hr, latest: w.leave, inclusive: 'true', limit: '1' }), SlackWithheld);
+  await assert.rejects(use.call('conversations.replies', { channel: w.hr, ts: w.leave }), SlackWithheld);
+  assert.deepEqual(slack.asked, asked);
+  // Any other conversation is asked as before.
+  assert.equal(((await use.call('conversations.history', { channel: w.general, limit: '1' })).messages as unknown[]).length, 1);
+  await w.claude.close();
 });

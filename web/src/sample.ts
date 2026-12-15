@@ -1369,15 +1369,29 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 // Connected, and used in no space yet.
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
+/** Conversations sorted as Homing's server sorts them: by name, case and accents aside. */
+const byName = <T extends { name: string }>(conversations: T[]) => conversations.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+
 // The conversations she's in on Acme's Slack, for its never-read list.
-export const sampleConversations = [
+export const sampleConversations = byName([
   { conversation: 'C07GEN', name: '#general', listed: false },
   { conversation: 'C07HR', name: '#acme-hr', listed: true },
   { conversation: 'C07LAUNCH', name: '#acme-launch', listed: false },
   { conversation: 'D07BEN', name: 'Ben Moe', listed: true },
   { conversation: 'D07CARA', name: 'Cara Lund', listed: false },
   { conversation: 'G07TEAM', name: 'Ben Moe, Cara Lund', listed: false },
-];
+]);
+
+// Hundreds of conversations in a large workspace, more than Homing could name at once.
+export const manyConversations = byName([
+  ...sampleConversations,
+  ...['design', 'eng', 'finance', 'growth', 'legal', 'marketing', 'ops', 'product', 'sales', 'support'].flatMap((team) =>
+    ['', '-alerts', '-standup', '-random', '-hiring', '-oncall', '-releases', '-reviews', '-ideas', '-help', '-oslo', '-bergen', '-london', '-berlin', '-ny'].map((part) => `#${team}${part}`),
+  ).map((name, at) => ({ conversation: `C08${at}`, name, listed: false })),
+  ...['Dag', 'Eva', 'Finn', 'Gro', 'Hege', 'Ivar', 'Jon', 'Kari', 'Lars', 'Mona', 'Nils', 'Ola', 'Per', 'Randi', 'Siri', 'Tor'].flatMap((first) =>
+    ['Lie', 'Berg', 'Dahl', 'Haug', 'Moen'].map((last) => `${first} ${last}`),
+  ).map((name, at) => ({ conversation: `D08${at}`, name, listed: false })),
+]);
 
 // Acme's Slack, which reads her messages in Acme and Website.
 export const sampleSlackPage: ConnectionPageData = page(

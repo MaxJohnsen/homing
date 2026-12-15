@@ -117,6 +117,7 @@ export function messageItem(message: Message, where: Conversation, related: Mess
     related: related.map(messageFound),
     moreRelated: more,
     ...(withheldOf(message) && { withheld: withheldOf(message) }),
+    ...(onlyNeverRead(message) && { onlyNeverRead: onlyNeverReadSaid }),
     excerpt: (words) => messageExcerpt(message, where, words),
   };
 }
@@ -135,6 +136,14 @@ function withheldOf(message: Message): string | undefined {
   const left = message.leftOut ? `It shares ${message.leftOut === 1 ? 'a message' : `${message.leftOut} messages`} from a conversation on the user's never-read list, which Homing leaves out.` : undefined;
   return [said, left].filter(Boolean).join(' ') || undefined;
 }
+
+/**
+ * Whether all a message says of its own is gone with what it shared from a conversation on the
+ * never-read list: it has no text of its own, or only someone else's words, and something was left
+ * out. A comment beside what was left out is its own.
+ */
+const onlyNeverRead = (message: Message) => Boolean(message.leftOut) && (!message.text.trim() || othersWords(message));
+const onlyNeverReadSaid = 'the message has no text of its own, only what it shares from a conversation on the user’s never-read list, which Homing leaves out.';
 
 /**
  * Whether a message's text may be someone else's words: what it attaches, as it has none of its own,
@@ -164,9 +173,12 @@ const peopleKept = 20;
  * that hide or turn text around, as `read` shows it, and nothing else of the message is kept: not
  * its files, its thread or what came before it. A placeholder for a deleted message, a line the
  * system wrote, and a message whose text is only what it attaches, from anyone but an app, keep
- * nothing. So what's kept is what Homing read, never what an assistant said it says.
+ * nothing; nor does one with no text of its own beside what it shares from a conversation on the
+ * never-read list, which is refused as never read. So what's kept is what Homing read, never what an
+ * assistant said it says.
  */
 export function messageExcerpt(message: Message, where: Conversation, words?: string): string {
+  if (onlyNeverRead(message)) throw new SourceRefused(`Nothing was saved: ${onlyNeverReadSaid}`, 'never read');
   if (message.deleted) throw new SourceRefused('Nothing was saved: the message was deleted, and only its thread is left. Cite one of its replies instead, or save what the user wants kept without it.', 'not found');
   if (message.by === 'system') throw new SourceRefused('Nothing was saved: the system wrote that line itself, such as one saying who joined, so it isn’t anyone’s message to cite.');
   if (othersWords(message)) throw new SourceRefused('Nothing was saved: the message has no text of its own, only what it attaches, such as another message shared into it. Cite the original instead, where Homing can read it.');

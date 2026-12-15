@@ -1168,10 +1168,12 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'conversations to choose': {
-        // The conversations the person's own chat is in, as the system lists them now, by name, each saying whether it's on the never-read list.
+        // The conversations the person's own chat is in, as the system lists them now, by name, or those whose name holds the words
+        // asked for, each saying whether it's on the never-read list.
         const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
         if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.neverRead?.conversations) return answer(res, 404, { message: 'There’s nothing of yours to choose from here.' });
-        const found = await conversationsFor(app, { person }, place);
+        const words = (new URL(req.url ?? '', 'http://homing').searchParams.get('name') ?? '').slice(0, 200).trim();
+        const found = await conversationsFor(app, { person }, place, words ? { matching: words } : undefined);
         if ('problem' in found) {
           json(res, 200, { problem: found.problem === 'needs attention' || found.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
           break;
@@ -1193,11 +1195,11 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           const place = row && (await placesFor(s, row.space)).find((one) => one.place === route.id);
           return place && neverReadIn(app.connectors, place) ? place : undefined;
         };
-        // A conversation is added as the system has it now, by its name there, never as the browser names it.
-        if (body.change === 'add' && entry.conversation !== undefined) {
-          const place = await read(ownPlace);
-          if (!place) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
-          const found = await conversationsFor(app, { person }, place, { id: entry.conversation });
+        // A conversation is added as the system has it now, by its name there, never as the browser names it. To a list that takes
+        // none, such as a mailbox's, or with something else, it goes on to be refused below, saying what the list takes.
+        const place = body.change === 'add' && entry.conversation !== undefined && entry.sender === undefined && entry.folder === undefined ? await read(ownPlace) : undefined;
+        if (place && kindOf(app.connectors.get(place.connector), place.kind)?.neverRead?.takes.includes('conversation')) {
+          const found = await conversationsFor(app, { person }, place, { id: entry.conversation! });
           if ('problem' in found) return answer(res, 503, { message: 'Homing couldn’t reach the chat just now, so nothing changed. Try again in a moment.' });
           if (!found.conversations.length) return answer(res, 400, { field: 'entry', message: 'You’re not in that conversation any more, so nothing changed. Choose again from the list.' });
           entry.name = found.conversations[0].name;

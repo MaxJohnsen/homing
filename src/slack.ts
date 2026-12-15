@@ -84,6 +84,26 @@ export class SlackUnreachable extends Error {
   }
 }
 
+/**
+ * Homing was about to ask Slack for the messages of a conversation on the person's never-read list,
+ * which it never does: what asked answers that it's on the list.
+ */
+export class SlackWithheld extends Error {
+  override name = 'SlackWithheld';
+  constructor(method: string) {
+    super(`Homing never asks Slack ${plain(method)} for a conversation on the never-read list.`);
+  }
+}
+
+/** What reading answers when it asked for a conversation on the never-read list: that it's withheld. */
+const withheldWhenAsked = (error: unknown): 'withheld' => {
+  if (error instanceof SlackWithheld) return 'withheld';
+  throw error;
+};
+
+/** Slack's methods that give a conversation's messages, which are never asked for one on the never-read list. One added later that does goes here too. */
+const readsMessages = new Set(['conversations.history', 'conversations.replies']);
+
 /** Slack refusing a token, before it says why: one new check of the sign-in finds out whether it still works. */
 const tokenRefused = new Set(['token_revoked', 'invalid_auth', 'account_inactive', 'not_authed', 'token_expired']);
 /** Slack refusing the app, or Homing refusing what the app's settings give, such as a token that rotates. */
@@ -150,7 +170,7 @@ export function slackConnector(site = 'https://slack.com'): Connector {
       chat: {
         words: chat,
         needs: scopes,
-        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related, never: access.neverRead }),
+        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related, never: access.neverRead }).catch(withheldWhenAsked),
         // What the person never wants read there: conversations, by Slack's id, nothing to start with.
         neverRead: {
           takes: ['conversation'],
@@ -338,13 +358,15 @@ interface Using {
   mention(id: string): Promise<Remembered | null>;
 }
 
-async function usingSlack(site: string, access: Access, memory: Map<string, Known>): Promise<Using> {
+export async function usingSlack(site: string, access: Access, memory: Map<string, Known>): Promise<Using> {
   const token = await access.token();
-  // Every request of the use goes through here: at most so many, and so many at once, each waiting for its turn.
+  // Every request of the use goes through here: never for the messages of a conversation on the never-read list, whatever
+  // asks, at most so many, and so many at once, each waiting for its turn.
   let asked = 0;
   let running = 0;
   const waiting: (() => void)[] = [];
   const ask = async (method: string, args: Record<string, string>) => {
+    if (readsMessages.has(method) && neverReadConversation(args.channel ?? '', access.neverRead)) throw new SlackWithheld(method);
     if (++asked > mostRequests) throw new AskedEnough();
     if (running < atOnce) running++;
     else await new Promise<void>((resolve) => waiting.push(resolve));
@@ -466,18 +488,19 @@ const conversationShape = /^[A-Z][A-Z0-9]{1,40}$/;
  * group conversation by the names of the people in it besides them. Archived ones are left out. It
  * asks as little as it can: the list a page at a time, the names of people Homing doesn't remember
  * from the workspace's list of people, and each group conversation's members. One it couldn't name
- * within what one use may ask is left out, and the list says there are more, as it does past five
- * pages. With an id, only that conversation, as Slack says it is, which needn't be one the person is
- * in, such as a public channel; with a name, only the person's channel by that name, without #, in
- * any case.
+ * within what one use may ask is left out, and the list says it's cut, as it does past five pages.
+ * With words, only those whose name holds them, in any case. With an id, only that conversation, as
+ * Slack says it is, which needn't be one the person is in, such as a public channel. With a channel's
+ * name, without #, the person's channel by Slack's own name for it, in any case, never once hidden
+ * characters are taken out, so one that only looks like it isn't it; and with it, any other that
+ * shows as the same name, which leaves the person unable to tell them apart.
  */
-export async function conversationsOf(use: Using, named?: { id: string } | { channel: string }): Promise<{ conversations: { id: string; name: string }[]; cut?: boolean }> {
+export async function conversationsOf(use: Using, named?: { id: string } | { channel: string } | { matching: string }): Promise<{ conversations: { id: string; name: string }[]; cut?: boolean }> {
   if (named && 'id' in named) {
     const one = conversationShape.test(named.id) ? await use.conversation(named.id) : null;
     return { conversations: one ? [{ id: named.id, name: await conversationName(use, one) }] : [] };
   }
-  const wanted = named && named.channel.trim().replace(/^#/, '').toLowerCase();
-  const isWanted = (one: Record<string, unknown>) => typeof one.name === 'string' && one.is_im !== true && one.is_mpim !== true && oneLine(one.name).toLowerCase() === wanted;
+  const channel = named && 'channel' in named ? named.channel.trim().replace(/^#/, '').toLowerCase() : undefined;
   const method = 'users.conversations';
   const listed: Record<string, unknown>[] = [];
   let cursor: string | undefined;
@@ -487,17 +510,19 @@ export async function conversationsOf(use: Using, named?: { id: string } | { cha
       cut = true;
       break;
     }
-    const body = await use.call(method, { types: wanted === undefined ? 'public_channel,private_channel,mpim,im' : 'public_channel,private_channel', exclude_archived: 'true', limit: String(pageLength), ...(cursor && { cursor }) });
+    const body = await use.call(method, { types: channel === undefined ? 'public_channel,private_channel,mpim,im' : 'public_channel,private_channel', exclude_archived: 'true', limit: String(pageLength), ...(cursor && { cursor }) });
     const { channels } = body;
     if (!Array.isArray(channels) || !channels.every((one) => typeof one === 'object' && one !== null && typeof one.id === 'string' && conversationShape.test(one.id))) throw new SlackUnreachable(method);
     listed.push(...(channels as Record<string, unknown>[]));
     cursor = cursorIn(body);
-    // A channel by its name ends the list once it's found.
-    if (!cursor || (wanted !== undefined && listed.some(isWanted))) break;
+    if (!cursor) break;
   }
-  if (wanted !== undefined) {
-    const found = listed.find(isWanted);
-    return { conversations: found ? [{ id: found.id as string, name: `#${oneLine(found.name as string)}` }] : [] };
+  if (channel !== undefined) {
+    const channels = listed.flatMap((one) => (typeof one.name === 'string' && one.is_im !== true && one.is_mpim !== true ? [{ id: one.id as string, name: one.name }] : []));
+    const found = channels.find((one) => one.name.toLowerCase() === channel);
+    const shown = (one: { name: string }) => oneLine(one.name).toLowerCase();
+    const alike = found ? [found, ...channels.filter((one) => one !== found && shown(one) === shown(found))] : [];
+    return { conversations: alike.map((one) => ({ id: one.id, name: `#${oneLine(one.name)}` })), ...(cut && { cut: true }) };
   }
   // What Homing didn't get to name within what one use may ask, or because Slack didn't answer, which leaves it out this time.
   const unnamed = (error: unknown): typeof notLookedUp => {
@@ -515,7 +540,11 @@ export async function conversationsOf(use: Using, named?: { id: string } | { cha
     const where = known.get(one.id as string);
     return where && where !== notLookedUp ? conversationName(use, where).catch(unnamed) : where;
   }));
-  const conversations = listed.flatMap((one, at) => (typeof names[at] === 'string' ? [{ id: one.id as string, name: names[at] }] : []));
+  const words = named && 'matching' in named ? oneLine(named.matching).toLowerCase() : '';
+  const conversations = listed.flatMap((one, at) => {
+    const name = names[at];
+    return typeof name === 'string' && name.toLowerCase().includes(words) ? [{ id: one.id as string, name }] : [];
+  });
   return { conversations, ...((cut || names.includes(notLookedUp)) && { cut: true }) };
 }
 
@@ -642,14 +671,18 @@ const leftOut = Symbol('left out');
 /**
  * A message without what it attaches from a conversation on the never-read list: a message shared
  * from there, or a link to one there that Slack previewed, each by the conversation Slack says it's
- * from or its link names. Saying how many it took out.
+ * from or either of its links names; and, while anything is on the list, a message shared or
+ * previewed whose source Slack doesn't say. Saying how many it took out.
  */
 function withoutNeverRead(raw: Raw, never: NeverRead | undefined): Raw {
   if (!never?.length || !Array.isArray(raw.attachments)) return raw;
   const fromNeverRead = (attachment: unknown) => {
-    const { channel_id: channel, from_url: link } = (typeof attachment === 'object' && attachment !== null ? attachment : {}) as Record<string, unknown>;
-    const linked = typeof link === 'string' ? /\/archives\/([A-Z][A-Z0-9]{1,40})(?:[/?#]|$)/.exec(link)?.[1] : undefined;
-    return [channel, linked].some((one) => typeof one === 'string' && neverReadConversation(one, never));
+    const { channel_id: channel, from_url: from, original_url: original, is_share: share, is_msg_unfurl: unfurl } = (typeof attachment === 'object' && attachment !== null ? attachment : {}) as Record<string, unknown>;
+    const linked = [from, original].map((link) => (typeof link === 'string' ? /\/archives\/([A-Z][A-Z0-9]{1,40})(?:[/?#]|$)/.exec(link)?.[1] : undefined));
+    const sources = [channel, ...linked].filter((one) => typeof one === 'string');
+    // A message shared, or previewed, from somewhere Slack doesn't say may be from there, so it's left out too.
+    if ((share === true || unfurl === true) && !sources.length) return true;
+    return sources.some((one) => neverReadConversation(one, never));
   };
   const attachments = (raw.attachments as unknown[]).filter((one) => !fromNeverRead(one));
   return attachments.length === raw.attachments.length ? raw : { ...raw, attachments, [leftOut]: raw.attachments.length - attachments.length };

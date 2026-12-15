@@ -521,7 +521,8 @@ function entryOf(entry: { sender?: string; folder?: string; conversation?: strin
   }
   if (entry.sender !== undefined) return { sender: entry.sender.trim().toLowerCase() };
   if (entry.conversation !== undefined) {
-    const name = entry.name === undefined ? undefined : Array.from(oneLine(entry.name)).slice(0, conversationNameLength).join('');
+    // Cut, then trimmed, so a name cut on a space doesn't end in one.
+    const name = entry.name === undefined ? undefined : Array.from(oneLine(entry.name)).slice(0, conversationNameLength).join('').trim();
     return name === undefined ? { conversation: entry.conversation } : { conversation: entry.conversation, name: name || entry.conversation };
   }
   const folder = entry.folder!.trim();
@@ -559,9 +560,12 @@ export async function changeNeverRead(
     return { entry, changed };
   } catch (error) {
     if (!(error instanceof postgres.PostgresError) || error.code !== '23514') throw error;
-    return 'sender' in entry
-      ? { refused: 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.', refusal: 'bad input' }
-      : { refused: 'The never-read list holds 500 entries at most.', refusal: 'too much' };
+    // An entry that fits on its own was refused only because the list is full.
+    const [{ fits }] = await s.tx<{ fits: boolean }[]>`select never_read_fits(jsonb_build_array(${s.tx.json(entry)}::jsonb)) as fits`;
+    if (fits) return { refused: 'The never-read list holds 500 entries at most.', refusal: 'too much' };
+    if ('sender' in entry) return { refused: 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.', refusal: 'bad input' };
+    if ('conversation' in entry) return { refused: 'A conversation is the system’s id for it, without spaces, with its name on one line.', refusal: 'bad input' };
+    return { refused: 'A folder is its name as the user sees it in their mailbox, such as Newsletters, on one line, without wildcards.', refusal: 'bad input' };
   }
 }
 

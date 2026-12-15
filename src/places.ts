@@ -643,15 +643,15 @@ export type ConversationsFound = { conversations: { id: string; name: string }[]
 
 /**
  * Conversations of one of the person's places whose never-read list takes them, such as a chat's, for
- * them or their assistant, as its owner: those the account is in, for them to choose from, recorded
- * as listing it, or one by its id or a channel's name, recorded as a read, as the system has it now.
- * Or why the system couldn't be asked.
+ * them or their assistant, as its owner: those the account is in, or those whose name holds some
+ * words, for them to choose from, recorded as listing it, or one by its id or a channel's name,
+ * recorded as a read, as the system has it now. Or why the system couldn't be asked.
  */
 export async function conversationsFor(
   broker: Broker,
   principal: AgentPrincipal | { person: string; agent?: undefined },
   place: Place,
-  named?: { id: string } | { channel: string },
+  named?: { id: string } | { channel: string } | { matching: string },
 ): Promise<ConversationsFound> {
   const connector = broker.connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
@@ -660,7 +660,7 @@ export async function conversationsFor(
   if (!connector?.ready || !conversations) return { problem: 'not set up' };
   if (!grants(place, kind?.needs)) return { problem: 'not allowed' };
   try {
-    return await asOwner(broker, connector, principal, place, named ? 'read' : 'list', timeLimit(discoverTimeLimit), (access) => conversations(access, named));
+    return await asOwner(broker, connector, principal, place, named && !('matching' in named) ? 'read' : 'list', timeLimit(discoverTimeLimit), (access) => conversations(access, named));
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem };
@@ -987,7 +987,7 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   // As this item is worded, for a kind with more than one sort, such as a folder beside files, which isn't kept.
   const itself = { ...its, ...item.envelope.words };
   const nothing = nothingKept(item, itself);
-  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`);
+  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`, item.onlyNeverRead ? 'never read' : 'bad input');
   const kept: { excerpt: string; at?: number } = item.excerpt
     ? { excerpt: item.excerpt(words) }
     : item.text === null ? { excerpt: fieldsExcerpt(item, itself, words) } : passageKept(item, item.text, itself, ref.at ?? 0, words);
@@ -1004,11 +1004,13 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
 
 /**
  * Why a source keeps nothing of an item, whatever words are given, or undefined when the right words
- * keep something: an item whose text Homing doesn't read, saying why, a sort of item that isn't kept,
- * such as a folder, or one whose text has too few words to quote, such as an empty file. `read`
- * offers `remember` only where this is undefined, so it never offers what `remember` refuses.
+ * keep something: an item all of whose words the never-read list withholds, an item whose text
+ * Homing doesn't read, saying why, a sort of item that isn't kept, such as a folder, or one whose
+ * text has too few words to quote, such as an empty file. `read` offers `remember` only where this
+ * is undefined, so it never offers what `remember` refuses.
  */
 export function nothingKept(item: Item, words: Words): string | undefined {
+  if (item.onlyNeverRead) return item.onlyNeverRead;
   if (item.unread) return `Homing doesn’t read that ${words.item}’s text, so it keeps nothing of it. ${item.unread}`;
   if (!words.keeps) return `Homing doesn't keep ${words.anItem} as a source. Save what the user wants kept without it.`;
   if (!item.excerpt && item.text !== null && !quotable(item.text)) return `that ${words.item} has too few words to quote, so Homing keeps nothing of it.`;

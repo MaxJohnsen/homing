@@ -4700,11 +4700,19 @@ async function chatNeverReadAction(broker: Broker, principal: AgentPrincipal, li
     }
     const found = await conversationsFor(broker, principal, place, named);
     if ('problem' in found) return refusedWith(capitalize(problemText(links.connectors, place, found.problem, 'reading', links.connection(place.connection))), problemRefusal(found.problem));
-    const [conversation] = found.conversations;
-    if (!conversation) {
-      return 'channel' in named
-        ? refusedWith(`The user isn't in a channel named ${quoted(named.channel)} in their ${chat.place} ${placeName(place)}. Nothing changed.`, 'not found')
-        : refusedWith(noItem(chat), 'not found');
+    const [conversation, alike] = found.conversations;
+    if (!conversation && 'channel' in named) {
+      // Past what Homing lists at once, a channel by that name may still be there.
+      return found.cut
+        ? refusedWith(`Homing couldn't look through all the channels the user is in on their ${chat.place} ${placeName(place)}, as there are more than it lists at once, and found none named ${quoted(named.channel)} among those it did. Give the reference of a ${chat.item} in it, as \`read\` gives it, instead. Nothing changed.`, 'not found')
+        : refusedWith(`The user isn't in a channel named ${quoted(named.channel)} in their ${chat.place} ${placeName(place)}. Nothing changed.`, 'not found');
+    }
+    if (!conversation) return refusedWith(noItem(chat), 'not found');
+    if (alike) {
+      return refusedWith(
+        `More than one channel the user is in on their ${chat.place} ${placeName(place)} shows as ${quoted(conversation.name)}, so Homing can't tell which one they mean. Give the reference of a ${chat.item} in it, as \`read\` gives it, instead. Nothing changed.`,
+        'bad input',
+      );
     }
     const done = await withPrincipal(broker.sql, principal, (s) => changeNeverRead(s, broker.connectors, place, true, { conversation: conversation.id, name: conversation.name }));
     if ('refused' in done) return refusedWith(`${done.refused} Nothing changed.`, done.refusal);

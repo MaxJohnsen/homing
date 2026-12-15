@@ -552,9 +552,9 @@ function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead'
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
       }
     },
-    conversations: async (placeId) => {
+    conversations: async (placeId, words) => {
       try {
-        return await api<ConversationsToChoose>(`/api/places/${placeId}/never-read`);
+        return await api<ConversationsToChoose>(`/api/places/${placeId}/never-read${words ? `?name=${encodeURIComponent(words)}` : ''}`);
       } catch {
         return { problem: 'unreachable' };
       }
