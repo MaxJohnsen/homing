@@ -15,8 +15,9 @@ export type ChatWhere = { sort: 'channel'; name: string | null; private: boolean
 
 /**
  * A message waiting for you to send it, as the decision page and the card show it: the chat it goes
- * from and that system's own app, by name, where it goes, about how many people are in it, the message
- * it answers and where in that it goes, its text, and how sending it ended.
+ * from and that system's own app, by name, where it goes, about how many people are in it, or who, for
+ * a message to someone by their name, the message it answers and where in that it goes, its text, and
+ * how sending it ended.
  */
 export interface MessageSendData extends Sending {
   what: 'message';
@@ -27,6 +28,8 @@ export interface MessageSendData extends Sending {
   answers: { by: ChatPerson | null; at: string | null; edited: boolean; reply: boolean; text: string } | null;
   /** Where in the conversation it goes: in the thread under the message it answers, in that message's thread, or outside any thread. */
   goes: 'under it' | 'its thread' | 'conversation';
+  /** For a message to someone by their name: who, their full name where it's another, their title, whether they're from another organization, and whether it starts your first conversation with them. */
+  person: { name: string; full: string | null; title: string | null; external: boolean; starts: boolean } | null;
   text: string;
 }
 

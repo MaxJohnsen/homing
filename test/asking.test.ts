@@ -67,6 +67,13 @@ const asked: Record<string, Partial<ProposalData>> = {
       answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. …' }, goes: 'under it', text: 'Thanks Cara,\nthe 19th works.',
     },
   },
+  'a direct message': {
+    action: 'send',
+    send: {
+      ...sending, from: 'acme.slack.com', what: 'message', app: 'Slack', where: { sort: 'direct message', people: [{ name: 'Ben', address: null }] }, people: 2, answers: null, goes: 'conversation',
+      person: { name: 'Ben', full: 'Ben Moe', title: 'Product designer', external: false, starts: true }, text: 'Hi Ben.',
+    },
+  },
   'a tool to run': { action: 'run', run: { tool: 'save_issue', service: 'Acme’s Linear', onlyReads: false, said: null, arguments: { team: 'WEB' }, removed: false, allowed: false, outcome: null, endedAt: null, result: null, shown: 'f' } },
 };
 
@@ -92,6 +99,7 @@ const buttons: Record<keyof typeof asked, string[]> = {
   'an email': ['Send', 'Don’t send'],
   'an invitation': ['Send', 'Don’t send'],
   'a message': ['Send', 'Don’t send'],
+  'a direct message': ['Send', 'Don’t send'],
   'a tool to run': ['Run once', 'Always allow save_issue', 'Decline'],
 };
 
@@ -129,6 +137,18 @@ test('a question says what the decision page says: the question, who wants it an
       'To: “acme-launch”, a private channel. About 40 people are in it, some from another organization.',
       'In answer to: Cara Lund, Dec 4, 2:02 PM, edited: “Review moved to 19 December. …”. It goes in the thread under it.',
       'Its text:\n> Thanks Cara,\n> the 19th works.',
+      'It isn’t in Slack until you send it.',
+      'Only you can send it, and Claude can’t do it for you. It goes once, exactly as shown.',
+    ].join('\n\n'),
+  );
+  // A message to someone by their name says who, with their full name, title and workspace, and that it starts a conversation with them.
+  assert.equal(
+    questionOf(proposal(asked['a direct message']), 'UTC')!.message,
+    [
+      'Send this message as you in acme.slack.com?',
+      'Claude wrote it for you as a new message.',
+      'To: Ben (Ben Moe), Product designer, in acme.slack.com. You have no conversation with Ben yet: this starts one.',
+      'Its text:\n> Hi Ben.',
       'It isn’t in Slack until you send it.',
       'Only you can send it, and Claude can’t do it for you. It goes once, exactly as shown.',
     ].join('\n\n'),
