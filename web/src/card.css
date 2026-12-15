@@ -26,6 +26,7 @@
 @source "./components/wordmark.tsx";
 @source "./host.ts";
 @source "./lib/calendar.ts";
+@source "./lib/chat.ts";
 @source "./lib/knowledge.ts";
 @source "./lib/load.ts";
 @source "./lib/mail.ts";
