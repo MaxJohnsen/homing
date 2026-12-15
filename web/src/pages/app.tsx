@@ -3,7 +3,7 @@ import { Shell } from '@/components/app-shell';
 import { failed, LoadFailed, ScreenHeader } from '@/components/screen';
 import { api, ApiError } from '@/lib/api';
 import { recallConnecting, recallConnectingAt, startConnecting, type CatalogData, type ListedYours } from '@/lib/catalog';
-import { connectionNotices, nameOf, signInAgain, spaceNamed, type ConnectionPageData, type ConversationsToChoose, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
+import { connectionNotices, nameOf, serviceToolActions, signInAgain, spaceNamed, type ConnectionPageData, type ListedData, type NoSignature, type PlaceToChooseData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData, type ConversationsToChoose } from '@/lib/connections';
 import type { IncludableData, IncludeSummary, WaitingSkill, RuleActions, RuleData, SkillData, SkillSummary } from '@/lib/guidance';
 import type { ChangeData, NewPage, OverviewData, PageActions, PageData, PageOrder, PagesData, SourceData, SourcesData, WriteOverview } from '@/lib/knowledge';
 import { reload, useLoad } from '@/lib/load';
@@ -541,7 +541,7 @@ function connectionPageActions(id: string): ConnectionPageActions {
  * What a connection's parts do through one of its places, such as saving a mailbox's signature or
  * letting a service's tool run at once, then showing them as they are now.
  */
-function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead' | 'conversations' | 'suggestSignature' | 'signature' | 'tools' | 'acceptTools'> {
+function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead' | 'conversations' | 'suggestSignature' | 'signature' | 'tools'> {
   return {
     neverRead: async (placeId, change, entry) => {
       try {
@@ -567,21 +567,7 @@ function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead'
         return { none: 'unreachable' };
       }
     },
-    tools: async (placeId) => {
-      try {
-        return await api<ServiceToolsData>(`/api/places/${placeId}/tools`);
-      } catch {
-        return { problem: 'unreachable' };
-      }
-    },
-    acceptTools: async (placeId, tools, runs) => {
-      try {
-        // One tool as it was shown, or a list, each as it was shown.
-        await api(`/api/places/${placeId}/tools`, tools.length === 1 ? { tool: tools[0].name, fingerprint: tools[0].fingerprint, runs } : { tools: tools.map((tool) => ({ tool: tool.name, fingerprint: tool.fingerprint })), runs });
-      } catch (error) {
-        return error instanceof Error ? error.message : 'Something went wrong. Try again.';
-      }
-    },
+    tools: serviceToolActions,
     signature: async (placeId, saved) => {
       try {
         await api(`/api/places/${placeId}/signature`, saved);

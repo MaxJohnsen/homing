@@ -9,6 +9,7 @@ import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent 
 import { messageAsked, messageSorts, messageWords, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
 import type { SendAsked, SendWords, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
+import { placeById, runsAtOnce } from './places.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
@@ -1378,16 +1379,12 @@ export async function readProposal(s: Session, proposalId: string, findAccount?:
   };
 }
 
-/** For a tool to run: whether its service is still connected in the space, and whether the tool runs at once now, exactly as shown. */
+/** For a tool to run: whether its service is still connected in the space, and whether the tool runs without asking now, exactly as shown. */
 async function runNow(s: Session, proposal: Proposal): Promise<ProposalView['run']> {
   const tool = proposal.change.tool;
-  const [row] = await s.tx<{ removed: boolean; allowed: boolean }[]>`
-    select p.removed_at is not null or c.revoked_at is not null as removed,
-           exists (select from jsonb_array_elements(c.accepted) one where one->>'name' = ${tool?.name ?? ''} and one->>'fingerprint' = ${tool?.fingerprint ?? ''}) as allowed
-    from places p join connections c on c.id = p.connection_id
-    where p.id = ${proposal.placeId}::uuid and p.private_to = ${personOf(s.principal) ?? null}::uuid
-  `;
-  return row ?? { removed: true, allowed: false };
+  const place = proposal.placeId ? await placeById(s, proposal.placeId) : undefined;
+  if (!place || !tool) return { removed: true, allowed: false };
+  return { removed: place.removed, allowed: runsAtOnce(place, tool) };
 }
 
 /**
