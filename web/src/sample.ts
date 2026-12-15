@@ -1036,6 +1036,7 @@ const sampleSlackSend: MessageSendData = {
   people: 38,
   answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. Ben can’t make the 12th, and the test plan isn’t done, so I’ve asked QA to …' },
   goes: 'under it',
+  person: null,
   text: 'Thanks Cara, the 19th works for me. I’ll move the room booking, and *I’ll* tell Gunnar it’s a week later.',
   outcome: null,
   endedAt: null,
@@ -1046,6 +1047,20 @@ export const messageProposal: ProposalData = { ...sendProposal, id: 'send-messag
 export const channelMessageProposal: ProposalData = {
   ...messageProposal,
   send: { ...sampleSlackSend, where: { sort: 'channel', name: 'design-reviews', private: false, shared: false }, people: 12, answers: null, goes: 'conversation', text: 'Design review for the Northwind site moves to Thursday 19 December, 10:00.\n\nSame room, same agenda.' },
+};
+// Claude wrote Ben a message, in the first conversation Ana has with him in Slack.
+export const directMessageProposal: ProposalData = {
+  ...messageProposal,
+  id: 'send-direct-message',
+  send: {
+    ...sampleSlackSend,
+    where: { sort: 'direct message', people: [{ name: 'Ben Moe', address: null }] },
+    people: 2,
+    answers: null,
+    goes: 'conversation',
+    person: { name: 'Ben Moe', title: 'Product designer', external: false, starts: true },
+    text: 'Hi Ben, the Northwind design review moved to Thursday 19 December, 10:00. Could you bring the new checkout flow?',
+  },
 };
 export const sentMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'sent', endedAt: '2026-12-04T14:10:00+01:00' } };
 export const refusedMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'refused', endedAt: '2026-12-04T14:10:00+01:00', problem: 'the thread is locked' } };

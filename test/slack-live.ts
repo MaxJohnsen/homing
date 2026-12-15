@@ -289,6 +289,20 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     say(`todos.list: ${saved.body.ok === true ? `ok, fields of the answer ${keysOf(saved.body)}` : failed(saved)}`);
   } else say('todos.list: not granted');
 
+  say('# PR 6: a direct message with someone by their name');
+  const listed = await ask('users.list', { limit: '200' });
+  if (listed.body.ok === true) {
+    const members = Array.isArray(listed.body.members) ? (listed.body.members as Record<string, unknown>[]) : [];
+    const count = (test: (member: Record<string, unknown>) => boolean) => members.filter(test).length;
+    const mine = members.find((member) => member.id === who.body.user_id);
+    const profileOf = (member: Record<string, unknown>) => (typeof member.profile === 'object' && member.profile !== null ? member.profile : {}) as Record<string, unknown>;
+    say(`users.list: ${members.length} on its first page of 200; next_cursor set: ${yes(cursorOf(listed.body) !== undefined)}; you among them: ${yes(Boolean(mine))}`);
+    say(`users.list: deleted given: ${count((member) => typeof member.deleted === 'boolean')}, true: ${count((member) => member.deleted === true)}; is_bot given: ${count((member) => typeof member.is_bot === 'boolean')}, true: ${count((member) => member.is_bot === true)}; is_app_user true: ${count((member) => member.is_app_user === true)}; Slackbot listed: ${yes(members.some((member) => member.id === 'USLACKBOT'))}`);
+    say(`users.list: is_stranger true: ${count((member) => member.is_stranger === true)}; another team_id than yours: ${count((member) => typeof member.team_id === 'string' && member.team_id !== mine?.team_id)}; enterprise_user given: ${count((member) => typeof member.enterprise_user === 'object')}; profile.title given: ${count((member) => typeof profileOf(member).title === 'string')}, not empty: ${count((member) => typeof profileOf(member).title === 'string' && profileOf(member).title !== '')}`);
+  } else say(`users.list: ${failed(listed)}`);
+  const ims = conversations.filter((one) => one.is_im === true);
+  say(`users.conversations with direct messages: each says is_im: ${yes(ims.every((one) => one.is_im === true))}; each says who it's with: ${ims.filter((one) => typeof one.user === 'string').length} of ${ims.length}`);
+
   say(`# Asked: ${Object.entries(asked).map(([method, count]) => `${method} ${count}`).join(', ')}`);
 }
 

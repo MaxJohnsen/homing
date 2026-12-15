@@ -50,7 +50,7 @@ test('the live check answers each question, and prints no name, id, word of a me
     'ten quick conversations.history requests: 10 passed, 0 asked to wait',
     'a placeholder of a deleted message with replies: found, with fields hidden,latest_reply,reply_count,reply_users_count,subtype,text,thread_ts,ts,type,user; user is USLACKBOT: yes',
     'conversations.replies by the placeholder: the placeholder first: yes; its subtype tombstone there: yes; replies after it: 1',
-    'users.info for 2 people: 2 answered; profile.display_name there: 2, empty: 0; real_name there: 0; profile.real_name there: 0; is_bot there: 0',
+    'users.info for 2 people: 2 answered; profile.display_name there: 2, empty: 0; real_name there: 0; profile.real_name there: 0; is_bot there: 2',
     'conversations.members for a group conversation: ok, 3 members; next_cursor set: no',
     'a latest with eight digits after the second: invalid_ts_latest',
     'history kept its pace while holding the search scopes: not checkable',
@@ -64,6 +64,10 @@ test('the live check answers each question, and prints no name, id, word of a me
     'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
     'assistant.search.context: unknown_method',
     'todos.list: unknown_method',
+    'users.list: 3 on its first page of 200; next_cursor set: no; you among them: yes',
+    'users.list: deleted given: 3, true: 0; is_bot given: 3, true: 0; is_app_user true: 0; Slackbot listed: no',
+    'users.list: is_stranger true: 0; another team_id than yours: 0; enterprise_user given: 0; profile.title given: 0, not empty: 0',
+    "users.conversations with direct messages: each says is_im: yes; each says who it's with: 1 of 1",
   ]) {
     assert.ok(said.includes(answer), `${answer}\n\n${said}`);
   }

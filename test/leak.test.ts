@@ -3100,12 +3100,18 @@ describe('a message to send through a chat', () => {
     }
   };
 
-  test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
-    const open = async (who: Member) => {
+  // Each person's assistant, connected once, as allowing one again ends its earlier sign-in.
+  const signedIn = new Map<string, Assistant>();
+  const open = async (who: Member) => {
+    if (!signedIn.has(who.id)) {
       const assistant = new Assistant(homing.url, assistants.claude);
       await assistant.connect(who.browser);
-      return assistant.open();
-    };
+      signedIn.set(who.id, assistant);
+    }
+    return signedIn.get(who.id)!.open();
+  };
+
+  test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
     const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
     const answersOf = async (who: Member, space: string, assistant: typeof claude) => [
       (await assistant.call('context', { request: 'What did Ana tell Cara about Thursday?', space: `space:${space}` })).text,
@@ -3149,6 +3155,37 @@ describe('a message to send through a chat', () => {
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(slack.asked['chat.postMessage'], 1);
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+    for (const one of [claude, carasClaude, bensClaude]) await one.close();
+  });
+
+  test('Cara and Ben get the same answers before Ana’s message to Cara by her name starts a direct message, while it waits and after she sends it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answersOf = async (who: Member, space: string, assistant: typeof claude) => [
+      (await assistant.call('context', { request: 'What did Ana write to Cara?', space: `space:${space}` })).text,
+      (await assistant.call('search', { query: 'Thursday works' })).text,
+      ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
+    ];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+    const opened = slack.asked['conversations.open'] ?? 0;
+
+    const proposed = await claude.call('act', { action: 'message.send', input: { to: 'Cara Lund', text: 'Thursday works, between us.' } });
+    const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
+    for (const [who, theirs] of [[cara, carasClaude], [ben, bensClaude]] as const) {
+      assert.deepEqual(await theirs.call('read', { ref: `proposal:${id}` }), await theirs.call('read', { ref: `proposal:${crypto.randomUUID()}` }));
+      const tried = await who.browser.json(`/api/proposals/${id}`);
+      assert.equal(tried.status, 404);
+    }
+    assert.equal(slack.asked['conversations.open'] ?? 0, opened);
+
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(slack.asked['conversations.open'], opened + 1);
     assert.deepEqual(await answers(), before);
     await onlyAnas(id, false);
     for (const one of [claude, carasClaude, bensClaude]) await one.close();

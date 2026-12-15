@@ -65,6 +65,11 @@
 // HTML 503, fatal_error, or ok true without a ts. A second identical post makes a second message. An
 // app's manifest can gain a scope later; a token keeps what it had until its
 // person signs in again.
+//
+// Opening a direct message, with conversations.open and im:write, gives the
+// one two people have, or starts one, which both then list; it refuses someone
+// it doesn't know, can't show or who is deactivated. The workspace's list of
+// people holds deactivated accounts, bots and apps' users too, as Slack's does.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -90,6 +95,11 @@ export interface Person {
   stranger?: boolean;
   /** Someone Slack won't show the person asking (user_not_visible). */
   hidden?: boolean;
+  /** A deactivated account, which users.list still lists. */
+  deleted?: boolean;
+  /** An app's user, as an app with a user of its own has. */
+  app?: boolean;
+  title?: string;
 }
 
 /** A conversation: a channel, public or private, perhaps shared with another organization, a direct message or a group conversation, and who's in it. */
@@ -169,6 +179,7 @@ const methods: Record<string, { json?: boolean }> = {
   'conversations.history': { json: true },
   'conversations.replies': {},
   'chat.postMessage': { json: true },
+  'conversations.open': { json: true },
 };
 
 /** How many requests a minute each method takes for one workspace, as Slack's tiers have it. */
@@ -183,6 +194,7 @@ const tiers: Record<string, number> = {
   'conversations.history': 50,
   'conversations.replies': 50,
   'chat.postMessage': 600,
+  'conversations.open': 50,
 };
 
 /** The scope each sort of conversation takes to read, and to look up. */
@@ -228,6 +240,8 @@ export class SlackStandIn {
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
   /** Methods it refuses for a workspace, by `<workspace> <method>`, with the error it gives, and whether only once. */
   private readonly refusals = new Map<string, { error: string; once: boolean }>();
+  /** The direct messages conversations.open started, by id, in order. */
+  readonly opened: string[] = [];
   /** Posts it stored, in order, with who posted, where, and what they notified: mentions and @channel, @here or @everyone. */
   readonly posted: { conversation: string; ts: string; text: string; notified: string[] }[] = [];
   /** What a conversation, or a thread in one by `<conversation> <ts>`, forbids posting. */
@@ -337,6 +351,11 @@ export class SlackStandIn {
   /** A direct message between two people. Returns its id. */
   direct(a: Person, b: Person): string {
     return this.keep({ id: `D${randomId()}`, workspace: a.workspace, sort: 'im', members: new Set([a.id, b.id]), messages: [] });
+  }
+
+  /** The direct message two people have, by its id, if they have one. */
+  directBetween(a: Person, b: Person): string | undefined {
+    return [...this.conversations.values()].find((one) => one.sort === 'im' && one.members.has(a.id) && one.members.has(b.id))?.id;
   }
 
   /** A group conversation of these people. Returns its id. */
@@ -653,6 +672,27 @@ export class SlackStandIn {
     return { ok: true, channel: kept.id, ts: posts[0], message: shown };
   }
 
+  /**
+   * conversations.open, for one other person: the direct message the two have, or a new one, by its id,
+   * or, with return_im, as a list gives it, saying who it's with.
+   */
+  private open(me: Person, args: Record<string, string>): Record<string, unknown> {
+    if (args.channel) return { ok: false, error: 'invalid_arguments' };
+    const users = (args.users ?? '').split(',').filter(Boolean);
+    if (!users.length) return { ok: false, error: 'users_list_not_supplied' };
+    if (users.length > 1) return { ok: false, error: 'invalid_arguments' };
+    const other = this.people.get(users[0]);
+    if (!other || other.workspace.id !== me.workspace.id) return { ok: false, error: 'user_not_found' };
+    if (other.id === me.id) return { ok: false, error: 'not_enough_users' };
+    if (other.hidden) return { ok: false, error: 'user_not_visible' };
+    if (other.deleted) return { ok: false, error: 'user_disabled' };
+    const existing = [...this.conversations.values()].find((one) => one.sort === 'im' && one.members.has(me.id) && one.members.has(other.id));
+    const id = existing?.id ?? this.direct(me, other);
+    if (!existing) this.opened.push(id);
+    const channel = args.return_im === 'true' ? { ...conversationOf(this.conversations.get(id)!), user: other.id, is_open: true } : { id };
+    return { ok: true, ...(existing && { no_op: true, already_open: true }), channel };
+  }
+
   /** oauth.v2.access: a code, used up, for the app it was issued for, with that app's client id and secret, and the address it was issued to. */
   private access(req: IncomingMessage, args: Record<string, string>): Record<string, unknown> {
     const basic = /^Basic (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
@@ -714,6 +754,8 @@ export class SlackStandIn {
       }
       case 'chat.postMessage':
         return has('chat:write') ? this.postMessage(me, args) : missing('chat:write');
+      case 'conversations.open':
+        return has('im:write') ? this.open(me, args) : missing('im:write');
       case 'conversations.info':
       case 'conversations.members':
       case 'conversations.history':
@@ -859,8 +901,12 @@ function inbound(text: string): string {
 /** Someone as users.info gives them: only what their profile has, and, for someone of another organization, little. */
 function userOf(person: Person): Record<string, unknown> {
   const profile = { ...(person.displayName !== undefined && { display_name: person.displayName }), ...(person.realName !== undefined && { real_name: person.realName }) };
-  if (person.stranger) return { id: person.id, team_id: `T${randomId()}`, name: person.id.toLowerCase(), real_name: person.realName ?? '', profile: { display_name: person.displayName ?? '' }, is_stranger: true };
-  return { id: person.id, team_id: person.workspace.id, name: person.id.toLowerCase(), ...(person.realName !== undefined && { real_name: person.realName }), ...(person.bot && { is_bot: true }), profile };
+  if (person.stranger) return { id: person.id, team_id: `T${randomId()}`, name: person.id.toLowerCase(), deleted: false, real_name: person.realName ?? '', profile: { display_name: person.displayName ?? '', ...(person.title !== undefined && { title: person.title }) }, is_stranger: true };
+  return {
+    id: person.id, team_id: person.workspace.id, name: person.id.toLowerCase(), deleted: person.deleted === true,
+    ...(person.realName !== undefined && { real_name: person.realName }), is_bot: person.bot === true, is_app_user: person.app === true,
+    profile: { ...profile, ...(person.title !== undefined && { title: person.title }) },
+  };
 }
 
 /** A conversation as Slack's lists and conversations.info give it, by its flags; a direct message has hardly any. */

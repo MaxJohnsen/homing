@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Wordmark } from '@/components/wordmark';
 import { demoHosts, hostBackground } from '@/demo-hosts';
 import type { ProposalData } from '@/lib/proposals';
-import { channelMessageProposal, messageProposal, refusedMessageProposal, sentMessageProposal, unclearMessageProposal, archiveProposal, blockedPlanProposal, changedRunProposal, changedSendProposal, convertProposal, declinedRunProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, ranProposal, readsRunProposal, requestProposal, runProposal, sendProposal, suggestedSpace, taskProposal, updateProposal, changedMoveProposal, moveProposal } from '@/sample';
-type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'run' | 'run-reads' | 'run-allow' | 'run-ran' | 'run-declined' | 'run-changed' | 'done' | 'refused' | 'move' | 'move-changed' | 'message' | 'message-channel' | 'message-sent' | 'message-refused' | 'message-unclear';
+import { channelMessageProposal, directMessageProposal, messageProposal, refusedMessageProposal, sentMessageProposal, unclearMessageProposal, archiveProposal, blockedPlanProposal, changedRunProposal, changedSendProposal, convertProposal, declinedRunProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, ranProposal, readsRunProposal, requestProposal, runProposal, sendProposal, suggestedSpace, taskProposal, updateProposal, changedMoveProposal, moveProposal } from '@/sample';
+type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'run' | 'run-reads' | 'run-allow' | 'run-ran' | 'run-declined' | 'run-changed' | 'done' | 'refused' | 'move' | 'move-changed' | 'message' | 'message-channel' | 'message-direct' | 'message-sent' | 'message-refused' | 'message-unclear';
 
 /** What each sample decides on. Done and refused decide nothing. */
 const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
@@ -34,6 +34,7 @@ const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
   'run-changed': changedRunProposal,
   message: messageProposal,
   'message-channel': channelMessageProposal,
+  'message-direct': directMessageProposal,
   'message-sent': sentMessageProposal,
   'message-refused': refusedMessageProposal,
   'message-unclear': unclearMessageProposal,
