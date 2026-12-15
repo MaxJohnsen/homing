@@ -146,17 +146,18 @@ export function wentWrong(): void {
 
 /**
  * Runs a tool's handler for the call with this id, so what it notes is that call's, even in a batch,
- * and ends the call by its answer: answered, refused when it's an error, or failed when Homing didn't
- * mean it or the handler threw.
+ * and ends the call by its answer: answered, as by asking the person first, refused when it's an
+ * error, or failed when Homing didn't mean it or the handler threw.
  */
-export async function answering<T extends { isError?: boolean; content: { type: string; text?: string }[] }>(id: Id, handler: () => T | Promise<T>): Promise<T> {
+export async function answering<T extends object>(id: Id, handler: () => T | Promise<T>): Promise<T> {
   const note = requests.getStore()?.get(id);
   if (!note) return handler();
   return notes.run(note, async () => {
     try {
       const answer = await handler();
-      note.outcome = !answer.isError ? 'answered' : note.failed ? 'failed' : 'refused';
-      note.answer = answer.content;
+      const { isError, content } = answer as { isError?: boolean; content?: { type: string; text?: string }[] };
+      note.outcome = !isError ? 'answered' : note.failed ? 'failed' : 'refused';
+      note.answer = content;
       return answer;
     } catch (error) {
       note.outcome = 'failed';
