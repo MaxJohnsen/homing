@@ -1062,8 +1062,12 @@ export function problemText(
   const verb = { searching: 'search', reading: 'read', listing: 'list', acting: 'act in' }[doing];
   // What came of it: searching goes on without the place, and nothing else changed.
   const outcome = left || ', so nothing changed';
-  // Letting Homing act asks for everything Homing may need there, on the system's own page.
-  const allow = connector?.acting?.length
+  // Letting Homing act asks for everything Homing may need there, on the system's own page, so it's where the person allows acting, a use
+  // that takes one of acting's permissions, such as reading a calendar, and one of a kind that names no permissions, such as a mailbox. A
+  // use that takes only permissions connecting asks for, such as reading or searching a chat, isn't acting: the system itself allows it again.
+  const acting = connector?.acting ?? [];
+  const takes = doing === 'acting' ? undefined : doing === 'searching' ? (kind?.searchNeeds ?? kind?.needs) : kind?.needs;
+  const allow = acting.length && (takes === undefined || takes.some((scope) => acting.includes(scope)))
     ? `in Homing${signIn ? `, at ${signIn},` : ''} with Let Homing act for you`
     : `in ${vendor}`;
   switch (problem) {
