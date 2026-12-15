@@ -215,6 +215,11 @@ export async function askSlack(site: string, token: string, say: (line: string) 
       say(`conversations.replies narrowed to one reply: ${got.length} messages; the one that began it among them: ${yes(got.some((one) => one.ts === parent.ts))}; the reply: ${yes(got.some((one) => one.ts === second.ts))}`);
       const from = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, inclusive: 'true', limit: '100' })).body);
       say(`conversations.replies from one reply on: the one that began it first: ${yes(from[0]?.ts === parent.ts)}; that reply first after it: ${yes(from.find((one) => one.ts !== parent.ts)?.ts === second.ts)}`);
+      // PR 3: a look at what came in a thread since a message was proposed asks from the newest there then, without it, and
+      // takes anything but the thread's first message first as no answer, so a no here means every such look says Slack didn't answer.
+      const without = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, limit: '100' })).body);
+      const past = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: replies.at(-1)!.ts, limit: '100' })).body);
+      say(`PR 3: conversations.replies with oldest, without it: the one that began it first: ${yes(without[0]?.ts === parent.ts)}; from its newest reply, with nothing newer: the one that began it first: ${yes(past[0]?.ts === parent.ts)}, and only it: ${yes(past.length === 1)}`);
       const byReply = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: second.ts, limit: '1000' })).body);
       say(`conversations.replies asked by a reply's ts: the whole thread: ${yes(byReply.length === thread.length)}; the one that began it first: ${yes(byReply[0]?.ts === parent.ts)}`);
       const known = new Set([...thread, ...threadIn.messages].map((one) => one.ts));

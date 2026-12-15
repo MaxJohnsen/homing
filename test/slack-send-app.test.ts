@@ -780,6 +780,9 @@ describe('waiting a day, and ending once Ana answered', () => {
     const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Forgotten.' });
     const [{ waits }] = await admin<{ waits: string }[]>`select (expires_at - created_at)::text as waits from proposals where id = ${id}`;
     assert.match(waits, /^(1 day|24:00:0\d|23:59:59)/);
+    // The card says when, which it's given as the proposal has it.
+    const [{ expires }] = await admin<{ expires: Date }[]>`select expires_at as expires from proposals where id = ${id}`;
+    assert.equal(new Date((await w.claude.card('approval', { proposal: id })).proposal!.expiresAt).getTime(), expires.getTime());
     // A day later.
     await admin`update proposals set created_at = created_at - interval '1 day', expires_at = expires_at - interval '1 day' where id = ${id}`;
     assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
@@ -853,6 +856,94 @@ describe('waiting a day, and ending once Ana answered', () => {
     slack.outage(w.workspace, 0);
     assert.equal(posts(), before);
     assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
+    await w.claude.close();
+  });
+
+  test('Ana writing between the message it answers and the proposal ends nothing, and writing after it does, in a direct message and in answer to a reply', async () => {
+    const w = await world();
+    const dm = slack.direct(w.people.ana, w.people.cara);
+    const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
+    const caras = slack.post(w.channel, { user: w.people.cara, text: 'Can someone take notes?', thread: w.review });
+    const where = [w.ref(`${dm}/${asked}`), w.ref(`${w.channel}/${w.review}/${caras}`)];
+    // Ana wrote there after the message it answers, before it was proposed.
+    slack.post(dm, { user: w.people.ana, text: 'Let me check.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Let me check.', thread: w.review });
+    const ids = [await proposed(w, { to: where[0], text: 'Friday works.' }), await proposed(w, { to: where[1], text: 'I will.' })];
+    const stateOnCard = async (id: string) => (await w.claude.card('approval', { proposal: id })).proposal!.state;
+    assert.deepEqual([await stateOnCard(ids[0]), await stateOnCard(ids[1])], ['open', 'open']);
+    // Ana writes there after it was proposed: each ends.
+    slack.post(dm, { user: w.people.ana, text: 'Yes, Friday.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Taking them.', thread: w.review });
+    assert.deepEqual([await stateOnCard(ids[0]), await stateOnCard(ids[1])], ['taken over', 'taken over']);
+    for (const id of ids) assert.equal((await endedAs(id)).draft, 'sent');
+    await w.claude.close();
+  });
+
+  test('in a thread longer than a page, Ana answering a reply ends it, and Send reads on to her own message, or, past five pages, sends nothing', async () => {
+    const w = await world();
+    const before = posts();
+    // In answer to Cara's reply, with 105 more after it: the look asks again from where it was proposed, and finds Ana's.
+    const caras = slack.post(w.channel, { user: w.people.cara, text: 'Can someone take notes?', thread: w.review });
+    for (let n = 0; n < 105; n++) slack.post(w.channel, { user: w.people.ben, text: `Chatter ${n}.`, thread: w.review });
+    const toReply = await proposed(w, { to: w.ref(`${w.channel}/${w.review}/${caras}`), text: 'I will take notes.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'I can take the notes.', thread: w.review });
+    assert.deepEqual([(await w.claude.card('approval', { proposal: toReply })).proposal!.state, (await endedAs(toReply)).draft], ['taken over', 'sent']);
+    assert.deepEqual(await refusedOnCard(w, toReply), { failed: true, text: wrote });
+
+    // 100 replies by Ben, then Ana's: the card says more than a page came, and Send reads on, finds hers, and ends it.
+    const inThread = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara.' });
+    for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Reply ${n}.`, thread: w.review });
+    slack.post(w.channel, { user: w.people.ana, text: 'Works for me.', thread: w.review });
+    const card = (await w.claude.card('approval', { proposal: inThread })).proposal!;
+    assert.deepEqual([card.state, card.send.since.count, card.send.since.more], ['open', 99, true]);
+    const context = (await w.claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
+    assert.ok(context.includes('"Thanks Cara."; More than 99 new messages there since, the latest from "Ben Moe" at '), context);
+    assert.deepEqual(await refusedOnCard(w, inThread), { failed: true, text: wrote });
+    assert.deepEqual(await endedAs(inThread), { state: 'taken over', draft: 'sent', outcome: null });
+
+    // In the channel by its name: Ana writes, then 100 others do.
+    const inChannel = await proposed(w, { to: 'acme-launch', text: 'Launch is on Friday.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Launch is Friday, folks.' });
+    for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert ${n}.` });
+    assert.deepEqual((await w.claude.card('approval', { proposal: inChannel })).proposal!.send.since.more, true);
+    assert.deepEqual(await refusedOnCard(w, inChannel), { failed: true, text: wrote });
+    assert.deepEqual(await endedAs(inChannel), { state: 'taken over', draft: 'sent', outcome: null });
+
+    // 600 since: past five pages, nothing is sent, and it waits only to be declined, which Claude is told.
+    const tooMuch = await proposed(w, { to: 'acme-launch', text: 'Lost in the noise.' });
+    for (let n = 0; n < 600; n++) slack.post(w.channel, { user: w.people.ben, text: `Noise ${n}.` });
+    const said = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
+    assert.deepEqual(await refusedOnCard(w, tooMuch), { failed: true, text: said });
+    assert.deepEqual(await stateOf(tooMuch), { state: 'open', outcome: null, result: said });
+    const page = (await w.ana.browser.json(`/api/proposals/${tooMuch}`)).body.proposal;
+    assert.equal(page.send.problem, said);
+    const read = (await w.claude.call('read', { ref: `proposal:${tooMuch}` })).text;
+    assert.ok(read.includes(`It can't be sent: ${said}`) && read.includes('If the user still wants it sent, propose it again.'), read);
+    assert.equal(posts(), before);
+    await w.claude.close();
+  });
+
+  test('in a direct message, more after the message it answers than a page holds still says so, and Send reads on to it and sends once', async () => {
+    const w = await world();
+    const dm = slack.direct(w.people.ana, w.people.cara);
+    const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
+    const id = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
+    for (let n = 0; n < 100; n++) slack.post(dm, { user: w.people.cara, text: `Hello ${n}?` });
+    const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+    assert.deepEqual([card.state, card.send.since.count, card.send.since.more, card.send.since.latest.by.name], ['open', 100, true, 'Cara Lund']);
+    const before = posts();
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.equal(posts(), before + 1);
+    await w.claude.close();
+  });
+
+  test('an app’s name in what others wrote since is on one line, and cut as reading cuts it', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks.' });
+    slack.post(w.channel, { text: 'Deploy done', thread: w.review, more: { subtype: 'bot_message', bot_id: 'B0X', username: 'Deploy\n bot '.repeat(40) } });
+    const { by } = (await w.claude.card('approval', { proposal: id })).proposal!.send.since.latest;
+    assert.equal(Array.from(by.name as string).length, 100);
+    assert.ok(!(by.name as string).includes('\n') && by.app, by.name);
     await w.claude.close();
   });
 

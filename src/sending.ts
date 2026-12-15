@@ -143,20 +143,16 @@ export async function approveSend(
   // Looked at first, so what its owner took over since, such as a draft they sent or a message they wrote there themselves, never goes.
   if (takesOver(broker, found.place)) {
     // A look of its own, never one under way, which may have looked before the person last changed it.
-    const taken = await lookOnce(broker, person, found).catch(unanswered);
+    const taken = await lookOnce(broker, person, found, true).catch(unanswered);
     if (typeof taken === 'object' && 'problem' in taken) throw new Undecidable('changed', taken.problem);
+    if (typeof taken === 'object' && 'cant' in taken) await onlyToDecline(broker, person, proposalId, taken.cant);
     if (taken === 'missing') throw new Undecidable('changed', `${found.words.missing ?? missingPlainly} Nothing was sent.`);
     if (typeof taken === 'string') throw new Undecidable('decided', found.words.taken?.[taken] ?? takenPlainly);
   }
   if (kindOf(broker.connectors.get(found.place.connector), found.place.kind)?.sends?.check) {
     const why = await looking(broker, person, found.place, async (sends, access) => sends.check?.(access, found.held, found.agent ?? 'your assistant'));
     if (typeof why === 'object') throw new Undecidable('changed', why.problem);
-    if (why) {
-      await withPrincipal(broker.sql, { person }, (s) => s.tx`
-        update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
-      `);
-      throw new Undecidable('changed', why);
-    }
+    if (why) await onlyToDecline(broker, person, proposalId, why);
   }
 
   const approved = await withPrincipal(broker.sql, { person, direct: true }, async (s) => {
@@ -172,6 +168,14 @@ export async function approveSend(
 
   await record(broker, person, proposalId, await send(broker, person, found, approved));
   return withPrincipal(broker.sql, { person }, (s) => readProposal(s, proposalId));
+}
+
+/** Records why what waits can't go, found as its owner pressed Send, so it waits only to be declined and is never checked again, and says it. */
+async function onlyToDecline(broker: Broker, person: string, proposalId: string, why: string): Promise<never> {
+  await withPrincipal(broker.sql, { person }, (s) => s.tx`
+    update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
+  `);
+  throw new Undecidable('changed', why);
 }
 
 /**
@@ -239,8 +243,12 @@ function takesOver(broker: Broker, place: Place): boolean {
   return Boolean(kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.taken);
 }
 
-/** What a look found: how the person took it over, that its draft is missing for now, what others wrote where it goes since, or nothing, or why Homing couldn't look. */
-type Seen = Taken | 'missing' | { since: Since } | undefined | { problem: string };
+/**
+ * What a look found: how the person took it over, that its draft is missing for now, what others wrote
+ * where it goes since, or nothing; why it can't go, found as the person pressed Send; or why Homing
+ * couldn't look.
+ */
+type Seen = Taken | 'missing' | { since: Since } | { cant: string } | undefined | { problem: string };
 
 /** How long a draft may be missing before Homing ends its send as deleted or moved: longer than sending one takes. */
 const missingFor = '10 minutes';
@@ -258,13 +266,15 @@ const recordWait = 2_000;
  * still waits and records what it found, so a send approved meanwhile is never ended. A draft the
  * system doesn't have, as while it's being sent, ends as deleted or moved only once it's been missing for a while, and
  * until then the proposal says Homing couldn't find it. Ending it is Homing's own record, for the
- * person, never through an assistant. What it found, or { problem } when Homing couldn't look.
+ * person, never through an assistant. Sending, as the person presses Send, the kind may look further,
+ * and say why it can't go, which approving records. What it found, or { problem } when Homing couldn't look.
  */
-async function lookOnce(broker: Broker, person: string, found: Found): Promise<Seen> {
-  const looked = await looking(broker, person, found.place, async (sends, access) => sends.taken?.(access, found.held));
+async function lookOnce(broker: Broker, person: string, found: Found, sending = false): Promise<Seen> {
+  const looked = await looking(broker, person, found.place, async (sends, access) => sends.taken?.(access, found.held, sending));
   if (typeof looked === 'object' && 'problem' in looked) return looked;
   // What others wrote where it goes ends nothing: it's kept for what shows it, while it waits.
-  keepSince(found.id, typeof looked === 'object' ? looked.since : undefined);
+  keepSince(found.id, typeof looked === 'object' && 'since' in looked ? looked.since : undefined);
+  if (typeof looked === 'object' && 'cant' in looked) return looked;
   const seen = typeof looked === 'object' ? undefined : looked;
   return withPrincipal(broker.sql, { person }, async (s) => {
     await s.tx`select set_config('lock_timeout', ${`${recordWait}ms`}, true), pg_advisory_xact_lock(hashtextextended(${`homing.draft ${found.id}`}, 0))`;

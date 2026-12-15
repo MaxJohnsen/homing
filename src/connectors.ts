@@ -363,9 +363,11 @@ export interface Sends<Held = never> {
    * while it's being sent, or since it was deleted. For a message: its owner wrote where it goes
    * themselves since it was proposed, or the message it answers was changed or deleted. Undefined
    * while it still waits as Homing wrote it, or, for a kind that says it, what others added where it
-   * goes since it was proposed, which ends nothing.
+   * goes since it was proposed, which ends nothing. Sending, as its owner presses Send, a kind may look
+   * further, and say why it can't go when it still couldn't see all it must, so it waits only to be
+   * declined.
    */
-  taken?(access: Access, held: Held): Promise<Taken | 'missing' | { since: Since } | undefined>;
+  taken?(access: Access, held: Held, sending?: boolean): Promise<Taken | 'missing' | { since: Since } | { cant: string } | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**

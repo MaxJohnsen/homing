@@ -1,7 +1,7 @@
 import { cn } from 'cn';
 import { Fragment, type ReactNode } from 'react';
 import type { SendView } from '@/components/proposal';
-import { personOf, sinceSaid, type ChatPerson } from '@/lib/chat';
+import { expiresSaid, personOf, sinceSaid, type ChatPerson } from '@/lib/chat';
 import type { MessageSendData } from '@/lib/proposals';
 
 const when = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -9,9 +9,10 @@ const when = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', 
 /**
  * A message waiting for you to send it: who wrote it as what, where it goes, the message it answers,
  * and exactly what it says, then what others wrote there since, if Homing found any, and that it
- * isn't in the chat until you send it. One that can't go any more says why, and can only be declined.
+ * isn't in the chat until you send it, and when it expires, in your own time zone. One that can't go
+ * any more says why, and can only be declined.
  */
-function MessageSendDetails({ send, assistant }: { send: MessageSendData; assistant: string }) {
+function MessageSendDetails({ send, assistant, expiresAt }: { send: MessageSendData; assistant: string; expiresAt?: string }) {
   return (
     <>
       <p className="text-base">{assistant} wrote it for you as {send.answers ? 'a reply' : 'a new message'}.</p>
@@ -21,7 +22,9 @@ function MessageSendDetails({ send, assistant }: { send: MessageSendData; assist
       ) : (
         <div className="flex flex-col gap-2">
           {send.since && <Since since={send.since} />}
-          <p className="text-sm text-muted-foreground">It isn’t in <bdi>{send.app}</bdi> until you send it.</p>
+          <p className="text-sm text-muted-foreground">
+            It isn’t in <bdi>{send.app}</bdi> until you send it.{expiresAt && ` It expires ${expiresSaid(new Date(expiresAt))}.`}
+          </p>
         </div>
       )}
     </>

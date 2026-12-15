@@ -49,7 +49,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
     );
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
-  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : null;
+  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} expiresAt={proposal.expiresAt} /> : null;
   if (action === 'run') return proposal.run ? <RunDetails run={proposal.run} assistant={proposal.assistant} /> : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
@@ -613,12 +613,12 @@ function Who({ member, settled = false }: { member: NonNullable<ProposalData['me
 
 /**
  * How the card and the page show something to send of one kind, such as an email or what goes from
- * your calendar: who wants it as what, exactly what goes and what's left to do; what goes alone,
- * greyed once it's decided; and the question its decision asks. What every send shares shows only
- * these, so it names no system.
+ * your calendar: who wants it as what, exactly what goes and what's left to do, such as when it
+ * expires; what goes alone, greyed once it's decided; and the question its decision asks. What every
+ * send shares shows only these, so it names no system.
  */
 export interface SendView<Send extends SendData> {
-  Details(props: { send: Send; assistant: string }): ReactNode;
+  Details(props: { send: Send; assistant: string; expiresAt?: string }): ReactNode;
   Shown(props: { send: Send; settled?: boolean }): ReactNode;
   Question(props: { send: Send }): ReactNode;
 }
@@ -627,9 +627,9 @@ export interface SendView<Send extends SendData> {
 const sendViewOf = (send: SendData) => (send.what === 'email' ? emailView : send.what === 'message' ? messageView : eventView) as SendView<SendData>;
 
 /** Something to send, as its kind shows it: who wants it as what, exactly what goes, and what's left to do. */
-function SendDetails({ send, assistant }: { send: SendData; assistant: string }) {
+function SendDetails({ send, assistant, expiresAt }: { send: SendData; assistant: string; expiresAt?: string }) {
   const { Details } = sendViewOf(send);
-  return <Details send={send} assistant={assistant} />;
+  return <Details send={send} assistant={assistant} expiresAt={expiresAt} />;
 }
 
 /** Something to send as it would go, or went, greyed once it's decided, as its kind shows it. */

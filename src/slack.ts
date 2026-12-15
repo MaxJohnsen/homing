@@ -209,7 +209,7 @@ export function slackConnector(site = 'https://slack.com'): Connector {
           needs: ['chat:write'],
           waits: messageWaits,
           personal: () => false,
-          taken: async (access, held) => takenWhere(await usingSlack(site, access, memory), access.resource, held),
+          taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory), access.resource, held, sending),
           check: async (access, held) => stillThere(await usingSlack(site, access, memory), held),
           send: async (access, held) => post(site, access, memory, held),
           went: async (access, held) => (held.newest ? lookFor(await usingSlack(site, access, memory), access.resource, held, held.newest) : undefined),
@@ -891,23 +891,25 @@ interface Names {
   channel(id: string): string | null | undefined;
 }
 
+/** The name an app chose for a message it wrote, on one line, cut to nameLength, or null for none. */
+function appNameOf(raw: Raw): string | null {
+  const chosen = [raw.username, (raw.bot_profile as { name?: unknown } | undefined)?.name].find((value) => typeof value === 'string' && oneLine(value));
+  return typeof chosen === 'string' ? Array.from(oneLine(chosen)).slice(0, nameLength).join('') : null;
+}
+
 /** A message as chat.ts takes it: its id, thread, time, who wrote it, its text made readable, when it was edited and its files by name. */
 function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: string) => Person | null | typeof notLookedUp | undefined): Message {
   const thread = typeof raw.thread_ts === 'string' && tsShape.test(raw.thread_ts) ? raw.thread_ts : undefined;
   const began = thread === raw.ts || (thread === undefined && Number(raw.reply_count) > 0);
   const kind = writerKind(raw);
-  const appName = () => {
-    const chosen = [raw.username, (raw.bot_profile as { name?: unknown } | undefined)?.name].find((value) => typeof value === 'string' && oneLine(value));
-    return typeof chosen === 'string' ? Array.from(oneLine(chosen)).slice(0, nameLength).join('') : null;
-  };
   let by: Writer = null;
   if (kind === 'system') by = 'system';
-  else if (kind === 'app') by = { app: appName() };
+  else if (kind === 'app') by = { app: appNameOf(raw) };
   else if (kind === 'person') {
     const person = personOf(raw.user as string);
     // A person's user that's an app's, whose name says nothing of who wrote it.
     if (person === notLookedUp) by = { person: { name: null, address: null, notLookedUp: true } };
-    else by = person?.bot ? { app: person.name ?? appName() } : person ? { person: { name: person.name, address: null } } : null;
+    else by = person?.bot ? { app: person.name ?? appNameOf(raw) } : person ? { person: { name: person.name, address: null } } : null;
   }
   const edited = (raw.edited as { ts?: unknown } | undefined)?.ts;
   const files = Array.isArray(raw.files)
@@ -1196,54 +1198,83 @@ async function lookFor(use: Using, me: string, held: OutgoingMessage, from: stri
 /** Whether a message is where a message Homing posts goes: in its thread, but not the message that began it, or outside any thread. */
 const whereItGoes = (raw: Raw, thread: string | null) => (thread !== null ? raw.thread_ts === thread && raw.ts !== thread : raw.thread_ts === undefined || raw.thread_ts === raw.ts);
 
+/** How many pages of what came where a message goes a look reads, at most, as the person presses Send. */
+const pagesAtSend = 5;
+
+/** Why a message can't go once a look as the person pressed Send couldn't read all that came where it goes since it was proposed. */
+const tooMuchSince = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
+
 /**
- * Whether the person answered where a message of theirs waits to go, by looking once, never changing
- * anything (spec §6): in its thread, from the message it answers on, or in the conversation, from the
- * message it answers, or from the newest there when it was proposed, on Slack's own clock. Sent when
- * they wrote there themselves since, in that thread, or outside any thread; kept when the message it
- * answers says something else than it did, its mentions and conversations by id; gone when it was
- * deleted. Otherwise what others wrote there since, how many and the newest, by who and when, which
- * ends nothing, or undefined for nothing. Where Slack won't say, as for a conversation on the
- * never-read list, one it no longer finds for the person, or what lies past what one look reads, it
- * says nothing either: Send then says why, or it waits as it is.
+ * Whether the person answered where a message of theirs waits to go, by looking, never changing
+ * anything (spec §6): in its thread, from the message it answers on, and from the newest there when it
+ * was proposed once a page from the message it answers doesn't reach that far, or in the conversation,
+ * from the message it answers, or from the newest there, on Slack's own clock. Sent when they wrote
+ * there themselves since, in that thread, or outside any thread; kept when the message it answers
+ * says something else than it did, its mentions and conversations by id; gone when it was deleted.
+ * Otherwise what others wrote there since, how many and the newest, by who and when, which ends
+ * nothing, or undefined for nothing. Where Slack won't say, as for a conversation on the never-read
+ * list, or one it no longer finds for the person, it says nothing either: Send then says why. A look
+ * reads one page, and says there's more beyond it; as the person presses Send, it reads on, up to
+ * pagesAtSend pages, and says why it can't go when it still didn't read all that came since.
  */
-async function takenWhere(use: Using, me: string, held: OutgoingMessage): Promise<Taken | { since: Since } | undefined> {
+async function takenWhere(use: Using, me: string, held: OutgoingMessage, sending = false): Promise<Taken | { since: Since } | { cant: string } | undefined> {
   const { conversation, thread, newest, answers } = held;
   if (!newest) return undefined;
   // The message it answers, when Homing kept what it says, and isn't the thread's first, which a thread always gives.
   const answered = answers?.id && answers.fingerprint !== undefined ? answers.id : undefined;
-  const from: Record<string, string> = answered !== undefined && answered !== thread ? { oldest: answered, inclusive: 'true' } : { oldest: newest };
   const method = thread !== null ? 'conversations.replies' : 'conversations.history';
-  let page: ReturnType<typeof messagesIn>;
+  // A page from where the look starts, or on from a cursor; a thread's first page starts with its first message, whatever else it holds.
+  const pageFrom = async (from: Record<string, string>) => {
+    const page = messagesIn(method, await use.call(method, { channel: conversation, ...(thread !== null && { ts: thread }), ...from, limit: String(lookedAt) }));
+    if (thread !== null && from.cursor === undefined && page.messages[0]?.ts !== thread) throw new SlackUnreachable(method);
+    return page;
+  };
+  const sinceProposed = (raw: Raw) => order(raw.ts, newest) > 0;
+  const read = new Map<string, Raw>();
+  let next: string | undefined;
   try {
-    page = messagesIn(method, await use.call(method, { channel: conversation, ...(thread !== null && { ts: thread }), ...from, limit: String(lookedAt) }));
+    let from: Record<string, string> = answered !== undefined && answered !== thread ? { oldest: answered, inclusive: 'true' } : { oldest: newest };
+    let page = await pageFrom(from);
+    for (const raw of page.messages) read.set(raw.ts, raw);
+    // A thread is oldest first: from the message it answers, a page that goes on without reaching past newest is asked again from there.
+    if (thread !== null && page.next !== undefined && from.inclusive && !page.messages.some(sinceProposed)) {
+      from = { oldest: newest };
+      page = await pageFrom(from);
+      for (const raw of page.messages) read.set(raw.ts, raw);
+    }
+    for (let pages = 1; sending && page.next !== undefined && pages < pagesAtSend; pages++) {
+      page = await pageFrom({ ...from, cursor: page.next });
+      for (const raw of page.messages) read.set(raw.ts, raw);
+    }
+    next = page.next;
   } catch (error) {
     // No thread by its first message any more: the message it answers, or the thread it's in, was deleted.
     if (error instanceof SlackRefused && error.code === 'thread_not_found') return answered !== undefined ? 'gone' : undefined;
     if (error instanceof SlackWithheld || (error instanceof SlackRefused && error.code === 'channel_not_found')) return undefined;
     throw error;
   }
-  // A thread's first message comes first, whatever else the page holds.
-  if (thread !== null && page.messages[0]?.ts !== thread) throw new SlackUnreachable(method);
-  const since = page.messages.filter((raw) => order(raw.ts, newest) > 0 && whereItGoes(raw, thread));
+  const messages = [...read.values()];
+  const since = messages.filter((raw) => sinceProposed(raw) && whereItGoes(raw, thread));
   if (since.some((raw) => raw.user === me && writerKind(raw) === 'person')) return 'sent';
   if (answered !== undefined) {
-    const found = page.messages.find((raw) => raw.ts === answered);
-    // In a thread, the message it answers comes right after the first one, or is it; in a conversation, the page holds it unless more came since than it holds.
-    if (!found) return thread !== null || page.next === undefined ? 'gone' : undefined;
-    if (writerKind(found) === 'deleted') return 'gone';
-    if (saidPrint(typeof found.text === 'string' ? found.text : '') !== answers!.fingerprint) return 'kept';
+    const found = read.get(answered);
+    // In a thread, the first page holds the message it answers, right after the first one; in a conversation, it's the oldest of all a look could read.
+    if (!found && (thread !== null || next === undefined)) return 'gone';
+    if (found && writerKind(found) === 'deleted') return 'gone';
+    if (found && saidPrint(typeof found.text === 'string' ? found.text : '') !== answers!.fingerprint) return 'kept';
   }
+  // All that came since was read once the pages ended, or, newest first in a conversation, once they reached past newest.
+  const all = next === undefined || (thread === null && messages.some((raw) => !sinceProposed(raw)));
+  if (sending && !all) return { cant: tooMuchSince };
   const others = since.filter((raw) => raw.user !== me && (writerKind(raw) === 'person' || writerKind(raw) === 'app')).sort((a, b) => order(a.ts, b.ts));
   const latest = others.at(-1);
   if (!latest) return undefined;
-  return { since: { count: others.length, more: page.next !== undefined, latest: { by: await writerOf(use, latest), at: timeOf(latest.ts).toISOString() } } };
+  return { since: { count: others.length, more: !all, latest: { by: await writerOf(use, latest), at: timeOf(latest.ts).toISOString() } } };
 }
 
 /** Who wrote a message, as a look says it: a person by their name, as Homing remembers it or Slack says, or an app by the name it chose. */
 async function writerOf(use: Using, raw: Raw): Promise<Party | null> {
-  const appName = () => [raw.username, (raw.bot_profile as { name?: unknown } | undefined)?.name].find((value): value is string => typeof value === 'string' && Boolean(oneLine(value)));
-  if (writerKind(raw) === 'app') return { name: appName() ? oneLine(appName()!) : null, address: null, app: true };
+  if (writerKind(raw) === 'app') return { name: appNameOf(raw), address: null, app: true };
   // A name Slack doesn't give now is someone Homing doesn't name.
   const person = await use.person(raw.user as string).catch(() => null);
   return person?.bot ? { name: person.name, address: null, app: true } : { name: person?.name ?? null, address: null };

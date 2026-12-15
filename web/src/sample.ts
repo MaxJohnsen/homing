@@ -1043,7 +1043,11 @@ const sampleSlackSend: MessageSendData = {
   shown: 'c0ffee12',
   draft: null,
 };
-export const messageProposal: ProposalData = { ...sendProposal, id: 'send-message', send: sampleSlackSend };
+// A day after it was proposed, which is tomorrow at 2:10 PM wherever the sample is looked at.
+const tomorrowAt = new Date();
+tomorrowAt.setDate(tomorrowAt.getDate() + 1);
+tomorrowAt.setHours(14, 10, 0, 0);
+export const messageProposal: ProposalData = { ...sendProposal, id: 'send-message', expiresAt: tomorrowAt.toISOString(), send: sampleSlackSend };
 // The same, while Ben and Cara wrote in the thread since; once it ended because Ana wrote there herself, or Cara changed her message; and once it expired.
 export const sinceMessageProposal: ProposalData = { ...messageProposal, send: { ...sampleSlackSend, since: { count: 2, more: false, latest: { by: { name: 'Ben Moe', address: null }, at: '2026-12-04T13:32:00Z' } } } };
 export const answeredMessageProposal: ProposalData = { ...messageProposal, state: 'taken over', send: { ...sampleSlackSend, draft: 'sent' } };

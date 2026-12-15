@@ -69,6 +69,16 @@ export const messageSends: SendWords<MessageSendData> = {
   instead: (assistant) => `Ask ${assistant} again`,
 };
 
+/** When a message that waits expires, in your own time zone: "today at 2:10 PM", "tomorrow at 2:10 PM" or "on Dec 4 at 2:10 PM". */
+export function expiresSaid(at: Date): string {
+  const time = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(at);
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (at.toDateString() === new Date().toDateString()) return `today at ${time}`;
+  if (at.toDateString() === tomorrow.toDateString()) return `tomorrow at ${time}`;
+  return `on ${new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(at)} at ${time}`;
+}
+
 /** What others wrote where a message goes since it was proposed, in your own time zone: "2 new messages there since", "Ben Moe", "at 2:32 PM" or "on Dec 4 at 2:32 PM". */
 export function sinceSaid(since: NonNullable<MessageSendData['since']>): { many: string; latest: string; at: string } {
   const many = `${since.more ? 'More than ' : ''}${since.count.toLocaleString('en-US')} new ${since.count === 1 && !since.more ? 'message' : 'messages'} there since`;

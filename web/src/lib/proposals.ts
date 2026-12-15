@@ -33,6 +33,8 @@ export interface ProposalData {
   onlyHere: boolean;
   /** Requested means a member sent it to the space's admins, and it waits for one of them. Taken over means a draft you sent, changed, deleted or moved in its system's own app while it waited. */
   state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
+  /** When it expires, if nobody decides it first. */
+  expiresAt?: string;
   /**
    * For a request to the space's admins: who asked, or null when it's yours, why, whether it's
    * sent, and the admins who can decide it.
