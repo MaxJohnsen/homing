@@ -1120,10 +1120,10 @@ describe('setting up Slack for a workspace from Homing’s list', () => {
     assert.equal(`${page.origin}${page.pathname}`, 'https://api.slack.com/apps');
     assert.ok(slackData.byPerson.setUp.page.includes('manifest_yaml=display_information%3A%0A'), slackData.byPerson.setUp.page);
     assert.deepEqual(parse(page.searchParams.get('manifest_yaml')!), {
-      display_information: { name: 'Homing', description: `Lets my own assistant read Slack as me, through Homing at ${homing.url.host}.` },
+      display_information: { name: 'Homing', description: `Lets my own assistant read Slack as me, and send what I approve, through Homing at ${homing.url.host}.` },
       oauth_config: {
         redirect_urls: [new URL('/connections/slack/callback', homing.url).toString()],
-        scopes: { user: [...scopes, 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'] },
+        scopes: { user: [...scopes, 'chat:write', 'im:write', 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'] },
       },
       settings: { org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false },
     });

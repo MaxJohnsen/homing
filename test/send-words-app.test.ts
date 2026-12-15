@@ -187,10 +187,10 @@ test('a send that holds no kind Homing knows reads as a plain line, and never fa
       allDay: false, days: null, zone: 'UTC', iana: 'UTC', where: null, teams: false, organizer: null, attendees: [gunnar], optional: [], rooms: [], removed: [], text: '', change: null, answer: null, link: null,
     },
   })).id);
-  // As a newer Homing might have made it: neither an email nor what goes from a calendar.
+  // As a newer Homing might have made it: neither an email, what goes from a calendar, nor a message.
   const holds = (state: string, outcome: string | null) => admin.begin(async (tx) => {
     await tx`set local session_replication_role = replica`;
-    await tx`update proposals set change = ${tx.json({ message: { text: 'Hi' } })}, state = ${state}, outcome = ${outcome}, outcome_at = ${outcome ? new Date() : null},
+    await tx`update proposals set change = ${tx.json({ note: { text: 'Hi' } })}, state = ${state}, outcome = ${outcome}, outcome_at = ${outcome ? new Date() : null},
                decided_at = ${state === 'open' ? null : new Date()} where id = ${id}`;
   });
   for (const [state, outcome, said] of [

@@ -1,6 +1,7 @@
 // Sending what the person approved (spec §6, guarantee 1): an email their
-// assistant wrote as a draft in their own mailbox, or an invitation, a change
-// or cancellation others get, or an answer, in their own calendar. A send
+// assistant wrote as a draft in their own mailbox, an invitation, a change or
+// cancellation others get, or an answer, in their own calendar, or a message in
+// their chat. A send
 // proposal shows it to them exactly. Approving, on the card or the page,
 // checks it can still go as shown, outside any transaction, then marks the
 // proposal approved and sending, sends it once, outside any transaction, and
@@ -95,8 +96,8 @@ async function looking<T>(broker: Broker, person: string, place: Place & { remov
   }
 }
 
-/** Whether what waits went, by looking, or { problem } when Homing couldn't look. */
-const wentNow = (broker: Broker, person: string, found: Found) => looking(broker, person, found.place, (sends, access) => sends.went(access, found.held));
+/** Whether what waits went, by looking, from when its owner approved it, or { problem } when Homing couldn't look. */
+const wentNow = (broker: Broker, person: string, found: Found, approved: Date) => looking(broker, person, found.place, (sends, access) => sends.went(access, found.held, approved));
 
 const isSent = (went: Sent | { waiting: string | null } | undefined | { problem: string }): went is Sent => typeof went === 'object' && 'id' in went;
 
@@ -154,15 +155,18 @@ export async function approveSend(
     }
   }
 
-  await withPrincipal(broker.sql, { person, direct: true }, async (s) => {
+  const approved = await withPrincipal(broker.sql, { person, direct: true }, async (s) => {
     const [row] = await s.tx<{ state: string; result: string | null; expired: boolean; missing: boolean }[]>`
       select state, result, expires_at <= now() as expired, missing_since is not null as missing from proposals where id = ${proposalId}::uuid and private_to = ${person}::uuid for update
     `;
     if (!row || row.state !== 'open' || row.expired || row.result || row.missing) throw new Undecidable('decided', 'This was decided or changed meanwhile, so nothing was sent.');
-    await s.tx`update proposals set state = 'approved', outcome = 'sending', decided_in = ${decision.decidedIn ?? null} where id = ${proposalId}::uuid`;
+    const [marked] = await s.tx<{ outcomeAt: Date }[]>`
+      update proposals set state = 'approved', outcome = 'sending', decided_in = ${decision.decidedIn ?? null} where id = ${proposalId}::uuid returning outcome_at
+    `;
+    return marked.outcomeAt;
   }).catch(unanswered);
 
-  await record(broker, person, proposalId, await send(broker, person, found));
+  await record(broker, person, proposalId, await send(broker, person, found, approved));
   return withPrincipal(broker.sql, { person }, (s) => readProposal(s, proposalId));
 }
 
@@ -172,7 +176,7 @@ export async function approveSend(
  * words. When it didn't answer, Homing looks once: shown there means it went, and otherwise it can't
  * tell, which it says. Never sent again either way.
  */
-async function send(broker: Broker, person: string, found: Found): Promise<Ended> {
+async function send(broker: Broker, person: string, found: Found, approved: Date): Promise<Ended> {
   const { place, held } = found;
   const from = sendingFrom(broker, place);
   if ('problem' in from) return { outcome: 'refused', result: 'Homing couldn’t send from the account any more' };
@@ -190,7 +194,7 @@ async function send(broker: Broker, person: string, found: Found): Promise<Ended
     if (error instanceof Unanswered) return { outcome: 'refused', result: `${connector.vendor} didn’t answer in time` };
     const why = from.sends.refusal(error);
     if (why) return { outcome: 'refused', result: why };
-    const went = await wentNow(broker, person, found);
+    const went = await wentNow(broker, person, found, approved);
     return isSent(went) ? sentFrom(place, went) : { outcome: 'unknown', result: null };
   }
 }
@@ -212,7 +216,7 @@ async function record(broker: Broker, person: string, proposalId: string, ended:
 export async function settleSend(broker: Broker, person: string, proposalId: string): Promise<void> {
   const found = await sendOf(broker, person, proposalId);
   if (!found || found.outcome !== 'sending' || !found.outcomeAt || Date.now() - found.outcomeAt.getTime() < settleAfter) return;
-  const went = await wentNow(broker, person, found);
+  const went = await wentNow(broker, person, found, found.outcomeAt);
   if (went && 'problem' in went) return;
   const ended: Ended | undefined = isSent(went)
     ? sentFrom(found.place, went)

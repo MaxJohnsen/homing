@@ -12,8 +12,8 @@
 // may say what waits for its owner there, as the system has it, and has
 // actions, each with the permissions it needs, which Homing checks before it
 // asks the system anything. A kind where Homing does what others would get,
-// such as a mailbox's drafts or a calendar's invitations, says how to send what
-// its owner approved.
+// such as a mailbox's drafts, a calendar's invitations or a chat's messages,
+// says how to send what its owner approved.
 
 import type { Agenda, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
@@ -47,6 +47,8 @@ export interface Connector {
    * for: Homing asks for them together, on the system's own page, only when the person asks it to.
    */
   acting?: string[];
+  /** What letting Homing act for them allows, in a sentence for the person, such as that it sends only what they approve. */
+  actingSaid?: string;
   /** How a person connects an account, on the system's own page. */
   auth: OAuth;
   /** What an account there can reach, by kind of place, such as a mailbox. */
@@ -291,7 +293,7 @@ export interface PlaceKind {
   call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean | Promise<boolean>): Promise<Answer>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
-  /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
+  /** For a kind whose actions others would get, such as a mailbox's drafts, a calendar's invitations or a chat's messages: sending what its owner approved. */
   sends?: Sends;
 }
 
@@ -334,18 +336,24 @@ export interface Action<Input = never, Output = unknown> {
 }
 
 /**
- * Sending what its owner approved (spec §6): an email Homing wrote as a draft, or a change in a
- * calendar others get, such as an invitation or an answer, as its send proposal holds it. What it
- * needs, which Homing checks before it asks the system anything; whether an account is a personal
- * one; whether it can still go as it was shown; sending it, once; and, when the system didn't
- * answer, whether it went, by looking, never by sending again. Homing never learns what a draft
- * says: it reads the text only to tell whether it changed, and keeps only a fingerprint.
+ * Sending what its owner approved (spec §6): an email Homing wrote as a draft, a change in a
+ * calendar others get, such as an invitation or an answer, or a message in a chat, as its send
+ * proposal holds it. What it needs, which Homing checks before it asks the system anything; whether
+ * an account is a personal one; whether it can still go as it was shown; sending it, once; and, when
+ * the system didn't answer, whether it went, by looking, never by sending again. Homing never learns
+ * what a draft says once the person changed it in the system's own app: it reads the text only to
+ * tell whether it changed, and keeps only a fingerprint.
  */
 export interface Sends<Held = never> {
   needs: string[];
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  /**
+   * Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed
+   * meanwhile, or undefined when it can, asked as they approve it, just before it's marked sending. A
+   * kind may keep in memory what it found, such as the newest message where a message goes, which a
+   * look after no answer starts from. Not for what waits as a draft, which `taken` looks at.
+   */
   check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
   /**
    * For what waits as a draft, such as an email: whether its owner took it over in the system's own
@@ -361,9 +369,9 @@ export interface Sends<Held = never> {
    * Whether it went, by looking: what it sent once it shows; while it shows it didn't, why it counts as
    * not sent if it still hasn't an hour after its owner approved it, or null when even then Homing
    * can't tell, as for a draft on its way in the Outbox; or undefined when Homing can't tell now, as
-   * when it's gone.
+   * when it's gone. With when its owner approved it, which a look may start from.
    */
-  went(access: Access, held: Held): Promise<Sent | { waiting: string | null } | undefined>;
+  went(access: Access, held: Held, approved: Date): Promise<Sent | { waiting: string | null } | undefined>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
   refusal(error: unknown): string | undefined;
   /**
@@ -412,6 +420,8 @@ export interface SendWords {
   said(recipientsAtMost?: number): string;
   /** For an assistant, while it waits: that nothing has been sent, and where it waits meanwhile. */
   waiting: string;
+  /** For an assistant reading it while it waits, what it says that waits nowhere else, set apart as on its card, such as a message's text. */
+  shows?: string;
   /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
   unsent(draft: Unsent | null): string;
   /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". Without it, Homing says so plainly. */

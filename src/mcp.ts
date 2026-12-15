@@ -64,10 +64,11 @@ import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks,
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { chat } from './chat.ts';
 import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
 import { recipientLine } from './framing.ts';
+import { chat, goesTo, messageGoes, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
+import type { ToSend } from './slack.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
 import { emailSorts, endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { changeNeverRead, fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Stands, type Unlisted } from './reading.ts';
@@ -520,6 +521,17 @@ const documentKeepInput = z.strictObject({
   replaces: text().optional().describe("A document of the user's this is a newer version of, such as source:…"),
 }).describe("For document.keep: keeps a text attachment of an email in the user's mailbox whole, as a document. Homing fetches it itself; it never goes through you");
 
+const messageSendInput = z.strictObject({
+  chat: text().max(320).optional().describe("The chat's address, as `context` gives it, such as acme.slack.com. Leave it out when the user has one, or when to is a message's reference"),
+  to: text().max(500).describe(
+    "Where it goes: a message's reference, as `read` gives it, to answer that message, in its thread in a channel; or a channel the user is in, by its name exactly as the chat shows it, to post there outside any thread",
+  ),
+  // Never trimmed: what the user approves is exactly what goes.
+  text: z.string().max(50_000).describe(
+    "What it says, as plain text, exactly as it goes, at most 4,000 characters. It mentions nobody: write names as plain text. The chat's own marks, such as *bold*, show as the chat shows them",
+  ),
+}).describe("For message.send: a message as the user, in a channel or in answer to a message. Only the user sends it, on a card, never you. To change one that waits for the user, withdraw it and write it again");
+
 const serviceRunInput = z.strictObject({
   tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
   input: z.record(z.string(), z.unknown()).describe(`The tool's arguments, as \`read\` of the tool gives its input, at most ${argumentsMost.toLocaleString('en-US')} characters as JSON`),
@@ -531,7 +543,7 @@ const serviceRunInput = z.strictObject({
 /** What `act` offers. */
 const actions = [
   'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.move', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
-  'mailbox.list', 'mailbox.never_read', 'chat.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
+  'mailbox.list', 'mailbox.never_read', 'chat.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark', 'message.send',
   'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'service.run', 'document.add', 'document.keep',
 ] as const;
 
@@ -561,6 +573,7 @@ const actionInputs: Record<(typeof actions)[number], z.ZodType> = {
   'mail.forward': mailForwardInput,
   'mail.move': mailMoveInput,
   'mail.mark': mailMarkInput,
+  'message.send': messageSendInput,
   'calendar.free': calendarFreeInput,
   'calendar.create': calendarCreateInput,
   'calendar.update': calendarUpdateInput,
@@ -686,7 +699,7 @@ const actInput = z.object({
   // Anything else goes on to the action's own check, which says exactly what doesn't fit.
   input: z.union([
     guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, moveSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
-    mailboxListInput, neverReadInput, chatNeverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput,
+    mailboxListInput, neverReadInput, chatNeverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput, messageSendInput,
     calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, serviceRunInput, documentAddInput, documentKeepInput, z.record(z.string(), z.unknown()),
   ]),
 });
@@ -953,6 +966,8 @@ export function mcpServer(
     // And mail is written and organized in the mailbox itself, as the user.
     if (action === 'mail.send' || action === 'mail.reply' || action === 'mail.forward') return composeAction(broker, principal, links, action, input, card);
     if (action === 'mail.move' || action === 'mail.mark') return organizeAction(broker, principal, links, action, input);
+    // A message is written as a proposal, asking the chat only what reading asks.
+    if (action === 'message.send') return messageAction(broker, principal, links, input, card);
     // And events are made, changed, cancelled and answered in the calendar itself.
     if (action === 'calendar.free') return freeAction(broker, principal, links, input);
     if (action === 'calendar.create' || action === 'calendar.update' || action === 'calendar.cancel' || action === 'calendar.respond') return eventAction(broker, principal, links, action, input, card);
@@ -1008,11 +1023,11 @@ export function mcpServer(
         "Give `action` and its `input`; each input's description says when and how to use it. " +
         'Most of what only the user gets happens at once. ' +
         'What others would see or get waits for the user: the answer is then a proposal, which only they approve, on a card, in the conversation or at its link, so give them the link. ' +
-        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before.\n' +
-        '- Mail, in a mailbox `context` names: mail.send, mail.reply and mail.forward write an email as a draft, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
+        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it, not what you said before.\n' +
+        '- Mail and chat, where `context` names one: mail.send, mail.reply and mail.forward write an email as a draft, and message.send a message, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
         '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
-        '- Services, whose tools `read` of the service lists: service.run runs one if the user allowed it, and otherwise once they run that exact call.\n' +
-        '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject.\n' +
+        '- Services, whose tools `read` of the service lists: service.run runs one the user allowed, and otherwise once they run that exact call.\n' +
+        '- Learning from a mailbox in order: mailbox.list gives the next stretch, or a look at one subject.\n' +
         '- Never read, only if the user asks: mailbox.never_read adds a sender or folder, chat.never_read a conversation.\n' +
         "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
         "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
@@ -1994,7 +2009,7 @@ const dayBefore = (value: string) => utcDay(new Date(Date.parse(value) - dayLeng
 const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 
 /** What a change waiting for the user would send, as it's said there, in its kind's words. */
-const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = { ...emailSorts, ...eventSorts };
+const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = { ...emailSorts, ...eventSorts, ...messageSorts };
 
 /**
  * A change waiting for the user's decision in a few words, as Homing's home says who wants what:
@@ -2024,7 +2039,7 @@ function decisionSaid(one: Waiting): string {
     'archive page': 'archive a page',
     'reopen page': 'reopen a page',
     plan: `make ${counted(one.changes ?? 0, 'change', 'changes')} as one decision${named && `, creating a space called ${named}`}`,
-    send: `send ${sendsSaid[one.sends ?? 'email']}${named && `, ${named}`}`,
+    send: `send ${sendsSaid[one.sends ?? 'email']}${one.where ? ` ${goesTo(one.where)}` : ''}${named && `, ${named}`}`,
     'run tool': `run ${named || 'a tool'}${one.service ? ` in ${quoted(one.service, 100)}` : ''}`,
   }[one.action];
   return `${who} ${asks ? 'asks' : 'wants'} to ${one.request && one.yours ? `ask the admins to ${what}` : what}`;
@@ -2064,7 +2079,9 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
     const proposal = await readProposal(s, id);
     if (!proposal) throw missing;
     holds('proposals', 1);
-    return [`${describeProposal(proposal)}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
+    // What waits nowhere else, such as a message's text, while it waits.
+    const shows = proposal.action === 'send' && proposal.state === 'open' ? sendWordsOf(proposal).shows : undefined;
+    return [`${describeProposal(proposal)}${shows ? `\n\n${shows}` : ''}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
   }
 
   if (kind === 'page') {
@@ -3372,7 +3389,9 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   if (cant && proposal.action === 'run tool') {
     return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, give \`act\` service.run the call again.`;
   }
-  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
+  // A message's reason, recorded as the user pressed Send, is never checked again.
+  const again = proposal.change.message && cant === proposal.result ? ' If the user still wants it sent, propose it again.' : '';
+  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.${again}`;
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {
@@ -4560,6 +4579,14 @@ const actionsSaid: Record<string, string> = {
     'which the user sends only by approving it on a card, or leave it in their Drafts',
 };
 
+/**
+ * What `act` sends there for the user, in a kind of place whose sending is said apart from what else
+ * it does, as context says it after that, once the system allows sending there.
+ */
+const sendingSaid: Record<string, string> = {
+  chat: '`act` message.send writes a message there, in a channel by its name or in answer to a message by its reference, which the user sends only by approving it on a card',
+};
+
 /** What a kind of place is reached through, as context says it after the place's name, where that's more than its connection. */
 const throughSaid: Record<string, (place: Place) => string> = {
   service: (place) => `, through its own MCP server at ${oneLine(place.address)},`,
@@ -4590,8 +4617,13 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const words = wordsOf(connector, these[0].kind);
     const inOrder = Boolean(placeKind?.inOrder);
     const working = these.filter((place) => place.status === 'connected' && grants(place, placeKind?.needs));
-    const needs = Object.values(placeKind?.actions ?? {}).flatMap((action) => action.needs);
-    const actions = Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : [];
+    // Sending said apart needs only what sending needs, and what else the kind does, the rest.
+    const apart = Object.hasOwn(sendingSaid, these[0].kind) && placeKind?.sends;
+    const needs = Object.entries(placeKind?.actions ?? {}).flatMap(([name, action]) => (apart && name === 'send' ? [] : action.needs));
+    const actions = [
+      ...(Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : []),
+      ...(apart && working.length && working.every((place) => grants(place, apart.needs)) ? [sendingSaid[these[0].kind]] : []),
+    ];
     const one = working.length === 1;
     if (working.length && placeKind?.catalog) {
       // A kind whose tools Homing's code doesn't know, such as a service: that it's connected, through what, and how to list what it can do.
@@ -4953,6 +4985,54 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     const said =
       `${written} Nothing has been sent: it waits for the user to send it (${ref('proposal', proposal.id)}). ${where}\n\n` +
       "It's in their Drafts too. Only they can send it, so never say it was sent until `read` shows it was.";
+    return card
+      ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
+      : { content: [{ type: 'text', text: said }] };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message, error.refusal);
+    console.error(error);
+    return wrong();
+  }
+}
+
+/**
+ * Writes a message for the user's chat as a proposal they approve (spec §6), asking the chat only what
+ * reading asks, and posting nothing: in a channel they're in, by its name, or in answer to a message
+ * by its reference, where an answer goes. Text Homing doesn't write is refused before the chat is
+ * asked anything, and then nothing waits.
+ */
+async function messageAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
+  try {
+    const asked = inputFor('message.send', messageSendInput, input);
+    const text = asked.text.replace(/\r\n?/g, '\n');
+    let place: Place;
+    let to: ToSend['to'];
+    if (connectorOf(broker.connectors, asked.to)) {
+      const item = await placeOfItem(broker, principal, asked.to, 'chat', chat);
+      if (asked.chat !== undefined && item.place.address.toLowerCase() !== asked.chat.toLowerCase()) {
+        throw new Refused(`That message is in the user's chat ${placeName(item.place)}, not ${plainLine(asked.chat)}. Leave out chat: the reference names it. Nothing waits.`, 'bad input');
+      }
+      ({ place } = item);
+      to = { message: item.id };
+    } else {
+      const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'chat', 'send', asked.chat));
+      if ('refused' in found) return refusedWith(found.refused, found.refusal);
+      place = found;
+      to = { channel: asked.to };
+    }
+    // Recorded as reading: nothing is written there before the user sends it.
+    const acted = await actIn<ToSend, MessageAsked | 'withheld'>(broker, principal, place, 'send', { to, text, from: place.address }, 'read');
+    if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));
+    if (acted.done === 'withheld') return refusedWith(`That conversation is on the never-read list of the user's chat ${placeName(place)}, so Homing sends nothing there. Nothing waits.`, 'never read');
+    if ('refused' in acted.done) return refusedWith(acted.done.refused, acted.done.refusal);
+    const message: OutgoingMessage = { ...acted.done.message, shown: crypto.randomUUID(), at: new Date().toISOString() };
+    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, message }));
+    const where = card
+      ? `Homing shows them the exact message in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
+      : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
+    const said =
+      `Wrote a message for the user's chat ${placeName(place)}, ${messageGoes(message)}. Nothing has been posted: it waits for the user to send it (${ref('proposal', proposal.id)}) until ${when(proposal.expiresAt)}. ${where}\n\n` +
+      'Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again.';
     return card
       ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
       : { content: [{ type: 'text', text: said }] };

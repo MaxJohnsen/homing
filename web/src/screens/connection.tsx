@@ -190,7 +190,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
                   </li>
                 ))}
               </ul>
-              {data.acting === false && connected && !data.needs && actions && <LetAct act={() => actions.signInAgain(true)} />}
+              {data.acting === false && connected && !data.needs && actions && <LetAct said={data.actingSaid} act={() => actions.signInAgain(true)} />}
             </Card>
           )}
           {data.spaces.length > 0 && !chosen && <UsedIn data={data} spaces={spaces} actions={actions} className={side} />}
@@ -370,7 +370,11 @@ function Parts({ data, part, place, connected, signsIn, actions, tools, allDone 
     return (
       <>
         <Card id={id} title="Messages">
-          <p className="max-w-[65ch] text-base text-pretty">Your assistant reads your messages here when it asks Homing to: in the channels and direct messages you’re in, as you. Homing posts nothing.</p>
+          <p className="max-w-[65ch] text-base text-pretty">
+            {data.acting
+              ? 'Your assistant reads your messages here when it asks Homing to: in the channels and direct messages you’re in, as you. It writes messages that Homing sends as you only after you approve each one.'
+              : 'Your assistant reads your messages here when it asks Homing to: in the channels and direct messages you’re in, as you. Homing posts nothing.'}
+          </p>
         </Card>
         {part.neverRead && (
           <Card id={`${id}-never`} title="Never read" fold={conversations ? `${conversations} ${conversations === 1 ? 'conversation' : 'conversations'}` : 'nothing'}>
@@ -731,8 +735,8 @@ function UsedIn({ data, spaces, actions, className }: { data: ConnectionPageData
   );
 }
 
-/** Letting Homing act for you with an account that only reads, on its system's page for the same account. */
-function LetAct({ act }: { act: () => ReturnType<SignInAgain> }) {
+/** Letting Homing act for you with an account that only reads, on its system's page for the same account, saying what that allows. */
+function LetAct({ said, act }: { said?: string | null; act: () => ReturnType<SignInAgain> }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   return (
@@ -744,7 +748,7 @@ function LetAct({ act }: { act: () => ReturnType<SignInAgain> }) {
         setBusy(false);
         if ('problem' in answer) setProblem(answer.problem);
       }}>Let Homing act for you</Button>
-      <p className="text-sm text-pretty text-muted-foreground">Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.</p>
+      {said && <p className="text-sm text-pretty text-muted-foreground">{said}</p>}
       {problem && <FieldError>{problem}</FieldError>}
     </div>
   );

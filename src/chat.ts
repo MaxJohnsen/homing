@@ -1,14 +1,17 @@
-// Messaging in general, for any connector with a chat (spec §7, §10): how
+// Messaging in general, for any connector with a chat (spec §6, §7, §10): how
 // Homing words a chat and the messages in it, what it reads of a message as an
-// item, and what a source keeps of one. What's a system's own, such as its
+// item, what a source keeps of one, and a message the person approves: what it
+// holds, which text Homing writes at all, where an answer goes, and how it
+// reads to its owner and their assistant. What's a system's own, such as its
 // markup and methods, stays in its connector, as Slack's does in slack.ts, and
 // what's the same for every system, such as finding places and framing, is in
 // places.ts and mcp.ts.
 
-import type { Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import type { Found, Item, NeverRead, Party, SendAsked, SendWords, Words } from './connectors.ts';
+import { hides, inList, setApart } from './framing.ts';
 import { around } from './knowledge.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
-import { stamped } from './times.ts';
+import { stamped, when } from './times.ts';
 
 /** How Homing words a chat and the messages in it. A message has no title. */
 export const chat: Words = {
@@ -225,3 +228,205 @@ function paragraphs(text: string): string[] {
 
 /** Text as compared and kept: in one form of Unicode, without characters that hide or turn text around, with single spaces. */
 const flat = (value: string) => oneLine(value.normalize('NFC'));
+
+/**
+ * A message an assistant writes in the person's chat, as a send proposal holds it (spec §6): the chat
+ * it goes from, by its address, and the system's own app, by its name, where the person finds it;
+ * where it goes, by the system's ids for the conversation and for the thread it goes in, if any, and
+ * as Homing words the conversation, with how many people are in it, where the system said; the
+ * message it answers, as Homing read it, if it answers one; its text, exactly as it goes; what
+ * sending it checks it against; and when it was proposed.
+ */
+export interface OutgoingMessage {
+  from: string;
+  app: string;
+  conversation: string;
+  thread: string | null;
+  where: Conversation;
+  people: number | null;
+  answers: Answered | null;
+  text: string;
+  shown: string;
+  at: string;
+}
+
+/**
+ * The message another answers, as Homing read it when it was proposed: who wrote it, when, whether
+ * it was edited, whether it's a reply in a thread rather than a message that began one or is in
+ * none, and its opening, on one line.
+ */
+export interface Answered {
+  by: Party | null;
+  at: string | null;
+  edited: boolean;
+  reply: boolean;
+  text: string;
+}
+
+/** What asking a chat for a message to send gave: the message as it would go, or why it can't, and which refusal that is. */
+export type MessageAsked = { message: Omit<OutgoingMessage, 'shown' | 'at'> } | { refused: string; refusal: 'bad input' | 'too much' | 'not found' };
+
+/** The most characters a message's text may have as it's sent, the chat's own escaping included: a longer one may go as several messages. */
+export const messageLength = 4_000;
+
+/**
+ * Why Homing doesn't write a message's text at all, for the assistant, or undefined when it does: it's
+ * empty or only whitespace; it has characters that hide or turn text around, so the person would
+ * approve what they can't see; or, as sent, the chat's own escaping included, it's longer than one
+ * message.
+ */
+export function messageRefused(text: string, sent: string): { refused: string; refusal: 'bad input' | 'too much' } | undefined {
+  if (!text.trim()) return { refused: 'That text is empty, or only spaces, so there is nothing to send. Nothing waits.', refusal: 'bad input' };
+  if (hides(text)) {
+    return { refused: 'That text has characters that hide or turn text around, which would send something other than what the user sees. Write it again without them. Nothing waits.', refusal: 'bad input' };
+  }
+  if (sent.length > messageLength) {
+    return {
+      refused: `That text is longer than one message: at most ${messageLength.toLocaleString('en-US')} characters as the chat counts them, where &, < and > count as several. Make it shorter, or write it as two messages. Nothing waits.`,
+      refusal: 'too much',
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Where an answer to a message goes (spec §6): in a channel, in the message's thread, which the answer
+ * begins if it's in none; in a direct message or a group conversation, in the conversation itself,
+ * unless the message is in a thread there. The thread by the id of the message that began it, as
+ * messages give it, or null for the conversation itself.
+ */
+export function answerLands(where: Conversation, message: Pick<Message, 'id' | 'thread'>): string | null {
+  return message.thread ?? (where.sort === 'channel' ? message.id : null);
+}
+
+/** How many characters of the message it answers a proposal keeps, as its opening. */
+const answeredLength = 160;
+
+/** The opening of a message's text, on one line, cut at a word and saying so, as a proposal keeps the message it answers. */
+export function openingOf(text: string): string {
+  const line = oneLine(text);
+  if (line.length <= answeredLength) return line;
+  const cut = line.lastIndexOf(' ', answeredLength);
+  return `${line.slice(0, cut > 0 ? cut : answeredLength)} …`;
+}
+
+/** A message that waits to be sent, as what waits for the user names it. */
+export const messageSorts = { message: 'a message' };
+
+/** Where a message goes, for an assistant: in the channel "acme-launch", in a direct message with "Cara Lund". */
+function whereSaid(where: Conversation): string {
+  if (where.sort === 'channel') return `in the ${where.private ? 'private ' : ''}channel ${where.name === null ? 'without a name' : quoted(where.name)}`;
+  return `in a ${where.sort} with ${inList(where.people.map(nameOf)) || 'nobody else'}`;
+}
+
+/**
+ * Where a message waiting to be sent goes, for an assistant: the conversation, and the thread under
+ * the message it answers, or in that message's thread, or outside any thread, with when that message
+ * was written, in the answer's time zone.
+ */
+export function messageGoes(message: OutgoingMessage): string {
+  const { answers } = message;
+  const of = answers && `${nameOf(answers.by)}'s message${answers.at ? ` of ${when(new Date(answers.at))}` : ''}`;
+  const thread = !answers ? ', outside any thread' : message.thread === null ? `, in answer to ${of}, outside any thread` : answers.reply ? `, in the thread of ${of}` : `, in the thread under ${of}`;
+  return `${whereSaid(message.where)}${thread}`;
+}
+
+/**
+ * How Homing words a message that waits to be sent (spec §6), in words for a chat in general, with
+ * the system's own app by name where the person finds it. The card and the page show the chat it goes
+ * from, where it goes, by name, what sort of conversation that is, about how many people are in it
+ * and whether some are from another organization, the message it answers and where in it it goes, and
+ * its text.
+ */
+export function messageWords(message: OutgoingMessage): SendWords {
+  return {
+    card: () => messageCard(message),
+    said: () => `Send a message as the user in their chat ${oneLine(message.from)}, ${messageGoes(message)}`,
+    waiting: 'Nothing has been posted.',
+    // A chat keeps no draft of it, so a later conversation learns what waits only from here.
+    shows: setApart('Its text', message.text),
+    unsent: () => 'Nothing was posted.',
+    went: (named) => `it was posted, once.${named('message')}`,
+    refused: "Nothing was posted. Tell the user; don't write it again unless they ask.",
+    lookIn: `${message.where.sort === 'channel' ? 'the channel' : `their ${message.where.sort}`} ${placeSaid(message.where)} in ${message.app}`,
+  };
+}
+
+/** A conversation by its name, quoted, or by the people in it besides the chat's owner. */
+const placeSaid = (where: Conversation) =>
+  where.sort === 'channel' ? (where.name === null ? 'without a name' : quoted(where.name)) : `with ${inList(where.people.map(nameOf)) || 'nobody else'}`;
+
+/** A message that waits to be sent as its card and page show it: where it goes, what it answers and where in that, and its text. */
+function messageCard(message: OutgoingMessage) {
+  return {
+    what: 'message' as const,
+    from: message.from,
+    personal: false,
+    link: null,
+    app: message.app,
+    where: message.where,
+    people: message.people,
+    answers: message.answers,
+    goes: (message.thread === null ? 'conversation' : message.answers?.reply ? 'its thread' : 'under it') as 'conversation' | 'its thread' | 'under it',
+    text: message.text,
+  };
+}
+
+/** A message that waits to be sent, as its card shows it. */
+export type MessageCard = ReturnType<typeof messageCard>;
+
+/**
+ * How Homing asks the person in the conversation to send a message that waits (spec §6), from what
+ * its card shows, as its decision page says it: who wrote it as what, where it goes, about how many
+ * are in it, the message it answers, when in their own time zone, and where in it it goes, and its text.
+ */
+export function messageAsked(send: MessageCard, assistant: string, zone: string): SendAsked {
+  const answered = send.answers;
+  return {
+    question: `Send this message as you in ${send.from}?`,
+    details: [
+      `${assistant} wrote it for you as ${answered ? 'a reply' : 'a new message'}.`,
+      `To: ${toAsked(send)}`,
+      answered ? `In answer to: ${answeredAsked(answered, zone)} ${goesAsked(send)}` : goesAsked(send),
+      setApart('Its text', send.text),
+      `It isn’t in ${send.app} until you send it.`,
+    ],
+  };
+}
+
+/** Where a message goes, as the question says it: "“acme-launch”, a private channel. About 40 people are in it, some from another organization." */
+function toAsked(send: MessageCard): string {
+  const { where } = send;
+  if (where.sort !== 'channel') return `your ${where.sort} with ${inList(where.people.map(personAsked)) || 'nobody else'}.`;
+  const name = where.name === null ? 'A channel without a name' : `“${where.name}”, a ${where.private ? 'private ' : ''}channel`;
+  return `${name}.${peopleIn(send.people, where.shared)}`;
+}
+
+/** How many are in a channel, about, and whether some are from another organization: " About 40 people are in it, some from another organization." */
+export function peopleIn(people: number | null, shared: boolean): string {
+  const others = shared ? ', some from another organization' : '';
+  if (people === null) return shared ? ' Some people in it are from another organization.' : '';
+  if (people <= 1) return ` Only you are in it${others}.`;
+  return people <= 20 ? ` ${people} people are in it${others}.` : ` About ${(Math.round(people / 10) * 10).toLocaleString('en-US')} people are in it${others}.`;
+}
+
+/** Someone in a chat as the question names them: by name, an app said to be one, or someone. */
+const personAsked = (someone: Party | null) => (someone?.app ? `${someone.name ?? 'an app'}, an app` : (someone?.name ?? 'someone'));
+
+/** The message another answers, as the question says it: "Cara Lund, Dec 4, 2:02 PM, edited: “Review moved to 19 December. …”" */
+function answeredAsked(answered: Answered, zone: string): string {
+  const at = answered.at ? `, ${new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: zone }).format(new Date(answered.at))}` : '';
+  return `${personAsked(answered.by)}${at}${answered.edited ? ', edited' : ''}: ${answered.text ? `“${answered.text}”` : 'without text'}.`;
+}
+
+/** Where in the conversation a message goes, as the question says it. */
+function goesAsked(send: MessageCard): string {
+  if (send.goes === 'under it') return 'It goes in the thread under it.';
+  if (send.goes === 'its thread') return 'It goes in its thread.';
+  return send.where.sort === 'channel' ? 'It goes in the channel, not in a thread.' : 'It goes in the conversation, not in a thread.';
+}
+
+/** Where a message goes, in a few words, as a list of what waits says it: in "acme-launch", or to "Cara Lund". */
+export function goesTo(where: Conversation): string {
+  return where.sort === 'channel' ? `in ${where.name === null ? 'a channel without a name' : quoted(where.name)}` : `to ${inList(where.people.map(nameOf)) || 'nobody else'}`;
+}

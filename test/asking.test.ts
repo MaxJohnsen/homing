@@ -60,6 +60,13 @@ const asked: Record<string, Partial<ProposalData>> = {
       attendees: [{ name: 'Ben Ek', address: 'ben@beta.test', outside: true }], optional: [], removed: [], rooms: [], text: 'The agenda follows.', changes: [], answer: null,
     },
   },
+  'a message': {
+    action: 'send',
+    send: {
+      ...sending, from: 'acme.slack.com', what: 'message', app: 'Slack', where: { sort: 'channel', name: 'acme-launch', private: true, shared: true }, people: 37,
+      answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. …' }, goes: 'under it', text: 'Thanks Cara,\nthe 19th works.',
+    },
+  },
   'a tool to run': { action: 'run', run: { tool: 'save_issue', service: 'Acme’s Linear', onlyReads: false, said: null, arguments: { team: 'WEB' }, removed: false, allowed: false, outcome: null, endedAt: null, result: null, shown: 'f' } },
 };
 
@@ -84,6 +91,7 @@ const buttons: Record<keyof typeof asked, string[]> = {
   'moving a space': ['Move', 'Keep it where it is'],
   'an email': ['Send', 'Don’t send'],
   'an invitation': ['Send', 'Don’t send'],
+  'a message': ['Send', 'Don’t send'],
   'a tool to run': ['Run once', 'Always allow save_issue', 'Decline'],
 };
 
@@ -112,6 +120,19 @@ test('a question says what the decision page says: the question, who wants it an
   const invitation = questionOf(proposal(asked['an invitation']), 'Europe/Oslo')!.message;
   assert.ok(invitation.startsWith('Send this invitation from ana@acme.no?\n\nClaude prepared it for you as an invitation to a new meeting.\n\n'), invitation);
   assert.ok(invitation.includes('\nWhen: Tue, Jan 12, 10:00 AM – 11:00 AM GMT+1\nWhere: Room 1\nTeams: With a Teams link\nTo: Ben Ek <ben@beta.test> (Outside acme.no)\n'), invitation);
+  // A message says where it goes, about how many are in it, and the message it answers, in the person's own time zone.
+  assert.equal(
+    questionOf(proposal(asked['a message']), 'Europe/Oslo')!.message,
+    [
+      'Send this message as you in acme.slack.com?',
+      'Claude wrote it for you as a reply.',
+      'To: “acme-launch”, a private channel. About 40 people are in it, some from another organization.',
+      'In answer to: Cara Lund, Dec 4, 2:02 PM, edited: “Review moved to 19 December. …”. It goes in the thread under it.',
+      'Its text:\n> Thanks Cara,\n> the 19th works.',
+      'It isn’t in Slack until you send it.',
+      'Only you can send it, and Claude can’t do it for you. It goes once, exactly as shown.',
+    ].join('\n\n'),
+  );
   // A reply says what it quotes and takes along.
   const email = questionOf(proposal(asked['an email']), 'UTC')!.message;
   assert.ok(email.includes('Below it, the thread it answers, starting with Gunnar Lie’s email of December 1, 2026, “Budget 2027”.\n\nIt takes along Budget 2027.xlsx and an image in the text.'), email);

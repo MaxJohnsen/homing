@@ -479,6 +479,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
             included: item.included,
             changes: item.changes,
             sends: item.sends,
+            where: item.where,
             service: item.service,
             // For a request: who asked, unless it's the person, and whether it's sent.
             request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null,
@@ -859,7 +860,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
           pages: active.all,
           collections: collections.pages,
           decisions: decisions.pages,
-          waiting: waiting.map((item) => ({ id: item.id, action: item.action, kind: item.kind, text: item.text, asked: item.asked, member: item.member, included: item.included, changes: item.changes, sends: item.sends, service: item.service, assistant: item.agent ?? 'Your assistant', request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null })),
+          waiting: waiting.map((item) => ({ id: item.id, action: item.action, kind: item.kind, text: item.text, asked: item.asked, member: item.member, included: item.included, changes: item.changes, sends: item.sends, where: item.where, service: item.service, assistant: item.agent ?? 'Your assistant', request: item.request ? { by: item.askedBy, yours: item.yours, sent: item.sent } : null })),
           // Archived ones last, folded away as in the sidebar.
           spaces: [...spaces].sort((a, b) => Number(a.archived) - Number(b.archived)).map(({ id, name, closed, archived }) => ({ id, name, closed, archived })),
         });
@@ -1624,7 +1625,9 @@ function connectionData(connectors: Connectors, connection: Connection) {
   const vendor = connector?.auth.addressed ? address : (connector?.vendor ?? service);
   // Whether Homing may act with it, or null where there's nothing more to allow.
   const acting = connector?.acting?.length ? connector.acting.every((scope) => connection.scopes.includes(scope)) : null;
-  return { id, provider, service, vendor, address, name, can: abilitiesOf(connectors, connection), acting, status, connectedAt, refreshedAt };
+  // What letting Homing act allows, said where the person lets it.
+  const actingSaid = connector?.actingSaid ?? null;
+  return { id, provider, service, vendor, address, name, can: abilitiesOf(connectors, connection), acting, actingSaid, status, connectedAt, refreshedAt };
 }
 
 /** Where a connection is in Homing's list: its entry, by its id, name and mark, and the kind it's grouped under, More for one under none, as one connected by address. */

@@ -5,7 +5,7 @@ import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
-import type { EmailSendData, EventSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
+import type { EmailSendData, EventSendData, MessageSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
 import type { DeletionData, SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
@@ -1025,6 +1025,32 @@ const sampleEmail = sendProposal.send as EmailSendData;
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+// Claude wrote a reply to Cara's message in acme-launch for Ana to send in Slack; one in the channel itself; and how sending each ended.
+const sampleSlackSend: MessageSendData = {
+  what: 'message',
+  from: 'acme.slack.com',
+  personal: false,
+  link: null,
+  app: 'Slack',
+  where: { sort: 'channel', name: 'acme-launch', private: true, shared: true },
+  people: 38,
+  answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. Ben can’t make the 12th, and the test plan isn’t done, so I’ve asked QA to …' },
+  goes: 'under it',
+  text: 'Thanks Cara, the 19th works for me. I’ll move the room booking, and *I’ll* tell Gunnar it’s a week later.',
+  outcome: null,
+  endedAt: null,
+  problem: null,
+  shown: 'c0ffee12',
+};
+export const messageProposal: ProposalData = { ...sendProposal, id: 'send-message', send: sampleSlackSend };
+export const channelMessageProposal: ProposalData = {
+  ...messageProposal,
+  send: { ...sampleSlackSend, where: { sort: 'channel', name: 'design-reviews', private: false, shared: false }, people: 12, answers: null, goes: 'conversation', text: 'Design review for the Northwind site moves to Thursday 19 December, 10:00.\n\nSame room, same agenda.' },
+};
+export const sentMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'sent', endedAt: '2026-12-04T14:10:00+01:00' } };
+export const refusedMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'refused', endedAt: '2026-12-04T14:10:00+01:00', problem: 'the thread is locked' } };
+export const unclearMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'unknown', endedAt: '2026-12-04T14:10:00+01:00' } };
+
 // Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't allowed.
 export const runProposal: ProposalData = {
   id: 'run-1',
@@ -1309,9 +1335,12 @@ const spaceOf = (id: string) => {
   const space = sampleSpaces.find((one) => one.id === id)!;
   return { id: space.id, name: space.name, personal: space.personal };
 };
-const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting'>> = {
-  microsoft: { service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
-  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: null },
+const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting' | 'actingSaid'>> = {
+  microsoft: {
+    service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
+  },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
   github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
   service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
 };
@@ -1418,7 +1447,7 @@ export const manyYours: YourConnectionsData = {
 
 /** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
 // Slack's own choices: the app Ana set up for acme.slack.com, which she may offer to three spaces, and how to set up another, in Slack's words.
-const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, through Homing at homing.acme.no.\n';
+const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, and send what I approve, through Homing at homing.acme.no.\n';
 export const sampleOwnApps = {
   tenant: { one: 'workspace', many: 'workspaces' },
   registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: 'acme', name: 'Acme' }, { id: 'website', name: 'Website' }, { id: 'family', name: 'Berg family' }] }],
