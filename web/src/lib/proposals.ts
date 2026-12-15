@@ -1,6 +1,10 @@
 import type { ConversionData } from '@/components/share-space-fields';
 import type { RuleKind } from '@/components/proposed-change';
 import type { Place, Who } from '@/components/space-fields';
+import { eventSends, type EventSendData } from './calendar.ts';
+import { emailSends, type EmailSendData } from './mail.ts';
+
+export type { EmailSendData, EventSendData };
 
 /** A change an assistant proposed, as the decision page and the card show it. */
 export interface ProposalData {
@@ -26,7 +30,7 @@ export interface ProposalData {
   rule: { text: string; current: boolean } | null;
   shared: boolean;
   onlyHere: boolean;
-  /** Requested means a member sent it to the space's admins, and it waits for one of them. Taken over means an email you sent, changed, deleted or moved in Outlook while it waited. */
+  /** Requested means a member sent it to the space's admins, and it waits for one of them. Taken over means a draft you sent, changed, deleted or moved in its system's own app while it waited. */
   state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
   /**
    * For a request to the space's admins: who asked, or null when it's yours, why, whether it's
@@ -193,80 +197,53 @@ export interface Recipient {
 }
 
 /** How sending what waits ended, once you sent it, and what sending it checks it against. */
-interface Sending {
+export interface Sending {
   /** Once you sent it: still sending, sent, refused, or Homing can't tell. */
   outcome: 'sending' | 'sent' | 'refused' | 'unknown' | null;
   endedAt: string | null;
-  /** Why it wasn't sent, or while it waits, why it can't be any more, such as that it was changed in Outlook. */
+  /** Why it wasn't sent, or while it waits, why it can't be any more, such as that it was changed meanwhile. */
   problem: string | null;
   /** What sending it checks it against, so only what was shown is sent. */
   shown: string;
   /** The account it goes from. */
   from: string;
-  /** A personal account, such as an Outlook.com one, which belongs to no organization: everyone but itself is outside. */
+  /** A personal account, which belongs to no organization: everyone but itself is outside. */
   personal: boolean;
-  /** Where it opens in Outlook. */
+  /** Where it opens in its system's own app. */
   link: string | null;
-}
-
-/**
- * An email waiting for you to send it, as the decision page and the card show it: what it is, the
- * account it goes from, every recipient by address, its subject and text, the email it quotes and
- * the attachments it takes along, where its draft opens, and how sending it ended.
- */
-export interface EmailSendData extends Sending {
-  what: 'email';
-  kind: 'new' | 'reply' | 'reply all' | 'forward';
-  to: Recipient[];
-  cc: Recipient[];
-  bcc: Recipient[];
-  subject: string | null;
-  text: string;
-  quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
-  /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
-  attachments: { name: string | null; inline: boolean }[];
-  /**
-   * Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed in Outlook, sent from Outlook or on its way, or deleted or moved out of Drafts, or null while it's still in Drafts.
-   * Taken over in Outlook: sent from there, changed and left in Drafts, or deleted or moved out of Drafts.
-   */
-  draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
-}
-
-/**
- * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
- * you organize, or your answer to one. The event as it will be, when in UTC, shown in your own time
- * zone, where, whether it has a Teams link, its organizer, everyone it reaches by address, the text
- * that goes with it, what a change changes, and your answer.
- */
-export interface EventSendData extends Sending {
-  what: 'invitation' | 'update' | 'cancellation' | 'answer';
-  subject: string | null;
-  start: string | null;
-  end: string | null;
-  allDay: boolean;
-  /** For all day, its first day, YYYY-MM-DD, and how many, as its own time zone has them. */
-  days: { first: string; count: number } | null;
-  /** Its own time zone, as the calendar names it. */
-  zone: string | null;
-  where: string | null;
-  teams: boolean;
-  organizer: Recipient | null;
-  attendees: Recipient[];
-  optional: Recipient[];
-  /** For a change: those it no longer invites, who are told it's cancelled for them. */
-  removed: Recipient[];
-  /** The rooms booked for it, which aren't people invited. */
-  rooms: Recipient[];
-  text: string;
-  /** For a change: what it changes. */
-  changes: ('subject' | 'time' | 'where' | 'teams' | 'invited' | 'text')[];
-  answer: 'accept' | 'tentative' | 'decline' | null;
 }
 
 export type SendData = EmailSendData | EventSendData;
 
+/**
+ * How the card and the page word something to send of one kind, such as an email or what goes from
+ * your calendar: what each sort of it is called, what's left of it once Homing sent nothing, what
+ * went, and where to look. What every send shares says only these, so it names no system.
+ */
+export interface SendWords<Send extends SendData> {
+  /** What each sort of it is called, as Home and the heading name it: an email. */
+  sorts: Record<Send['what'], string>;
+  /** What's left of it once Homing sent nothing: where its draft is, or that nothing changed. */
+  left(send: Send): string;
+  /** For what waits as a draft, once you took it over in its system's own app, as Homing found it: the card's word, the heading and what happened. */
+  takenOver?(send: Send): { status: string; heading: string; detail: string };
+  /** For what waits as a draft, once it ended without Homing sending it: that it was sent from its system's own app all the same, if it was. */
+  sentAnyway?(send: Send): { heading: string; detail: string } | undefined;
+  /** Once it went: where it is now, and who got it. */
+  went(send: Send): string;
+  /** Why it wasn't sent, when the system didn't say. */
+  notSent: string;
+  /** Where to look when Homing can't tell whether it went. */
+  lookIn: string;
+  /** What to do instead when Homing can't send it as you saw it. */
+  instead(assistant: string): string;
+}
+
+/** How the card and the page word what waits to be sent, by what it is. */
+export const sendWordsOf = (send: SendData): SendWords<SendData> => (send.what === 'email' ? emailSends : eventSends) as SendWords<SendData>;
+
 /** What waits to be sent, as Home and the heading name it. */
-export const sendsSaid: Record<SendData['what'], string> = { email: 'an email', invitation: 'an invitation', update: 'a change to a meeting', cancellation: 'a cancellation', answer: 'an answer' };
+export const sendsSaid: Record<SendData['what'], string> = { ...emailSends.sorts, ...eventSends.sorts };
 
 /**
  * A plan, as the decision page and the card show it: the space it creates, if it does, each change
@@ -535,7 +512,7 @@ export function isGone(proposal: Pick<ProposalData, 'action' | 'rule' | 'publica
 export function declineOnly(proposal: Pick<ProposalData, 'action' | 'member' | 'include' | 'plan' | 'send' | 'run' | 'move'>): boolean {
   if (proposal.member?.found === false) return true;
   if (proposal.move?.problem) return true;
-  // What can't go any more, such as an event changed in Outlook since, is never sent from here, and a tool changed since, or of a service removed, never runs.
+  // What can't go any more, such as an event changed since, is never sent from here, and a tool changed since, or of a service removed, never runs.
   if (proposal.send?.problem) return true;
   if (proposal.run && (proposal.run.result || proposal.run.removed)) return true;
   if (proposal.plan) return planBlocked(proposal.plan);
@@ -583,14 +560,6 @@ export function eitherOf(names: string[]): string {
   return names.length <= 1 ? (names[0] ?? 'its admins') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`;
 }
 
-/** Where an email's draft is once Homing sent nothing, as Homing found it. */
-const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
-  discarded: ' Its draft is in your Deleted Items, where you can get it back.',
-  kept: ' Homing left its draft as it is, since it was changed in Outlook.',
-  sent: ' It was sent from Outlook already, not by Homing.',
-  gone: ' Its draft was deleted or moved in Outlook.',
-};
-
 /**
  * What happened, once it is decided, sent, expired, or no longer possible. Undefined while it waits
  * for the reader. A request someone sent waits for the space's admins, so for them it's sent.
@@ -601,36 +570,25 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const yours = Boolean(request?.yours);
   // Withdrawn by you or your assistant: it ended without being decided. Sharing ends when the page moves.
   if (state === 'withdrawn' && proposal.movedTo) return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy} moved its page to ${proposal.movedTo} before you decided it, so nothing was shared.` };
-  // What's left once Homing sent nothing: an email's draft, in Deleted Items, left as it was changed or moved, deleted, or still in Drafts; nothing in the calendar changed.
-  // An email sent from Outlook all the same says so instead.
-  const draft = proposal.send?.what === 'email' ? proposal.send.draft : undefined;
-  const left = proposal.send?.what === 'email'
-    ? draft ? draftLeft[draft] : ' It’s still in your Drafts.'
-    : proposal.send ? ' Nothing in your calendar changed.' : '';
+  // What's left once Homing sent nothing, in its kind's words, such as where its draft is.
+  // One sent from its system's own app all the same says so instead.
+  const words = proposal.send ? sendWordsOf(proposal.send) : undefined;
+  const left = proposal.send && words ? ` ${words.left(proposal.send)}` : '';
   const withdrew = proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it';
-  // Taken over in Outlook while it waited: yours from then on, as Homing found it.
-  if (state === 'taken over') {
-    if (draft === 'sent') return { kind: 'gone', heading: 'Sent from Outlook', detail: 'It was sent from Outlook, not by Homing.' };
-    if (draft === 'kept') return { kind: 'gone', heading: 'Taken over in Outlook', detail: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' };
-    return { kind: 'gone', heading: 'Taken over in Outlook', detail: 'Its draft was deleted or moved in Outlook, so Homing won’t send it.' };
-  }
-  if (draft === 'sent') return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: 'Sent from Outlook', detail: `${state === 'withdrawn' ? `${withdrew}.` : ''}${draftLeft.sent}`.trim() };
+  // Taken over in its system's own app while it waited: yours from then on, as Homing found it.
+  const taken = state === 'taken over' && proposal.send ? words?.takenOver?.(proposal.send) : undefined;
+  if (taken) return { kind: 'gone', heading: taken.heading, detail: taken.detail };
+  const anyway = proposal.send && words?.sentAnyway?.(proposal.send);
+  if (anyway) return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: anyway.heading, detail: `${state === 'withdrawn' ? `${withdrew}.` : ''} ${anyway.detail}`.trim() };
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
   if (state === 'withdrawn' && action === 'run') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing ran.` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
-  if (action === 'send' && proposal.send) {
+  if (action === 'send' && proposal.send && words) {
     const { send } = proposal;
-    const went: Record<SendData['what'], string> = {
-      email: `It went from ${send.from}, and it’s in your Sent Items.`,
-      invitation: 'It’s in your calendar, and everyone invited got the invitation.',
-      update: 'Your calendar has the change, and everyone invited got it.',
-      cancellation: 'It’s gone from your calendar, and everyone invited was told.',
-      answer: 'Your answer went to its organizer.',
-    };
     if (state === 'approved') {
-      if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: went[send.what] };
-      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? 'Microsoft didn’t send it')}.${left}` };
-      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in your ${send.what === 'email' ? 'Sent Items' : 'calendar'} in Outlook. Homing won’t send it again.` };
+      if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: words.went(send) };
+      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? words.notSent)}.${left}` };
+      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in ${words.lookIn}. Homing won’t send it again.` };
       return { kind: 'sent', heading: 'Sending', detail: `Homing is sending it from ${send.from}.` };
     }
     if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: `Nothing was sent.${left}` };

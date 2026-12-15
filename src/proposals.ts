@@ -3,9 +3,9 @@ import { AccessDenied, personOf, type Session } from './db.ts';
 import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused, includesNotOpen, removeInclude, removeRule, rulesFor, rulesIncludedFrom, type Included, type Rule, type RuleKind } from './guidance.ts';
 import { archivePage, archivesSeen, current, itemColumns, publicationOf, publishItem, readPage, termsOf, visible, type Publication } from './knowledge.ts';
 import { readSkill } from './skills.ts';
-import { outside, type OutgoingMail } from './mail.ts';
-import type { OutgoingEvent } from './calendar.ts';
-import type { Party, Unsent } from './connectors.ts';
+import { emailWords, type OutgoingMail } from './mail.ts';
+import { eventWords, type OutgoingEvent } from './calendar.ts';
+import type { SendWords, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
@@ -78,12 +78,12 @@ export interface Proposal {
    * that ended when its page moved keeps the space the page moved to.
    */
   change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange> & Partial<MoveChange>;
-  /** For something to send, the place it goes from: the mailbox an email's draft is in, or a calendar. For a tool to run, the service. */
+  /** For something to send, the place it goes from, such as the mailbox an email's draft is in. For a tool to run, the service. */
   placeId: string | null;
   /**
    * For something to send, once it's approved: whether it's sending, sent, refused, or Homing can't
    * tell, and when that was known. Its result is the reference of what it sent or changed, or why it was refused,
-   * or, while it waits, why it can't be sent any more, such as that an event was changed in Outlook.
+   * or, while it waits, why it can't be sent any more, such as that what it changes was changed meanwhile.
    * A tool to run the same way: running, ran, refused, or Homing can't tell, its result what came of
    * it, such as that its server said the call failed, or while it waits, why it can't run any more.
    */
@@ -99,13 +99,12 @@ export interface Proposal {
   /** For a tool to run, the service by the person's name for it, while they can see its place. */
   service: string | null;
   /**
-   * For an email whose send ended without going, what became of its draft: discarded to Deleted
-   * Items, kept as it is since it was changed in Outlook, sent from Outlook or on its way, or gone,
-   * deleted or moved out of Drafts, or null while it's still in Drafts as far as Homing knows. For
-   * one the person took over in Outlook, what Homing found, the same way.
+   * For what waits as a draft and ended without going, what became of its draft, as Unsent says it,
+   * or null while it's still where drafts wait as far as Homing knows. For one the person took over
+   * in the system's own app, what Homing found, the same way.
    */
   draft: Unsent | null;
-  /** For an email that waits, when Homing first found its draft missing in Outlook, until it finds it again or ends it. */
+  /** For what waits as a draft, when Homing first found its draft missing, until it finds it again or ends it. */
   missingSince: Date | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
@@ -115,7 +114,7 @@ export interface Proposal {
   request: boolean;
   /** Why the person wants it, in their words. */
   reason: string | null;
-  /** Taken over: an email the person sent, changed, deleted or moved in Outlook while it waited, which ended it. */
+  /** Taken over: a draft the person sent, changed, deleted or moved in the system's own app while it waited, which ended it. */
   state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
   createdAt: Date;
   expiresAt: Date;
@@ -324,6 +323,16 @@ export interface Place {
 export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent })): Promise<Proposal> {
   const change = 'mail' in input ? { mail: input.mail } : { event: input.event };
   return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
+}
+
+/** What a send proposal holds, with what approving it is checked against: an email's draft, or what goes from a calendar. */
+export type Held = OutgoingMail | OutgoingEvent;
+
+/** What a send proposal holds, and how Homing words it, by what it holds, or undefined for any other proposal. */
+export function outgoingOf(change: Proposal['change']): { held: Held; words: SendWords } | undefined {
+  if (change.mail) return { held: change.mail, words: emailWords(change.mail) };
+  if (change.event) return { held: change.event, words: eventWords(change.event) };
+  return undefined;
 }
 
 /**
@@ -1786,7 +1795,7 @@ export async function decide(
     throw new Undecidable('decided', 'You sent this request, so one of the space’s admins decides it.');
   }
 
-  // An email is sent only by approving it as sending.ts does, never as part of another decision, and a tool is run only as running.ts does.
+  // What waits to be sent goes only by approving it as sending.ts does, never as part of another decision, and a tool is run only as running.ts does.
   if (proposal.action === 'send' && decision.approve) throw new Undecidable('changed', 'Send it from its own card or page.');
   if (proposal.action === 'run tool' && decision.approve) throw new Undecidable('changed', 'Run it from its own card or page.');
   const state = decision.approve ? (sending ? 'requested' : 'approved') : 'rejected';
@@ -2076,8 +2085,8 @@ export function proposalData(proposal: ProposalView) {
           why: proposal.reason,
         }
       : null,
-    // An email to send: exactly what goes, from which account, who's outside its domain, and how it ended.
-    send: proposal.action !== 'send' ? null : proposal.change.mail ? sendData(proposal, proposal.change.mail) : proposal.change.event ? eventSendData(proposal, proposal.change.event) : null,
+    // Something to send: exactly what goes, from which account, who's outside its domain, and how it ended.
+    send: proposal.action === 'send' ? sendData(proposal) : null,
     // A tool to run: exactly the call, in which service, what its server says of it, and how it ended. Never what the server answered, which is for the assistant.
     run: proposal.action === 'run tool' && proposal.change.tool ? runData(proposal, proposal.change.tool) : null,
     // Including another space's rules or a skill, or no longer: what it brings in for the reader, as it is now.
@@ -2113,34 +2122,20 @@ export function proposalData(proposal: ProposalView) {
 }
 
 /**
- * An email to send as its card and page show it: what it is, the account it goes from and whether
- * it's a personal one, every recipient by address, marked when they're outside the account's
- * organization, or for a personal account, anyone but itself, its subject and text, what it quotes
- * and takes along, where its draft opens, and once approved, how it ended. While it waits, why it
- * can't be sent any more, if it can't, and what approving checks it against.
+ * Something to send as its card and page show it: what goes, in its kind's words, and once
+ * approved, how it ended. While it waits, why it can't be sent any more, if it can't, and what
+ * approving checks it against.
  */
-function sendData(proposal: Proposal, mail: OutgoingMail) {
-  const personal = mail.personal === true;
-  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
+function sendData(proposal: Proposal) {
+  const outgoing = outgoingOf(proposal.change);
+  if (!outgoing) return null;
   return {
-    what: 'email' as const,
-    kind: mail.kind,
-    from: mail.from,
-    personal,
-    to: people(mail.to),
-    cc: people(mail.cc),
-    bcc: people(mail.bcc),
-    subject: mail.subject,
-    text: mail.text,
-    quoting: mail.quoting,
-    attachments: mail.attachments,
-    link: mail.link,
+    ...outgoing.words.card(proposal.draft),
     outcome: proposal.outcome,
     endedAt: proposal.outcomeAt,
-    // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
+    // Why it wasn't sent, or can't be: never the reference of what it sent, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
-    shown: mail.shown,
-    draft: proposal.draft,
+    shown: outgoing.held.shown,
   };
 }
 
@@ -2166,68 +2161,19 @@ function runData(proposal: ProposalView, tool: ToolRun) {
   };
 }
 
-/** Why an email that waits can't be sent while Homing can't find its draft, which ends it once that lasts. */
-export const draftMissing = 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.';
-
 /**
- * Why what a send proposal holds can't be sent, while it waits, or null: for an email proposed before
- * Homing kept its draft's fingerprint, that there's nothing to check the draft against, whatever
- * Homing found before; for one whose draft Homing couldn't find at its last look, that; otherwise
- * what it found when the person pressed Send, such as that an event changed in Outlook. An email
- * they took over in Outlook ends instead.
+ * Why what a send proposal holds can't be sent, while it waits, or null: for what can't be checked
+ * any more, such as an email proposed before Homing kept its draft's fingerprint, that, whatever
+ * Homing found before; for a draft Homing couldn't find at its last look, that; otherwise what it
+ * found when the person pressed Send, such as that an event was changed meanwhile. A draft they took
+ * over in the system's own app ends instead.
  */
 export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change' | 'missingSince'>): string | null {
   if (proposal.state !== 'open') return null;
-  if (proposal.change.mail && !proposal.change.mail.shown) return 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
-  if (proposal.missingSince) return draftMissing;
+  const words = outgoingOf(proposal.change)?.words;
+  if (words?.unchecked) return words.unchecked;
+  if (proposal.missingSince && words?.missing) return words.missing;
   return proposal.result;
-}
-
-/**
- * What goes from a calendar as its card and page show it: what it is, the account it goes from and whether it's a personal one, the
- * event as it will be, when in UTC, for the card to show in the reader's own time zone, or for all day
- * its days, where, whether it has a Teams link, everyone it reaches by address, marked when they're
- * outside the account's organization, those a change no longer invites, the rooms booked, the text that
- * goes with it, what a change changes, the answer, and once approved, how it ended. While it waits,
- * why it can't go any more, if it can't, and what approving checks it against.
- */
-function eventSendData(proposal: Proposal, event: OutgoingEvent) {
-  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
-  const change = event.change ?? {};
-  const changes = [
-    change.subject !== undefined && 'subject',
-    (change.start !== undefined || change.allDay !== undefined) && 'time',
-    change.where !== undefined && 'where',
-    change.teams !== undefined && 'teams',
-    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
-    change.text !== undefined && 'text',
-  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
-  return {
-    what: event.what,
-    from: event.from,
-    personal: event.personal,
-    subject: event.subject,
-    start: event.start,
-    end: event.end,
-    allDay: event.allDay,
-    days: event.days,
-    zone: event.zone,
-    where: event.where,
-    teams: event.teams,
-    organizer: event.organizer && person(event.organizer),
-    attendees: event.attendees.map(person),
-    optional: event.optional.map(person),
-    removed: event.removed.map(person),
-    rooms: event.rooms.map(person),
-    text: event.text,
-    changes: event.what === 'update' ? changes : [],
-    answer: event.answer,
-    link: event.link,
-    outcome: proposal.outcome,
-    endedAt: proposal.outcomeAt,
-    problem: proposal.outcome === 'sent' ? null : proposal.result,
-    shown: event.shown,
-  };
 }
 
 async function insertProposal(

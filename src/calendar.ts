@@ -2,11 +2,13 @@
 // Homing words a calendar, what it reads of an event as an item, who could see
 // it, what it withholds and what a source keeps of one, and what Homing does in
 // it for the person: what goes at once and what waits for them, since others
-// get it (spec §6). What's Microsoft's own, such as Graph, stays in
-// microsoft.ts, and how an agenda reads to an assistant is in mcp.ts.
+// get it, and how what waits reads to them and their assistant (spec §6).
+// What's Microsoft's own, such as Graph, stays in microsoft.ts, and how an
+// agenda reads to an assistant is in mcp.ts.
 
 import { createHash } from 'node:crypto';
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Waits, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, SendWords, Waits, Words } from './connectors.ts';
+import { peopleLine, recipientLine } from './framing.ts';
 import { neverReadSender, outside } from './mail.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
 import { answerZone, isZone, offsetIn, stamped, wallTime, when } from './times.ts';
@@ -374,6 +376,80 @@ export interface OutgoingEvent {
   change: EventChange | null;
   answer: Reply | null;
   link: string | null;
+}
+
+/** An answer to an invitation, as Homing says it. */
+export const answerSaid: Record<Reply, string> = { accept: 'accepting', tentative: 'tentatively accepting', decline: 'declining' };
+
+/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, as its own time zone has them. */
+export const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'days' | 'zone' | 'iana'>) => {
+  const at = (value: string | null) => (value === null ? null : new Date(value));
+  return { start: at(event.start), end: at(event.end), allDay: event.allDay, days: event.days, zone: event.zone, iana: event.iana };
+};
+
+/**
+ * How Homing words what waits to go from a calendar (spec §6). The card and the page show what it
+ * is, the account it goes from and whether it's a personal one, the event as it will be, when in
+ * UTC, for the card to show in the reader's own time zone, or for all day its days, where, whether
+ * it has a Teams link, everyone it reaches by address, marked when they're outside the account's
+ * organization, those a change no longer invites, the rooms booked, the text that goes with it, what
+ * a change changes, and the answer. Nothing of it waits anywhere before it's sent.
+ */
+export function eventWords(event: OutgoingEvent): SendWords {
+  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
+  const change = event.change ?? {};
+  const changes = [
+    change.subject !== undefined && 'subject',
+    (change.start !== undefined || change.allDay !== undefined) && 'time',
+    change.where !== undefined && 'where',
+    change.teams !== undefined && 'teams',
+    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
+    change.text !== undefined && 'text',
+  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
+  return {
+    card: () => ({
+      what: event.what,
+      from: event.from,
+      personal: event.personal,
+      subject: event.subject,
+      start: event.start,
+      end: event.end,
+      allDay: event.allDay,
+      days: event.days,
+      zone: event.zone,
+      where: event.where,
+      teams: event.teams,
+      organizer: event.organizer && person(event.organizer),
+      attendees: event.attendees.map(person),
+      optional: event.optional.map(person),
+      removed: event.removed.map(person),
+      rooms: event.rooms.map(person),
+      text: event.text,
+      changes: event.what === 'update' ? changes : [],
+      answer: event.answer,
+      link: event.link,
+    }),
+    said: (recipientsAtMost = Infinity) => {
+      const who = peopleLine([...event.attendees, ...event.optional], recipientsAtMost);
+      const at = whenOf(timesOf(event));
+      if (event.what === 'answer') return `Send the user's answer, ${answerSaid[event.answer ?? 'accept']}, to ${event.organizer ? recipientLine(event.organizer) : 'its organizer'}, for ${quoted(event.subject ?? '')}, ${at}${event.text ? ', with a message' : ''}`;
+      const what = { invitation: 'an invitation', update: 'a change', cancellation: 'a cancellation' }[event.what];
+      const removed = event.removed.length ? `, and a cancellation to ${peopleLine(event.removed, recipientsAtMost)}, no longer invited` : '';
+      const rooms = event.rooms.length ? `, with the room ${peopleLine(event.rooms, recipientsAtMost)}` : '';
+      return `Send ${what} from ${oneLine(event.from)} to ${who || 'nobody'}${removed}, for ${quoted(event.subject ?? '')}, ${at}${rooms}`;
+    },
+    waiting: 'Nothing has been sent.',
+    unsent: () => 'Nothing was sent.',
+    // The event it made, changed or answered, by its reference, and a cancelled one by nothing.
+    went: (named) => {
+      if (event.what === 'invitation') return `the event was made and the invitations sent.${named('event')}`;
+      if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}.${named('event')}`;
+      if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
+      return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer.${named('event')}`;
+    },
+    refused: "Tell the user; don't propose it again unless they ask.",
+    lookIn: 'their calendar in Outlook',
+  };
 }
 
 /**

@@ -1,10 +1,12 @@
 // Email in general, for any connector with a mailbox (spec §7, §10): how
 // Homing words a mailbox, what it reads of an email as an item, who could
-// see it, and what a source keeps of one. What's Microsoft's own, such as
+// see it, what a source keeps of one, and how an email that waits to be sent
+// reads to its owner and their assistant. What's Microsoft's own, such as
 // Graph, stays in microsoft.ts, and what's the same for every system, such
 // as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Standing, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, SendWords, Standing, Words } from './connectors.ts';
+import { peopleLine, quoted } from './framing.ts';
 import { around } from './knowledge.ts';
 import { oneLine, SourceRefused } from './places.ts';
 import { stamped } from './times.ts';
@@ -325,6 +327,76 @@ export interface OutgoingMail {
   quoting: { from: Party | null; at: string | null; subject: string | null } | null;
   attachments: Attachment[];
   link: string | null;
+}
+
+/**
+ * How Homing words an email that waits to be sent (spec §6), in Outlook's own words for where its
+ * draft is. The card and the page show what it is, the account it goes from and whether it's a
+ * personal one, every recipient by address, marked when they're outside the account's organization,
+ * or for a personal account, anyone but itself, its subject and text, what it quotes and takes along,
+ * where its draft opens, and once it ended without going, what became of its draft.
+ */
+export function emailWords(mail: OutgoingMail): SendWords {
+  const personal = mail.personal === true;
+  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
+  return {
+    card: (draft) => ({
+      what: 'email' as const,
+      kind: mail.kind,
+      from: mail.from,
+      personal,
+      to: people(mail.to),
+      cc: people(mail.cc),
+      bcc: people(mail.bcc),
+      subject: mail.subject,
+      text: mail.text,
+      quoting: mail.quoting,
+      attachments: mail.attachments,
+      link: mail.link,
+      draft,
+    }),
+    // Proposed before Homing kept its draft's fingerprint, there's nothing to check the draft against.
+    unchecked: mail.shown ? undefined : 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.',
+    missing: 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.',
+    taken: {
+      sent: 'It was sent from Outlook, not by Homing, so Homing won’t send it again.',
+      kept: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.',
+      gone: 'Its draft was deleted or moved in Outlook, so there’s nothing to send.',
+    },
+    said: (recipientsAtMost = Infinity) => {
+      const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
+      return `Send ${what} from ${oneLine(mail.from)} to ${peopleLine([...mail.to, ...mail.cc, ...mail.bcc], recipientsAtMost) || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
+    },
+    waiting: 'Nothing has been sent; the draft is in their Drafts.',
+    // In Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written again, deleted or moved there, or still in Drafts as far as Homing knows.
+    unsent: (draft) => {
+      switch (draft) {
+        case 'discarded':
+          return 'Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
+        case 'kept':
+          return 'Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
+        case 'sent':
+          return "It was sent from Outlook already, though not by Homing: don't write it again.";
+        case 'gone':
+          return 'Nothing was sent, and its draft was deleted or moved in Outlook.';
+        default:
+          return 'Nothing was sent, and the draft is still in their Drafts.';
+      }
+    },
+    // Said as Homing found it, so it's never written again behind the user's back.
+    takenOver: {
+      sent: "it was sent from Outlook, not by Homing, so it ended. Don't write it again.",
+      kept: "it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.",
+      gone: "the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.",
+    },
+    went: (named) => `it was sent.${named('sent email')}`,
+    refused: "The draft is still in their Drafts. Tell the user; don't write it again unless they ask.",
+    lookIn: 'their Sent Items in Outlook',
+    undiscarded: {
+      slow: (seconds) => `Homing couldn't move its draft to Deleted Items within ${seconds} seconds, so it's still in their Drafts for now.`,
+      problem: (problem) => `Homing couldn't move its draft to Deleted Items now: ${problem}`,
+    },
+  };
 }
 
 /** Where mail.move files an email: one of the folders every mailbox has, or one of the person's own by its path, such as Clients/Northwind. */

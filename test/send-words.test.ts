@@ -1,0 +1,114 @@
+// How the card and the page word what waits to be sent (spec §6): each kind in its own words, an
+// email in Outlook's words for where its draft is, and what goes from a calendar in the calendar's,
+// so the code every send shares names no system. Ana's email to Gunnar, and her invitation, read
+// word for word the same however they ended.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+type Said = { kind: string; heading: string; detail: string } | undefined;
+
+/** The app's own words, loaded as Node runs them. Its imports take the app's settings, so `tsc -p web` checks it, not this file. */
+const { outcomeOf, wantsTo }: { outcomeOf(proposal: object): Said; wantsTo(proposal: object): string } = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
+
+const sending = { outcome: null, endedAt: null, problem: null, shown: 'fingerprint', from: 'ana.berg@acme.test', personal: false, link: null };
+
+const email = {
+  ...sending,
+  what: 'email',
+  kind: 'new',
+  to: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.test', outside: true }],
+  cc: [],
+  bcc: [],
+  subject: 'Offer for phase 2',
+  text: 'Hi Gunnar,\n\nHere is our offer.',
+  quoting: null,
+  attachments: [],
+  draft: null,
+};
+
+const invitation = {
+  ...sending,
+  what: 'invitation',
+  subject: 'Workshop planning',
+  start: '2027-01-12T08:00:00Z',
+  end: '2027-01-12T09:00:00Z',
+  allDay: false,
+  days: null,
+  zone: 'Europe/Oslo',
+  where: null,
+  teams: true,
+  organizer: null,
+  attendees: [{ name: 'Gunnar Lie', address: 'gunnar@northwind.test', outside: true }],
+  optional: [],
+  removed: [],
+  rooms: [],
+  text: '',
+  changes: [],
+  answer: null,
+};
+
+/** Ana's proposal to send it, as the card and the page have it, in a state. */
+const proposal = (send: object, state: string, more: object = {}) => ({
+  id: crypto.randomUUID(),
+  assistant: 'Claude',
+  space: 'Acme',
+  personal: false,
+  within: null,
+  action: 'send',
+  kind: 'preference',
+  text: null,
+  rule: null,
+  shared: false,
+  onlyHere: false,
+  state,
+  alreadyApplies: [],
+  send,
+  ...more,
+});
+
+test('an email reads as before on the card and the page, however it ended, in Outlook’s words for where its draft is', () => {
+  const cases: [string, object, Said][] = [
+    ['sent', proposal({ ...email, outcome: 'sent' }, 'approved'), { kind: 'sent', heading: 'Sent', detail: 'It went from ana.berg@acme.test, and it’s in your Sent Items.' }],
+    ['refused', proposal({ ...email, outcome: 'refused', problem: 'Microsoft doesn’t let the account send more mail for now' }, 'approved'), { kind: 'rejected', heading: 'Not sent', detail: 'Microsoft doesn’t let the account send more mail for now. It’s still in your Drafts.' }],
+    ['refused, saying nothing', proposal({ ...email, outcome: 'refused' }, 'approved'), { kind: 'rejected', heading: 'Not sent', detail: 'Microsoft didn’t send it. It’s still in your Drafts.' }],
+    ['unknown', proposal({ ...email, outcome: 'unknown' }, 'approved'), { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: 'Look in your Sent Items in Outlook. Homing won’t send it again.' }],
+    ['sending', proposal({ ...email, outcome: 'sending' }, 'approved'), { kind: 'sent', heading: 'Sending', detail: 'Homing is sending it from ana.berg@acme.test.' }],
+    ['declined, draft discarded', proposal({ ...email, draft: 'discarded' }, 'rejected'), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. Its draft is in your Deleted Items, where you can get it back.' }],
+    ['declined, draft kept', proposal({ ...email, draft: 'kept' }, 'rejected'), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.' }],
+    ['declined, draft gone', proposal({ ...email, draft: 'gone' }, 'rejected'), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. Its draft was deleted or moved in Outlook.' }],
+    ['declined, draft sent', proposal({ ...email, draft: 'sent' }, 'rejected'), { kind: 'rejected', heading: 'Sent from Outlook', detail: 'It was sent from Outlook already, not by Homing.' }],
+    ['expired', proposal(email, 'expired'), { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent. It’s still in your Drafts.' }],
+    ['expired, draft sent', proposal({ ...email, draft: 'sent' }, 'expired'), { kind: 'expired', heading: 'Sent from Outlook', detail: 'It was sent from Outlook already, not by Homing.' }],
+    ['withdrawn', proposal({ ...email, draft: 'discarded' }, 'withdrawn', { withdrawnBy: 'Claude' }), { kind: 'gone', heading: 'Withdrawn', detail: 'Claude withdrew it, so nothing was sent. Its draft is in your Deleted Items, where you can get it back.' }],
+    ['withdrawn, draft sent', proposal({ ...email, draft: 'sent' }, 'withdrawn', { withdrawnBy: 'Claude' }), { kind: 'gone', heading: 'Sent from Outlook', detail: 'Claude withdrew it. It was sent from Outlook already, not by Homing.' }],
+    ['taken over, sent', proposal({ ...email, draft: 'sent' }, 'taken over'), { kind: 'gone', heading: 'Sent from Outlook', detail: 'It was sent from Outlook, not by Homing.' }],
+    ['taken over, changed', proposal({ ...email, draft: 'kept' }, 'taken over'), { kind: 'gone', heading: 'Taken over in Outlook', detail: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' }],
+    ['taken over, deleted', proposal({ ...email, draft: 'gone' }, 'taken over'), { kind: 'gone', heading: 'Taken over in Outlook', detail: 'Its draft was deleted or moved in Outlook, so Homing won’t send it.' }],
+    ['waiting', proposal(email, 'open'), undefined],
+  ];
+  for (const [name, shown, said] of cases) assert.deepEqual(outcomeOf(shown), said, name);
+  assert.equal(wantsTo(proposal(email, 'open')), 'Claude wants to send an email');
+});
+
+test('what goes from a calendar reads as before on the card and the page, and leaves nothing behind when it doesn’t go', () => {
+  const sent = (what: string) => outcomeOf(proposal({ ...invitation, what, outcome: 'sent' }, 'approved'))?.detail;
+  assert.deepEqual(['invitation', 'update', 'cancellation', 'answer'].map(sent), [
+    'It’s in your calendar, and everyone invited got the invitation.',
+    'Your calendar has the change, and everyone invited got it.',
+    'It’s gone from your calendar, and everyone invited was told.',
+    'Your answer went to its organizer.',
+  ]);
+  const cases: [string, object, Said][] = [
+    ['refused', proposal({ ...invitation, outcome: 'refused', problem: 'Microsoft refused it' }, 'approved'), { kind: 'rejected', heading: 'Not sent', detail: 'Microsoft refused it. Nothing in your calendar changed.' }],
+    ['unknown', proposal({ ...invitation, outcome: 'unknown' }, 'approved'), { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: 'Look in your calendar in Outlook. Homing won’t send it again.' }],
+    ['declined', proposal(invitation, 'rejected'), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. Nothing in your calendar changed.' }],
+    ['expired', proposal(invitation, 'expired'), { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent. Nothing in your calendar changed.' }],
+    ['withdrawn', proposal(invitation, 'withdrawn'), { kind: 'gone', heading: 'Withdrawn', detail: 'You withdrew it, so nothing was sent. Nothing in your calendar changed.' }],
+  ];
+  for (const [name, shown, said] of cases) assert.deepEqual(outcomeOf(shown), said, name);
+  assert.deepEqual(
+    ['invitation', 'update', 'cancellation', 'answer'].map((what) => wantsTo(proposal({ ...invitation, what }, 'open'))),
+    ['Claude wants to send an invitation', 'Claude wants to send a change to a meeting', 'Claude wants to send a cancellation', 'Claude wants to send an answer'],
+  );
+});

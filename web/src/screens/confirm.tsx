@@ -6,7 +6,7 @@ import { FieldError } from '@/components/ui/field';
 import { cn } from 'cn';
 import { focusRing, wrapsLabel } from '@/components/screen';
 import { draftOf, spaceOf, type SpaceSet } from '@/components/space-fields';
-import { alwaysButton, buttonsOf, changesIn, declineOnly as onlyDecline, isSending, outcomeOf, placeOf, planBlocked, wantsTo, type ProposalData } from '@/lib/proposals';
+import { alwaysButton, buttonsOf, changesIn, declineOnly as onlyDecline, isSending, outcomeOf, placeOf, planBlocked, sendWordsOf, wantsTo, type ProposalData } from '@/lib/proposals';
 import { Link } from '@/lib/router';
 
 /** Sharing a space from your personal tree: where it goes, whether it's closed there, and what becomes of its rules. */
@@ -121,7 +121,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
                   : `Only you can approve this, and ${assistant} can’t do it for you. Approving makes every change at once, and none if one can’t be made then. To change something, ask ${assistant} to revise it.`
                 : action === 'send'
                 ? proposal.send?.problem
-                  ? `Homing sends only what you saw, so it can’t send this. ${proposal.send.what === 'email' ? 'Send it from Outlook' : `Ask ${assistant} again`} if you still want it to go.`
+                  ? `Homing sends only what you saw, so it can’t send this. ${sendWordsOf(proposal.send).instead(assistant)} if you still want it to go.`
                   : `Only you can send it, and ${assistant} can’t do it for you. It goes once, exactly as shown.`
                 : action === 'run'
                 ? declineOnly

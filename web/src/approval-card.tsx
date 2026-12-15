@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Wordmark } from '@/components/wordmark';
 import { draftOf, spaceOf } from '@/components/space-fields';
-import { alwaysButton, buttonsOf, changesIn, declineOnly, isSending, outcomeOf, placeOf, planBlocked, type ProposalData } from '@/lib/proposals';
+import { alwaysButton, buttonsOf, changesIn, declineOnly, isSending, outcomeOf, placeOf, planBlocked, sendWordsOf, type ProposalData } from '@/lib/proposals';
 import type { Decide } from '@/screens/confirm';
 
 const status = { approved: 'Approved', rejected: 'Rejected', expired: 'Expired', gone: 'Nothing to decide', sent: 'Sent' };
@@ -18,11 +18,11 @@ const reopenStatus = { ...status, approved: 'Reopened', rejected: 'Kept archived
 const moveStatus = { ...status, approved: 'Moved', rejected: 'Kept where it is' };
 const planStatus = { ...status, rejected: 'Declined' };
 
-/** Where sending an email stands, in a word or two. */
+/** Where sending what waits stands, in a word or two, one taken over as its kind says it. */
 function sendStatus(proposal: ProposalData): string {
   if (proposal.state === 'expired') return 'Expired';
   if (proposal.state === 'withdrawn') return 'Withdrawn';
-  if (proposal.state === 'taken over') return proposal.send?.what === 'email' && proposal.send.draft === 'sent' ? 'Sent from Outlook' : 'Taken over';
+  if (proposal.state === 'taken over') return (proposal.send && sendWordsOf(proposal.send).takenOver?.(proposal.send).status) ?? 'Taken over';
   if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
   return proposal.send?.outcome === 'sending' ? 'Sending' : proposal.send?.outcome === 'unknown' ? 'Unclear' : 'Sent';
 }
