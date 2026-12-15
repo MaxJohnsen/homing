@@ -1,6 +1,6 @@
 import listingFile from '../../src/catalog.json';
 import type { CatalogData, CatalogEntry } from '@/lib/catalog';
-import type { ConnectionData, ConnectionPageData, ConnectorData, DoneData, ListedData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
+import type { ConnectionData, ConnectionPageData, ConnectorData, DoneData, ListedData, PlaceToChooseData, ServiceToolData, ServiceTools, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
@@ -1080,13 +1080,29 @@ export const forwardProposal: ProposalData = {
   send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }, { name: null, inline: true }] },
 };
 
-// What Homing did with Ana's mailbox and calendar lately: Claude filed, flagged and wrote for her, and she sent one.
+// What Homing did with Ana's mailbox and calendar lately, the 20 it keeps: Claude filed, flagged and wrote for her, and she sent what she approved.
+const inOutlook = 'https://outlook.office365.com/owa/?ItemID=sample';
 const mailboxDone: DoneData[] = [
-  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: inOutlook },
   { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
-  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:49:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude', at: '2026-12-06T16:31:00+01:00', link: null },
+  { operation: 'mail.forward', agent: 'Claude', at: '2026-12-06T16:24:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-06T11:12:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-06T09:05:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-05T17:40:00+01:00', link: inOutlook },
+  { operation: 'mail.send', agent: 'Claude', at: '2026-12-05T15:18:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude Code', at: '2026-12-05T10:47:00+01:00', link: null },
+  { operation: 'mail.reply', agent: 'Claude Code', at: '2026-12-05T10:41:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-04T14:22:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-04T14:21:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-04T08:56:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-03T19:30:00+01:00', link: inOutlook },
 ];
 const calendarDone: DoneData[] = [
   { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
@@ -1167,32 +1183,118 @@ export const cancelProposal: ProposalData = {
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
 };
 
-// What Acme's Linear can do, as its server lists it: two tools Ana allowed that only read, two the server changed since, one that lost its only-reads mark since she allowed it, a comment tool she allowed and one changed since, and one it leaves out.
-export const sampleServiceTools: ServiceToolsData = {
-  tools: [
-    { name: 'get_issue', said: 'Retrieve an issue by its identifier, with its status, assignee and due date', onlyReads: true, fingerprint: 'a', runs: 'reads', accepted: 'reads', changed: false },
-    { name: 'list_issues', said: 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words', onlyReads: true, fingerprint: 'b', runs: 'reads', accepted: 'reads', changed: false },
-    { name: 'list_comments', said: 'List comments for a specific Linear issue', onlyReads: true, fingerprint: 'c', runs: null, accepted: null, changed: false },
-    { name: 'get_release', said: 'Retrieve a release by its identifier', onlyReads: true, fingerprint: 'd', runs: null, accepted: 'reads', changed: true },
-    { name: 'get_project', said: 'Retrieve a project by its identifier, with its milestones', onlyReads: true, fingerprint: 'i', runs: null, accepted: 'reads', changed: true },
-    { name: 'save_comment', said: 'Create or update a comment on a Linear issue', onlyReads: false, fingerprint: 'e', runs: 'changes', accepted: 'changes', changed: false },
-    { name: 'save_issue', said: 'Create or update a Linear issue. If `id` is given, the issue is updated; otherwise a new one is created', onlyReads: false, fingerprint: 'f', runs: null, accepted: null, changed: false },
-    { name: 'list_cycles', said: 'Retrieve the cycles of a team, and mark one as current', onlyReads: false, fingerprint: 'h', runs: null, accepted: 'reads', changed: true },
-    { name: 'delete_attachment', said: 'Delete an attachment by its identifier', onlyReads: false, fingerprint: 'g', runs: null, accepted: null, changed: false },
-    { name: 'save_project', said: 'Create or update a project, and notify its members', onlyReads: false, fingerprint: 'j', runs: null, accepted: 'changes', changed: true },
-  ],
-  leftOut: 1,
-};
+/** A tool as a sample lists it: asking you first, following the choice, unless more says otherwise. */
+const tool = (name: string, onlyReads: boolean, said: string, more: Partial<ServiceToolData> = {}): ServiceToolData => ({ name, said, onlyReads, fingerprint: `${name}-1`, runs: null, apart: false, why: null, ...more });
 
-// A service with hundreds of tools, as an accounting system's server lists them: 120 it marks as only reading, 33 of which Ana allowed and 4 that changed since,
-// and 243 that change something, 12 of which she allowed and 3 that changed since, listed far down by the server.
-export const manyServiceTools: ServiceToolsData = {
-  tools: [
-    ...Array.from({ length: 120 }, (_, n) => ({ name: `get_record_${n + 1}`, said: 'Retrieve a record by its identifier', onlyReads: true, fingerprint: `r${n}`, runs: n < 33 ? ('reads' as const) : null, accepted: n < 33 || n >= 110 && n < 114 ? ('reads' as const) : null, changed: n >= 110 && n < 114 })),
-    ...Array.from({ length: 243 }, (_, n) => ({ name: `update_record_${n + 1}`, said: 'Create or update a record', onlyReads: false, fingerprint: `c${n}`, runs: n < 12 ? ('changes' as const) : null, accepted: n < 12 || n >= 200 && n < 203 ? ('changes' as const) : null, changed: n >= 200 && n < 203 })),
-  ],
-  leftOut: 0,
+/** What a sample's tools stand under, and its tools. */
+const toolsOf = (choice: ServiceTools['choice'], tools: ServiceToolData[], more: Partial<ServiceTools> = {}): ServiceTools => ({ choice, chosen: true, later: false, listed: 'sample', tools, noticed: [], leftOut: 0, ...more });
+
+// What Acme's Linear can do, just connected: ten tools, five its server marks as only reading, nothing allowed, and one it leaves out.
+export const sampleServiceTools: ServiceTools = toolsOf('nothing', [
+  tool('list_issues', true, 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words'),
+  tool('get_issue', true, 'Retrieve an issue by its identifier, with its status, assignee and due date'),
+  tool('list_comments', true, 'List comments for a specific Linear issue'),
+  tool('save_issue', false, 'Create or update a Linear issue. If `id` is given, the issue is updated'),
+  tool('save_comment', false, 'Create or update a comment on a Linear issue'),
+  tool('list_teams', true, 'List the teams in the workspace, with their keys'),
+  tool('list_projects', true, 'List projects, newest first, filtered by team or state'),
+  tool('save_project', false, 'Create or update a project, and notify its members'),
+  tool('delete_attachment', false, 'Delete an attachment by its identifier'),
+  tool('archive_issue', false, 'Archive an issue'),
+], { leftOut: 1 });
+
+// An accounting system's server, as Tripletex's lists its tools: 71 it marks as only reading and 102 that change something, in its own words where they show.
+const tripletexSaid: Record<string, string> = {
+  get_my_payslip: 'Get one of your own payslips, with its lines and totals',
+  search_my_payslips: 'Search your own payslips by year and month',
+  get_supplier_invoice: 'Get one supplier invoice, with its lines, attachments and approval history',
+  search_ledger_postings: 'Search postings in the ledger by account, period, voucher or amount',
+  get_reconciliation_pdf: 'Make the bank reconciliation of a period as a PDF, and file it',
+  search_outgoing_payments: 'Search outgoing payments by supplier, date, status or amount',
+  list_payment_types: 'List the payment types set up for the company',
+  get_outgoing_payment_status_log: 'Get the status log of an outgoing payment',
+  preview_payment_moves: 'Show what moving payments between invoices would change, without moving them',
+  send_invoice: 'Send an invoice to its customer by email, EHF or post',
+  execute_hour_registration: 'Log hours on a project and activity, for yourself or for an employee you manage',
+  clock_in: 'Start the time clock, on a project and activity if given',
+  clock_out: 'Stop the time clock, and log the hours',
+  register_invoice_payment: 'Register a payment on an invoice, in full or in part',
+  add_supplier_invoice_payment: 'Add a payment to a supplier invoice and send it to the bank for approval',
+  move_payments: 'Move payments from one invoice to another',
+  undo_payment_moves: 'Undo a move of payments between invoices',
+  delete_voucher: 'Delete a voucher that isn’t posted yet',
 };
+const tripletexReads = [
+  'get_my_payslip', 'search_my_payslips', 'get_supplier_invoice', 'search_ledger_postings', 'get_reconciliation_pdf', 'search_outgoing_payments', 'list_payment_types', 'get_outgoing_payment_status_log', 'preview_payment_moves',
+  'get_absence_quota', 'get_accounting_period_status', 'get_accounting_settings', 'get_activities_for_project', 'get_amelding_status', 'get_balance_reconciliation', 'get_balance_sheet', 'get_bank_balance_forecast',
+  'get_bank_reconciliation_periods', 'get_bank_statements', 'get_change_log', 'get_customer', 'get_customer_ledger', 'get_employee', 'get_employee_hourly_rates', 'get_exchange_rate', 'get_expense', 'get_holiday_balance',
+  'get_invoice', 'get_invoice_pdf_url', 'get_month_overview', 'get_offer', 'get_order', 'get_project', 'get_project_budget', 'get_reminder', 'get_salary_run', 'get_supplier', 'get_supplier_ledger', 'get_vat_return_overview',
+  'get_voucher', 'get_week_status', 'get_year_end_status', 'list_suppliers', 'list_unapproved_hours', 'list_voucher_inbox', 'list_pending_vouchers', 'list_open_timesheets', 'list_holiday_requests', 'list_company_holidays',
+  'list_direct_reports', 'search_accounts', 'search_customers', 'search_departments', 'search_employees', 'search_expenses', 'search_hour_entries', 'search_invoices', 'search_offers', 'search_open_postings', 'search_orders',
+  'search_products', 'search_projects', 'search_supplier_invoices', 'search_suppliers', 'search_vouchers', 'search_vat_types', 'fetch_report', 'summarize_ledger', 'lookup_company_in_brreg', 'get_current_clock_status', 'get_time_utilisation',
+];
+const tripletexChanges = [
+  'send_invoice', 'execute_hour_registration', 'clock_in', 'clock_out', 'register_invoice_payment', 'add_supplier_invoice_payment', 'move_payments', 'undo_payment_moves', 'delete_voucher',
+  'add_accommodation_line', 'add_expense_lines', 'add_mileage_line', 'add_per_diem_line', 'approve_expense', 'approve_incoming_invoice', 'approve_month', 'approve_week', 'close_postings', 'complete_month', 'complete_salary_run',
+  'complete_week', 'copy_expense', 'copy_invoice', 'copy_project', 'create_department', 'create_employee', 'create_expense', 'create_salary_run', 'create_travel_expense', 'create_voucher', 'credit_invoice', 'delete_customer',
+  'delete_expense', 'delete_hours', 'delete_order', 'delete_supplier', 'execute_customer', 'execute_contact', 'execute_employee', 'execute_employment', 'execute_order', 'execute_product', 'execute_project_activity',
+  'execute_project_budget', 'execute_project_participant', 'execute_supplier', 'invoice_order', 'post_supplier_invoice', 'register_absence', 'register_supplier_invoice', 'reject_expense', 'reject_incoming_invoice', 'reopen_month',
+  'reopen_week', 'reverse_voucher', 'send_invoice_reminder', 'send_amelding', 'send_chat_message', 'set_month_payout', 'submit_expense', 'transition_offer_to_order', 'unapprove_expense', 'update_customers', 'update_department',
+  'update_expense', 'update_suppliers', 'update_voucher', 'upload_expense_receipt', 'withdraw_expense', 'create_bank_match', 'delete_bank_match', 'close_bank_reconciliation_period', 'start_bank_reconciliation_period',
+  'add_reconciliation_comment', 'resolve_discrepancy', 'create_vat_return_draft', 'order_taxcards', 'add_company_holidays', 'delete_company_holidays', 'create_accounting_dimension', 'update_accounting_dimension',
+  'execute_project_order_line', 'execute_holiday_request', 'execute_offer', 'set_employee_roles', 'set_employee_access', 'manage_voucher_inbox_item', 'send_voucher_to_ledger', 'post_bank_adjustments', 'correct_vat_postings',
+  'update_result_budget', 'execute_wage_type_registration', 'delete_wage_type_registration', 'update_expense_line', 'remove_expense_line', 'update_mileage_line', 'update_per_diem_line', 'convert_expense', 'change_posting_dimensions',
+  'create_expense_voucher', 'approve_subscription_invoice', 'execute_salary_lines',
+];
+/** Tripletex's 173 tools under a choice, each as it stands: those that run without asking you, by their mark, and how some stand otherwise. */
+function tripletexTools(choice: ServiceTools['choice'], stands: Record<string, Partial<ServiceToolData>> = {}, more: Partial<ServiceTools> = {}): ServiceTools {
+  const said = (name: string) => tripletexSaid[name] ?? `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, ' ')}`;
+  const covered = (onlyReads: boolean) => choice === 'everything' || (choice === 'reads' && onlyReads);
+  return toolsOf(choice, [
+    ...tripletexReads.map((name) => tool(name, true, said(name), { runs: covered(true) ? 'reads' : null, ...stands[name] })),
+    ...tripletexChanges.map((name) => tool(name, false, said(name), { runs: covered(false) ? 'changes' : null, ...stands[name] })),
+  ], { leftOut: 2, ...more });
+}
+const takenBack = { runs: null, apart: true } as const;
+const allowedApart = { runs: 'changes', apart: true } as const;
+const changedSince = { runs: null, why: 'changed', fingerprint: 'changed' } as const;
+
+// Tripletex under What only reads, with two that only read taken back and three that change something allowed.
+export const tripletexReading = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, execute_hour_registration: allowedApart, clock_in: allowedApart, clock_out: allowedApart,
+});
+// The same under Nothing, and under Everything with two taken back.
+export const tripletexNothing = tripletexTools('nothing');
+export const tripletexEverything = tripletexTools('everything', { send_invoice: takenBack, delete_voucher: takenBack });
+// With what Tripletex adds or changes later let in: what it added and changed in the last 30 days, each as it lists it now.
+export const tripletexLaterOn = tripletexTools('reads', { get_my_payslip: takenBack, search_my_payslips: takenBack }, {
+  later: true,
+  noticed: [
+    { name: 'get_time_utilisation', what: 'added', at: '2026-12-12T14:20:00+01:00' },
+    { name: 'get_supplier_invoice', what: 'changed', at: '2026-12-12T14:20:00+01:00' },
+    { name: 'search_ledger_postings', what: 'changed', at: '2026-12-09T08:05:00+01:00' },
+    { name: 'list_open_timesheets', what: 'added', at: '2026-12-02T10:40:00+01:00' },
+    { name: 'get_invoice', what: 'changed', at: '2026-11-30T16:12:00+01:00' },
+    { name: 'get_customer', what: 'changed', at: '2026-11-27T09:30:00+01:00' },
+    { name: 'search_projects', what: 'changed', at: '2026-11-21T11:00:00+01:00' },
+  ],
+});
+// Tripletex changed four tools Ana allowed, and get_reconciliation_pdf lost its only-reads mark.
+export const tripletexChanged = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, get_supplier_invoice: changedSince, search_ledger_postings: changedSince,
+  execute_hour_registration: changedSince, clock_in: changedSince, get_reconciliation_pdf: { onlyReads: false, runs: null, why: 'unmarked', fingerprint: 'changed' },
+});
+// Tripletex added two tools What only reads covers, and changed four Ana allowed.
+export const tripletexAdded = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, get_time_utilisation: { runs: null, why: 'added' }, list_open_timesheets: { runs: null, why: 'added' },
+  get_supplier_invoice: changedSince, search_ledger_postings: changedSince, execute_hour_registration: changedSince, clock_in: changedSince,
+});
+// Before Ana first chose, as #221 left her: 30 tools that only read allowed one by one, so the choice that fits is Nothing, with them set apart.
+export const tripletexBeforeChoosing = tripletexTools('nothing', Object.fromEntries(tripletexReads.slice(0, 30).map((name) => [name, { runs: 'reads', apart: true } as const])), { chosen: false });
+// A server that marks none of its 14 tools as only reading.
+export const unmarkedServiceTools: ServiceTools = toolsOf('nothing', [
+  'search_pages', 'get_page', 'list_spaces', 'get_space', 'list_recent', 'get_attachment', 'list_comments', 'create_page', 'update_page', 'move_page', 'archive_page', 'add_comment', 'add_label', 'remove_label',
+].map((name) => tool(name, false, `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, ' ')} in the wiki`)));
 
 // Homing's list, as a Homing set up for Microsoft 365, Slack and GitHub lists it: every service not held back.
 type ListedFile = (typeof listingFile.entries)[number] & { native?: string; heldBack?: string; mcp?: string; regions?: { mcp: string }[] };
@@ -1393,13 +1495,19 @@ export const manyConversations = byName([
   ).map((name, at) => ({ conversation: `D08${at}`, name, listed: false })),
 ]);
 
-// Acme's Slack, which reads her messages in Acme and Website.
+// Acme's Slack, which reads her messages in Acme and Website, signed in with the app she set up and offers to Acme's members.
 export const sampleSlackPage: ConnectionPageData = page(
   sampleYours.connections[1],
   [usedFor('acme', ['chat']), usedFor('website', ['chat'])],
   [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: [{ conversation: 'C07HR', name: '#acme-hr', by: 'Claude', at: '2026-11-18T09:12:00Z' }, { conversation: 'D07BEN', name: 'Ben Moe', by: null, at: '2026-11-20T16:40:00Z' }], done: [] }],
-  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' } },
+  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' }, app: { mine: true, by: null, offered: 'Acme' } },
 );
+
+// The same Slack, signed in with the app Cara set up for acme.slack.com and offers to Acme's members.
+export const sampleOfferedSlackPage: ConnectionPageData = { ...sampleSlackPage, app: { mine: false, by: 'Cara Lund', offered: 'Acme' } };
+
+// The same Slack, once the app it was connected with is gone.
+export const sampleNoAppSlackPage: ConnectionPageData = { ...sampleSlackPage, app: null };
 
 // Acme's Linear, through Linear's own server, in Acme and Website.
 export const sampleServicePage: ConnectionPageData = page(
@@ -1407,6 +1515,17 @@ export const sampleServicePage: ConnectionPageData = page(
   [usedFor('acme', ['service']), usedFor('website', ['service'])],
   [{ kind: 'service', via: 'service-acme', allowed: true, reading: null, neverRead: null, done: [] }],
   { server: 'mcp.linear.app/mcp' },
+);
+
+// Acme's Linear, just connected and used in Acme.
+export const sampleNewServicePage: ConnectionPageData = { ...sampleServicePage, connectedAt: '2026-12-15T10:05:00+01:00', spaces: [usedFor('acme', ['service'])] };
+
+// Acme's Tripletex, through Tripletex's own server, in Acme and Website.
+export const sampleTripletexPage: ConnectionPageData = page(
+  { ...manyYours.connections.find((one) => one.entry?.id === 'tripletex')!, address: 'mcp.tripletex.no' },
+  [usedFor('acme', ['service']), usedFor('website', ['service'])],
+  [{ kind: 'service', via: 'service-tripletex', allowed: true, reading: null, neverRead: null, done: [] }],
+  { server: 'mcp.tripletex.no' },
 );
 
 // A wiki Ana connected by the address of its MCP server, which isn't in Homing's list.
