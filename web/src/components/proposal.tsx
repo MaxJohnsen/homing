@@ -3,15 +3,17 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { CircleCheck, CircleSlash, Clock, Send } from 'lucide-react';
 import { cn } from 'cn';
-import { Fragment, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { AlreadyApplies } from '@/components/already-applies';
+import { emailView } from '@/components/email-send';
+import { eventView } from '@/components/event-send';
 import { OnlyYou } from '@/components/only-you';
 import { ProposedChange } from '@/components/proposed-change';
 import { RuleReach } from '@/components/rule-reach';
 import { parentOf, SpaceFields, type SpaceDraft } from '@/components/space-fields';
-import { Avatar, dateOf, focusRing } from '@/components/screen';
+import { Avatar, dateOf } from '@/components/screen';
 import { restsOn } from '@/lib/knowledge';
-import { placeOf, precedenceOf, type IncludeData, type MoveData, type MovedRule, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type EmailSendData, type EventSendData, type Recipient, type RunData, type SendData, type TaskShareData } from '@/lib/proposals';
+import { placeOf, precedenceOf, type IncludeData, type MoveData, type MovedRule, type PlanData, type PlanStepData, type ProposalData, type PublicationData, type RunData, type SendData, type TaskShareData } from '@/lib/proposals';
 
 /**
  * The exact change an assistant proposed, as the decision page and the card show it: a new rule
@@ -46,7 +48,7 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
     );
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
-  if (action === 'send') return proposal.send ? (proposal.send.what === 'email' ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : <EventSendDetails send={proposal.send} assistant={proposal.assistant} />) : null;
+  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} /> : null;
   if (action === 'run') return proposal.run ? <RunDetails run={proposal.run} assistant={proposal.assistant} /> : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
@@ -108,7 +110,7 @@ export function SettledChange({ proposal }: { proposal: ProposalData }) {
     );
   }
   if (action === 'members') return member && <Who member={member} settled />;
-  if (action === 'send') return proposal.send && (proposal.send.what === 'email' ? <EmailShown send={proposal.send} settled /> : <EventShown send={proposal.send} settled />);
+  if (action === 'send') return proposal.send && <SendShown send={proposal.send} settled />;
   if (action === 'run') return proposal.run && <RunShown run={proposal.run} settled />;
   if (action === 'publish') return proposal.publication && <ProposedChange kind="preference" label={`On ${proposal.publication.page}`} text={proposal.publication.text} settled />;
   if (action === 'task') return proposal.task && <ProposedChange kind="preference" label="Task" text={proposal.task.title} settled />;
@@ -609,115 +611,39 @@ function Who({ member, settled = false }: { member: NonNullable<ProposalData['me
 }
 
 /**
- * An email waiting for you to send it: who gets it, every one by their full address, since a name
- * can say anything, those outside the account's organization marked, then exactly what they'll read, and
- * that it's in your Drafts. One changed, deleted or sent in Outlook since says so, and can only be
- * declined.
+ * How the card and the page show something to send of one kind, such as an email or what goes from
+ * your calendar: who wants it as what, exactly what goes and what's left to do; what goes alone,
+ * greyed once it's decided; and the question its decision asks. What every send shares shows only
+ * these, so it names no system.
  */
-function SendDetails({ send, assistant }: { send: EmailSendData; assistant: string }) {
-  const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
-  return (
-    <>
-      <p className="text-base">{assistant} wrote it for you as {what}.</p>
-      <EmailShown send={send} />
-      {send.problem ? (
-        <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          It’s in your Drafts too.{' '}
-          {send.link && (
-            <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-              Open it in Outlook
-            </a>
-          )}
-        </p>
-      )}
-    </>
-  );
+export interface SendView<Send extends SendData> {
+  Details(props: { send: Send; assistant: string }): ReactNode;
+  Shown(props: { send: Send; settled?: boolean }): ReactNode;
+  Question(props: { send: Send }): ReactNode;
+}
+
+/** How the card and the page show what waits to be sent, by what it is. */
+const sendViewOf = (send: SendData) => (send.what === 'email' ? emailView : eventView) as SendView<SendData>;
+
+/** Something to send, as its kind shows it: who wants it as what, exactly what goes, and what's left to do. */
+function SendDetails({ send, assistant }: { send: SendData; assistant: string }) {
+  const { Details } = sendViewOf(send);
+  return <Details send={send} assistant={assistant} />;
+}
+
+/** Something to send as it would go, or went, greyed once it's decided, as its kind shows it. */
+function SendShown({ send, settled }: { send: SendData; settled?: boolean }) {
+  const { Shown } = sendViewOf(send);
+  return <Shown send={send} settled={settled} />;
 }
 
 /**
- * An email as it would go, or went, greyed once it's decided: its recipients, then its subject and
- * text, set apart, with what it quotes and takes along. Every name, address, subject and file name
- * from outside is isolated, so none can turn the text around it.
- */
-function EmailShown({ send, settled = false }: { send: EmailSendData; settled?: boolean }) {
-  const lists = [['To', send.to], ['Cc', send.cc], ['Bcc', send.bcc]] as const;
-  const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
-  const { quoting } = send;
-  return (
-    <div className="flex flex-col gap-3">
-      <dl className="flex flex-col gap-2">
-        <div className="flex gap-3">
-          <dt className="w-10 shrink-0 text-sm text-muted-foreground">From</dt>
-          <dd className="min-w-0 text-base break-words"><bdi>{send.from}</bdi></dd>
-        </div>
-        {lists.filter(([, people]) => people.length > 0).map(([name, people]) => (
-          <div key={name} className="flex gap-3">
-            <dt className="w-10 shrink-0 text-sm text-muted-foreground">{name}</dt>
-            <dd className="min-w-0">
-              <ul className="flex flex-col gap-1">
-                {people.map((person, index) => <RecipientLine key={index} person={person} label={label} />)}
-              </ul>
-            </dd>
-          </div>
-        ))}
-      </dl>
-      <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
-        <figcaption className="text-sm text-muted-foreground">Subject</figcaption>
-        <p className="text-base font-semibold break-words">{send.subject ? <bdi>{send.subject}</bdi> : '(no subject)'}</p>
-        {send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>}
-        {quoting && (
-          <p className="mt-2 text-sm text-muted-foreground">
-            Below it, the thread it {send.kind === 'forward' ? 'forwards' : 'answers'}, starting with{' '}
-            {quoting.from ? <><bdi>{quoting.from.name ?? quoting.from.address}</bdi>’s email</> : 'the email'}
-            {quoting.at && ` of ${dateOf(quoting.at)}`}
-            {quoting.subject && <>, “<bdi>{quoting.subject}</bdi>”</>}.
-          </p>
-        )}
-        {send.attachments.length > 0 && (
-          <p className="text-sm text-muted-foreground">
-            It takes along {inList(takesAlong(send.attachments))}.
-          </p>
-        )}
-      </figure>
-    </div>
-  );
-}
-
-/**
- * What an email takes along, as the card says it: each file by its name, isolated, or without one,
- * what it is, then how many images are in its text, never their names, which Outlook makes up.
- */
-function takesAlong(attachments: EmailSendData['attachments']): ReactNode[] {
-  const files = attachments.filter((one) => !one.inline).map((one, index) => (one.name ? <bdi key={index}>{one.name}</bdi> : 'a file without a name'));
-  const images = attachments.filter((one) => one.inline).length;
-  return images ? [...files, images === 1 ? 'an image in the text' : `${images} images in the text`] : files;
-}
-
-/** "a, b and c", of parts that may be elements. */
-function inList(parts: ReactNode[]): ReactNode {
-  return parts.map((part, index) => (
-    <Fragment key={index}>
-      {index === 0 ? '' : index === parts.length - 1 ? ' and ' : ', '}
-      {part}
-    </Fragment>
-  ));
-}
-
-/**
- * The question a decision asks about what waits to be sent, every address in it isolated, and an
- * organizer by address, since a name can say anything: "Send this email from ana.berg@acme.no?",
- * "Decline this invitation from gunnar@northwind.no?"
+ * The question a decision asks about what waits to be sent, as its kind asks it, every address in it
+ * isolated: "Send this email from ana.berg@acme.no?"
  */
 export function SendQuestion({ send }: { send: SendData }) {
-  if (send.what === 'email') return <>Send this email from <bdi>{send.from}</bdi>?</>;
-  if (send.what === 'invitation') return <>Send this invitation from <bdi>{send.from}</bdi>?</>;
-  // A change that leaves people out reaches them too, even when nobody's invited any more.
-  if (send.what === 'update') return send.removed.length ? <>Send this change to everyone it reaches?</> : <>Send this change to everyone invited?</>;
-  if (send.what === 'cancellation') return <>Send this cancellation to everyone invited?</>;
-  const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
-  return send.organizer?.address ? <>{answer} this invitation from <bdi>{send.organizer.address}</bdi>?</> : <>{answer} this invitation?</>;
+  const { Question } = sendViewOf(send);
+  return <Question send={send} />;
 }
 
 /** The question a decision asks about a call to one of your services: "Run save_issue in Acme’s Linear?" */
@@ -795,125 +721,6 @@ export function AllowFirst({ run, busy, onKeep, onAllow }: { run: RunData; busy:
         <Button variant="destructive" size="sm" disabled={busy} onClick={onAllow}>Allow it</Button>
       </div>
     </div>
-  );
-}
-
-/** What a change to a meeting changes, as the page says it. */
-const changesSaid: Record<EventSendData['changes'][number], string> = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' };
-
-/**
- * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
- * you organize, or your answer to an invitation. Then the event as it will be, everyone it reaches by
- * full address, those outside the account's organization marked, and the text that goes with it. One that
- * changed in Outlook since, or whose start passed, says so and can only be declined.
- */
-function EventSendDetails({ send, assistant }: { send: EventSendData; assistant: string }) {
-  const changes = send.changes.map((change) => changesSaid[change]);
-  const what =
-    send.what === 'invitation' ? 'an invitation to a new meeting'
-    : send.what === 'update' ? `a change to a meeting you organize${changes.length ? `: it changes ${changes.length === 1 ? changes[0] : `${changes.slice(0, -1).join(', ')} and ${changes.at(-1)}`}` : ''}`
-    : send.what === 'cancellation' ? 'cancelling a meeting you organize'
-    : 'your answer to an invitation';
-  return (
-    <>
-      <p className="text-base">{assistant} prepared it for you as {what}.</p>
-      <EventShown send={send} />
-      {send.problem ? (
-        <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
-      ) : (
-        send.link && (
-          <p className="text-sm text-muted-foreground">
-            <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-              Open it in Outlook
-            </a>
-          </p>
-        )
-      )}
-    </>
-  );
-}
-
-const dayAndTime = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-const timeAndZone = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-const wholeDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-
-/**
- * When an event is, in your own time zone: "Tue, Jan 5, 10:00 AM – 11:00 AM GMT+1", or for one all day,
- * its days as its calendar has them: "Fri, Jan 8, 2027 – Sun, Jan 10, 2027".
- */
-export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay' | 'days'>): string {
-  if (!event.start) return 'At a time Homing couldn’t read';
-  const [start, end] = [new Date(event.start), event.end ? new Date(event.end) : null];
-  if (event.allDay) {
-    // Its days as its own time zone has them, or without them, the nearest midnights in UTC.
-    const dayLength = 24 * 60 * 60 * 1000;
-    const first = event.days ? new Date(`${event.days.first}T00:00:00Z`) : new Date(Math.round(start.getTime() / dayLength) * dayLength);
-    const last = event.days ? new Date(first.getTime() + (event.days.count - 1) * dayLength) : end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
-    return last > first ? `${wholeDay.format(first)} – ${wholeDay.format(last)}, all day` : `${wholeDay.format(first)}, all day`;
-  }
-  if (!end) return dayAndTime.format(start);
-  const sameDay = start.toDateString() === end.toDateString();
-  return sameDay ? `${dayAndTime.format(start)} – ${timeAndZone.format(end)}` : `${dayAndTime.format(start)} – ${dayAndTime.format(end)} ${timeAndZone.formatToParts(end).find((part) => part.type === 'timeZoneName')?.value ?? ''}`.trim();
-}
-
-/**
- * An event as it would go, or went, greyed once it's decided: when, where, its rooms, its Teams link
- * and who it reaches, those a change no longer invites among them, then its subject and the text that
- * goes with it, set apart. Every name, address, subject and place from outside is isolated, so none
- * can turn the text around it.
- */
-function EventShown({ send, settled = false }: { send: EventSendData; settled?: boolean }) {
-  const label = send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`;
-  const row = (label: string, value: ReactNode) => (
-    <div key={label} className="flex gap-3">
-      <dt className="w-16 shrink-0 text-sm text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 text-base break-words">{value}</dd>
-    </div>
-  );
-  const people = (list: Recipient[]) => (
-    <ul className="flex flex-col gap-1">
-      {list.map((person, index) => <RecipientLine key={index} person={person} label={label} />)}
-    </ul>
-  );
-  return (
-    <div className="flex flex-col gap-3">
-      <dl className="flex flex-col gap-2">
-        {row('From', <bdi>{send.from}</bdi>)}
-        {send.what === 'answer' && send.organizer && row('To', people([send.organizer]))}
-        {row('When', eventWhen(send))}
-        {send.where && row('Where', <bdi>{send.where}</bdi>)}
-        {send.rooms.length > 0 && row(send.rooms.length === 1 ? 'Room' : 'Rooms', people(send.rooms))}
-        {row('Teams', send.teams ? 'With a Teams link' : 'No Teams link')}
-        {send.attendees.length > 0 && row(send.what === 'invitation' ? 'To' : 'Invited', people(send.attendees))}
-        {send.optional.length > 0 && row('Optional', people(send.optional))}
-        {send.removed.length > 0 &&
-          row(
-            'No longer invited',
-            <div className="flex flex-col gap-1">
-              {people(send.removed)}
-              <p className="text-sm text-muted-foreground">They’re told it’s cancelled for them.</p>
-            </div>,
-          )}
-      </dl>
-      <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
-        <figcaption className="text-sm text-muted-foreground">Subject</figcaption>
-        <p className="text-base font-semibold break-words">{send.subject ? <bdi>{send.subject}</bdi> : '(no subject)'}</p>
-        {send.text && <p className="mt-2 text-sm text-muted-foreground">{send.what === 'answer' ? 'Your message to its organizer' : send.what === 'cancellation' ? 'Your message to everyone invited' : 'Its text'}</p>}
-        {send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>}
-      </figure>
-    </div>
-  );
-}
-
-/** Someone an email goes to: their full address, with their name when it says more, each isolated, and a label when they're outside. */
-function RecipientLine({ person, label }: { person: Recipient; label: string }) {
-  const named = person.name && person.name !== person.address;
-  return (
-    <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-base break-words">
-      {named && <bdi>{person.name}</bdi>}
-      <span className={cn(named && 'text-muted-foreground')}>{named ? <>&lt;<bdi>{person.address}</bdi>&gt;</> : <bdi>{person.address}</bdi>}</span>
-      {person.outside && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-semibold whitespace-nowrap">{label}</span>}
-    </li>
   );
 }
 
