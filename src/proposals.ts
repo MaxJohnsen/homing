@@ -6,7 +6,7 @@ import { archivePage, archivesSeen, current, itemColumns, publicationOf, publish
 import { readSkill } from './skills.ts';
 import { emailAsked, emailSorts, emailWords, type EmailCard, type OutgoingMail } from './mail.ts';
 import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent } from './calendar.ts';
-import { messageAsked, messageSorts, messageWords, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
+import { messageAsked, messageSorts, messageWords, placesOf, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
 import type { SendAsked, SendWords, Since, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { placeById, runsAtOnce } from './places.ts';
@@ -112,6 +112,10 @@ export interface Proposal {
   draft: Unsent | null;
   /** For what waits as a draft, when Homing first found its draft missing, until it finds it again or ends it. */
   missingSince: Date | null;
+  /** For a kind whose owner changes it on the card, such as a message: the text they set there as they sent it, when it's another than was proposed. */
+  revised: string | null;
+  /** For something to send that waited: the newer one for the same place that withdrew it. */
+  replacedBy: string | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -325,14 +329,37 @@ export interface Place {
  * Proposes sending what others would get from one of the person's places, for them to approve (spec
  * §6): an email its draft holds, in the mailbox the draft is in, an invitation, a change or
  * cancellation, or an answer, from their calendar, or a message in their chat. Never a request: only
- * they send from their own places.
+ * they send from their own places. Two messages never wait for one place: a new one for the same
+ * thread, the same conversation outside threads, or the same someone, withdraws the one that waits
+ * there, which then says what replaced it, so a card drawn before sends nothing. With the ids of
+ * those it replaced.
  */
 export async function proposeSend(
   s: Session,
   input: { spaceId: string; placeId: string; waits?: number } & ({ mail: OutgoingMail } | { event: OutgoingEvent } | { message: OutgoingMessage }),
-): Promise<Proposal> {
+): Promise<Proposal & { replaced: string[] }> {
   const change = 'mail' in input ? { mail: input.mail } : 'event' in input ? { event: input.event } : { message: input.message };
-  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null, waits: input.waits });
+  // One proposal for the place at a time, so two made at once can't both wait for one place.
+  if ('message' in input) await s.tx`select pg_advisory_xact_lock(hashtextextended(${`homing.replace ${input.placeId}`}, 0))`;
+  const proposal = await insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null, waits: input.waits });
+  return { ...proposal, replaced: 'message' in input ? await replaceWaiting(s, proposal, input.message) : [] };
+}
+
+/**
+ * Withdraws the person's messages that wait for the same place as a new one, from the same chat, as
+ * replaced by it, and gives their ids. One being sent, or decided, isn't waiting any more.
+ */
+async function replaceWaiting(s: Session, proposal: Proposal, message: OutgoingMessage): Promise<string[]> {
+  const places = new Set(placesOf(message));
+  const waiting = await s.tx<{ id: string; message: OutgoingMessage }[]>`
+    select id, change -> 'message' as message from proposals
+    where private_to = ${proposal.privateTo}::uuid and place_id = ${proposal.placeId}::uuid and action = 'send' and change ? 'message'
+      and state = 'open' and expires_at > now() and id <> ${proposal.id}::uuid
+    for update
+  `;
+  const replaced = waiting.filter((one) => placesOf(one.message).some((place) => places.has(place))).map((one) => one.id);
+  if (replaced.length) await s.tx`update proposals set state = 'withdrawn', replaced_by = ${proposal.id}::uuid where id in ${s.tx(replaced)}`;
+  return replaced;
 }
 
 /** What a send proposal holds, with what approving it is checked against: an email's draft, what goes from a calendar, or a message. */
@@ -2153,8 +2180,9 @@ export function proposalData(proposal: ProposalView) {
 
 /**
  * Something to send as its card and page show it: what goes, in its kind's words, and once
- * approved, how it ended. While it waits, why it can't be sent any more, if it can't, and what
- * approving checks it against.
+ * approved, how it ended, and the text the person set, if they changed it. While it waits, why it
+ * can't be sent any more, if it can't, and what approving checks it against. One withdrawn for a
+ * newer one for the same place says which.
  */
 function sendData(proposal: Proposal) {
   const outgoing = outgoingOf(proposal.change);
@@ -2169,6 +2197,10 @@ function sendData(proposal: Proposal) {
     shown: outgoing.held.shown,
     // What others wrote where it goes since it was proposed, for a kind that says it, while it waits.
     ...(since && { since }),
+    // The text the person set on the card as they sent it, for a kind they change there.
+    ...(proposal.revised !== null && { revised: proposal.revised }),
+    // Withdrawn as a newer one for the same place replaced it: that one, the person's own too.
+    ...(proposal.replacedBy !== null && { replaced: proposal.replacedBy }),
   };
 }
 
@@ -2271,7 +2303,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since, answer,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since, answer, revised, replaced_by,
     -- A tool's service, by the person's name for it, while they can see its place.
     (select x.name from places x where x.id = proposals.place_id and proposals.action = 'run tool') as service,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.

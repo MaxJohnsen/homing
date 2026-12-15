@@ -14,10 +14,10 @@ export type ShareSet = { in: string | null; closed: boolean; rules: 'keep' | 'sh
 
 /**
  * Approves or rejects, keeping a new rule to its space if asked, creating a suggested space as the
- * person set it, or for a tool to run, letting it run at once from now on too. Resolves to what to
- * show, if anything, and which field it's about.
+ * person set it, for a tool to run, letting it run at once from now on too, or for a message, sending
+ * the text as the person set it. Resolves to what to show, if anything, and which field it's about.
  */
-export type Decide = (approve: boolean, onlyHere: boolean, space?: SpaceSet, share?: ShareSet, always?: boolean) => Promise<string | { field?: string; message: string } | undefined>;
+export type Decide = (approve: boolean, onlyHere: boolean, space?: SpaceSet, share?: ShareSet, always?: boolean, text?: string) => Promise<string | { field?: string; message: string } | undefined>;
 
 /**
  * The decision an assistant links to, where the person decides a change it proposed. It opens inside
@@ -44,6 +44,8 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
   const outcome = outcomeOf(proposal);
   const [choice, setChoice] = useState<ShareChoice>(firstChoice);
   const [allowing, setAllowing] = useState(initiallyAllowing);
+  // A message's text as you change it, once you chose Change.
+  const [text, setText] = useState<string>();
   const buttons = proposal.conversion
     ? { approve: shareButton(proposal.space, choice, proposal.conversion), reject: 'Keep it only mine' }
     : buttonsOf(action, sending, proposal.member?.change, placeOf(proposal), proposal.plan ? changesIn(proposal.plan) : 0);
@@ -55,7 +57,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
   const choose = async (approve: boolean, always = false) => {
     if (!decide) return;
     setBusy(true);
-    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal.conversion ? shareOf(choice, proposal.conversion) : undefined, always);
+    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal.conversion ? shareOf(choice, proposal.conversion) : undefined, always, approve ? text : undefined);
     setProblem(typeof answer === 'string' ? { message: answer } : answer);
     setAllowing(false);
     setBusy(false);
@@ -90,6 +92,11 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
               idPrefix="page"
               share={choice}
               onShareChange={setChoice}
+              text={text}
+              onTextChange={(next) => {
+                setText(next);
+                setProblem(undefined);
+              }}
             />
             {/* A long button, such as one naming a space, takes a line of its own, still above the other. */}
             {allowing && proposal.run ? (
@@ -112,7 +119,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
               </div>
             )}
             {/* Why a send can't go is said once, above the buttons, where it stays. */}
-            {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
+            {problem && problem.field !== 'name' && problem.field !== 'text' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
             {/* Someone who can't be added, or a move that changed, is only declined, so there's no approving to explain. */}
             {!(declineOnly && (action === 'members' || action === 'move')) && <p className="text-sm text-muted-foreground">
               {proposal.plan
@@ -207,6 +214,12 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
             {proposal.plan && proposal.state === 'approved' && proposal.plan.spaceId && (
               <Link href={`/spaces/${proposal.plan.spaceId}`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
                 Open {proposal.plan.space}
+              </Link>
+            )}
+            {/* The new one is yours too, so it opens here. */}
+            {proposal.send?.replaced && (
+              <Link href={`/proposals/${proposal.send.replaced}`} className={cn('w-fit rounded-sm text-base font-semibold text-primary-ink hover:underline', focusRing)}>
+                Open the new one
               </Link>
             )}
             {suggestion?.created && (

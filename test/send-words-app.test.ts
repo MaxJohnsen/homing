@@ -179,6 +179,28 @@ test('a send missing or taken over that its kind has no words for reads plainly,
   await claude.close();
 });
 
+test('an email and an invitation can’t be changed on the card or the page: their owner changes them in Outlook, and a text sent with them sends nothing', async () => {
+  const { ana, acme, account, calendar, email, claude } = await world();
+  const reply = proposalIn((await claude.call('act', { action: 'mail.reply', input: { email, text: 'Agreed.' } })).text)!;
+  const invitation = await as(ana, async (s) => (await proposeSend(s, {
+    spaceId: acme,
+    placeId: calendar,
+    event: {
+      what: 'invitation', from: account.address, personal: false, event: null, shown: 'fingerprint', subject: 'Workshop planning', start: '2027-01-12T08:00:00.000Z', end: '2027-01-12T09:00:00.000Z',
+      allDay: false, days: null, zone: 'UTC', iana: 'UTC', where: null, teams: false, organizer: null, attendees: [gunnar], optional: [], rooms: [], removed: [], text: '', change: null, answer: null, link: null,
+    },
+  })).id);
+  for (const id of [reply, invitation]) {
+    const { send } = ((await claude.client.callTool({ name: 'approval', arguments: { proposal: id } })).structuredContent as { proposal: { send: { shown: string } } }).proposal;
+    const onCard = await claude.client.callTool({ name: 'decide', arguments: { proposal: id, approve: true, shown: send.shown, text: 'Changed here.' } });
+    assert.ok(onCard.isError && onCard.content.some((block) => block.type === 'text' && block.text === 'This can’t be changed here, so nothing was sent.'), JSON.stringify(onCard.content));
+    const onPage = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: send.shown, text: 'Changed here.' });
+    assert.deepEqual([onPage.status, (onPage.body as { message: string }).message], [409, 'This can’t be changed here, so nothing was sent.']);
+    assert.deepEqual((await admin<{ state: string; outcome: string | null; revised: string | null }[]>`select state, outcome, revised from proposals where id = ${id}`)[0], { state: 'open', outcome: null, revised: null });
+  }
+  await claude.close();
+});
+
 test('a send that holds no kind Homing knows reads as a plain line, and never fails `read` or `context`', async () => {
   const { ana, acme, account, calendar, claude } = await world();
   const id = await as(ana, async (s) => (await proposeSend(s, {

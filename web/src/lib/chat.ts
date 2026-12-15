@@ -31,6 +31,8 @@ export interface MessageSendData extends Sending {
   /** For a message to someone by their name: who, their full name where it's another, their title, whether they're from another organization, and whether it starts your first conversation with them. */
   person: { name: string; full: string | null; title: string | null; external: boolean; starts: boolean } | null;
   text: string;
+  /** Once you sent it: the text you set on the card or the page, when you changed it. */
+  revised?: string;
   /** Once it ended because you wrote there yourself (sent), or the message it answers was changed (kept) or deleted (gone); null otherwise. */
   draft: 'sent' | 'kept' | 'gone' | null;
   /** While it waits: what others wrote there since it was proposed, as Homing last looked, how many, at least, and the newest, by who and when. */

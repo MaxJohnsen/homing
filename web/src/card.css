@@ -23,6 +23,7 @@
 @source "./components/ui/input.tsx";
 @source "./components/ui/label.tsx";
 @source "./components/ui/separator.tsx";
+@source "./components/ui/textarea.tsx";
 @source "./components/wordmark.tsx";
 @source "./host.ts";
 @source "./lib/calendar.ts";

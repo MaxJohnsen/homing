@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Wordmark } from '@/components/wordmark';
 import { demoHosts, hostBackground } from '@/demo-hosts';
 import type { ProposalData } from '@/lib/proposals';
-import { answeredMessageProposal, changedMessageProposal, expiredMessageProposal, sinceMessageProposal, channelMessageProposal, messageProposal, refusedMessageProposal, sentMessageProposal, unclearMessageProposal, archiveProposal, blockedPlanProposal, changedRunProposal, changedSendProposal, convertProposal, declinedRunProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, ranProposal, readsRunProposal, requestProposal, runProposal, sendProposal, suggestedSpace, taskProposal, updateProposal, changedMoveProposal, moveProposal, directMessageProposal } from '@/sample';
-type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'run' | 'run-reads' | 'run-allow' | 'run-ran' | 'run-declined' | 'run-changed' | 'done' | 'refused' | 'move' | 'move-changed' | 'message' | 'message-channel' | 'message-sent' | 'message-refused' | 'message-unclear' | 'message-since' | 'message-answered' | 'message-changed' | 'message-expired' | 'message-direct';
+import { replacedMessageProposal, sampleTextRefused, answeredMessageProposal, changedMessageProposal, expiredMessageProposal, sinceMessageProposal, channelMessageProposal, messageProposal, refusedMessageProposal, sentMessageProposal, unclearMessageProposal, archiveProposal, blockedPlanProposal, changedRunProposal, changedSendProposal, convertProposal, declinedRunProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, ranProposal, readsRunProposal, requestProposal, runProposal, sendProposal, suggestedSpace, taskProposal, updateProposal, changedMoveProposal, moveProposal, directMessageProposal } from '@/sample';
+type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'run' | 'run-reads' | 'run-allow' | 'run-ran' | 'run-declined' | 'run-changed' | 'done' | 'refused' | 'move' | 'move-changed' | 'message' | 'message-channel' | 'message-sent' | 'message-refused' | 'message-unclear' | 'message-since' | 'message-answered' | 'message-changed' | 'message-expired' | 'message-direct' | 'message-replaced';
 
 /** What each sample decides on. Done and refused decide nothing. */
 const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
@@ -42,6 +42,7 @@ const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
   'message-answered': answeredMessageProposal,
   'message-changed': changedMessageProposal,
   'message-expired': expiredMessageProposal,
+  'message-replaced': replacedMessageProposal,
 };
 
 /**
@@ -96,12 +97,16 @@ function Framed({ host, sample }: { host: string; sample?: Sample }) {
     let shown = sample && sample !== 'done' && sample !== 'refused' ? samples[sample] : proposal;
     const post = (message: Omit<Message, 'jsonrpc'>) => frame.current?.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*');
     const asked = (name: unknown, args: Record<string, unknown>) => {
-      if (name === 'approval') return { content: [], structuredContent: { proposal: shown } };
+      // One a newer one replaced opens that one, as Homing gives where.
+      if (name === 'approval') return { content: [], structuredContent: { proposal: shown, ...(shown.send?.replaced && { newer: `/proposals/${shown.send.replaced}` }) } };
       // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile, which made it Ana's.
       if (args.approve && sample === 'send-changed' && shown.state === 'open') {
         shown = changedSendProposal;
         return { isError: true, content: [{ type: 'text', text: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' }], structuredContent: { proposal: shown } };
       }
+      // A text changed so it can't go is refused under its field, as Homing does.
+      const refused = args.approve && typeof args.text === 'string' ? sampleTextRefused(args.text) : undefined;
+      if (refused) return { isError: true, content: [{ type: 'text', text: refused }], structuredContent: { proposal: shown, field: 'text' } };
       // Not sending an email moves its draft to Deleted Items, as Homing does, and running a tool runs it, allowing it from then on if asked.
       const sending = Boolean(shown.request && !shown.request.sent);
       const send = !args.approve && shown.send?.what === 'email' ? { send: { ...shown.send, draft: 'discarded' as const } } : {};

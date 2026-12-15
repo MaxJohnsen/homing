@@ -21,7 +21,7 @@ import { placeOf, precedenceOf, type IncludeData, type MoveData, type MovedRule,
  * with where it applies and the rules already there, a change with the rule now above its new
  * wording, or a removal with where it stops applying.
  */
-export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, onDraftChange, problem, disabled, idPrefix, share, onShareChange }: {
+export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, onDraftChange, problem, disabled, idPrefix, share, onShareChange, text, onTextChange }: {
   proposal: ProposalData;
   onlyHere: boolean;
   /** Left out where the reach is as asked, such as a request on its way to the admins. */
@@ -35,6 +35,9 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
   /** Sharing a space from the personal tree: where it goes and what becomes of its rules, as the person is setting them. */
   share?: ShareChoice;
   onShareChange?: (choice: ShareChoice) => void;
+  /** For something to send whose text you change here, such as a message: the text as you're setting it, once you chose Change, until Cancel. */
+  text?: string;
+  onTextChange?: (text: string | undefined) => void;
 }) {
   const { action, kind, rule, shared, personal, space } = proposal;
   if (action === 'convert') {
@@ -49,7 +52,10 @@ export function ProposalDetails({ proposal, onlyHere, onOnlyHereChange, draft, o
     );
   }
   if (action === 'plan') return proposal.plan ? <PlanDetails proposal={proposal} plan={proposal.plan} idPrefix={idPrefix} /> : null;
-  if (action === 'send') return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} expiresAt={proposal.expiresAt} /> : null;
+  if (action === 'send') {
+    const edit = onTextChange && { text, onChange: onTextChange, problem: problem?.field === 'text' ? problem.message : undefined, disabled };
+    return proposal.send ? <SendDetails send={proposal.send} assistant={proposal.assistant} expiresAt={proposal.expiresAt} edit={edit} /> : null;
+  }
   if (action === 'run') return proposal.run ? <RunDetails run={proposal.run} assistant={proposal.assistant} /> : null;
   if (action === 'members') return proposal.member ? <MemberChangeDetails proposal={proposal} member={proposal.member} /> : null;
   if (action === 'publish') return proposal.publication ? <PublishDetails proposal={proposal} publication={proposal.publication} /> : null;
@@ -618,18 +624,30 @@ function Who({ member, settled = false }: { member: NonNullable<ProposalData['me
  * send shares shows only these, so it names no system.
  */
 export interface SendView<Send extends SendData> {
-  Details(props: { send: Send; assistant: string; expiresAt?: string }): ReactNode;
+  Details(props: { send: Send; assistant: string; expiresAt?: string; edit?: TextEdit }): ReactNode;
   Shown(props: { send: Send; settled?: boolean }): ReactNode;
   Question(props: { send: Send }): ReactNode;
+}
+
+/**
+ * Changing the text of something to send before you send it, for a kind you change here, such as a
+ * message: the text as you're setting it, undefined until you chose Change and again after Cancel,
+ * why it can't go, if Homing said so, and whether it can be changed now.
+ */
+export interface TextEdit {
+  text: string | undefined;
+  onChange(text: string | undefined): void;
+  problem?: string;
+  disabled?: boolean;
 }
 
 /** How the card and the page show what waits to be sent, by what it is. */
 const sendViewOf = (send: SendData) => (send.what === 'email' ? emailView : send.what === 'message' ? messageView : eventView) as SendView<SendData>;
 
 /** Something to send, as its kind shows it: who wants it as what, exactly what goes, and what's left to do. */
-function SendDetails({ send, assistant, expiresAt }: { send: SendData; assistant: string; expiresAt?: string }) {
+function SendDetails({ send, assistant, expiresAt, edit }: { send: SendData; assistant: string; expiresAt?: string; edit?: TextEdit }) {
   const { Details } = sendViewOf(send);
-  return <Details send={send} assistant={assistant} expiresAt={expiresAt} />;
+  return <Details send={send} assistant={assistant} expiresAt={expiresAt} edit={edit} />;
 }
 
 /** Something to send as it would go, or went, greyed once it's decided, as its kind shows it. */

@@ -3193,6 +3193,38 @@ describe('a message to send through a chat', () => {
     await onlyAnas(id, false);
   });
 
+  test('Cara and Ben learn nothing of Ana’s message replaced, or of the text she changed it to, and neither can change or replace it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+
+    const first = /proposal:([0-9a-f-]{36})/.exec((await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, first.' } })).text)![1];
+    const id = /proposal:([0-9a-f-]{36})/.exec((await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, second.' } })).text)![1];
+    assert.equal((await admin<{ replacedBy: string }[]>`select replaced_by from proposals where id = ${first}`)[0].replacedBy, id);
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
+    // Neither changes what it says nor replaces it, through their assistant or as themselves: with row-level security no row of
+    // it is theirs, and without it, the triggers refuse them.
+    for (const who of [cara, ben]) {
+      for (const principal of [{ person: who.id }, { person: who.id, direct: true as const }, { person: who.id, agent: 'Claude' }]) {
+        const change = (sql: typeof db) => as(principal, (s) => s.tx`update proposals set revised = 'Not Thursday.' where id = ${id}`, sql);
+        const replace = (sql: typeof db) => as(principal, (s) => s.tx`update proposals set state = 'withdrawn', replaced_by = ${first} where id = ${id}`, sql);
+        assert.equal((await change(db)).count, 0);
+        assert.equal((await replace(db)).count, 0);
+        await assert.rejects(change(admin), refused);
+        await assert.rejects(replace(admin), refused);
+      }
+    }
+    // Ana changes it on her own page, and sends it once.
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown, text: 'Thursday works, as Ana wrote it.' });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.proposal.send.revised, 'Thursday works, as Ana wrote it.');
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+    for (const who of [cara, ben]) assert.equal((await who.browser.json(`/api/proposals/${id}`)).status, 404);
+  });
+
   test('Cara and Ben get the same answers before Ana’s message to Cara by her name starts a direct message, while it waits and after she sends it', async () => {
     const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
     const answersOf = async (who: Member, space: string, assistant: typeof claude) => [

@@ -234,8 +234,9 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
  * it goes from, by its address, and the system's own app, by its name, where the person finds it;
  * where it goes, by the system's ids for the conversation and for the thread it goes in, if any, and
  * as Homing words the conversation, with how many people are in it, where the system said; for a
- * message to someone by their name, who, and the conversation is null while they have none yet; the
- * message it answers, as Homing read it, if it answers one; its text, exactly as it goes; what
+ * message to someone by their name, who, and the conversation is null while they have none yet; for
+ * one in a direct message otherwise, the system's id for the other person there; the message it
+ * answers, as Homing read it, if it answers one; its text, exactly as it goes; what
  * sending it checks it against; when it was proposed; and the newest message where it goes then, by
  * the system's id, which tells what came there since, by the system's own clock: none in a direct
  * message there was none of yet, where everything came since. A message proposed before Homing kept
@@ -249,6 +250,7 @@ export interface OutgoingMessage {
   where: Conversation;
   people: number | null;
   person?: Addressee;
+  other?: string;
   answers: Answered | null;
   text: string;
   shown: string;
@@ -315,6 +317,29 @@ export function messageRefused(text: string, sent: string): { refused: string; r
     };
   }
   return undefined;
+}
+
+/**
+ * Why the text the person set on a message's card doesn't go, in words for them, by the same checks
+ * as the assistant's (messageRefused), or undefined when it does. Nothing is sent.
+ */
+export function messageRevised(text: string, sent: string): string | undefined {
+  if (!text.trim()) return 'There’s nothing to send: the text is empty. Nothing was sent.';
+  if (hides(text)) return 'The text has characters that hide or turn text around, so it could say something other than what you see. Type it again without them. Nothing was sent.';
+  if (sent.length > messageLength) return `The text is longer than one message: at most ${messageLength.toLocaleString('en-US')} characters, where &, < and > count as several. Make it shorter. Nothing was sent.`;
+  return undefined;
+}
+
+/**
+ * Where a message goes, as two messages for the same place share it (spec §6): its thread, or the
+ * conversation outside threads, and for one in a direct message outside threads, the other person
+ * there, whether it goes to them by their name, before or after they had a conversation, or answers
+ * them there. A new one for any of these replaces one that waits there.
+ */
+export function placesOf(message: OutgoingMessage): string[] {
+  const where = message.conversation === null ? [] : [message.thread === null ? message.conversation : `${message.conversation}/${message.thread}`];
+  const other = message.thread === null ? (message.person?.id ?? message.other) : undefined;
+  return other ? [...where, `@${other}`] : where;
 }
 
 /**

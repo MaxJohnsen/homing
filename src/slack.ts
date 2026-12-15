@@ -24,7 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import { stringify } from 'yaml';
-import { addresseeSaid, answerLands, chat, messageItem, messageRefused, messageWaits, neverReadConversation, openingOf, type Addressee, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
+import { addresseeSaid, answerLands, chat, messageItem, messageRefused, messageRevised, messageWaits, neverReadConversation, openingOf, type Addressee, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
 import type { Access, Action, Client, Connector, Grant, Item, NeverRead, Party, Sends, Sent, Since, Taken, Tokens } from './connectors.ts';
 import { oneLine, quoted } from './places.ts';
 import { stamped } from './times.ts';
@@ -218,6 +218,11 @@ export function slackConnector(site = 'https://slack.com'): Connector {
           personal: () => false,
           taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory), access.resource, held, sending, looked),
           check: async (access, held) => stillThere(await usingSlack(site, access, memory), held),
+          // Slack has no drafts Homing can write, so the person changes the text on the card, and it's checked as the assistant's was.
+          revise: (held, text) => {
+            const refused = messageRevised(text, escaped(text));
+            return refused ? { refused } : { ...held, text };
+          },
           send: async (access, held) => post(site, access, memory, held, looked, opened),
           went: async (access, held) => wentWhere(await usingSlack(site, access, memory), access.resource, held, opened),
           refusal: postRefusal,
@@ -1167,6 +1172,8 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
       thread,
       where: at,
       people: where.sort === 'channel' ? where.members : people.length + 1,
+      // In a direct message, the other person there, so one to them by their name goes to the same place.
+      ...(where.sort === 'direct message' && where.people[0] && { other: where.people[0] }),
       answers,
       text: asked.text,
       newest,

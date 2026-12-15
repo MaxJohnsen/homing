@@ -183,7 +183,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
         `Nothing has been posted: it waits for the user to send it \\(proposal:${id}\\) until [^.]+\\. Homing shows them the exact message in a card here, to send or not\\.`,
     ),
   );
-  assert.ok(answer.text.endsWith('Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again. It ends by itself if they write there first.'), answer.text);
+  assert.ok(answer.text.endsWith('Only they can send it, and they may change its text first, so never say it was sent, or what it said, until `read` shows it. To change it, write it again for the same place, which replaces it. It ends by itself if they write there first.'), answer.text);
   // Proposing asked Slack only what reading asks: nothing that writes.
   assert.equal(posts(), asked['chat.postMessage'] ?? 0);
   assert.deepEqual(Object.keys(slack.asked).filter((method) => (slack.asked[method] ?? 0) !== (asked[method] ?? 0)).filter((method) => !/^(conversations\.(history|replies|info)|users\.info)$/.test(method)), []);
@@ -419,14 +419,16 @@ test('over 4,000 characters as sent, a hidden character, and only spaces are ref
 test('an archived channel, one Ana left, a locked thread, a workspace that forbids posting and a missing permission each say so, and nothing is posted', async () => {
   const w = await world();
   const general = slack.channel(w.workspace, 'general', [w.people.ana, w.people.cara]);
+  const random = slack.channel(w.workspace, 'random', [w.people.ana, w.people.cara]);
+  slack.channel(w.workspace, 'notes', [w.people.ana, w.people.cara]);
   const cases: [string, Record<string, unknown>, () => void, string][] = [
     ['archived', { to: 'general', text: 'Archived.' }, () => slack.archive(general), 'The channel is archived.'],
-    ['left', { to: 'general', text: 'Left.' }, () => slack.leave(general, w.people.ana), 'You’re not in that channel any more.'],
+    ['left', { to: 'random', text: 'Left.' }, () => slack.leave(random, w.people.ana), 'You’re not in that channel any more.'],
     ['locked', { to: w.ref(`${w.channel}/${w.review}`), text: 'Locked.' }, () => slack.restrict(w.channel, 'restricted_action_thread_locked', w.review), 'The thread is locked.'],
     ['forbidden', { to: 'acme-launch', text: 'Forbidden.' }, () => slack.restrict(w.channel, 'restricted_action'), 'A setting of the workspace doesn’t let you post there.'],
-    ['missing scope', { to: 'acme-launch', text: 'Missing.' }, () => slack.refuse(w.workspace, 'chat.postMessage', 'missing_scope', { once: true }), 'Slack hasn’t allowed Homing to send as you: let Homing act for you in Connections, in Homing.'],
+    ['missing scope', { to: 'notes', text: 'Missing.' }, () => slack.refuse(w.workspace, 'chat.postMessage', 'missing_scope', { once: true }), 'Slack hasn’t allowed Homing to send as you: let Homing act for you in Connections, in Homing.'],
   ];
-  // Each proposed while it could go, and then Slack's side changed.
+  // Each proposed while it could go, each for a place of its own, since a new one replaces one that waits for the same place, and then Slack's side changed.
   const ids = [];
   for (const [, input] of cases) ids.push(await proposed(w, input));
   for (const [n, [what, , change, said]] of cases.entries()) {
@@ -816,12 +818,8 @@ describe('waiting a day, and ending once Ana answered', () => {
 
   test('only Homing, for Ana, ends one: never her assistant, Cara, or one that no longer waits', async () => {
     const w = await world();
-    const open = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Waits.' });
     const takeOver = (principal: Parameters<typeof as>[0], id: string) => as(principal, (s) => s.tx`update proposals set state = 'taken over', draft = 'sent' where id = ${id}`);
-    await assert.rejects(takeOver({ person: w.ana.id, agent: 'Claude' }, open), { message: 'only Homing, for the person it\'s for, ends a send they took over' });
-    assert.equal((await takeOver({ person: w.cara.id }, open)).count, 0);
-    assert.equal((await endedAs(open)).state, 'open');
-    // Approved and sending, sent, declined, withdrawn and expired: none ends so.
+    // Approved and sending, sent, declined, withdrawn and expired: none ends so. Each stops waiting before the next is proposed, which would replace it.
     const sending = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Sending.' });
     await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${sending}`);
     const sent = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Sent.' });
@@ -835,6 +833,10 @@ describe('waiting a day, and ending once Ana answered', () => {
     for (const id of [sending, sent, declined, withdrawn, expired]) {
       await assert.rejects(takeOver({ person: w.ana.id }, id), { message: 'only a send that waits is taken over, with what became of it' }, id);
     }
+    const open = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Waits.' });
+    await assert.rejects(takeOver({ person: w.ana.id, agent: 'Claude' }, open), { message: 'only Homing, for the person it\'s for, ends a send they took over' });
+    assert.equal((await takeOver({ person: w.cara.id }, open)).count, 0);
+    assert.equal((await endedAs(open)).state, 'open');
     // Homing, for her, does: once she wrote there.
     slack.post(w.channel, { user: w.people.ana, text: 'Done myself.', thread: w.review });
     assert.deepEqual(await refusedOnCard(w, open), { failed: true, text: wrote });
@@ -961,15 +963,18 @@ describe('waiting a day, and ending once Ana answered', () => {
         const dinner = slack.post(dm, { user: w.people.cara, text: 'Dinner too?' });
         // More than five pages after the messages it answers, before it was proposed.
         for (let n = 0; n < 520; n++) slack.post(dm, { user: w.people.cara, text: `Chatter ${n}.` });
-        const toSend = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
+        // Both answers go in the conversation, one place, so each waits on its own: a second would replace the first.
         const edited = await proposed(w, { to: w.ref(`${dm}/${dinner}`), text: 'Dinner works too.' });
         for (let n = 0; n < 101; n++) slack.post(dm, { user: w.people.cara, text: `Hello ${n}?` });
-        const card = (await w.claude.card('approval', { proposal: toSend })).proposal!;
+        const card = (await w.claude.card('approval', { proposal: edited })).proposal!;
         assert.deepEqual([card.state, card.send.since.count, card.send.since.more, card.send.since.latest.by.name], ['open', 100, true, 'Cara Lund']);
-        // Cara changes the message one answers, 600 messages back: that one ends, and the other doesn't.
+        // Cara changes the message it answers, 600 messages back: it ends.
         slack.edit(dm, dinner, 'Dinner on Saturday?');
         assert.deepEqual(await refusedOnCard(w, edited), { failed: true, text: changed });
         assert.deepEqual(await endedAs(edited), { state: 'taken over', draft: 'kept', outcome: null });
+        // The other, answering a message further back still, with more than a page since: Send reads on and sends it once.
+        const toSend = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
+        for (let n = 0; n < 101; n++) slack.post(dm, { user: w.people.cara, text: `Hello again ${n}?` });
         const before = posts();
         assert.equal((await sendOnCard(w, toSend)).proposal!.send.outcome, 'sent');
         assert.equal(posts(), before + 1);
@@ -1005,6 +1010,273 @@ describe('waiting a day, and ending once Ana answered', () => {
     assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
     assert.deepEqual(slack.asked, asked);
     assert.equal(posts(), asked['chat.postMessage'] ?? 0);
+    await w.claude.close();
+  });
+});
+
+// Issue #192, piece two, PR 4: Slack has no drafts Homing can write, so Ana changes the text on
+// Homing's own card, or its page, or the question in the conversation, and what she sends is what it
+// then says. Claude changes one by writing it again for the same place, which replaces the one that
+// waits there, so two never wait for one place.
+describe('changing it on the card, and replacing one that waits', () => {
+  /** Ana presses Send on the card, with what it showed her and the text as she set it. */
+  async function sendChanged(w: World, id: string, text: string): Promise<Card> {
+    const shown = (await w.claude.card('approval', { proposal: id })).proposal!;
+    return w.claude.card('decide', { proposal: id, approve: true, shown: shown.send.shown, text });
+  }
+
+  /** What the proposal keeps of the text Ana set. */
+  const revisedOf = async (id: string) => (await admin<{ revised: string | null }[]>`select revised from proposals where id = ${id}`)[0].revised;
+
+  test('Ana changes a word on the card and presses Send, the message in Slack has her word, and `read` tells Claude she changed it', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara, the 19th works for me.' });
+    const before = posts();
+    const sent = await sendChanged(w, id, 'Thanks Cara, the 19th suits me.');
+    assert.ok(!sent.failed, sent.text);
+    assert.equal(sent.proposal!.send.outcome, 'sent');
+    // The card shows what went, and what was proposed stays as it was.
+    assert.deepEqual([sent.proposal!.send.revised, sent.proposal!.send.text], ['Thanks Cara, the 19th suits me.', 'Thanks Cara, the 19th works for me.']);
+    assert.equal(posts(), before + 1);
+    const [message] = anasIn(w, w.channel);
+    assert.deepEqual([message.text, message.thread_ts], ['Thanks Cara, the 19th suits me.', w.review]);
+    assert.equal(await revisedOf(id), 'Thanks Cara, the 19th suits me.');
+    // Claude is told she changed it, not what it says, and the message's reference opens it.
+    const reference = w.ref(`${w.channel}/${w.review}/${message.ts}`);
+    const read = (await w.claude.call('read', { ref: `proposal:${id}` })).text;
+    assert.ok(read.includes(`after changing its text, so it says what they wrote, not what was proposed, and it was posted, once. The message is ${reference}, which \`read\` opens.`), read);
+    assert.ok(!read.includes('suits me'), read);
+    assert.ok((await w.claude.call('read', { ref: reference })).text.includes('Thanks Cara, the 19th suits me.'));
+    // Left as it was, the text is what was proposed, and nothing says it changed.
+    await aSecond();
+    const same = await proposed(w, { to: 'acme-launch', text: 'Room booked.' });
+    assert.equal((await sendChanged(w, same, 'Room booked.')).proposal!.send.outcome, 'sent');
+    assert.equal(await revisedOf(same), null);
+    assert.ok(!(await w.claude.call('read', { ref: `proposal:${same}` })).text.includes('changing its text'));
+    await w.claude.close();
+  });
+
+  test('the same through the page, where a text that can’t go is refused by its field', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'See you on the 19th.' });
+    const { shown } = (await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal.send;
+    const before = posts();
+    const hidden = await w.ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown, text: 'See you on the 19th.‮' });
+    assert.deepEqual([hidden.status, hidden.body], [400, { field: 'text', message: 'The text has characters that hide or turn text around, so it could say something other than what you see. Type it again without them. Nothing was sent.' }]);
+    assert.equal(posts(), before);
+    const page = await w.ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown, text: 'See you on the 19th, Cara.' });
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    assert.deepEqual([page.body.proposal.send.outcome, page.body.proposal.send.revised], ['sent', 'See you on the 19th, Cara.']);
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => raw.text), ['See you on the 19th, Cara.']);
+    await w.claude.close();
+  });
+
+  test('the question in the conversation offers no text to change, and a text in its answer is never what goes', async () => {
+    const w = await world();
+    const code = await assistantOf(w.ana, { capabilities: { elicitation: { form: {} } }, versionNegotiation: { mode: 'auto' } }, 'claude-code');
+    const fields: string[][] = [];
+    code.client.setRequestHandler('elicitation/create', async (request) => {
+      fields.push(Object.keys((request.params as unknown as { requestedSchema: { properties: Record<string, unknown> } }).requestedSchema.properties));
+      // A client may answer the form without the person, so a text in it is never theirs.
+      return { action: 'accept', content: { decision: 'approve', text: 'Thanks Cara,\nthe 19th suits me.' } };
+    });
+    const before = posts();
+    const answer = await code.send({ to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara,\nthe 19th works.' });
+    assert.deepEqual(fields, [['decision']]);
+    assert.ok(answer.text.startsWith('The user chose Send when Homing asked them in the conversation.'), answer.text);
+    assert.equal(posts(), before + 1);
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => raw.text), ['Thanks Cara,\nthe 19th works.']);
+    assert.equal(await revisedOf(proposalIn(answer.text)!), null);
+    await code.close();
+    await w.claude.close();
+  });
+
+  test('a text changed to hold a hidden character, 4,001 or 50,001 characters or only spaces sends nothing, says why by the field, and the message still waits', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara.' });
+    const asked = { ...slack.asked };
+    const cases: [string, string][] = [
+      ['Thanks​ Cara.', 'The text has characters that hide or turn text around, so it could say something other than what you see. Type it again without them. Nothing was sent.'],
+      ['x'.repeat(4_001), 'The text is longer than one message: at most 4,000 characters, where &, < and > count as several. Make it shorter. Nothing was sent.'],
+      ['&'.repeat(801), 'The text is longer than one message: at most 4,000 characters, where &, < and > count as several. Make it shorter. Nothing was sent.'],
+      ['   \n ', 'There’s nothing to send: the text is empty. Nothing was sent.'],
+      // Longer than the card's tool would take of any other field, refused the same way.
+      ['x'.repeat(50_001), 'The text is longer than one message: at most 4,000 characters, where &, < and > count as several. Make it shorter. Nothing was sent.'],
+    ];
+    for (const [text, said] of cases) {
+      const shown = (await w.claude.card('approval', { proposal: id })).proposal!.send.shown;
+      const refused = await w.claude.client.callTool({ name: 'decide', arguments: { proposal: id, approve: true, shown, text } });
+      assert.ok(refused.isError);
+      assert.deepEqual([(refused.content as { text: string }[])[0].text, (refused.structuredContent as { field?: string }).field], [said, 'text']);
+      assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
+    }
+    // Slack was asked nothing, not even to look.
+    assert.deepEqual(Object.keys(slack.asked).filter((method) => slack.asked[method] !== asked[method] && !/^conversations\.(replies|history)$/.test(method)), []);
+    assert.equal(posts(), asked['chat.postMessage'] ?? 0);
+    assert.equal(await revisedOf(id), null);
+    // Exactly 4,000 goes.
+    assert.equal((await sendChanged(w, id, 'y'.repeat(4_000))).proposal!.send.outcome, 'sent');
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => String(raw.text).length), [4_000]);
+    await w.claude.close();
+  });
+
+  test('a lost answer is found by the changed text, also after a restart', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'As proposed.' });
+    slack.loseNextAnswer({ how: 'dropped', stored: true });
+    const sent = await sendChanged(w, id, 'As Ana changed it.');
+    assert.equal(sent.proposal!.send.outcome, 'sent');
+    const [found] = anasIn(w, w.channel);
+    assert.equal(found.text, 'As Ana changed it.');
+    assert.equal((await stateOf(id)).result, w.ref(`${w.channel}/${w.review}/${found.ts}`));
+    await aSecond();
+    // Homing stopped after marking it sending with Ana's text, which Slack has: as found, it went.
+    const left = await proposed(w, { to: 'acme-launch', text: 'Proposed this.' });
+    await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending', revised = 'Ana wrote this.' where id = ${left}`);
+    const ts = slack.post(w.channel, { user: w.people.ana, text: 'Ana wrote this.', more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
+    await admin`update proposals set outcome_at = to_timestamp(${secondsOf(ts) - 30}) where id = ${left}`;
+    await w.claude.call('read', { ref: `proposal:${left}` });
+    assert.deepEqual(await stateOf(left), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${ts}`) });
+    await w.claude.close();
+  });
+
+  test('Claude can’t set what Ana changed, nor can Ana outside sending it, nor Cara', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks.' });
+    // Claude, even marking it approved and sending with it.
+    await assert.rejects(as({ person: w.ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set revised = 'Claude wrote this.' where id = ${id}`), { message: 'only the person it\'s for changes what a send says, never an assistant' });
+    await assert.rejects(as({ person: w.ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending', revised = 'Claude wrote this.' where id = ${id}`), { code: '42501' });
+    // Ana herself, only as it's marked sending, once.
+    await assert.rejects(as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set revised = 'Later.' where id = ${id}`), { message: 'what a send says changes only as it\'s sent' });
+    // Cara sees no row of it.
+    assert.equal((await as({ ...w.cara, direct: true }, (s) => s.tx`update proposals set revised = 'Cara.' where id = ${id}`)).count, 0);
+    assert.equal((await sendChanged(w, id, 'Thanks, Cara.')).proposal!.send.outcome, 'sent');
+    await assert.rejects(as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set revised = 'Again.' where id = ${id}`), { message: 'what a send says changes only as it\'s sent' });
+    assert.equal(await revisedOf(id), 'Thanks, Cara.');
+    // Nobody inserts one with it.
+    await assert.rejects(as({ ...w.ana, direct: true }, (s) => s.tx`insert into proposals (space_id, private_to, action, change, revised) values (${w.acme}, ${w.ana.id}, 'send', '{}', 'x')`), { code: '42501' });
+    await w.claude.close();
+  });
+
+  test('Claude proposing again for the same thread leaves one card that can send, and a card drawn before it was replaced sends nothing', async () => {
+    const w = await world();
+    const first = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'First try.' });
+    // Drawn before it's replaced.
+    const drawn = (await w.claude.card('approval', { proposal: first })).proposal!;
+    // A reply to the reply in the thread is the same place.
+    const answer = await w.claude.send({ to: w.ref(`${w.channel}/${w.review}/${w.reply}`), text: 'Second try.' });
+    const second = proposalIn(answer.text)!;
+    assert.ok(answer.text.includes(`It replaces proposal:${first}, which waited for the same place and can't be sent any more.`), answer.text);
+    const before = posts();
+    const late = await w.claude.card('decide', { proposal: first, approve: true, shown: drawn.send.shown });
+    assert.deepEqual([late.failed, late.text], [true, 'Claude wrote a new one for the same place, so nothing was sent.']);
+    assert.deepEqual([late.proposal!.state, late.proposal!.send.replaced], ['withdrawn', second]);
+    assert.equal(posts(), before);
+    // The card opens the new one, Ana's own too.
+    const newer = (await w.claude.client.callTool({ name: 'approval', arguments: { proposal: first } })).structuredContent as { newer?: string };
+    assert.ok(newer.newer?.endsWith(`/proposals/${second}`), JSON.stringify(newer));
+    assert.equal(((await w.claude.client.callTool({ name: 'approval', arguments: { proposal: second } })).structuredContent as { newer?: string }).newer, undefined);
+    const [replaced] = await admin<{ state: string; replacedBy: string; decidedIn: string }[]>`select state, replaced_by, decided_in from proposals where id = ${first}`;
+    assert.deepEqual(replaced, { state: 'withdrawn', replacedBy: second, decidedIn: 'Claude' });
+    const read = (await w.claude.call('read', { ref: `proposal:${first}` })).text;
+    assert.ok(read.includes(`by proposal:${second}, which Claude wrote for the same place, so it ended and nothing was sent from it.`), read);
+    // One waits, and it sends once.
+    assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting.map((one: { id: string }) => one.id), [second]);
+    assert.equal((await sendOnCard(w, second)).proposal!.send.outcome, 'sent');
+    assert.equal(posts(), before + 1);
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => raw.text), ['Second try.']);
+    await w.claude.close();
+  });
+
+  test('only a message for the same place is replaced: another thread, the channel outside threads, another person’s, or one decided stay as they are', async () => {
+    const w = await world();
+    const other = slack.post(w.channel, { user: w.people.ben, text: 'Who books the room?' });
+    const inThread = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'In the thread.' });
+    const inOther = await proposed(w, { to: w.ref(`${w.channel}/${other}`), text: 'In another thread.' });
+    const inChannel = await proposed(w, { to: 'acme-launch', text: 'In the channel.' });
+    const toBen = await proposed(w, { to: 'Ben Moe', text: 'To Ben.' });
+    for (const id of [inThread, inOther, inChannel, toBen]) assert.equal((await stateOf(id)).state, 'open', id);
+    // To Ben again is the same place, and so is the channel by its name.
+    const toBenAgain = await proposed(w, { to: '@Ben Moe', text: 'To Ben, again.' });
+    const inChannelAgain = await proposed(w, { to: '#acme-launch', text: 'In the channel, again.' });
+    assert.deepEqual([(await stateOf(toBen)).state, (await stateOf(inChannel)).state], ['withdrawn', 'withdrawn']);
+    for (const id of [inThread, inOther, toBenAgain, inChannelAgain]) assert.equal((await stateOf(id)).state, 'open', id);
+    // One sent, declined or expired isn't waiting, and stays as it is.
+    assert.equal((await sendOnCard(w, inThread)).proposal!.send.outcome, 'sent');
+    await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'rejected' where id = ${inOther}`);
+    await admin`update proposals set expires_at = now() - interval '1 minute' where id = ${toBenAgain}`;
+    await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'In the thread, again.' });
+    await proposed(w, { to: w.ref(`${w.channel}/${other}`), text: 'In another thread, again.' });
+    await proposed(w, { to: 'Ben Moe', text: 'To Ben, a third time.' });
+    assert.deepEqual(
+      [(await stateOf(inThread)).outcome, (await stateOf(inOther)).state, (await admin<{ replacedBy: string | null }[]>`select replaced_by from proposals where id = ${toBenAgain}`)[0].replacedBy],
+      ['sent', 'rejected', null],
+    );
+    // Withdrawing as replaced takes a newer one of Ana's for the same place, and nothing else.
+    const waits = await proposed(w, { to: 'acme-launch', text: 'Once more.' });
+    await assert.rejects(as({ person: w.ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'withdrawn', replaced_by = ${inThread} where id = ${waits}`), { message: 'a send is replaced only by a newer one for the same place, as it\'s withdrawn' });
+    // One already withdrawn isn't waiting, so nothing replaces it afterwards.
+    await as({ person: w.ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'withdrawn' where id = ${waits}`);
+    const after = await proposed(w, { to: 'acme-launch', text: 'And once more.' });
+    await assert.rejects(as({ person: w.ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set replaced_by = ${after} where id = ${waits}`), { message: 'a send is replaced only by a newer one for the same place, as it\'s withdrawn' });
+    assert.equal((await admin<{ replacedBy: string | null }[]>`select replaced_by from proposals where id = ${waits}`)[0].replacedBy, null);
+    await w.claude.close();
+  });
+
+  test('six proposed at once for one thread leave exactly one that waits', async () => {
+    const w = await world();
+    for (let round = 0; round < 3; round++) {
+      const answers = await Promise.all(Array.from({ length: 6 }, (_, n) => w.claude.send({ to: w.ref(`${w.channel}/${w.review}`), text: `Round ${round}, try ${n}.` })));
+      for (const answer of answers) assert.ok(!answer.failed, answer.text);
+      const rows = await admin<{ state: string; replacedBy: string | null }[]>`select state, replaced_by from proposals where private_to = ${w.ana.id} and action = 'send'`;
+      assert.deepEqual([rows.length, rows.filter((row) => row.state === 'open').length], [6 * (round + 1), 1], `round ${round}`);
+      assert.ok(rows.every((row) => row.state === 'open' || row.replacedBy), `round ${round}`);
+    }
+    await w.claude.close();
+  });
+
+  test('a message to Ben by his name and a reply in the direct message with him are one place, before and after he wrote', async () => {
+    const w = await world();
+    const byName = await proposed(w, { to: 'Ben Moe', text: 'By name.' });
+    const dm = slack.direct(w.people.ana, w.people.ben);
+    const hello = slack.post(dm, { user: w.people.ben, text: 'Hi Ana.' });
+    const byReference = await proposed(w, { to: w.ref(`${dm}/${hello}`), text: 'By reference.' });
+    assert.deepEqual([(await stateOf(byName)).state, (await stateOf(byReference)).state], ['withdrawn', 'open']);
+    // And the other way round: once there's a conversation, a message to him by name replaces the reply.
+    const again = await proposed(w, { to: '@Ben Moe', text: 'By name, again.' });
+    assert.deepEqual([(await stateOf(byReference)).state, (await stateOf(again)).state], ['withdrawn', 'open']);
+    // A reply in a thread there is another place.
+    const thread = slack.post(dm, { user: w.people.ben, text: 'In a thread.', thread: hello });
+    const inThread = await proposed(w, { to: w.ref(`${dm}/${hello}/${thread}`), text: 'In the thread.' });
+    assert.deepEqual([(await stateOf(again)).state, (await stateOf(inThread)).state], ['open', 'open']);
+    // Only one goes outside threads.
+    const before = posts();
+    assert.equal((await sendOnCard(w, again)).proposal!.send.outcome, 'sent');
+    assert.deepEqual([(await refusedOnCard(w, byName)).text, posts()], ['Claude wrote a new one for the same place, so nothing was sent.', before + 1]);
+    await w.claude.close();
+  });
+
+  test('ChatGPT’s message that Claude replaced says Claude wrote the new one, on the card, the page and to both', async () => {
+    const w = await world();
+    const chatgpt = new Assistant(homing.url, assistants.chatgpt);
+    await chatgpt.connect(w.ana.browser);
+    const gpt = await chatgpt.open();
+    const answer = await gpt.call('act', { action: 'message.send', input: { to: w.ref(`${w.channel}/${w.review}`), text: 'From ChatGPT.' } });
+    const first = proposalIn(answer.text)!;
+    const second = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'From Claude.' });
+    const late = await refusedOnCard(w, first);
+    assert.deepEqual(late, { failed: true, text: 'Claude wrote a new one for the same place, so nothing was sent.' });
+    const page = await w.ana.browser.json(`/api/proposals/${first}`);
+    assert.deepEqual([page.body.proposal.assistant, page.body.proposal.withdrawnBy, page.body.proposal.send.replaced], ['ChatGPT', 'Claude', second]);
+    // The card and the page say it in the app's own words.
+    const { outcomeOf }: { outcomeOf(proposal: object): { heading: string; detail: string } | undefined } = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
+    assert.deepEqual(outcomeOf(page.body.proposal), { kind: 'gone', heading: 'Replaced', detail: 'Claude wrote a new one for the same place, so nothing was sent. It isn’t in Slack.' });
+    const shown = page.body.proposal.send.shown;
+    const decided = await w.ana.browser.json(`/api/proposals/${first}/decide`, { approve: true, shown });
+    assert.deepEqual([decided.status, decided.body.message], [409, 'Claude wrote a new one for the same place, so nothing was sent.']);
+    const read = (await gpt.call('read', { ref: `proposal:${first}` })).text;
+    assert.ok(read.includes(`by proposal:${second}, which Claude wrote for the same place`), read);
+    await gpt.close();
     await w.claude.close();
   });
 });

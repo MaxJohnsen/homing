@@ -368,6 +368,14 @@ export interface Sends<Held = never> {
    * declined.
    */
   taken?(access: Access, held: Held, sending?: boolean): Promise<Taken | 'missing' | { since: Since } | { cant: string } | undefined>;
+  /**
+   * For a kind whose owner can't change what waits in the system's own app, such as a message in a
+   * chat, which has no drafts Homing can write: what waits with the text they set on Homing's card
+   * instead, or why that text can't go, in plain words for them, by the same checks the assistant's
+   * text passed. Asks the system nothing. A kind without it, such as an email, whose draft its owner
+   * changes in the system's own app, goes only as it was shown.
+   */
+  revise?<H extends Held>(held: H, text: string): H | { refused: string };
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**

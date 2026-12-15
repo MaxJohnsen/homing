@@ -278,7 +278,8 @@ test('a name is matched as said, in any case, form or with hidden characters, an
     });
   }
   assert.equal(opens(), asked['conversations.open'] ?? 0);
-  assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 4);
+  // Each to Ben Moe replaced the one before it, so one waits.
+  assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 1);
   await w.claude.close();
 });
 
