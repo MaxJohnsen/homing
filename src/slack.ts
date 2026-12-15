@@ -1090,17 +1090,18 @@ const postsKept = 1_000;
  * goes, as Slack has it then, which a look after an answer that never came starts from, kept in
  * memory by what sending checks it against. Why it can't go, when Slack says the message it answers is
  * gone, or no longer finds the conversation for the person, or the conversation is on their never-read
- * list. Slack not answering, or asking Homing to wait, throws, so the message still waits and nothing
- * was posted; so does a token Slack refused, which is renewed and asked again.
+ * list, said as it was when they pressed Send, since Homing never checks it again. Slack not
+ * answering, or asking Homing to wait, throws, so the message still waits and nothing was posted; so
+ * does a token Slack refused, which is renewed and asked again.
  */
 async function newestBefore(use: Using, held: OutgoingMessage, newest: Map<string, string>): Promise<string | undefined> {
   let last: string;
   try {
     last = await newestWhere(use, held);
   } catch (error) {
-    if (error instanceof SlackWithheld) return 'The conversation is on your never-read list, so Homing sends nothing there. Nothing was sent.';
-    if (error instanceof SlackRefused && error.code === 'thread_not_found') return 'The message it answers is gone from Slack, so nothing was sent.';
-    if (error instanceof SlackRefused && error.code === 'channel_not_found') return 'Slack can’t find that conversation for you any more, so nothing was sent.';
+    if (error instanceof SlackWithheld) return 'When you pressed Send, the conversation was on your never-read list, so Homing sent nothing there.';
+    if (error instanceof SlackRefused && error.code === 'thread_not_found') return 'When you pressed Send, the message it answers was gone from Slack, so nothing was sent.';
+    if (error instanceof SlackRefused && error.code === 'channel_not_found') return 'When you pressed Send, Slack couldn’t find that conversation for you, so nothing was sent.';
     throw error;
   }
   newest.delete(held.shown);
@@ -1181,6 +1182,8 @@ async function lookFor(use: Using, me: string, held: OutgoingMessage, from: stri
 /** Whether a grapheme is an emoji, which Slack keeps by its name. */
 const isEmoji = (grapheme: string) => /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(grapheme);
 
+const graphemesOf = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
 /**
  * Whether a message's text, as Slack stores it, is the text Homing sent: once each link Slack wrapped
  * in angle brackets is what it shows, and &, < and > are what Slack's escaping stands for, it's the
@@ -1189,16 +1192,22 @@ const isEmoji = (grapheme: string) => /\p{Extended_Pictographic}|\p{Regional_Ind
  * mention, a conversation or a date, which Homing never sends, so a message with one isn't it.
  * Nothing else is undone, so anything else Slack changed isn't the same.
  *
- * It reads the stored text once, from the start, never going back: a run of emoji takes as many of
- * its emoji and names as follow, and what was sent after it has to follow that. So the time it takes
- * grows only with the text, however it's made. The one text that reads as not the same though it is,
- * an emoji's name typed right after an emoji, such as "🎉:tada:", only makes Homing say it can't tell.
+ * It cuts each text into graphemes once and reads the stored text once, from the start, never going
+ * back: a run of emoji takes as many of the stored text's graphemes as are among its emoji, each
+ * looked up once in the run's set, and as many names as follow, each read once; what was sent after
+ * it has to follow that. So its time is linear in the length of the two texts, however they're made.
+ * What reads as not the same though it is, an emoji's name typed right after an emoji, such as
+ * "🎉:tada:", or a run's emoji that join into another grapheme side by side, such as two regional
+ * indicators, only makes Homing say it can't tell.
  */
 export function sameText(sent: string, stored: string): boolean {
   const unwrapped = stored.replace(/<([a-z][a-z0-9+.-]*:[^<>|]*)(?:\|([^<>]*))?>/gi, (_, target: string, label: string | undefined) => label ?? target);
   if (/[<>]/.test(unwrapped)) return false;
   const shown = unwrapped.replace(/&(amp|lt|gt);/g, (_, entity: string) => ({ amp: '&', lt: '<', gt: '>' })[entity]!);
-  const graphemes = Array.from(new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(sent.replace(/\r\n?/g, '\n')), (one) => one.segment);
+  const graphemes = Array.from(graphemesOf.segment(sent.replace(/\r\n?/g, '\n')), (one) => one.segment);
+  // Where the stored text's grapheme that starts at each place ends, or 0 where none starts.
+  const ends = new Uint32Array(shown.length + 1);
+  for (const one of graphemesOf.segment(shown)) ends[one.index] = one.index + one.segment.length;
   let at = 0;
   for (let next = 0; next < graphemes.length; ) {
     if (!isEmoji(graphemes[next])) {
@@ -1207,15 +1216,10 @@ export function sameText(sent: string, stored: string): boolean {
       at += one.length;
       continue;
     }
-    // The run's emoji by their first character, the longest first, so one with a skin tone goes before the one without.
-    const run = new Map<number, string[]>();
-    for (; next < graphemes.length && isEmoji(graphemes[next]); next++) {
-      const one = graphemes[next];
-      const alike = run.get(one.codePointAt(0)!) ?? [];
-      if (!alike.includes(one)) run.set(one.codePointAt(0)!, [...alike, one].sort((a, b) => b.length - a.length));
-    }
+    const run = new Set<string>();
+    for (; next < graphemes.length && isEmoji(graphemes[next]); next++) run.add(graphemes[next]);
     let taken = 0;
-    for (let after = emojiAt(shown, at, run); after !== undefined; after = emojiAt(shown, at, run)) {
+    for (let after = emojiAt(shown, at, ends, run); after !== undefined; after = emojiAt(shown, at, ends, run)) {
       at = after;
       taken++;
     }
@@ -1224,15 +1228,14 @@ export function sameText(sent: string, stored: string): boolean {
   return at === shown.length;
 }
 
-/** Where one of a run's emoji, or an emoji's name, such as :tada:, ends in a text, if one starts there. */
-function emojiAt(text: string, at: number, run: Map<number, string[]>): number | undefined {
+/** Where one of a run's emoji, as the grapheme that starts there, or an emoji's name, such as :tada:, ends in a text, if one starts there. */
+function emojiAt(text: string, at: number, ends: Uint32Array, run: Set<string>): number | undefined {
   if (text[at] === ':') {
     let end = at + 1;
     while (end < text.length && /[a-z0-9_+'-]/.test(text[end])) end++;
     return end > at + 1 && text[end] === ':' ? end + 1 : undefined;
   }
-  const one = run.get(text.codePointAt(at) ?? -1)?.find((emoji) => text.startsWith(emoji, at));
-  return one === undefined ? undefined : at + one.length;
+  return ends[at] && run.has(text.slice(at, ends[at])) ? ends[at] : undefined;
 }
 
 /** Slack's refusals of a post, which mean nothing was posted, in plain words, besides the kinds of restricted_action and a token Slack refused. */
@@ -1260,12 +1263,14 @@ function refusedPost(code: string): string | undefined {
 
 /**
  * Why Slack didn't post a message, in plain words, only for what Homing knows means nothing was
- * posted: a refusal it documents as one, a token it refused, a 429, or no answer for the token before
- * the post.
+ * posted: a refusal it documents as one, a token it refused, a 429, no answer for the token before
+ * the post, or a conversation on the never-read list, which Homing refuses before asking Slack.
  * Undefined for anything else, such as fatal_error, a 5xx, an error Homing doesn't know or no answer
  * in time, which Homing looks for instead.
  */
 function postRefusal(error: unknown): string | undefined {
+  // Refused before Slack was asked anything.
+  if (error instanceof SlackWithheld) return 'the conversation is on your never-read list, so Homing sends nothing there';
   if (error instanceof NotPosted) return 'Slack didn’t answer just before Homing would have posted it, so it wasn’t posted';
   if (error instanceof SlackUnreachable) return error.limited ? 'Slack asked Homing to wait before posting more, so it wasn’t posted' : undefined;
   return error instanceof SlackRefused ? refusedPost(error.code) : undefined;

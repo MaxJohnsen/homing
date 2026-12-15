@@ -3389,7 +3389,9 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   if (cant && proposal.action === 'run tool') {
     return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, give \`act\` service.run the call again.`;
   }
-  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
+  // A message's reason, recorded as the user pressed Send, is never checked again.
+  const again = proposal.change.message && cant === proposal.result ? ' If the user still wants it sent, propose it again.' : '';
+  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.${again}`;
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {

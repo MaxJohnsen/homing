@@ -11,6 +11,7 @@ import { after, afterEach, before, beforeEach, describe, test } from 'node:test'
 import type { ClientOptions } from '@modelcontextprotocol/client';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
+import { slackConnector, SlackWithheld } from '../src/slack.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
 import { admin, as, db, member, startConnecting, type Member } from './helpers.ts';
@@ -521,11 +522,56 @@ test('a conversation on Ana’s never-read list is never written to: proposing i
   assert.deepEqual(await w.claude.send({ to: 'acme-launch', text: 'Hi.' }), { failed: true, text: never });
   assert.equal(slack.asked['conversations.history'] ?? 0, asked['conversations.history'] ?? 0);
   // The one that waited sends nothing, and Slack isn't asked for the conversation's messages either: it waits only to be declined.
-  const said = 'The conversation is on your never-read list, so Homing sends nothing there. Nothing was sent.';
+  const said = 'When you pressed Send, the conversation was on your never-read list, so Homing sent nothing there.';
   assert.deepEqual(await refusedOnCard(w, waiting), { failed: true, text: said });
   assert.deepEqual(await stateOf(waiting), { state: 'open', outcome: null, result: said });
   assert.equal(slack.asked['chat.postMessage'] ?? 0, asked['chat.postMessage'] ?? 0);
   assert.equal(slack.asked['conversations.history'] ?? 0, asked['conversations.history'] ?? 0);
+  await w.claude.close();
+});
+
+test('a post Homing refuses for a conversation on the never-read list is a refusal, since Slack was asked nothing, never one to look for', () => {
+  const sends = slackConnector(slack.url).kinds.chat.sends!;
+  assert.equal(sends.refusal(new SlackWithheld('chat.postMessage')), 'the conversation is on your never-read list, so Homing sends nothing there');
+});
+
+/**
+ * Ana presses Send once Slack's side changed so it can't go: it waits only to be declined, saying why
+ * as it was then, and Send again asks Slack nothing, nor does the card, the page or `read` look again.
+ */
+async function waitsOnlyToBeDeclined(w: World, id: string, said: string) {
+  const asked = posts();
+  assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
+  assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: said });
+  const before = { ...slack.asked };
+  assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
+  const page = (await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal;
+  assert.deepEqual([page.state, page.send.problem], ['open', said]);
+  const read = (await w.claude.call('read', { ref: `proposal:${id}` })).text;
+  assert.ok(read.includes(`It can't be sent: ${said} It waits for the user only to decline it, until `), read);
+  assert.ok(read.includes('Nothing has been sent. If the user still wants it sent, propose it again.'), read);
+  assert.deepEqual(slack.asked, before);
+  assert.equal(posts(), asked);
+}
+
+test('the message it answers removed before Ana presses Send: it waits only to be declined, and nothing is posted', async () => {
+  const w = await world();
+  const lone = slack.post(w.channel, { user: w.people.cara, text: 'A lone question?' });
+  const id = await proposed(w, { to: w.ref(`${w.channel}/${lone}`), text: 'An answer to it.' });
+  slack.remove(w.channel, lone);
+  await waitsOnlyToBeDeclined(w, id, 'When you pressed Send, the message it answers was gone from Slack, so nothing was sent.');
+  await w.claude.close();
+});
+
+test('Ana leaving the private channel before she presses Send: it waits only to be declined, and nothing is posted, even once she joins again', async () => {
+  const w = await world();
+  const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'After leaving.' });
+  slack.leave(w.channel, w.people.ana);
+  const said = 'When you pressed Send, Slack couldn’t find that conversation for you, so nothing was sent.';
+  await waitsOnlyToBeDeclined(w, id, said);
+  // The reason is never looked at again, so joining again changes nothing.
+  slack.join(w.channel, w.people.ana);
+  await waitsOnlyToBeDeclined(w, id, said);
   await w.claude.close();
 });
 

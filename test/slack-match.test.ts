@@ -67,6 +67,17 @@ test('telling takes time in step with the text, however its emoji and names are 
     assert.equal(sameText(sent, stored), false);
     assert.ok(performance.now() - started < 250, `${sent.slice(0, 20)}… took ${performance.now() - started} ms`);
   }
+  // 800 different emoji that start alike, such as 👨‍🍳 and 👨‍🚀, against 40,000 characters of the last of them, in each of the 100 messages a look reads.
+  const zwj = '\u200d';
+  const alike = Array.from({ length: 0x1faff - 0x1f300 }, (_, n) => `👨${zwj}${String.fromCodePoint(0x1f300 + n)}`)
+    .filter((one) => /\p{Extended_Pictographic}/u.test(one.slice(3)) && [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(one)].length === 1)
+    .slice(0, 800);
+  assert.equal(alike.length, 800);
+  const sent = alike.join('');
+  const stored = alike[799].repeat(8_000) + 'x';
+  const started = performance.now();
+  for (let n = 0; n < 100; n++) assert.equal(sameText(sent, stored), false);
+  assert.ok(performance.now() - started < 250, `800 emoji that start alike, in 100 messages, took ${performance.now() - started} ms`);
 });
 
 test('what Homing sends escapes &, < and >, and nothing else, so its own escaped form reads back as sent', () => {
