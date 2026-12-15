@@ -660,7 +660,7 @@ const signInErrors = new Set([
   'login_required', 'account_selection_required', 'invalid_request_uri', 'invalid_request_object', 'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
 ]);
 
-/** A registration as signing in reads it, for its owner alone, its secret still sealed. */
+/** A registration as signing in reads it, for someone who may use it, its secret still sealed for its owner. */
 interface Registered {
   provider: string;
   clientId: string;
@@ -692,7 +692,7 @@ export interface Starting {
   at?: string;
   name?: string;
   another?: boolean;
-  /** For a system where a person registers the app, such as Slack, the registration of theirs it signs in with. */
+  /** For a system where a person registers the app, such as Slack, the registration it signs in with, theirs or one offered to them. */
   registration?: string;
 }
 
@@ -706,8 +706,8 @@ export interface Starting {
  * person names by its address, such as a service, they give the address and their name for it, and
  * signing in again keeps both; finding its sign-in page asks the system, which may refuse with a
  * reason to show them. For one where a person registers the app, such as Slack, it signs in with the
- * registration they chose, or, signing in again, their own for the connection's workspace; without
- * one, it says to set the system up for that workspace again.
+ * registration they chose, or, signing in again, their own for the connection's workspace, or else one
+ * offered to them there; without one, it says to set the system up for that workspace again.
  */
 export async function startConnecting(app: App, who: { person: string; session: string }, connector: Connector, starting: Starting = {}): Promise<URL | undefined> {
   const { space, again, act = false } = starting;
@@ -721,7 +721,7 @@ export async function startConnecting(app: App, who: { person: string; session: 
         `
       : [];
     if (!byPerson) return { again: connection };
-    // Signing in again uses their own registration for the connection's workspace.
+    // Signing in again uses their own registration for the connection's workspace, or else one offered to them, listed after theirs.
     const chosen = connection
       ? (await s.tx<{ id: string; tenant: string | null }[]>`select id, tenant from registrations_usable(${connector.id})`).find((one) => one.tenant === connection.tenant)?.id
       : starting.registration;
@@ -879,7 +879,7 @@ export async function finishConnecting(app: App, connector: Connector, req: Inco
   const code = query.get('code');
   if (!code) return back('failed');
   // For a system where a person registers the app, the registration the attempt signs in with, asked for again, as its owner
-  // keeps it now: forgotten meanwhile, it connects nothing. Its secret is opened here, for redeeming the code alone.
+  // keeps it now: forgotten, or no longer offered to the person, meanwhile, it connects nothing. Its secret is opened here, for redeeming the code alone.
   let client: Client | undefined;
   if (connector.auth.byPerson) {
     const registered = attempt.registration && (await withPrincipal(app.sql, { person: attempt.person }, (s) => registrationFor(s, connector, attempt.registration!)));

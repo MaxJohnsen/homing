@@ -2509,6 +2509,69 @@ describe('through a chat', () => {
     assert.equal((await admin`select count(*)::int as count from registrations where person_id = ${dana.id}`)[0].count, 2);
   });
 
+  test('an app offered to a space reaches only those who can open it: Bo, outside, gets the same answers before and after, and only its owner offers it', async () => {
+    // Dana and Cleo in Acme, Bo at Beta, each in a Homing of their own people, so the answers are theirs alone.
+    const [dana, cleo, bo] = [await member(homing.url, 'Dana'), await member(homing.url, 'Cleo'), await member(homing.url, 'Bo')];
+    const acme = await as({ ...dana, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+    await as({ ...dana, direct: true }, (s) => addMember(s, acme, cleo.id));
+    const beta = await as({ ...bo, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const workspace = slack.workspace('acme-offered');
+    const { url, app } = await setUpSlack(slack, dana.browser, acme, workspace);
+    const back = new URL(slack.signIn(url, slack.person(workspace, 'Dana Ek')));
+    assert.equal((await dana.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${acme}/connections?connection=connected`);
+    const [registration] = await registrationsOf(dana);
+    const answers = async () => [
+      ...(await Promise.all(['/api/catalog', `/api/catalog?space=${beta}`, `/api/catalog?space=${acme}`, '/api/connections', '/api/waiting', `/api/spaces/${beta}/connections`].map(async (path) => (await bo.browser.fetch(path)).text()))),
+      // In the database too, with row-level security on and off.
+      ...(await Promise.all([db, admin].map(async (sql) => JSON.stringify(await as(bo, async (s) => [
+        [...await s.tx`select * from registrations_usable('slack')`],
+        [...await s.tx`select * from registration_for_sign_in(${registration}::uuid)`],
+        [...await s.tx`select * from spaces_to_offer_in()`],
+      ], sql))))),
+    ];
+    const before = await answers();
+    assert.equal((await dana.browser.json(`/api/registrations/${registration}/offer`, { space: acme })).status, 200);
+    assert.equal((await cleo.browser.json('/api/catalog')).body.entries.find((entry: { id: string }) => entry.id === 'slack').byPerson.registrations.length, 1);
+    assert.deepEqual(await answers(), before);
+
+    // Bo doesn't sign in with it, and nobody but Dana offers it, or stops offering it, through the app or the database.
+    const noApp = await startConnecting(bo, 'slack', beta, { registration: crypto.randomUUID() });
+    assert.deepEqual(await startConnecting(bo, 'slack', beta, { registration }), noApp);
+    for (const who of [cleo, bo]) {
+      const theirs = await who.browser.json(`/api/registrations/${registration}/offer`, { space: null });
+      assert.deepEqual([theirs.status, theirs.body], [404, { message: 'There’s no app of yours here.' }]);
+      for (const space of [acme, null]) {
+        for (const sql of [db, admin]) assert.equal((await as({ ...who, direct: true }, (s) => s.tx`select offer_registration(${registration}::uuid, ${space}::uuid) as offered`, sql))[0].offered, false);
+      }
+    }
+    // Signing in with it changes nothing of it: Cleo's sign-in from another workspace is refused, hers from its own, shown under another address now, leaves Dana's app as it was, and Bo has none.
+    const danas = async () => JSON.stringify(await admin`select * from registrations where person_id = ${dana.id} order by id`);
+    const kept = await danas();
+    assert.equal((await as({ ...cleo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${'T-elsewhere'}, 'elsewhere.slack.com') as signed_in`))[0].signedIn, false);
+    assert.equal((await as({ ...cleo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${workspace.id}, 'renamed.slack.com') as signed_in`))[0].signedIn, true);
+    assert.equal(await danas(), kept);
+    for (const tenant of [workspace.id, 'T-elsewhere']) {
+      await assert.rejects(as({ ...bo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${tenant}, 'acme-offered.slack.com')`), refused);
+    }
+    assert.deepEqual([...await admin`select offered_in, tenant from registrations where id = ${registration}`], [{ offeredIn: acme, tenant: workspace.id }]);
+
+    // Homing's role sets no offer itself, and an assistant offers nothing, lists nowhere to offer to, and uses no offered app, not even for its owner.
+    for (const who of [dana, { ...dana, direct: true as const }]) await assert.rejects(as(who, (s) => s.tx`update registrations set offered_in = ${beta} where id = ${registration}`), refused);
+    for (const who of [dana, cleo]) {
+      const claude: Principal = { person: who.id, agent: 'Claude' };
+      for (const query of [
+        (s: Session) => s.tx`select offer_registration(${registration}::uuid, null)`,
+        (s: Session) => s.tx`select * from spaces_to_offer_in()`,
+        (s: Session) => s.tx`select * from registrations_usable('slack')`,
+        (s: Session) => s.tx`select * from registration_for_sign_in(${registration}::uuid)`,
+      ]) {
+        await assert.rejects(as(claude, query), refused);
+      }
+    }
+    assert.ok(app.clientId);
+    assert.deepEqual([...await admin`select offered_in from registrations where id = ${registration}`], [{ offeredIn: acme }]);
+  });
+
   test('straight against the database: nobody reads, adds to, uses or takes someone else’s', async () => {
     assert.equal((await as(ben, (s) => s.tx`select id from connections where id = ${anas.connection}`)).length, 0);
     assert.equal((await as(ben, (s) => s.tx`select id from places where id = ${anas.place}`)).length, 0);

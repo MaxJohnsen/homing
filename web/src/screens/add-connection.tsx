@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input';
 import type { CatalogEntry, ListedYours, OwnApp, OwnApps, StartStep } from '@/lib/catalog';
 import { nameOf, spaceNamed, type ConnectionNotice, type ServiceSignIn } from '@/lib/connections';
 import { Link } from '@/lib/router';
+import type { SpaceSummary } from '@/lib/spaces';
 import type { StartedIn } from '@/screens/catalog';
 import { Notice, notices, serviceNotices } from '@/screens/connection-parts';
 
@@ -23,27 +24,40 @@ export type Start = (body: Record<string, unknown>, at?: string) => Promise<Star
 /** Forgets an app you set up at a service, such as Slack, or says why not. Connections made with it stay. */
 export type Forget = (registration: string) => Promise<string | undefined>;
 
+/** Offers an app you set up to a space, or with null, stops offering it, or says why not. Connections made with it stay. */
+export type Offer = (registration: string, space: string | null) => Promise<string | undefined>;
+
+/** In a sample, a row's question asked already: offering an app, or no longer. */
+export type Asking = { app: string; asking: 'offer' | 'stop' };
+
 /**
  * Connecting a service in Homing's list: a decision under its mark, "Connect Linear to Homing?", with
  * what your assistant can then do, where you'll sign in and through what, what the service asks of
  * you first, and "Only for me". Microsoft 365 asks what Homing may do there, a service with servers
  * by region which is yours, and one where you set up the app Homing signs in as, such as Slack, which
- * of your apps, or to set one up. Yours there already are listed first, since this connects another.
+ * of the apps you may use, yours or one offered to you, or to set one up, and offering yours to a
+ * space. Yours there already are listed first, since this connects another.
  * When the service's server names another sign-in page than Homing's list has, nothing opens until
  * you've seen it. Back from the service with nothing connected, a line at the top says why.
  */
-export function AddConnection({ entry, space, notice, at, start, forget, initial, settingUp: initialSettingUp }: {
+export function AddConnection({ entry, space, notice, at, start, forget, offer, you, spaces = [], initial, settingUp: initialSettingUp, asking }: {
   entry: CatalogEntry;
   space?: StartedIn;
   notice?: ConnectionNotice;
-  /** With an app you set up, the workspace it's for, where the line said on coming back can name it. */
+  /** With an app you may use, the workspace it's for, where the line said on coming back can name it. */
   at?: string;
   start?: Start;
   forget?: Forget;
+  offer?: Offer;
+  /** Your name, as those you offer an app to see it. */
+  you?: string;
+  /** Your spaces, for choosing which to offer an app to. */
+  spaces?: SpaceSummary[];
   /** What starting came to, as a sample shows it. */
   initial?: StartStep;
   /** Setting up an app, open, with what's pasted, as a sample shows it. */
   settingUp?: { clientId: string; clientSecret: string };
+  asking?: Asking;
 }) {
   const regions = entry.servers.filter((server) => server.region);
   const [region, setRegion] = useState(regions[0]?.region?.id);
@@ -103,6 +117,10 @@ export function AddConnection({ entry, space, notice, at, start, forget, initial
           busy={busy}
           signIn={(app) => go({ registration: app.id }, app.address ?? undefined)}
           forget={forget}
+          offer={offer}
+          you={you}
+          spaces={spaces}
+          asking={asking}
           setUp={setUp}
           open={() => setSetUp({ clientId: '', clientSecret: '' })}
           close={() => {
@@ -179,7 +197,7 @@ function signInSaid(entry: CatalogEntry, host: string | undefined): ReactNode {
   }
   const page = <strong className="font-semibold">{entry.vendor}’s own page</strong>;
   if (entry.connector === 'microsoft') return <>You’ll sign in on {page}, with a work or personal account. Homing never sees your password.</>;
-  if (entry.byPerson) return <>You’ll sign in on {page}, with an app of yours made in your {entry.byPerson.tenant.one}. Homing never sees your password.</>;
+  if (entry.byPerson) return <>You’ll sign in on {page}, with an app made in your {entry.byPerson.tenant.one}. Homing never sees your password.</>;
   if (entry.chosen.length) return <>You’ll sign in on {page}, then add the {entry.chosen[0].places} Homing may read, each to the space it’s for. Homing never sees your password.</>;
   return <>You’ll sign in on {page}. Homing never sees your password.</>;
 }
@@ -196,18 +214,23 @@ const ownWords = (own: OwnApps) => ({ tenant: own.tenant, clientId: own.setUp.cl
 
 /**
  * At a service where you set up the app Homing signs in as, such as Slack, the step before signing
- * in: your apps there, each by the workspace it's for, or waiting for its first sign-in, with Sign in
- * and Forget; and setting one up for another workspace, in three numbered steps opened in place: on
- * the service's own page, with everything filled in, in a new tab; copying back what identifies it,
+ * in: the apps you may use there, each by the workspace it's for, yours first, with Sign in, and
+ * yours with Forget and offering it to a space, or waiting for its first sign-in, then those offered
+ * to you; and setting one up for another workspace, in three numbered steps opened in place: on the
+ * service's own page, with everything filled in, in a new tab; copying back what identifies it,
  * which Homing checks only for its shape and keeps sealed; and signing in with it, the page's main
  * action, which saves it and goes there in one go. Every word is the service's own.
  */
-function OwnAppChoices({ entry, own, busy, signIn, forget, setUp, open, close, change, submit, problem }: {
+function OwnAppChoices({ entry, own, busy, signIn, forget, offer, you, spaces, asking, setUp, open, close, change, submit, problem }: {
   entry: CatalogEntry;
   own: OwnApps;
   busy: boolean;
   signIn: (app: OwnApp) => void;
   forget?: Forget;
+  offer?: Offer;
+  you?: string;
+  spaces: SpaceSummary[];
+  asking?: Asking;
   setUp?: { clientId: string; clientSecret: string };
   open: () => void;
   close: () => void;
@@ -222,9 +245,23 @@ function OwnAppChoices({ entry, own, busy, signIn, forget, setUp, open, close, c
     <div className="flex flex-col gap-3">
       {own.registrations.length > 0 && (
         <div role="group" aria-labelledby="own-apps" className="flex flex-col gap-2">
-          <p id="own-apps" className="text-base font-semibold">Your {entry.name} apps</p>
+          <p id="own-apps" className="text-base font-semibold">{own.registrations.every((app) => app.mine) ? `Your ${entry.name} apps` : `${entry.name} apps you can use`}</p>
           <ul className="flex flex-col gap-2">
-            {own.registrations.map((app) => <OwnAppRow key={app.id} entry={entry} tenant={tenant} app={app} busy={busy} signIn={() => signIn(app)} forget={forget} />)}
+            {own.registrations.map((app) => (
+              <OwnAppRow
+                key={app.id}
+                entry={entry}
+                tenant={tenant}
+                app={app}
+                busy={busy}
+                signIn={() => signIn(app)}
+                forget={forget}
+                offer={offer}
+                you={you}
+                spaces={spaces}
+                initial={asking?.app === app.id ? asking.asking : undefined}
+              />
+            ))}
           </ul>
         </div>
       )}
@@ -253,38 +290,99 @@ function OwnAppChoices({ entry, own, busy, signIn, forget, setUp, open, close, c
 }
 
 /**
- * An app you set up, by the workspace it's for, or waiting for its first sign-in, with Sign in and
- * Forget. Forgetting asks first, in place, saying your connection stays.
+ * An app you may use, by the workspace it's for. Yours, or waiting for its first sign-in, has Forget,
+ * and once signed in, is offered to a space or may be. Offered while you can't open the space, or
+ * it's archived, it says so without naming the space, and you may still stop offering it. Offering
+ * it, no longer offering it and forgetting it each ask first, in place. One offered to you says who
+ * offered it and what they may see in the service. Each has Sign in.
  */
-function OwnAppRow({ entry, tenant, app, busy, signIn, forget }: { entry: CatalogEntry; tenant: string; app: OwnApp; busy: boolean; signIn: () => void; forget?: Forget }) {
-  const [forgetting, setForgetting] = useState(false);
+function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, spaces, initial }: {
+  entry: CatalogEntry;
+  tenant: string;
+  app: OwnApp;
+  busy: boolean;
+  signIn: () => void;
+  forget?: Forget;
+  offer?: Offer;
+  you?: string;
+  spaces: SpaceSummary[];
+  initial?: Asking['asking'];
+}) {
+  const [asking, setAsking] = useState<'forget' | Asking['asking'] | undefined>(initial);
   const [working, setWorking] = useState(false);
   const [problem, setProblem] = useState<string>();
   const opener = useRef<HTMLButtonElement>(null);
+  const offerOpener = useRef<HTMLButtonElement>(null);
   const { address } = app;
-  const stop = () => {
-    setForgetting(false);
-    requestAnimationFrame(() => opener.current?.focus());
+  const stop = (from = opener) => {
+    setAsking(undefined);
+    requestAnimationFrame(() => from.current?.focus());
   };
+  const act = async (done: Promise<string | undefined>, from = opener) => {
+    setWorking(true);
+    const answer = await done;
+    // Done, the list was read again, and the row says how it stands now, or is gone.
+    setWorking(false);
+    setProblem(answer);
+    stop(from);
+  };
+  const said = app.waiting
+    ? `Waiting for your first sign-in. If your ${tenant} approves apps first, ${entry.vendor} sent its owners a request: sign in once they approve.`
+    : app.mine
+      ? `Set up by you. If you delete the app in ${entry.vendor}, forget it here too.`
+      : `Offered to ${app.offered?.name}’s members by ${app.by}. ${entry.vendor} lets in only people in this ${tenant}, and ${app.by} may see there that you signed in with this app.`;
+  const offered = app.offered !== null || app.dormant;
+  const offering = app.mine && !app.waiting && offer && (offered || app.offerTo.length > 0);
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-1 basis-56 flex-col gap-0.5">
           <span className="text-base font-semibold [overflow-wrap:anywhere]">{address ?? `Your ${entry.name} app`}</span>
-          <span className="text-sm text-pretty text-muted-foreground">
-            {app.waiting
-              ? `Waiting for your first sign-in. If your ${tenant} approves apps first, ${entry.vendor} sent its owners a request: sign in once they approve.`
-              : `Set up by you. If you delete the app in ${entry.vendor}, forget it here too.`}
-          </span>
+          <span className="text-sm text-pretty text-muted-foreground [overflow-wrap:anywhere]">{said}</span>
         </div>
-        {!forgetting && (
+        {!asking && (
           <div className="flex gap-2">
-            <Button ref={opener} variant="outline" size="sm" disabled={busy || working || !forget} onClick={() => setForgetting(true)}>Forget</Button>
+            {app.mine && <Button ref={opener} variant="outline" size="sm" disabled={busy || working || !forget} onClick={() => setAsking('forget')}>Forget</Button>}
             <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={busy || working} onClick={signIn}>Sign in<ArrowUpRight data-icon="inline-end" /></Button>
           </div>
         )}
       </div>
-      {forgetting && forget && (
+      {offering && !asking && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          {offered && (
+            <span className="min-w-0 flex-1 basis-40 text-sm text-pretty [overflow-wrap:anywhere]">
+              {app.offered ? `Offered to ${app.offered.name}’s members.` : 'Offered to a space, but not now: you can’t open it, it’s archived, or nobody else can open it.'}
+            </span>
+          )}
+          <Button ref={offerOpener} variant="outline" size="sm" disabled={busy || working} onClick={() => setAsking(offered ? 'stop' : 'offer')}>
+            {offered ? 'Stop offering' : 'Offer to a space…'}
+          </Button>
+        </div>
+      )}
+      {asking === 'offer' && offer && address && (
+        <OfferAsked
+          entry={entry}
+          address={address}
+          you={you}
+          spaces={spaces}
+          offerTo={app.offerTo}
+          working={working}
+          cancel={() => stop(offerOpener)}
+          offer={(space) => act(offer(app.id, space), offerOpener)}
+        />
+      )}
+      {asking === 'stop' && offer && offered && (
+        <div role="group" aria-label={app.offered ? `Stop offering ${address} to ${app.offered.name}’s members` : `Stop offering ${address}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
+          <p className="text-sm text-pretty [overflow-wrap:anywhere]">
+            Homing stops offering it{app.offered && ` to ${app.offered.name}’s members`}. People who connected with it keep their connection. To end theirs, delete the app in {entry.vendor}, which ends yours too.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={working} autoFocus onClick={() => stop(offerOpener)}>Keep offering</Button>
+            <Button variant="destructive" size="sm" disabled={working} onClick={() => act(offer(app.id, null), offerOpener)}>Stop offering</Button>
+          </div>
+        </div>
+      )}
+      {asking === 'forget' && forget && (
         <div role="group" aria-label={`Forget ${address ?? `your ${entry.name} app`}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
           <p className="text-sm text-pretty">
             {address
@@ -292,20 +390,62 @@ function OwnAppRow({ entry, tenant, app, busy, signIn, forget }: { entry: Catalo
               : `Homing forgets this app. To connect, set up ${entry.name} for your ${tenant} again.`}
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" disabled={working} autoFocus onClick={stop}>Keep it</Button>
-            <Button variant="destructive" size="sm" disabled={working} onClick={async () => {
-              setWorking(true);
-              const answer = await forget(app.id);
-              // Forgotten, the row goes once the list is read again.
-              setWorking(false);
-              setProblem(answer);
-              if (answer) stop();
-            }}>Forget the app</Button>
+            <Button variant="outline" size="sm" disabled={working} autoFocus onClick={() => stop()}>Keep it</Button>
+            <Button variant="destructive" size="sm" disabled={working} onClick={() => act(forget(app.id))}>Forget the app</Button>
           </div>
         </div>
       )}
       {problem && <FieldError>{problem}</FieldError>}
     </li>
+  );
+}
+
+/**
+ * Offering an app you set up, asked first, in place: which one space, when you may offer it to more
+ * than one, each with where it sits, then what its members see and may do with it, and what they don't.
+ */
+function OfferAsked({ entry, address, you, spaces, offerTo, working, cancel, offer }: {
+  entry: CatalogEntry;
+  address: string;
+  you?: string;
+  spaces: SpaceSummary[];
+  offerTo: { id: string; name: string }[];
+  working: boolean;
+  cancel: () => void;
+  offer: (space: string) => void;
+}) {
+  const [chosen, setChosen] = useState<string | undefined>(offerTo.length === 1 ? offerTo[0].id : undefined);
+  const space = offerTo.find((one) => one.id === chosen);
+  // Where each sits, as the sidebar has it, when it's in a space you can open.
+  const above = (id: string) => {
+    const parent = spaces.find((summary) => summary.id === spaces.find((summary) => summary.id === id)?.parentId);
+    return parent && `In ${parent.personal ? 'your personal space' : parent.name}`;
+  };
+  const question = space ? `Offer ${address} to ${space.name}’s members?` : `Offer ${address} to a space’s members?`;
+  return (
+    <div role="group" aria-label={question} className="flex flex-col gap-3 rounded-lg bg-card p-3">
+      <p className="text-sm font-semibold [overflow-wrap:anywhere]">{question}</p>
+      {offerTo.length > 1 && (
+        <RadioCards
+          label="The space to offer it to"
+          surface="muted"
+          stacked
+          value={chosen}
+          onChange={setChosen}
+          disabled={working}
+          options={offerTo.map((one) => ({ value: one.id, label: <span className="min-w-0 [overflow-wrap:anywhere]">{one.name}</span>, detail: above(one.id) }))}
+        />
+      )}
+      <p className="text-sm text-pretty [overflow-wrap:anywhere]">
+        Everyone who can open {space?.name ?? 'that space'}, now and later, sees “{address}, offered by {you ?? 'you'}” here and can connect their own {entry.name} with your app. {entry.vendor} lets in only people in {address}. They don’t see your connection or what Homing reads for you, and Homing never tells you who uses it.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={working} autoFocus onClick={cancel}>Cancel</Button>
+        <Button size="sm" className={cn(wrapsLabel, 'min-h-8 py-1')} disabled={working || !space} onClick={() => space && offer(space.id)}>
+          {space ? `Offer to ${space.name}’s members` : 'Choose a space'}
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -379,7 +519,7 @@ function SetUpSteps({ entry, own, title, busy, setUp, change, submit, cancel, pr
           <span aria-hidden="true" className={step}>3</span>
           <div className="flex min-w-0 flex-col gap-0.5">
             <span className="text-base font-semibold">Sign in at {entry.vendor}.</span>
-            <span className="text-sm text-pretty text-muted-foreground">Only you can use this app.</span>
+            <span className="text-sm text-pretty text-muted-foreground">Only you can use this app until you offer it to a space.</span>
           </div>
         </li>
       </ol>

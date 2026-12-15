@@ -1312,11 +1312,11 @@ export const manyYours: YourConnectionsData = {
 };
 
 /** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
-// Slack's own choices: the app Ana set up for acme.slack.com, and how to set up another, in Slack's words.
+// Slack's own choices: the app Ana set up for acme.slack.com, which she may offer to three spaces, and how to set up another, in Slack's words.
 const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, through Homing at homing.acme.no.\n';
 export const sampleOwnApps = {
   tenant: { one: 'workspace', many: 'workspaces' },
-  registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false }],
+  registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: 'acme', name: 'Acme' }, { id: 'website', name: 'Website' }, { id: 'family', name: 'Berg family' }] }],
   setUp: { page: `https://api.slack.com/apps?new_app=1&manifest_yaml=${encodeURIComponent(slackManifest)}`, clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' },
 };
 

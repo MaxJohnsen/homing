@@ -11,11 +11,22 @@ export interface ListedYours {
   used?: boolean;
 }
 
-/** An app you set up at a service, by the workspace a sign-in showed it's for, such as acme.slack.com, or waiting for its first sign-in. Never its Client ID or secret. */
+/**
+ * An app you may sign in with at a service, by the workspace a sign-in showed it's for, such as
+ * acme.slack.com: one you set up, or waiting for its first sign-in, with the space it's offered to,
+ * if any, or while the offer doesn't hold, that it's offered (`dormant`), without the space, and
+ * those you may offer it to; or one offered to you, with who offered it and the space. Never its
+ * Client ID or secret.
+ */
 export interface OwnApp {
   id: string;
   address: string | null;
   waiting: boolean;
+  mine: boolean;
+  by: string | null;
+  offered: { id: string; name: string } | null;
+  dormant: boolean;
+  offerTo: { id: string; name: string }[];
 }
 
 /**
@@ -119,7 +130,7 @@ export type StartStep =
 
 /**
  * Starts connecting: a service in Homing's list, by its id, region and whether to let Homing act, or
- * where you set up the app Homing signs in as, one of yours, by the workspace it's for, or one you
+ * where you set up the app Homing signs in as, one you may use, by the workspace it's for, or one you
  * just set up, or a server by its address and your name for it, in a space if you started in one. A
  * listed service goes to its page at once when its server names the sign-in Homing's list has, which
  * the page said already; otherwise, as for an address, where you'll sign in is said first.
