@@ -1,4 +1,4 @@
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 
 /** An account Homing signs in to for you, such as your work Microsoft 365. Never its credentials. */
 export interface ConnectionData {
@@ -52,11 +52,14 @@ export interface SignatureData {
   images: { id: string; type: string; data: string }[];
 }
 
+/** What runs without asking in a service: nothing, what its server marks as only reading, or everything. */
+export type ToolChoice = 'nothing' | 'reads' | 'everything';
+
 /**
  * A tool of a service, as its MCP server lists it now: its name, the start of its description on one
- * line, the server's own mark that it only reads, what stands for it as it is now, whether it runs at
- * once because you accepted it as only reading or allowed it though it changes something, how you
- * took it last, as it was then, and whether it changed since.
+ * line, the server's own mark that it only reads, what stands for it as it is now, whether it runs
+ * without asking you, by its mark now, whether it's set apart from the choice, and why it asks you
+ * first again: it changed since you allowed it, it lost its only-reads mark, or the server added it.
  */
 export interface ServiceToolData {
   name: string;
@@ -64,15 +67,91 @@ export interface ServiceToolData {
   onlyReads: boolean;
   fingerprint: string;
   runs: 'reads' | 'changes' | null;
-  accepted: 'reads' | 'changes' | null;
-  changed: boolean;
+  apart: boolean;
+  why: 'changed' | 'unmarked' | 'added' | null;
 }
 
 /**
- * What a service can do, and how many tools its server lists that Homing leaves out, or why Homing
- * couldn't ask it, with how many minutes to wait when it asked your services as often as it does in an hour.
+ * What a service can do: the choice it stands under, and whether you made it or it fits what you
+ * allowed before there was one, whether it covers tools the server adds or changes later, what stands
+ * for the list as shown, its tools, what the server added or changed in the last 30 days, newest first,
+ * and how many tools Homing leaves out.
  */
-export type ServiceToolsData = { tools: ServiceToolData[]; leftOut: number } | { problem: 'sign in' | 'unreachable' } | { problem: 'busy'; minutes: number };
+export interface ServiceTools {
+  choice: ToolChoice;
+  chosen: boolean;
+  later: boolean;
+  listed: string;
+  tools: ServiceToolData[];
+  noticed: { name: string; what: 'added' | 'changed'; at: string }[];
+  leftOut: number;
+}
+
+/** What a service can do, or why Homing couldn't ask it, with how many minutes to wait when it asked your services as often as it does in an hour. */
+export type ServiceToolsData = ServiceTools | { problem: 'sign in' | 'unreachable' } | { problem: 'busy'; minutes: number };
+
+/** Why a change to what runs without asking didn't happen, and when a tool it took changed meanwhile, the list as it is now. */
+export type ToolsRefused = { problem: string; now?: ServiceTools };
+
+/**
+ * What a service's page does with its tools, through one of its places: asks what it can do, finds
+ * tools by words, chooses what runs without asking, lets that cover tools the server adds or changes
+ * later, and allows or takes back tools, each as it was shown, all or none.
+ */
+export interface ServiceToolActions {
+  /** Its tools; again, right after a change, from the list Homing holds, which doesn't count toward how often Homing asks. */
+  tools: (placeId: string, again?: boolean) => Promise<ServiceToolsData>;
+  find: (placeId: string, words: string) => Promise<string[] | { problem: string }>;
+  choose: (placeId: string, choice: ToolChoice, listed: string) => Promise<ToolsRefused | undefined>;
+  later: (placeId: string, later: boolean) => Promise<ToolsRefused | undefined>;
+  allow: (placeId: string, tools: { tool: ServiceToolData; runs: ServiceToolData['runs'] }[]) => Promise<ToolsRefused | undefined>;
+}
+
+/** Why a request about tools was refused, with the list as it is now when Homing answered it. */
+const refused = (error: unknown): ToolsRefused => {
+  const now = error instanceof ApiError && error.status === 409 && error.body.tools ? (error.body as unknown as ServiceTools) : undefined;
+  return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.', ...(now && { now }) };
+};
+
+/** A service's tools, asked of Homing. */
+export const serviceToolActions: ServiceToolActions = {
+  tools: async (placeId, again) => {
+    try {
+      return await api<ServiceToolsData>(`/api/places/${placeId}/tools${again ? '?again' : ''}`);
+    } catch {
+      return { problem: 'unreachable' };
+    }
+  },
+  find: async (placeId, words) => {
+    try {
+      const found = await api<ServiceToolsData | { names: string[] }>(`/api/places/${placeId}/tools?${new URLSearchParams({ q: words })}`);
+      return 'names' in found ? found.names : { problem: 'Homing couldn’t search its tools just now. Try again in a moment.' };
+    } catch (error) {
+      return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+    }
+  },
+  choose: async (placeId, choice, listed) => {
+    try {
+      await api(`/api/places/${placeId}/tools/choice`, { choice, listed });
+    } catch (error) {
+      return refused(error);
+    }
+  },
+  later: async (placeId, later) => {
+    try {
+      await api(`/api/places/${placeId}/tools/later`, { later });
+    } catch (error) {
+      return refused(error);
+    }
+  },
+  allow: async (placeId, tools) => {
+    try {
+      await api(`/api/places/${placeId}/tools`, { tools: tools.map(({ tool, runs }) => ({ tool: tool.name, fingerprint: tool.fingerprint, runs })) });
+    } catch (error) {
+      return refused(error);
+    }
+  },
+};
 
 /** A signature Homing found in the emails you sent, and how many of its images it left out, by why: larger than 200 KB, past five, or not found in the email. */
 export type SuggestedSignature = SignatureData & { left: { large: number; many: number; missing: number } };

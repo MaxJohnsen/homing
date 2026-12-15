@@ -1220,8 +1220,9 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         if (route.name === 'tools') {
           const asked = new URL(req.url ?? '/', 'http://homing').searchParams;
           const query = asked.get('q');
-          // Searching reads the list Homing holds, so typing doesn't count toward how often Homing asks.
-          const offered = await catalogFor(app, { person }, place, query === null ? { fresh: asked.has('fresh') } : { again: true });
+          // Searching reads the list Homing holds, so typing doesn't count toward how often Homing asks, and nor does the page
+          // looking again right after a change, which asked the server already; never fresh as well.
+          const offered = await catalogFor(app, { person }, place, query === null ? { fresh: asked.has('fresh'), again: asked.has('again') && !asked.has('fresh') } : { again: true });
           if ('problem' in offered) {
             json(res, 200, offered.problem === 'busy' ? { problem: 'busy', minutes: minutesOf(offered.wait) } : { problem: offered.problem === 'needs attention' || offered.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
             break;
@@ -1288,35 +1289,45 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         }
 
         // Allowing one that only reads, allowing one that changes something, or taking either back, for the tool exactly as the person was shown it;
-        // or allowing several that only read, allowing several that change something, or taking several back, at once, each as shown. Allowing all
-        // of a service's tools of a kind names each, which for hundreds is more than most requests.
+        // or several at once, each as shown, all or none: with one runs for all, or each its own, as allowing again what changed of either kind
+        // does. Allowing all of a service's tools of a kind names each, which for hundreds is more than most requests.
         const body = await readJson(req, 256 * 1024);
-        const runs = body.runs === 'reads' || body.runs === 'changes' ? body.runs : body.runs === null ? null : undefined;
+        const runsOf = (value: unknown) => (value === 'reads' || value === 'changes' ? value : value === null ? null : undefined);
         const several = Array.isArray(body.tools);
         const named = (several ? (body.tools as unknown[]) : [body]).map((one) => (one && typeof one === 'object' ? (one as Record<string, unknown>) : {}));
         const names = named.map((one) => one.tool);
         const fingerprints = named.map((one) => one.fingerprint);
-        if (runs === undefined || named.length === 0 || named.length > 1000 || !names.every((name) => typeof name === 'string') || !fingerprints.every((fingerprint) => typeof fingerprint === 'string') || new Set(names).size < names.length) {
+        const each = named.map((one) => runsOf('runs' in one ? one.runs : body.runs));
+        if (each.includes(undefined) || named.length === 0 || named.length > 1000 || !names.every((name) => typeof name === 'string') || !fingerprints.every((fingerprint) => typeof fingerprint === 'string') || new Set(names).size < names.length) {
           return answer(res, 400, { message: 'Say which tool, as it was shown, and whether it runs without asking you.' });
         }
+        const allows = each.some((runs) => runs !== null);
         // Allowing asks the server for the list. Taking back doesn't need it, but the first change keeps the choice the page showed, from the
         // list as Homing holds it, uncounted; without one, the tool is taken back all the same.
-        const offered = runs !== null ? await catalogFor(app, { person }, place) : place.unasked === null ? await catalogFor(app, { person }, place, { again: true }) : undefined;
-        if (runs !== null && offered && 'problem' in offered && offered.problem === 'busy') {
+        const offered = allows ? await catalogFor(app, { person }, place) : place.unasked === null ? await catalogFor(app, { person }, place, { again: true }) : undefined;
+        if (allows && offered && 'problem' in offered && offered.problem === 'busy') {
           return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutesSaid(offered.wait)}.` });
         }
         const listed = offered && 'catalog' in offered ? offered.catalog.tools : [];
-        const changed = runs !== null && named.some(({ tool: name, fingerprint }) => {
+        const changed = named.some(({ tool: name, fingerprint }, at) => {
+          const runs = each[at];
+          if (runs === null) return false;
           const tool = listed.find((one) => one.name === name);
           return !tool || tool.fingerprint !== fingerprint || tool.onlyReads !== (runs === 'reads');
         });
         if (changed) {
-          return answer(res, 409, { message: named.length === 1 ? 'That tool changed since this page showed it. Look at it again.' : 'Some of those tools changed since this page showed them. Look at them again.' });
+          return answer(res, 409, {
+            message: named.length === 1 ? 'That tool changed since this page showed it. Look at it again.' : 'Some of those tools changed since this page showed them. Look at them again.',
+            ...(offered && 'catalog' in offered && toolsData(place, offered.catalog)),
+          });
         }
         const settle = offered && 'catalog' in offered ? settling(place, offered.catalog.tools) : undefined;
         await write(async (s) => {
           if (settle) await s.tx`select settle_choice(${place.place}::uuid, ${settle.choice}, ${s.tx.array(settle.asks)}::text[])`;
-          await s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(names as string[])}::text[], ${s.tx.array(fingerprints as string[])}::text[], ${runs})`;
+          for (const runs of new Set(each)) {
+            const of = (list: unknown[]) => list.filter((_, at) => each[at] === runs) as string[];
+            await s.tx`select accept_tools(${place.place}::uuid, ${s.tx.array(of(names))}::text[], ${s.tx.array(of(fingerprints))}::text[], ${runs ?? null})`;
+          }
         });
         json(res, 200, {});
         break;
@@ -1955,9 +1966,6 @@ function toolsData(place: Place, { tools, leftOut }: Offered) {
         runs: runs ? (tool.onlyReads ? 'reads' : 'changes') : null,
         apart,
         why,
-        // How the person took it last, as it was then, and whether it changed since, as the screen before the choice reads them.
-        accepted: place.accepted.find((one) => one.name === tool.name)?.runs ?? null,
-        changed: why === 'changed' || why === 'unmarked',
       };
     }),
     noticed: noticedNow(place, tools).map(({ name, what, at }) => ({ name, what, at })),

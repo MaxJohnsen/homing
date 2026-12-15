@@ -11,7 +11,8 @@ import { Input } from '@/components/ui/input';
 import { listed, markedAs, nameOf, needsSaid, spaceNamed, type ConnectionNotice, type ConnectionPageData, type PartData, type PlaceData, type ServiceSignIn } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceSummary } from '@/lib/spaces';
-import { AskToLearn, ChooseFrom, choosingNext, DoneLately, inlineLink, NeverRead, notices, serviceNotices, ServiceTools, Signature, SignInAt, type PartActions } from '@/screens/connection-parts';
+import { AskToLearn, ChooseFrom, choosingNext, DoneLately, inlineLink, NeverRead, notices, serviceNotices, Signature, SignInAt, type PartActions } from '@/screens/connection-parts';
+import { AskedFirst, ServiceTools, ToolsNotice, useServiceTools, type ToolsShowing, type ToolsState } from '@/screens/service-tools';
 import type { SignInAgain } from '@/screens/your-connections';
 
 /** What one connection's page does. Each resolves to a message to show, or nothing when it worked. */
@@ -47,14 +48,15 @@ function mayDoSaid({ can, acting }: Pick<ConnectionPageData, 'can' | 'acting'>):
 }
 
 /**
- * One connection's own page: what it is and when it was connected, what needs you, or what just
- * happened, above its parts, and the parts in the main column. Beside them, or after them on a
- * narrower screen, are what Homing may do with it, the spaces it's used in, signing in again for a
- * service, and Disconnect, last. One that needs you shows no part that would ask the service. One
+ * One connection's own page: what it is and when it was connected, what needs you, a service's tools
+ * that ask you first again, or what just happened, above its parts, and the parts in the main column.
+ * Beside them, or after them on a narrower screen, are for a service where a tool that asks you first
+ * reaches you, what Homing may do with it, the spaces it's used in, signing in again for a service,
+ * and Disconnect, last. One that needs you shows no part that would ask the service. One
  * used in no space has no parts, and is used in one from here. One whose places you choose, such as
  * GitHub's repositories, has no Used in, since its groups say where it's used.
  */
-export function Connection({ data, spaces, notice, choose, part, actions, disconnecting = false, allowingAll, allDone = false, removingFrom }: {
+export function Connection({ data, spaces, notice, choose, part, actions, disconnecting = false, showing, allDone = false, removingFrom }: {
   data: ConnectionPageData;
   /** Your spaces, as the sidebar has them. */
   spaces: SpaceSummary[];
@@ -67,8 +69,8 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
   actions?: ConnectionPageActions;
   /** Asking whether to disconnect it, as a sample shows. */
   disconnecting?: boolean;
-  /** Asking whether to allow all of a service's tools that change something, or all of those that changed since you allowed them again, as a sample shows. */
-  allowingAll?: 'all' | 'again';
+  /** How a service's tools show at first, such as with a question open, as a sample shows them. */
+  showing?: ToolsShowing;
   /** Done for you lately opened to all it keeps, as a sample shows. */
   allDone?: boolean;
   /** Asking whether to stop reading what you chose in a space, by its id, as a sample shows. */
@@ -106,6 +108,9 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
     reading: one.reading, neverRead: one.neverRead, done: one.done, signature: one.signature,
   });
   const partShown = data.parts.find((one) => one.kind === current);
+  // A service's tools, asked once here, since the notice above the parts and the part both show them; not while it needs you to sign in.
+  const servicePlace = service && !data.needs ? data.parts.find((one) => one.kind === 'service')?.via : undefined;
+  const tools = useServiceTools(servicePlace, actions?.parts.tools, showing);
   // Beside the parts on a wide screen; after them, two by two, on a narrower one, and a line each on a phone.
   const side = 'md:mb-4 md:break-inside-avoid min-[73.75rem]:mb-0';
 
@@ -141,6 +146,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
         </header>
       </div>
       {data.needs && <NeedsYou data={data} signInAgain={actions?.signInAgain} />}
+      {servicePlace && <ToolsNotice state={tools} service={data.entry?.name ?? null} />}
       {shown && <Said shown={shown} />}
       {kinds.includes('mailbox') && kinds.includes('calendar') && (
         <div role="group" aria-label="Parts" className="-my-2 flex w-fit gap-1 rounded-full bg-muted p-1">
@@ -165,10 +171,15 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
           ) : data.spaces.length === 0 ? (
             <Unused data={data} spaces={spaces} actions={actions} />
           ) : partShown && (
-            <Parts data={data} part={partShown} place={placeOf(partShown)} connected={connected} signsIn={signsIn} actions={actions} allowingAll={allowingAll} allDone={allDone} />
+            <Parts data={data} part={partShown} place={placeOf(partShown)} connected={connected} signsIn={signsIn} actions={actions} tools={tools} allDone={allDone} />
           )}
         </div>
         <div className="flex flex-col gap-2 md:block md:columns-2 md:gap-4 min-[73.75rem]:flex min-[73.75rem]:columns-auto min-[73.75rem]:gap-4">
+          {service && data.spaces.length > 0 && (
+            <Card id="group-asks-first" title="When a tool asks you first" fold="" side className={side}>
+              <AskedFirst state={tools} connection={named} />
+            </Card>
+          )}
           {data.can.length > 0 && (
             <Card id="group-may-do" title="What Homing may do" fold={mayDoSaid(data)} side className={side}>
               <ul className="flex flex-col text-sm">
@@ -288,14 +299,14 @@ function Said({ shown }: { shown: { text: ReactNode; problem: boolean } }) {
 }
 
 /** The parts of an account Homing uses in your spaces, such as a mailbox's: each a card, in the order of what you do with them. */
-function Parts({ data, part, place, connected, signsIn, actions, allowingAll, allDone }: {
+function Parts({ data, part, place, connected, signsIn, actions, tools, allDone }: {
   data: ConnectionPageData;
   part: PartData;
   place: PlaceData;
   connected: boolean;
   signsIn: boolean;
   actions?: ConnectionPageActions;
-  allowingAll?: 'all' | 'again';
+  tools: ToolsState;
   allDone: boolean;
 }) {
   const id = `part-${part.kind}`;
@@ -349,7 +360,7 @@ function Parts({ data, part, place, connected, signsIn, actions, allowingAll, al
         {signsIn || !actions ? (
           <p className="text-base">Homing asks {data.entry?.name ?? 'its server'} what it can do once you sign in again.</p>
         ) : (
-          <ServiceTools place={place} service={data.entry?.name ?? null} actions={actions.parts} allowingAll={allowingAll} />
+          <ServiceTools state={tools} service={data.entry?.name ?? null} />
         )}
       </Card>
     );
