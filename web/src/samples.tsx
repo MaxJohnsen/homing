@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleConversations, manyConversations, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
 import { sampleChanges, sampleDeletion, sampleDeletionRefused, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -38,7 +38,7 @@ import { Catalog, type StartedIn } from '@/screens/catalog';
 import { AddConnection, ConnectByAddress, type Asking, type Start } from '@/screens/add-connection';
 import { Where } from '@/screens/where';
 import type { CatalogEntry, OwnApp, StartStep } from '@/lib/catalog';
-import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData } from '@/lib/connections';
+import type { ConnectionNotice, ConnectionPageData, ConversationsToChoose, PlaceToChooseData } from '@/lib/connections';
 import type { PartActions } from '@/screens/connection-parts';
 import { Waiting } from '@/screens/waiting';
 
@@ -133,7 +133,12 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/mailbox/signature/saved': { label: 'A mailbox with its signature saved, logo and all', render: () => <SampleConnection data={withSignature(sampleSignature)} /> },
   '/connections/mailbox/signature/text': { label: 'A mailbox with a signature written as text', render: () => <SampleConnection data={withSignature(samplePlainSignature)} /> },
   '/connections/mailbox/signature/none': { label: 'A mailbox whose sent emails share no signature to suggest', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none shared' as const }) } }} /> },
-  '/connections/slack': { label: 'Your Slack', render: () => <SampleConnection data={sampleSlackPage} /> },
+  '/connections/slack': { label: 'Your Slack, with two conversations never read', render: () => <SampleConnection data={sampleSlackPage} /> },
+  '/connections/slack/never-read-many': {
+    label: 'Your Slack, in hundreds of conversations, more than Homing could name at once',
+    render: () => <SampleConnection data={sampleSlackPage} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, conversations: (_place, words) => conversationsNamed(manyConversations, true, words) } }} />,
+  },
+  '/connections/slack/never-read-empty': { label: 'Your Slack, with nothing on its never-read list', render: () => <SampleConnection data={{ ...sampleSlackPage, parts: [{ ...sampleSlackPage.parts[0], neverRead: [] }] }} /> },
   '/connections/service': { label: 'A service through its own server, and what it can do', render: () => <SampleConnection data={sampleServicePage} /> },
   '/connections/service/many': { label: 'A service with hundreds of tools, some allowed and some changed since', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} /> },
   '/connections/service/allow-all': { label: 'Allowing all of a service’s tools that change something, which asks first', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} allowingAll="all" /> },
@@ -396,6 +401,7 @@ const notCreated: CreateSpace = async () => ({ problem: 'Samples don’t create 
 const sampleConnectionActions: PartActions = {
   connect: async () => 'Samples don’t connect anything.',
   neverRead: async () => 'Samples don’t save anything.',
+  conversations: (_place, words) => conversationsNamed(sampleConversations, false, words),
   suggestSignature: () => new Promise((resolve) => setTimeout(() => resolve(sampleSignature), 600)),
   signature: async () => 'Samples don’t save anything.',
   tools: () => new Promise((resolve) => setTimeout(() => resolve(sampleServiceTools), 400)),
@@ -425,6 +431,10 @@ const sampleConnectionPageActions = (answer: Parameters<typeof choosingFrom>[0] 
   disconnect: async () => 'Samples don’t save anything.',
   signInAgain: () => sampleSignInAgain('linear'),
 });
+
+/** The conversations Ana is in, or those whose name holds the words, as Slack answers a moment later, and whether Homing couldn't list them all. */
+const conversationsNamed = (conversations: typeof sampleConversations, cut: boolean, words?: string) =>
+  new Promise<ConversationsToChoose>((resolve) => setTimeout(() => resolve({ conversations: conversations.filter((one) => one.name.toLowerCase().includes(words?.toLowerCase() ?? '')), cut }), 400));
 
 /** The repositories Ana's account reaches, with those already in Acme marked. */
 const sampleRepositoriesInAcme = sampleRepositories.map((place) => ({ ...place, added: ['acme/handbook', 'acme/infrastructure'].includes(place.name) }));

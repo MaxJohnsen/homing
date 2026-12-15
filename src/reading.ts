@@ -15,7 +15,7 @@ import postgres from 'postgres';
 import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import { kindOf, type Broker, type Use } from './connections.ts';
-import type { Connectors, Listed, Standing } from './connectors.ts';
+import type { Connectors, Listed, NeverReads, Standing } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
 import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, standingsIn, type Between, type Place, type Problem } from './places.ts';
@@ -501,39 +501,57 @@ async function heldFrom(s: Session, connection: string, conversations: string[])
   return held;
 }
 
-/** An entry of the never-read list, without who added it and when. */
-export type Entry = { sender: string } | { folder: string } | { standard: string };
+/** An entry of the never-read list, without who added it and when. A conversation's name is only for adding it. */
+export type Entry = { sender: string } | { folder: string } | { standard: string } | { conversation: string; name?: string };
+
+/** The most characters of a conversation's name the never-read list keeps. */
+const conversationNameLength = 200;
 
 /**
- * An entry for the never-read list as it's kept, or why it can't be one: a sender in lower case, as
- * the database checks it, or a folder on one line, without wildcards. A folder by Homing's name for
- * one the kind starts the list with is that one.
+ * An entry for the never-read list as it's kept, or why it can't be one, of a sort the place's list
+ * takes: a sender in lower case, as the database checks it, a folder on one line, without wildcards,
+ * or a conversation by the system's id, with its name as Homing read it, on one line. A folder by
+ * Homing's name for one the kind starts the list with is that one.
  */
-function entryOf(entry: { sender?: string; folder?: string }, standard: Record<string, string>): Entry | { refused: string; refusal: Refusal } {
-  if ((entry.sender === undefined) === (entry.folder === undefined)) return { refused: 'Give a sender or a folder, one at a time.', refusal: 'bad input' };
+function entryOf(entry: { sender?: string; folder?: string; conversation?: string; name?: string }, never: NeverReads): Entry | { refused: string; refusal: Refusal } {
+  const given = (['sender', 'folder', 'conversation'] as const).filter((sort) => entry[sort] !== undefined);
+  if (given.length !== 1 || !never.takes.includes(given[0])) {
+    const sorts = never.takes.map((sort) => `a ${sort}`);
+    return { refused: `Give ${sorts.length > 1 ? `${sorts.slice(0, -1).join(', ')} or ${sorts.at(-1)}, one at a time` : sorts[0]}.`, refusal: 'bad input' };
+  }
   if (entry.sender !== undefined) return { sender: entry.sender.trim().toLowerCase() };
+  if (entry.conversation !== undefined) {
+    // Cut, then trimmed, so a name cut on a space doesn't end in one.
+    const name = entry.name === undefined ? undefined : Array.from(oneLine(entry.name)).slice(0, conversationNameLength).join('').trim();
+    return name === undefined ? { conversation: entry.conversation } : { conversation: entry.conversation, name: name || entry.conversation };
+  }
   const folder = entry.folder!.trim();
   if (!folder || Array.from(folder).length > 200 || /[\p{Cc}\p{Cf}*?]/u.test(folder)) {
     return { refused: 'A folder is its name as the user sees it in their mailbox, such as Newsletters, on one line, without wildcards.', refusal: 'bad input' };
   }
+  const standard = never.standard ?? {};
   const made = Object.keys(standard).find((name) => standard[name].toLowerCase() === folder.toLowerCase());
   return made ? { standard: made } : { folder };
 }
 
 /**
- * Adds a sender or a folder to the never-read list of one of the person's places, or takes one off,
- * as whoever asks: the database lets only the person themselves, in Homing, take something off, and
- * records who added an entry and when. What changed, or why nothing did.
+ * Adds a sender, a folder or a conversation to the never-read list of one of the person's places, or
+ * takes one off, as whoever asks: the database lets only the person themselves, in Homing, take
+ * something off, and records who added an entry and when. A conversation is added with its name as
+ * Homing read it from the system. What changed, or why nothing did.
  */
 export async function changeNeverRead(
   s: Session,
   connectors: Connectors,
   place: Place,
   adding: boolean,
-  input: { sender?: string; folder?: string },
+  input: { sender?: string; folder?: string; conversation?: string; name?: string },
 ): Promise<{ refused: string; refusal: Refusal } | { entry: Entry; changed: boolean }> {
-  const entry = entryOf(input, kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard ?? {});
+  const never = kindOf(connectors.get(place.connector), place.kind)?.neverRead;
+  if (!never) return { refused: 'That place has no never-read list.', refusal: 'bad input' };
+  const entry = entryOf(input, never);
   if ('refused' in entry) return entry;
+  if (adding && 'conversation' in entry && entry.name === undefined) throw new Error('A conversation is added with its name.');
   try {
     // In a savepoint, so what the database refuses comes back as a refusal.
     const [{ changed }] = await s.tx.savepoint((sp) => sp<{ changed: boolean }[]>`
@@ -542,9 +560,12 @@ export async function changeNeverRead(
     return { entry, changed };
   } catch (error) {
     if (!(error instanceof postgres.PostgresError) || error.code !== '23514') throw error;
-    return 'sender' in entry
-      ? { refused: 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.', refusal: 'bad input' }
-      : { refused: 'The never-read list holds 500 entries at most.', refusal: 'too much' };
+    // An entry that fits on its own was refused only because the list is full.
+    const [{ fits }] = await s.tx<{ fits: boolean }[]>`select never_read_fits(jsonb_build_array(${s.tx.json(entry)}::jsonb)) as fits`;
+    if (fits) return { refused: 'The never-read list holds 500 entries at most.', refusal: 'too much' };
+    if ('sender' in entry) return { refused: 'A sender is an address, such as news@example.com, or a domain, such as example.com, which covers its subdomains: in plain letters, without wildcards or spaces.', refusal: 'bad input' };
+    if ('conversation' in entry) return { refused: 'A conversation is the system’s id for it, without spaces, with its name on one line.', refusal: 'bad input' };
+    return { refused: 'A folder is its name as the user sees it in their mailbox, such as Newsletters, on one line, without wildcards.', refusal: 'bad input' };
   }
 }
 

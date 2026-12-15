@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
+import type { ConnectionData, ConnectionNotice, ConnectorData, ConversationsToChoose, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
 import type { SpaceData } from '@/lib/spaces';
 
 /**
@@ -17,8 +17,10 @@ import type { SpaceData } from '@/lib/spaces';
 export interface PartActions {
   /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
   connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
-  /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
+  /** Adds a sender, a folder or a conversation to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
+  /** The conversations you're in at a chat of yours, by name, or those whose name holds the words given, for its never-read list, or why Homing couldn't ask. */
+  conversations: (placeId: string, words?: string) => Promise<ConversationsToChoose>;
   /** A signature to suggest for a mailbox of yours, the one the emails you sent lately share, read now and never kept, or why there's none. */
   suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
   /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
@@ -199,6 +201,48 @@ function CopySentence({ sentence, children }: { sentence: string; children?: Rea
   );
 }
 
+/** An entry of the never-read list as you see it: a sender, a folder, or a conversation by its name. */
+const entryNamed = (what: NeverReadData[number]) => ('sender' in what ? what.sender : 'folder' in what ? what.folder : (what.name ?? what.conversation));
+
+/** Only what names an entry, which taking it off sends. */
+const entryOnly = (what: NeverReadData[number]): NeverReadEntry => ('sender' in what ? { sender: what.sender } : 'folder' in what ? { folder: what.folder } : { conversation: what.conversation });
+
+/** Entries of the never-read list, each with who added it and when, and a button to take it off, which asks first. */
+function NeverReadChips({ label, entries, busy, take }: { label: string; entries: NeverReadData; busy: boolean; take?: (entry: NeverReadData[number]) => void }) {
+  return (
+    <ul className="flex flex-wrap gap-1.5" aria-label={label}>
+      {entries.map((one) => (
+        <li key={JSON.stringify(entryOnly(one))} className="flex items-center gap-0.5 rounded-2xl bg-muted py-0.5 pr-0.5 pl-2.5 text-sm">
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {entryNamed(one)}
+            {one.at && <span className="text-muted-foreground"> added by {one.by ?? 'you'}, {dateOf(one.at)}</span>}
+          </span>
+          {take && (
+            <Button variant="ghost" size="icon-xs" aria-label={`Take ${entryNamed(one)} off the list`} className="text-muted-foreground" disabled={busy} onClick={() => take(one)}>
+              <X />
+            </Button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Asks, in place, before an entry comes off the never-read list, saying what Homing then reads again. */
+function TakingOff({ entry, again, busy, keep, takeOff }: { entry: NeverReadData[number]; again: string; busy: boolean; keep: () => void; takeOff: () => void }) {
+  return (
+    <div role="alertdialog" aria-label={`Take ${entryNamed(entry)} off the list?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
+      <p>
+        <span className="font-semibold">Take {entryNamed(entry)} off the list?</span> {again}, when your assistant asks for it.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={keep}>Keep it</Button>
+        <Button variant="destructive" size="sm" disabled={busy} onClick={takeOff}>Take it off</Button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * What Homing never reads in a mailbox, for anyone: senders and folders, each with who added it and
  * when, beside those it starts with, and each of which you can take off, which asks first, and a
@@ -206,7 +250,7 @@ function CopySentence({ sentence, children }: { sentence: string; children?: Rea
  */
 export function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadData; change?: PartActions['neverRead'] }) {
   const [entry, setEntry] = useState('');
-  const [taking, setTaking] = useState<NeverReadEntry>();
+  const [taking, setTaking] = useState<NeverReadData[number]>();
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
   const run = async (how: 'add' | 'remove', what: NeverReadEntry) => {
@@ -220,21 +264,6 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
       if (how === 'add') setEntry('');
     }
   };
-  const named = (what: NeverReadEntry) => ('sender' in what ? what.sender : what.folder);
-  const chips = (entries: NeverReadData) =>
-    entries.map((one) => (
-      <li key={'sender' in one ? `sender ${one.sender}` : `folder ${one.folder}`} className="flex items-center gap-0.5 rounded-2xl bg-muted py-0.5 pr-0.5 pl-2.5 text-sm">
-        <span className="min-w-0 [overflow-wrap:anywhere]">
-          {named(one)}
-          {one.at && <span className="text-muted-foreground"> added by {one.by ?? 'you'}, {dateOf(one.at)}</span>}
-        </span>
-        {change && (
-          <Button variant="ghost" size="icon-xs" aria-label={`Take ${named(one)} off the list`} className="text-muted-foreground" disabled={busy} onClick={() => setTaking('sender' in one ? { sender: one.sender } : { folder: one.folder })}>
-            <X />
-          </Button>
-        )}
-      </li>
-    ));
   const folders = list.filter((one) => 'folder' in one);
   const senders = list.filter((one) => 'sender' in one);
   const id = `never-read-${place.id}`;
@@ -246,21 +275,18 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
         {([['Folders', folders], ['Senders', senders]] as const).map(([label, entries]) => (
           <div key={label} className="flex flex-col flex-wrap items-start gap-2">
             <span className="text-muted-foreground">{label}</span>
-            {entries.length ? <ul className="flex flex-wrap gap-1.5" aria-label={label}>{chips(entries)}</ul> : <span>none</span>}
+            {entries.length ? <NeverReadChips label={label} entries={entries} busy={busy} take={change && setTaking} /> : <span>none</span>}
           </div>
         ))}
       </div>
       {taking && change && (
-        <div role="alertdialog" aria-label={`Take ${named(taking)} off the list?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
-          <p>
-            <span className="font-semibold">Take {named(taking)} off the list?</span>{' '}
-            {'sender' in taking ? 'Homing then reads mail from and to it again' : 'Homing then reads mail in it again'}, when your assistant asks for it.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setTaking(undefined)}>Keep it</Button>
-            <Button variant="destructive" size="sm" disabled={busy} onClick={() => run('remove', taking)}>Take it off</Button>
-          </div>
-        </div>
+        <TakingOff
+          entry={taking}
+          again={'sender' in taking ? 'Homing then reads mail from and to it again' : 'Homing then reads mail in it again'}
+          busy={busy}
+          keep={() => setTaking(undefined)}
+          takeOff={() => run('remove', entryOnly(taking))}
+        />
       )}
       {change && (
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -276,6 +302,162 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
     </div>
   );
 }
+
+/**
+ * What Homing never reads in a chat, for anyone: conversations, each by its name with who added it
+ * and when, and each of which you can take off, which asks first. Add a conversation asks the chat
+ * for those you're in and lists them by name, those on the list already marked, with a search by name
+ * once there are many, or when Homing couldn't list them all, which asks the chat again for those
+ * whose name holds the words. Your assistant can add to it; only you take something off.
+ */
+export function NeverReadChat({ place, account, list, actions }: { place: PlaceData; account: ConnectionData; list: NeverReadData; actions?: Pick<PartActions, 'neverRead' | 'conversations'> }) {
+  type Choices = Extract<ConversationsToChoose, { conversations: unknown }>;
+  const [taking, setTaking] = useState<NeverReadData[number]>();
+  const [problem, setProblem] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [choices, setChoices] = useState<Choices>();
+  const [asking, setAsking] = useState(false);
+  const [askProblem, setAskProblem] = useState<string>();
+  const [search, setSearch] = useState('');
+  // What the chat answered for the words searched last, and whether it's still being asked.
+  const [found, setFound] = useState<Choices & { words: string }>();
+  const [searchProblem, setSearchProblem] = useState<string>();
+  const [shown, setShown] = useState(choicesShown);
+  const [added, setAdded] = useState<string>();
+  const opened = useRef<HTMLDivElement>(null);
+  const change = actions?.neverRead;
+  const problemSaid = (answer: { problem: 'sign in' | 'unreachable' }) =>
+    answer.problem === 'sign in' ? `${account.vendor} needs you to sign in again before Homing can list your conversations.` : `Homing couldn’t reach ${account.vendor} just now. Try again in a moment.`;
+  const marked = (conversation: string, listed: boolean) => {
+    const mark = <T extends Choices>(now: T | undefined) => now && { ...now, conversations: now.conversations.map((one) => (one.conversation === conversation ? { ...one, listed } : one)) };
+    setChoices(mark);
+    setFound(mark);
+  };
+  const takeOff = async (what: NeverReadData[number]) => {
+    if (!change) return;
+    setBusy(true);
+    const answer = await change(place.id, 'remove', entryOnly(what));
+    setBusy(false);
+    setProblem(answer);
+    if (answer) return;
+    setTaking(undefined);
+    if ('conversation' in what) marked(what.conversation, false);
+  };
+  const look = async () => {
+    if (!actions) return;
+    setAsking(true);
+    setAskProblem(undefined);
+    const answer = await actions.conversations(place.id);
+    setAsking(false);
+    if ('problem' in answer) return setAskProblem(problemSaid(answer));
+    setChoices(answer);
+    requestAnimationFrame(() => opened.current?.focus());
+  };
+  // A moment after you stop typing, the chat is asked for the conversations whose name holds the words.
+  const words = search.trim();
+  useEffect(() => {
+    if (!words || !actions) return;
+    let current = true;
+    const asked = setTimeout(async () => {
+      const answer = await actions.conversations(place.id, words);
+      if (!current) return;
+      if ('problem' in answer) return setSearchProblem(problemSaid(answer));
+      setSearchProblem(undefined);
+      setFound({ ...answer, words });
+    }, searchAfter);
+    return () => {
+      current = false;
+      clearTimeout(asked);
+    };
+  }, [words]);
+  const add = async (one: { conversation: string; name: string }) => {
+    if (!change) return;
+    setBusy(true);
+    const answer = await change(place.id, 'add', { conversation: one.conversation });
+    setBusy(false);
+    setProblem(answer);
+    if (answer) return;
+    marked(one.conversation, true);
+    setAdded(one.name);
+  };
+  // Until the chat answers for the words, those already listed whose name holds them.
+  const answered = words && found?.words === words ? found : undefined;
+  const lower = words.toLowerCase();
+  const matching = answered?.conversations ?? choices?.conversations.filter((one) => one.name.toLowerCase().includes(lower)) ?? [];
+  const searching = Boolean(words) && !answered && !searchProblem;
+  const cut = (answered ?? choices)?.cut;
+  const id = `never-read-${place.id}`;
+  const usable = account.status === 'connected';
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">
+        Homing doesn’t read messages in these conversations, for anyone, nor what a message elsewhere shares from them. Your assistant can add to the list; only you can take something off.
+      </p>
+      <div className="flex flex-col flex-wrap items-start gap-2 text-sm">
+        <span className="text-muted-foreground">Conversations</span>
+        {list.length ? <NeverReadChips label="Conversations" entries={list} busy={busy} take={change && setTaking} /> : <span>none</span>}
+      </div>
+      {taking && change && <TakingOff entry={taking} again="Homing then reads messages in it again" busy={busy} keep={() => setTaking(undefined)} takeOff={() => takeOff(taking)} />}
+      {problem && <FieldError>{problem}</FieldError>}
+      {usable && actions && !choices && !askProblem && (
+        <Button variant="outline" size="sm" className="self-start" disabled={asking} onClick={look}>Add a conversation</Button>
+      )}
+      {asking && <p role="status" className="text-sm text-muted-foreground">Asking {account.vendor} for the conversations you’re in…</p>}
+      {askProblem && !asking && (
+        <div className="flex flex-col items-start gap-2">
+          <FieldError>{askProblem}</FieldError>
+          <Button variant="outline" size="sm" onClick={look}>Try again</Button>
+        </div>
+      )}
+      {choices && !asking && (
+        <div ref={opened} tabIndex={-1} aria-label="The conversations you’re in" className="flex flex-col gap-2 rounded-sm outline-none">
+          <p className="text-sm text-muted-foreground">{choices.conversations.length || choices.cut ? `The conversations you’re in on ${account.vendor}:` : `You’re in no conversations on ${account.vendor} that Homing could list.`}</p>
+          {cut && (
+            <p className="text-sm text-pretty text-muted-foreground">
+              Homing couldn’t list every conversation you’re in: there are more than it lists at once, or it couldn’t name them all just now. Search by name to find yours. Your assistant can always add one by the reference of a message in it.
+            </p>
+          )}
+          {(choices.conversations.length > filterFrom || choices.cut) && (
+            <>
+              <label htmlFor={`${id}-search`} className="sr-only">Search the conversations you’re in by name</label>
+              <Input id={`${id}-search`} type="search" value={search} onChange={(event) => { setSearch(event.target.value); setShown(choicesShown); }} placeholder="Search by name" />
+            </>
+          )}
+          <p role="status" className="text-sm text-muted-foreground empty:hidden">{searching ? `Asking ${account.vendor} for those with “${words}” in their name…` : ''}</p>
+          {searchProblem && words && <FieldError>{searchProblem}</FieldError>}
+          {words && matching.length === 0 && !searching ? (
+            <p className="text-sm">None you’re in has “{words}” in its name.</p>
+          ) : (
+            <ul className="flex flex-col gap-1.5">
+              {matching.slice(0, shown).map((one) => (
+                <li key={one.conversation} className="flex min-h-8 items-center gap-3 rounded-lg bg-muted py-1 pr-1 pl-3">
+                  <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{one.name}</span>
+                  {one.listed ? (
+                    <span className="flex items-center gap-1 pr-2 text-sm text-muted-foreground">
+                      <Check aria-hidden="true" className="size-4" />On the list
+                    </span>
+                  ) : (
+                    <Button variant="outline" size="sm" aria-label={`Add ${one.name} to the list`} disabled={busy} onClick={() => add(one)}>Add</Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {matching.length > shown && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <p className="text-sm text-muted-foreground">Showing 1–{shown} of {matching.length.toLocaleString('en-US')} conversations.</p>
+              <Button variant="outline" size="sm" onClick={() => setShown(shown + choicesShown)}>Show {Math.min(choicesShown, matching.length - shown)} more</Button>
+            </div>
+          )}
+          <p role="status" className="sr-only">{added && `${added} is on the list. Homing doesn’t read it any more.`}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** How long after you stop typing a search asks the chat, in milliseconds. */
+const searchAfter = 300;
 
 /**
  * A signature as it shows in your emails: its HTML, its images shown from what Homing keeps, or its

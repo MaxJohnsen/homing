@@ -40,7 +40,7 @@ import { publicationData, requestsSent, shortAction, waitingFor } from './propos
 import { lookAtSends } from './sending.ts';
 import { setSignature, signatureData, signatureOf, suggestSignature } from './signatures.ts';
 import { includable, readSkill, skillsHere } from './skills.ts';
-import { catalogFor, changedSince, choosePlace, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
+import { catalogFor, changedSince, choosePlace, conversationsFor, entryName, grants, hides, neverReadIn, oneLine, placesFor, placesToChoose, quoted, runsAtOnce, toolSaid, withoutHidden } from './places.ts';
 import { sameServer, serviceAddress, shownAddress, tooOften } from './service.ts';
 import { changeNeverRead } from './reading.ts';
 import { accountFinder, isEmail, setTimeZone } from './people.ts';
@@ -1168,16 +1168,46 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         break;
       }
 
+      case 'conversations to choose': {
+        // The conversations the person's own chat is in, as the system lists them now, by name, or those whose name holds the words
+        // asked for, each saying whether it's on the never-read list.
+        const place = await read(async (s) => (await placesFor(s, undefined, route.id))[0]);
+        if (!place || !kindOf(app.connectors.get(place.connector), place.kind)?.neverRead?.conversations) return answer(res, 404, { message: 'There’s nothing of yours to choose from here.' });
+        const words = (new URL(req.url ?? '', 'http://homing').searchParams.get('name') ?? '').slice(0, 200).trim();
+        const found = await conversationsFor(app, { person }, place, words ? { matching: words } : undefined);
+        if ('problem' in found) {
+          json(res, 200, { problem: found.problem === 'needs attention' || found.problem === 'withdrawn' ? 'sign in' : 'unreachable' });
+          break;
+        }
+        const listed = new Set(neverReadIn(app.connectors, place)?.flatMap((entry) => ('conversation' in entry ? [entry.conversation] : [])));
+        const conversations = found.conversations.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+        json(res, 200, { conversations: conversations.map((one) => ({ conversation: one.id, name: one.name, listed: listed.has(one.id) })), cut: Boolean(found.cut) });
+        break;
+      }
+
       case 'never read': {
         // The person's own place, taking an entry off what's never read there, or adding one, as they do only here.
         const body = await readJson(req);
         if (body.change !== 'add' && body.change !== 'remove') return answer(res, 400, { message: 'Say whether to add it or take it off.' });
-        const done = await write(async (s) => {
+        const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+        const entry: { sender?: string; folder?: string; conversation?: string; name?: string } = { sender: text(body.sender), folder: text(body.folder), conversation: text(body.conversation) };
+        const ownPlace = async (s: Session) => {
           const [row] = await s.tx<{ space: string }[]>`select space_id as space from places where id = ${route.id}::uuid and removed_at is null`;
           const place = row && (await placesFor(s, row.space)).find((one) => one.place === route.id);
-          if (!place || !neverReadIn(app.connectors, place)) return undefined;
-          const entry = { sender: typeof body.sender === 'string' ? body.sender : undefined, folder: typeof body.folder === 'string' ? body.folder : undefined };
-          return changeNeverRead(s, app.connectors, place, body.change === 'add', entry);
+          return place && neverReadIn(app.connectors, place) ? place : undefined;
+        };
+        // A conversation is added as the system has it now, by its name there, never as the browser names it. To a list that takes
+        // none, such as a mailbox's, or with something else, it goes on to be refused below, saying what the list takes.
+        const place = body.change === 'add' && entry.conversation !== undefined && entry.sender === undefined && entry.folder === undefined ? await read(ownPlace) : undefined;
+        if (place && kindOf(app.connectors.get(place.connector), place.kind)?.neverRead?.takes.includes('conversation')) {
+          const found = await conversationsFor(app, { person }, place, { id: entry.conversation! });
+          if ('problem' in found) return answer(res, 503, { message: 'Homing couldn’t reach the chat just now, so nothing changed. Try again in a moment.' });
+          if (!found.conversations.length) return answer(res, 400, { field: 'entry', message: 'You’re not in that conversation any more, so nothing changed. Choose again from the list.' });
+          entry.name = found.conversations[0].name;
+        }
+        const done = await write(async (s) => {
+          const place = await ownPlace(s);
+          return place && changeNeverRead(s, app.connectors, place, body.change === 'add', entry);
         });
         if (!done) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
         if ('refused' in done) return answer(res, 400, { field: 'entry', message: done.refused });
@@ -1721,7 +1751,9 @@ function connectionPage(
       reading: via.began && { began: via.began, reached: via.reached },
       neverRead:
         neverReadIn(app.connectors, { connector: connection.provider, kind, neverRead: via.neverRead })?.map((entry) =>
-          'standard' in entry ? { folder: entryName(app.connectors, { connector: connection.provider, kind }, entry) } : entry,
+          'standard' in entry
+            ? { folder: entryName(app.connectors, { connector: connection.provider, kind }, entry) }
+            : 'conversation' in entry ? { ...entry, name: entryName(app.connectors, { connector: connection.provider, kind }, entry) } : entry,
         ) ?? null,
       done,
       ...(kind === 'mailbox' && { signature: signature ? signatureData(signature) : null }),
@@ -1926,7 +1958,7 @@ type Route =
  | { name: 'change member'; id: string; person: string }
   | { name: 'places to choose' | 'choose place'; id: string; connection: string; kind: string }
   | { name: 'remove from space'; id: string; space: string }
-  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'offer registration' | 'never read' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
+  | { name: 'space' | 'rename space' | 'archive space' | 'deletion' | 'delete space' | 'model processing' | 'add member' | 'conversion' | 'convert space' | 'export' | 'tasks' | 'add task' | 'change task' | 'share task' | 'pages' | 'page' | 'sources' | 'source' | 'add page' | 'add item' | 'correct item' | 'publication' | 'publish item' | 'archive page' | 'gather' | 'ungather' | 'overview' | 'write overview' | 'rules' | 'add rule' | 'skills' | 'edit rule' | 'remove rule' | 'skill' | 'includable' | 'add include' | 'remove include' | 'connections' | 'remove place' | 'revoke connection' | 'connection' | 'use connection' | 'rename connection' | 'disconnect' | 'forget registration' | 'offer registration' | 'never read' | 'conversations to choose' | 'signature' | 'set signature' | 'tools' | 'accept tool' | 'document link' | 'download' | 'remove document' | 'restore document'; id: string };
 
 function routeOf(method: string, path: string): Route | undefined {
   const match = (pattern: string) => new RegExp(`^${pattern}$`, 'i').exec(path)?.[1]?.toLowerCase();
@@ -1966,6 +1998,7 @@ function routeOf(method: string, path: string): Route | undefined {
       ['connection', `/api/connections/${uuid}`],
       ['signature', `/api/places/${uuid}/signature`],
       ['tools', `/api/places/${uuid}/tools`],
+      ['conversations to choose', `/api/places/${uuid}/never-read`],
     ] as const) {
       const id = match(pattern);
       if (id) return { name, id };
