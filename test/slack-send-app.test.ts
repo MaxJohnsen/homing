@@ -885,7 +885,7 @@ describe('waiting a day, and ending once Ana answered', () => {
     await w.claude.close();
   });
 
-  test('in a thread longer than a page, Ana answering a reply ends it, and Send reads on to her own message, or, past five pages, sends nothing', async () => {
+  test('in a thread longer than a page, Ana answering a reply ends it, and Send reads on to her own message', async () => {
     const w = await world();
     const before = posts();
     // In answer to Cara's reply, with 105 more after it: the look asks again from where it was proposed, and finds Ana's.
@@ -906,42 +906,85 @@ describe('waiting a day, and ending once Ana answered', () => {
     assert.ok(context.includes('"Thanks Cara."; More than 99 new messages there since, the latest from "Ben Moe" at '), context);
     assert.deepEqual(await refusedOnCard(w, inThread), { failed: true, text: wrote });
     assert.deepEqual(await endedAs(inThread), { state: 'taken over', draft: 'sent', outcome: null });
-
-    // In the channel by its name: Ana writes, then 100 others do.
-    const inChannel = await proposed(w, { to: 'acme-launch', text: 'Launch is on Friday.' });
-    slack.post(w.channel, { user: w.people.ana, text: 'Launch is Friday, folks.' });
-    for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert ${n}.` });
-    assert.deepEqual((await w.claude.card('approval', { proposal: inChannel })).proposal!.send.since.more, true);
-    assert.deepEqual(await refusedOnCard(w, inChannel), { failed: true, text: wrote });
-    assert.deepEqual(await endedAs(inChannel), { state: 'taken over', draft: 'sent', outcome: null });
-
-    // 600 since: past five pages, nothing is sent, and it waits only to be declined, which Claude is told.
-    const tooMuch = await proposed(w, { to: 'acme-launch', text: 'Lost in the noise.' });
-    for (let n = 0; n < 600; n++) slack.post(w.channel, { user: w.people.ben, text: `Noise ${n}.` });
-    const said = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
-    assert.deepEqual(await refusedOnCard(w, tooMuch), { failed: true, text: said });
-    assert.deepEqual(await stateOf(tooMuch), { state: 'open', outcome: null, result: said });
-    const page = (await w.ana.browser.json(`/api/proposals/${tooMuch}`)).body.proposal;
-    assert.equal(page.send.problem, said);
-    const read = (await w.claude.call('read', { ref: `proposal:${tooMuch}` })).text;
-    assert.ok(read.includes(`It can't be sent: ${said}`) && read.includes('If the user still wants it sent, propose it again.'), read);
     assert.equal(posts(), before);
     await w.claude.close();
   });
 
-  test('in a direct message, more after the message it answers than a page holds still says so, and Send reads on to it and sends once', async () => {
-    const w = await world();
-    const dm = slack.direct(w.people.ana, w.people.cara);
-    const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
-    const id = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
-    for (let n = 0; n < 100; n++) slack.post(dm, { user: w.people.cara, text: `Hello ${n}?` });
-    const card = (await w.claude.card('approval', { proposal: id })).proposal!;
-    assert.deepEqual([card.state, card.send.since.count, card.send.since.more, card.send.since.latest.by.name], ['open', 100, true, 'Cara Lund']);
-    const before = posts();
-    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
-    assert.equal(posts(), before + 1);
-    await w.claude.close();
-  });
+  // Slack doesn't say in which order history pages from oldest: newest first, as the stand-in has it, or forward from there.
+  for (const forward of [false, true]) {
+    const order = forward ? 'history paging forward from where it was proposed' : 'history newest first';
+    test(`in the channel by its name, more than a page since: Send reads on to Ana's own message, or, past five pages, sends nothing (${order})`, async () => {
+      const w = await world();
+      slack.historyForward = forward;
+      try {
+        const before = posts();
+        // Ben, then Cara: the latest is Cara's, by when it was written, wherever it is on the page.
+        const latest = await proposed(w, { to: 'acme-launch', text: 'Who is first?' });
+        slack.post(w.channel, { user: w.people.ben, text: 'Me.' });
+        slack.post(w.channel, { user: w.people.cara, text: 'Then me.' });
+        const since = (await w.claude.card('approval', { proposal: latest })).proposal!.send.since;
+        assert.deepEqual([since.count, since.more, since.latest.by.name], [2, false, 'Cara Lund']);
+
+        // 100 others, then Ana, then 100 others: whichever page comes first, the card says more, and Send reads on to hers.
+        const inChannel = await proposed(w, { to: 'acme-launch', text: 'Launch is on Friday.' });
+        for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert ${n}.` });
+        slack.post(w.channel, { user: w.people.ana, text: 'Launch is Friday, folks.' });
+        for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert again ${n}.` });
+        const card = (await w.claude.card('approval', { proposal: inChannel })).proposal!;
+        assert.deepEqual([card.state, card.send.since.count, card.send.since.more], ['open', 100, true]);
+        assert.deepEqual(await refusedOnCard(w, inChannel), { failed: true, text: wrote });
+        assert.deepEqual(await endedAs(inChannel), { state: 'taken over', draft: 'sent', outcome: null });
+
+        // 600 since: past five pages, nothing is sent, and it waits only to be declined, which Claude is told.
+        const tooMuch = await proposed(w, { to: 'acme-launch', text: 'Lost in the noise.' });
+        for (let n = 0; n < 600; n++) slack.post(w.channel, { user: w.people.ben, text: `Noise ${n}.` });
+        const said = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
+        assert.deepEqual(await refusedOnCard(w, tooMuch), { failed: true, text: said });
+        assert.deepEqual(await stateOf(tooMuch), { state: 'open', outcome: null, result: said });
+        const page = (await w.ana.browser.json(`/api/proposals/${tooMuch}`)).body.proposal;
+        assert.equal(page.send.problem, said);
+        const read = (await w.claude.call('read', { ref: `proposal:${tooMuch}` })).text;
+        assert.ok(read.includes(`It can't be sent: ${said}`) && read.includes('If the user still wants it sent, propose it again.'), read);
+        assert.equal(posts(), before);
+      } finally {
+        slack.historyForward = false;
+      }
+      await w.claude.close();
+    });
+
+    test(`in a direct message, the message it answers is checked by itself however far back, and more since than a page still says so, and Send reads on and sends once (${order})`, async () => {
+      const w = await world();
+      slack.historyForward = forward;
+      try {
+        const dm = slack.direct(w.people.ana, w.people.cara);
+        const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
+        const dinner = slack.post(dm, { user: w.people.cara, text: 'Dinner too?' });
+        // More than five pages after the messages it answers, before it was proposed.
+        for (let n = 0; n < 520; n++) slack.post(dm, { user: w.people.cara, text: `Chatter ${n}.` });
+        const toSend = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
+        const edited = await proposed(w, { to: w.ref(`${dm}/${dinner}`), text: 'Dinner works too.' });
+        for (let n = 0; n < 101; n++) slack.post(dm, { user: w.people.cara, text: `Hello ${n}?` });
+        const card = (await w.claude.card('approval', { proposal: toSend })).proposal!;
+        assert.deepEqual([card.state, card.send.since.count, card.send.since.more, card.send.since.latest.by.name], ['open', 100, true, 'Cara Lund']);
+        // Cara changes the message one answers, 600 messages back: that one ends, and the other doesn't.
+        slack.edit(dm, dinner, 'Dinner on Saturday?');
+        assert.deepEqual(await refusedOnCard(w, edited), { failed: true, text: changed });
+        assert.deepEqual(await endedAs(edited), { state: 'taken over', draft: 'kept', outcome: null });
+        const before = posts();
+        assert.equal((await sendOnCard(w, toSend)).proposal!.send.outcome, 'sent');
+        assert.equal(posts(), before + 1);
+        // Ana answers herself, with more than five pages after the message it answers.
+        const answered = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday it is.' });
+        slack.post(dm, { user: w.people.ana, text: 'Yes, Friday works for me.' });
+        assert.equal((await w.claude.card('approval', { proposal: answered })).proposal!.state, 'taken over');
+        assert.deepEqual(await endedAs(answered), { state: 'taken over', draft: 'sent', outcome: null });
+        assert.equal(posts(), before + 1);
+      } finally {
+        slack.historyForward = false;
+      }
+      await w.claude.close();
+    });
+  }
 
   test('an app’s name in what others wrote since is on one line, and cut as reading cuts it', async () => {
     const w = await world();

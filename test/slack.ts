@@ -31,7 +31,8 @@
 // documents, or refuse one method for reasons of its own.
 //
 // A conversation's history is newest first, without replies, except one also
-// sent to the channel, and ends without response_metadata; its cursor names
+// sent to the channel, or, made to, pages forward from oldest, which Slack
+// doesn't document either way, and ends without response_metadata; its cursor names
 // where it goes on, a garbled one is refused, and one cut short answers an empty
 // success. Asked for the newest message up to a ts that isn't there, it gives
 // the nearest older one, and a bound with more than six digits after the second
@@ -246,6 +247,13 @@ export class SlackStandIn {
   readonly opened: string[] = [];
   /** A conversation the next conversations.open answers with, whoever it was asked for. */
   openNextAs?: string;
+  /** What happens in Slack just before the next conversations.open answers, such as someone writing meanwhile. */
+  beforeNextOpen?: () => void;
+  /**
+   * Whether history asked from oldest, with no latest, pages forward from there, the messages just
+   * after it first, each page newest first, which Slack doesn't document either way.
+   */
+  historyForward = false;
   /** The most a page of the workspace's list of people holds, which a test can lower. */
   peoplePage = 999;
   /** Posts it stored, in order, with who posted, where, and what they notified: mentions and @channel, @here or @everyone. */
@@ -692,6 +700,9 @@ export class SlackStandIn {
     if (other.id === me.id) return { ok: false, error: 'not_enough_users' };
     if (other.hidden) return { ok: false, error: 'user_not_visible' };
     if (other.deleted) return { ok: false, error: 'user_disabled' };
+    const meanwhile = this.beforeNextOpen;
+    this.beforeNextOpen = undefined;
+    meanwhile?.();
     const instead = this.openNextAs && this.conversations.get(this.openNextAs);
     this.openNextAs = undefined;
     if (instead) return { ok: true, no_op: true, already_open: true, channel: { ...conversationOf(instead), user: [...instead.members].find((id) => id !== me.id) ?? me.id, is_open: true } };
@@ -804,12 +815,14 @@ export class SlackStandIn {
 
   /**
    * A conversation's history: newest first, without replies, except one also sent to the channel,
-   * between oldest and latest, each left out unless inclusive, from where a cursor names. The last
+   * between oldest and latest, each left out unless inclusive, from where a cursor names; or, made to
+   * page forward from oldest, its pages from there on, each newest first. The last
    * page has no response_metadata; a cursor cut short gives an empty page; a garbled one is refused.
    */
   private history(kept: Kept, args: Record<string, string>, unlisted: boolean): Record<string, unknown> {
     const own = kept.messages.filter((message) => message.thread_ts === undefined || message.thread_ts === message.ts || message.subtype === 'thread_broadcast');
-    let listed = this.window(own, args).reverse();
+    const forward = this.historyForward && Boolean(args.oldest) && !args.latest;
+    let listed = forward ? this.window(own, args) : this.window(own, args).reverse();
     if (args.cursor) {
       const at = cursorAt(args.cursor);
       if (at === undefined) return { ok: false, error: 'invalid_cursor' };
@@ -818,6 +831,7 @@ export class SlackStandIn {
     }
     const limit = this.limited(args.limit, 100, 999, unlisted);
     const page = listed.slice(0, limit).map((message) => this.shown(kept, message));
+    if (forward) page.reverse();
     const next = listed[limit];
     return { ok: true, messages: page, has_more: next !== undefined, pin_count: 0, ...(args.latest && { latest: args.latest }), ...(next && { response_metadata: { next_cursor: cursorTo(next.ts) } }) };
   }
