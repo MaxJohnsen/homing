@@ -2161,6 +2161,9 @@ function runData(proposal: ProposalView, tool: ToolRun) {
   };
 }
 
+/** Why it can't be sent while Homing can't find it, for a kind that doesn't say it in its own words. */
+export const missingPlainly = 'Homing couldn’t find it just now.';
+
 /**
  * Why what a send proposal holds can't be sent, while it waits, or null: for what can't be checked
  * any more, such as an email proposed before Homing kept its draft's fingerprint, that, whatever
@@ -2172,7 +2175,7 @@ export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change' 
   if (proposal.state !== 'open') return null;
   const words = outgoingOf(proposal.change)?.words;
   if (words?.unchecked) return words.unchecked;
-  if (proposal.missingSince && words?.missing) return words.missing;
+  if (proposal.missingSince) return words?.missing ?? missingPlainly;
   return proposal.result;
 }
 

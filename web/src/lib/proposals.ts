@@ -225,7 +225,7 @@ export interface SendWords<Send extends SendData> {
   sorts: Record<Send['what'], string>;
   /** What's left of it once Homing sent nothing: where its draft is, or that nothing changed. */
   left(send: Send): string;
-  /** For what waits as a draft, once you took it over in its system's own app, as Homing found it: the card's word, the heading and what happened. */
+  /** For what waits as a draft, once you took it over in its system's own app, as Homing found it: the card's word, the heading and what happened. Without it, that's said plainly. */
   takenOver?(send: Send): { status: string; heading: string; detail: string };
   /** For what waits as a draft, once it ended without Homing sending it: that it was sent from its system's own app all the same, if it was. */
   sentAnyway?(send: Send): { heading: string; detail: string } | undefined;
@@ -233,8 +233,8 @@ export interface SendWords<Send extends SendData> {
   went(send: Send): string;
   /** Why it wasn't sent, when the system didn't say. */
   notSent: string;
-  /** Where to look when Homing can't tell whether it went. */
-  lookIn: string;
+  /** Where to look when Homing can't tell whether it went, for what it holds. */
+  lookIn(send: Send): string;
   /** What to do instead when Homing can't send it as you saw it. */
   instead(assistant: string): string;
 }
@@ -575,20 +575,25 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
   const words = proposal.send ? sendWordsOf(proposal.send) : undefined;
   const left = proposal.send && words ? ` ${words.left(proposal.send)}` : '';
   const withdrew = proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it';
-  // Taken over in its system's own app while it waited: yours from then on, as Homing found it.
-  const taken = state === 'taken over' && proposal.send ? words?.takenOver?.(proposal.send) : undefined;
-  if (taken) return { kind: 'gone', heading: taken.heading, detail: taken.detail };
+  // Taken over in its system's own app while it waited: yours from then on, as Homing found it, and
+  // never sent, in its kind's words or plainly.
+  if (state === 'taken over') {
+    const taken = proposal.send && words?.takenOver?.(proposal.send);
+    return taken ? { kind: 'gone', heading: taken.heading, detail: taken.detail } : { kind: 'gone', heading: 'Taken over', detail: 'Homing won’t send it.' };
+  }
   const anyway = proposal.send && words?.sentAnyway?.(proposal.send);
   if (anyway) return { kind: state === 'expired' ? 'expired' : state === 'withdrawn' ? 'gone' : 'rejected', heading: anyway.heading, detail: `${state === 'withdrawn' ? `${withdrew}.` : ''} ${anyway.detail}`.trim() };
   if (state === 'withdrawn' && action === 'send') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing was sent.${left}` };
   if (state === 'withdrawn' && action === 'run') return { kind: 'gone', heading: 'Withdrawn', detail: `${withdrew}, so nothing ran.` };
   if (state === 'withdrawn') return { kind: 'gone', heading: 'Withdrawn', detail: `${proposal.withdrawnBy ? `${proposal.withdrawnBy} withdrew it` : 'You withdrew it'} before anyone decided it, so nothing changed.` };
-  if (action === 'send' && proposal.send && words) {
+  if (action === 'send') {
     const { send } = proposal;
     if (state === 'approved') {
+      // One that holds no kind the app knows ended all the same, though the app can't say how.
+      if (!send || !words) return { kind: 'gone', heading: 'Approved', detail: 'Homing can’t show how sending it ended.' };
       if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: words.went(send) };
       if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? words.notSent)}.${left}` };
-      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in ${words.lookIn}. Homing won’t send it again.` };
+      if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in ${words.lookIn(send)}. Homing won’t send it again.` };
       return { kind: 'sent', heading: 'Sending', detail: `Homing is sending it from ${send.from}.` };
     }
     if (state === 'rejected') return { kind: 'rejected', heading: 'Not sent', detail: `Nothing was sent.${left}` };

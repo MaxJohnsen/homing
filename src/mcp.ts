@@ -63,11 +63,11 @@ import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks,
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { answerSaid, calendar, eventHas, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
-import { peopleLine, recipientLine } from './framing.ts';
+import { recipientLine } from './framing.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
-import { endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { emailSorts, endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Stands, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -1883,14 +1883,8 @@ const dayBefore = (value: string) => utcDay(new Date(Date.parse(value) - dayLeng
 /** A day's weekday, from YYYY-MM-DD: "Wednesday". */
 const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 
-/** What a change waiting for the user would send, as it's said there. */
-const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = {
-  email: 'an email',
-  invitation: 'an invitation',
-  update: 'a change to an event',
-  cancellation: 'a cancellation of an event',
-  answer: 'an answer to an invitation',
-};
+/** What a change waiting for the user would send, as it's said there, in its kind's words. */
+const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = { ...emailSorts, ...eventSorts };
 
 /**
  * A change waiting for the user's decision in a few words, as Homing's home says who wants what:
@@ -3142,8 +3136,7 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
     return `A plan of ${total} changes, decided together: ${change.space ? `create a space called ${quote(change.space.name)} here, then in it: ` : ''}${steps.join('; ')}`;
   }
   if (proposal.action === 'add space') return `Create a space called ${quote(change.name!)}, ${change.who === 'just me' ? 'just for the user' : 'with others'}${change.closed ? ', closed' : ''}`;
-  const outgoing = proposal.action === 'send' ? outgoingOf(change) : undefined;
-  if (outgoing) return outgoing.words.said(recipientsAtMost);
+  if (proposal.action === 'send') return sendWordsOf(proposal).said(recipientsAtMost);
   if (proposal.action === 'run tool' && change.tool) return `Run ${change.tool.name} in the user's service ${quoted(proposal.service ?? 'service')}, with ${argumentsSaid(change.tool.arguments)}`;
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
@@ -3349,7 +3342,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     case 'taken over': {
       // The user took the draft over in the system's own app, so it's theirs: said as Homing found it.
       const taken = proposal.draft === 'sent' || proposal.draft === 'kept' ? proposal.draft : 'gone';
-      return `Homing found on ${when(proposal.decidedAt!, 'day')} that ${sendWordsOf(proposal).takenOver![taken]}`;
+      return `Homing found on ${when(proposal.decidedAt!, 'day')} that ${sendWordsOf(proposal).takenOver?.[taken] ?? "it was taken over, so it ended, and Homing sent nothing. Don't write it again unless the user asks."}`;
     }
     case 'expired':
       return proposal.action === 'add space'
@@ -3358,8 +3351,19 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
 }
 
-/** How Homing words what a send proposal holds, for an agent, by what it holds. */
-const sendWordsOf = (proposal: Proposal): SendWords => outgoingOf(proposal.change)!.words;
+/** How Homing words what a send proposal holds, for an agent, by what it holds, and plainly when it holds no kind Homing knows. */
+const sendWordsOf = (proposal: Proposal): SendWords => outgoingOf(proposal.change)?.words ?? unknownSend;
+
+/** A send that holds no kind Homing knows, said plainly, so it never fails what reads it. */
+const unknownSend: SendWords = {
+  card: () => ({}),
+  said: () => "Send something Homing can't show, since it holds no kind of send Homing knows",
+  waiting: 'Nothing has been sent.',
+  unsent: () => 'Nothing was sent.',
+  went: () => 'it was sent.',
+  refused: "Tell the user; don't propose it again unless they ask.",
+  lookIn: 'the place it was sent from',
+};
 
 /** That Homing sent nothing, once a send ended without going, and what became of what it held, in its kind's words. */
 const unsentSaid = (proposal: Proposal) => ` ${sendWordsOf(proposal).unsent(proposal.draft)}`;

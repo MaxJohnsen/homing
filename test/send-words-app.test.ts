@@ -137,3 +137,76 @@ test('what goes from a calendar reads to Ana’s assistant as before, waiting an
   assert.match(await read(declined), /The user decided not to send it, on [^\n]+\. Nothing was sent\.(\n|$)/);
   await claude.close();
 });
+
+/** The app's own words for how it ended, which hide Send on the card and the page once there are any. */
+const { outcomeOf }: { outcomeOf(proposal: object): { kind: string; heading: string; detail: string } | undefined } = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
+
+test('a send missing or taken over that its kind has no words for reads plainly, ended once taken over, and pressing Send sends nothing', async () => {
+  const { ana, acme, account, calendar, claude } = await world();
+  const held: OutgoingEvent = {
+    what: 'invitation', from: account.address, personal: false, event: null, shown: 'fingerprint', subject: 'Workshop planning', start: '2027-01-12T08:00:00.000Z', end: '2027-01-12T09:00:00.000Z',
+    allDay: false, days: null, zone: 'UTC', iana: 'UTC', where: null, teams: false, organizer: null, attendees: [gunnar], optional: [], rooms: [], removed: [], text: '', change: null, answer: null, link: null,
+  };
+  const id = await as(ana, async (s) => (await proposeSend(s, { spaceId: acme, placeId: calendar, event: held })).id);
+  // Only an email is missing or taken over today; a kind that waits as nothing can be, once any send may be.
+  await admin.begin(async (tx) => {
+    await tx`set local session_replication_role = replica`;
+    await tx`update proposals set missing_since = now() where id = ${id}`;
+  });
+  assert.match((await claude.call('read', { ref: `proposal:${id}` })).text, /It can't be sent: Homing couldn’t find it just now\. It waits for the user only to decline it/);
+  await ended(id, { state: 'taken over', draft: 'gone' });
+
+  const read = await claude.call('read', { ref: `proposal:${id}` });
+  assert.equal(read.failed, false, read.text);
+  assert.match(read.text, /Homing found on [^\n]+ that it was taken over, so it ended, and Homing sent nothing\. Don't write it again unless the user asks\./);
+  const context = await claude.call('context', { request: 'What waits for me in Acme?' });
+  assert.equal(context.failed, false, context.text);
+  assert.ok(context.text.includes('# Acme'), context.text);
+
+  const page = await ana.browser.json(`/api/proposals/${id}`);
+  assert.equal(page.status, 200);
+  const card = await claude.client.callTool({ name: 'approval', arguments: { proposal: id } });
+  for (const shown of [(page.body as { proposal: object }).proposal, (card.structuredContent as { proposal: object }).proposal]) {
+    assert.deepEqual(outcomeOf(shown), { kind: 'gone', heading: 'Taken over', detail: 'Homing won’t send it.' });
+  }
+
+  const onPage = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: held.shown });
+  assert.equal(onPage.status, 409);
+  assert.equal((onPage.body as { message: string }).message, 'It was taken over, so Homing won’t send it.');
+  const onCard = await claude.client.callTool({ name: 'decide', arguments: { proposal: id, approve: true, shown: held.shown } });
+  assert.ok(onCard.content.some((block) => block.type === 'text' && block.text.includes('It was taken over, so Homing won’t send it.')), JSON.stringify(onCard.content));
+  assert.equal((await admin<{ state: string; outcome: string | null }[]>`select state, outcome from proposals where id = ${id}`)[0].outcome, null);
+  await claude.close();
+});
+
+test('a send that holds no kind Homing knows reads as a plain line, and never fails `read` or `context`', async () => {
+  const { ana, acme, account, calendar, claude } = await world();
+  const id = await as(ana, async (s) => (await proposeSend(s, {
+    spaceId: acme, placeId: calendar, event: {
+      what: 'invitation', from: account.address, personal: false, event: null, shown: 'fingerprint', subject: 'Workshop planning', start: '2027-01-12T08:00:00.000Z', end: '2027-01-12T09:00:00.000Z',
+      allDay: false, days: null, zone: 'UTC', iana: 'UTC', where: null, teams: false, organizer: null, attendees: [gunnar], optional: [], rooms: [], removed: [], text: '', change: null, answer: null, link: null,
+    },
+  })).id);
+  // As a newer Homing might have made it: neither an email nor what goes from a calendar.
+  const holds = (state: string, outcome: string | null) => admin.begin(async (tx) => {
+    await tx`set local session_replication_role = replica`;
+    await tx`update proposals set change = ${tx.json({ message: { text: 'Hi' } })}, state = ${state}, outcome = ${outcome}, outcome_at = ${outcome ? new Date() : null},
+               decided_at = ${state === 'open' ? null : new Date()} where id = ${id}`;
+  });
+  for (const [state, outcome, said] of [
+    ['open', null, /Waiting for the user to send it, until [^,]+, at http[^ ]+\. Nothing has been sent\./],
+    ['approved', 'sent', /The user approved sending it on [^\n]+, and it was sent\./],
+    ['approved', 'unknown', /Ask the user to look in the place it was sent from\./],
+    ['rejected', null, /The user decided not to send it, on [^\n]+\. Nothing was sent\./],
+  ] as const) {
+    await holds(state, outcome);
+    const read = await claude.call('read', { ref: `proposal:${id}` });
+    assert.equal(read.failed, false, read.text);
+    assert.ok(read.text.startsWith("Send something Homing can't show, since it holds no kind of send Homing knows\n"), read.text);
+    assert.match(read.text, said);
+    const context = await claude.call('context', { request: 'What waits for me in Acme?' });
+    assert.equal(context.failed, false, context.text);
+    assert.ok(context.text.includes('# Acme'), context.text);
+  }
+  await claude.close();
+});

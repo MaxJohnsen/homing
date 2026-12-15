@@ -329,6 +329,9 @@ export interface OutgoingMail {
   link: string | null;
 }
 
+/** An email that waits to be sent, as what waits for the user names it. */
+export const emailSorts = { email: 'an email' };
+
 /**
  * How Homing words an email that waits to be sent (spec §6), in Outlook's own words for where its
  * draft is. The card and the page show what it is, the account it goes from and whether it's a

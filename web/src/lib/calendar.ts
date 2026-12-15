@@ -43,6 +43,6 @@ export const eventSends: SendWords<EventSendData> = {
       answer: 'Your answer went to its organizer.',
     })[send.what],
   notSent: 'Microsoft didn’t send it',
-  lookIn: 'your calendar in Outlook',
+  lookIn: () => 'your calendar in Outlook',
   instead: (assistant) => `Ask ${assistant} again`,
 };

@@ -16,7 +16,7 @@ import { ConnectionUnusable, kindOf, timeLimit, Unanswered, type Broker } from '
 import type { Access, Sends, Sent, Taken } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import { asOwner, grants, placeById, problemOf, referenceTo, type Place, type Problem } from './places.ts';
-import { cantSend, outgoingOf, readProposal, Undecidable, type Held, type Proposal, type ProposalView } from './proposals.ts';
+import { cantSend, missingPlainly, outgoingOf, readProposal, Undecidable, type Held, type Proposal, type ProposalView } from './proposals.ts';
 import { accessibleSpaces } from './spaces.ts';
 
 /** How long checking what waits may take, and sending it. */
@@ -31,6 +31,9 @@ type Ended = { outcome: 'sent'; result: string | null } | { outcome: 'refused'; 
 
 /** That it was sent, with the reference of what it sent or changed, or none when the system gave no id that names it. */
 const sentFrom = (place: Place, { id }: Sent): Ended => ({ outcome: 'sent', result: id === null ? null : referenceTo(place, id) });
+
+/** Why pressing Send sends nothing once it was taken over in the system's own app, for a kind that doesn't say it in its own words. */
+const takenPlainly = 'It was taken over, so Homing won’t send it.';
 
 /** The person's own send proposal, as it stands, with what it holds, how Homing words it and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
@@ -127,7 +130,7 @@ export async function approveSend(
   if (!found) return 'not a send';
   if (found.state === 'expired') throw new Undecidable('expired', 'This expired, so nothing was sent.');
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
-  if (found.state === 'taken over' && found.draft && found.draft !== 'discarded') throw new Undecidable('decided', found.words.taken![found.draft]);
+  if (found.state === 'taken over' && found.draft && found.draft !== 'discarded') throw new Undecidable('decided', found.words.taken?.[found.draft] ?? takenPlainly);
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');
   // A draft missing at the last look is looked for again below.
   const cant = cantSend({ ...found, missingSince: null });
@@ -138,8 +141,8 @@ export async function approveSend(
     // A look of its own, never one under way, which may have looked before the person last changed it.
     const taken = await lookOnce(broker, person, found).catch(unanswered);
     if (typeof taken === 'object') throw new Undecidable('changed', taken.problem);
-    if (taken === 'missing') throw new Undecidable('changed', `${found.words.missing} Nothing was sent.`);
-    if (taken) throw new Undecidable('decided', found.words.taken![taken]);
+    if (taken === 'missing') throw new Undecidable('changed', `${found.words.missing ?? missingPlainly} Nothing was sent.`);
+    if (taken) throw new Undecidable('decided', found.words.taken?.[taken] ?? takenPlainly);
   } else {
     const why = await looking(broker, person, found.place, async (sends, access) => sends.check?.(access, found.held, found.agent ?? 'your assistant'));
     if (typeof why === 'object') throw new Undecidable('changed', why.problem);

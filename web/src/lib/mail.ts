@@ -46,6 +46,6 @@ export const emailSends: SendWords<EmailSendData> = {
   sentAnyway: (send) => (send.draft === 'sent' ? { heading: 'Sent from Outlook', detail: draftLeft.sent } : undefined),
   went: (send) => `It went from ${send.from}, and it’s in your Sent Items.`,
   notSent: 'Microsoft didn’t send it',
-  lookIn: 'your Sent Items in Outlook',
+  lookIn: () => 'your Sent Items in Outlook',
   instead: () => 'Send it from Outlook',
 };

@@ -24,6 +24,7 @@ function sendStatus(proposal: ProposalData): string {
   if (proposal.state === 'withdrawn') return 'Withdrawn';
   if (proposal.state === 'taken over') return (proposal.send && sendWordsOf(proposal.send).takenOver?.(proposal.send).status) ?? 'Taken over';
   if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
+  if (!proposal.send) return 'Unclear';
   return proposal.send?.outcome === 'sending' ? 'Sending' : proposal.send?.outcome === 'unknown' ? 'Unclear' : 'Sent';
 }
 

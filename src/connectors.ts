@@ -402,9 +402,9 @@ export interface SendWords {
   card(draft: Unsent | null): object;
   /** For its owner: why it can't be sent, when what it holds can't be checked any more, such as a draft proposed before Homing kept its fingerprint. */
   unchecked?: string;
-  /** For its owner, of what waits as a draft: why it can't be sent while Homing can't find the draft in the system. */
+  /** For its owner, of what waits as a draft: why it can't be sent while Homing can't find the draft in the system. Without it, Homing says so plainly. */
   missing?: string;
-  /** For its owner, of what waits as a draft: why pressing Send sends nothing once they took the draft over in the system's own app, by how. */
+  /** For its owner, of what waits as a draft: why pressing Send sends nothing once they took the draft over in the system's own app, by how. Without it, Homing says so plainly. */
   taken?: Record<Taken, string>;
   /** For an assistant, in one line: what goes, from where, to the first so many it reaches. */
   said(recipientsAtMost?: number): string;
@@ -412,7 +412,7 @@ export interface SendWords {
   waiting: string;
   /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
   unsent(draft: Unsent | null): string;
-  /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". */
+  /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". Without it, Homing says so plainly. */
   takenOver?: Record<Taken, string>;
   /** For an assistant, once it went: what went, after "and", with a sentence naming it by its reference, which `named` gives for what it is. */
   went(named: (what: string) => string): string;

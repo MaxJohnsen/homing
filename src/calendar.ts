@@ -387,6 +387,14 @@ export const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 
   return { start: at(event.start), end: at(event.end), allDay: event.allDay, days: event.days, zone: event.zone, iana: event.iana };
 };
 
+/** What goes from a calendar, as what waits for the user names it: an invitation. */
+export const eventSorts: Record<OutgoingEvent['what'], string> = {
+  invitation: 'an invitation',
+  update: 'a change to an event',
+  cancellation: 'a cancellation of an event',
+  answer: 'an answer to an invitation',
+};
+
 /**
  * How Homing words what waits to go from a calendar (spec §6). The card and the page show what it
  * is, the account it goes from and whether it's a personal one, the event as it will be, when in

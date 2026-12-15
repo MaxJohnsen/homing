@@ -9,7 +9,11 @@ import { test } from 'node:test';
 type Said = { kind: string; heading: string; detail: string } | undefined;
 
 /** The app's own words, loaded as Node runs them. Its imports take the app's settings, so `tsc -p web` checks it, not this file. */
-const { outcomeOf, wantsTo }: { outcomeOf(proposal: object): Said; wantsTo(proposal: object): string } = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
+const { outcomeOf, sendWordsOf, wantsTo }: {
+  outcomeOf(proposal: object): Said;
+  sendWordsOf(send: object): { takenOver?(send: object): { status: string }; lookIn(send: object): string; instead(assistant: string): string };
+  wantsTo(proposal: object): string;
+} = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
 
 const sending = { outcome: null, endedAt: null, problem: null, shown: 'fingerprint', from: 'ana.berg@acme.test', personal: false, link: null };
 
@@ -111,4 +115,24 @@ test('what goes from a calendar reads as before on the card and the page, and le
     ['invitation', 'update', 'cancellation', 'answer'].map((what) => wantsTo(proposal({ ...invitation, what }, 'open'))),
     ['Claude wants to send an invitation', 'Claude wants to send a change to a meeting', 'Claude wants to send a cancellation', 'Claude wants to send an answer'],
   );
+});
+
+test('the card’s word for a taken-over email, and what to do instead, are each kind’s own', () => {
+  const status = (draft: string) => sendWordsOf({ ...email, draft }).takenOver?.({ ...email, draft }).status;
+  assert.deepEqual(['sent', 'kept', 'gone'].map(status), ['Sent from Outlook', 'Taken over', 'Taken over']);
+  assert.equal(sendWordsOf(invitation).takenOver, undefined);
+  assert.equal(sendWordsOf(email).instead('Claude'), 'Send it from Outlook');
+  assert.equal(sendWordsOf(invitation).instead('Claude'), 'Ask Claude again');
+  assert.equal(sendWordsOf(email).lookIn(email), 'your Sent Items in Outlook');
+  assert.equal(sendWordsOf(invitation).lookIn(invitation), 'your calendar in Outlook');
+});
+
+test('a send that ended never reads as waiting, even taken over without its kind’s words or holding no kind the app knows', () => {
+  const ended = { kind: 'gone', heading: 'Taken over', detail: 'Homing won’t send it.' };
+  assert.deepEqual(outcomeOf(proposal({ ...invitation, outcome: null }, 'taken over')), ended);
+  assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'taken over')), ended);
+  assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'approved')), { kind: 'gone', heading: 'Approved', detail: 'Homing can’t show how sending it ended.' });
+  assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'rejected')), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent.' });
+  assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'expired')), { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent.' });
+  assert.equal(outcomeOf(proposal(null as unknown as object, 'open')), undefined);
 });
