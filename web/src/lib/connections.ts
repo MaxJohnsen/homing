@@ -185,6 +185,11 @@ export interface ConnectionPageData extends YoursData {
   chosen: ConnectorData['chosen'];
   /** For a service where you set up the app Homing signs in as, such as Slack, its words for what one is made in and what identifies it. */
   byPerson?: OwnAppWords;
+  /**
+   * There, the app signing in again would use for its workspace: whether it's yours, who set it up
+   * when it isn't, and the space it's offered to, or null when none is left.
+   */
+  app?: { mine: boolean; by: string | null; offered: string | null } | null;
   spaces: { id: string; name: string; personal: boolean; places: { id: string; kind: string; name: string | null }[] }[];
   parts: PartData[];
 }

@@ -1080,13 +1080,29 @@ export const forwardProposal: ProposalData = {
   send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }, { name: null, inline: true }] },
 };
 
-// What Homing did with Ana's mailbox and calendar lately: Claude filed, flagged and wrote for her, and she sent one.
+// What Homing did with Ana's mailbox and calendar lately, the 20 it keeps: Claude filed, flagged and wrote for her, and she sent what she approved.
+const inOutlook = 'https://outlook.office365.com/owa/?ItemID=sample';
 const mailboxDone: DoneData[] = [
-  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: inOutlook },
   { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
-  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:49:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude', at: '2026-12-06T16:31:00+01:00', link: null },
+  { operation: 'mail.forward', agent: 'Claude', at: '2026-12-06T16:24:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-06T11:12:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-06T09:05:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-05T17:40:00+01:00', link: inOutlook },
+  { operation: 'mail.send', agent: 'Claude', at: '2026-12-05T15:18:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude Code', at: '2026-12-05T10:47:00+01:00', link: null },
+  { operation: 'mail.reply', agent: 'Claude Code', at: '2026-12-05T10:41:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-04T14:22:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-04T14:21:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-04T08:56:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-03T19:30:00+01:00', link: inOutlook },
 ];
 const calendarDone: DoneData[] = [
   { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
@@ -1369,13 +1385,19 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 // Connected, and used in no space yet.
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
-// Acme's Slack, which reads her messages in Acme and Website.
+// Acme's Slack, which reads her messages in Acme and Website, signed in with the app she set up and offers to Acme's members.
 export const sampleSlackPage: ConnectionPageData = page(
   sampleYours.connections[1],
   [usedFor('acme', ['chat']), usedFor('website', ['chat'])],
   [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }],
-  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' } },
+  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' }, app: { mine: true, by: null, offered: 'Acme' } },
 );
+
+// The same Slack, signed in with the app Cara set up for acme.slack.com and offers to Acme's members.
+export const sampleOfferedSlackPage: ConnectionPageData = { ...sampleSlackPage, app: { mine: false, by: 'Cara Lund', offered: 'Acme' } };
+
+// The same Slack, once the app it was connected with is gone.
+export const sampleNoAppSlackPage: ConnectionPageData = { ...sampleSlackPage, app: null };
 
 // Acme's Linear, through Linear's own server, in Acme and Website.
 export const sampleServicePage: ConnectionPageData = page(

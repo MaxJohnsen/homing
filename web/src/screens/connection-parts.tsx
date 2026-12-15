@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, Plus, X } from 'lucide-react';
 import { changingTools, readingMarked, readingTools } from '@/lib/service-tools';
 import { dateOf, focusRing, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
@@ -661,18 +661,30 @@ export function ServiceTools({ place, service, actions, allowingAll: asked }: {
   );
 }
 
+/** How many of what Homing did lately show before Show all. */
+const doneAtFirst = 5;
+
 /**
- * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
- * it opens in the service's own app. What you approved sending says it was sent, and a draft that
- * wasn't sent, that Homing moved it to Deleted Items.
+ * What Homing did in a place for you lately, newest first, in three columns: who it was for and what,
+ * when, and where it opens in the service's own app. What you approved sending says it was sent, and
+ * a draft that wasn't sent, that Homing moved it to Deleted Items. It shows five, then all it keeps on
+ * request. On a phone, when and the link go under the sentence.
  */
-export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
+export function DoneLately({ place, done, all: opened = false }: { place: PlaceData; done: DoneData[]; all?: boolean }) {
+  const [all, setAll] = useState(opened);
+  const next = useRef<HTMLLIElement>(null);
+  const shown = all ? done : done.slice(0, doneAtFirst);
   return (
-    <div className="flex flex-col gap-2">
-      <ul className="flex flex-col gap-3 text-base">
-        {done.map((one, index) => (
-          <li key={index} className="flex flex-col gap-x-2 sm:flex-row sm:items-baseline sm:justify-between sm:gap-x-6">
-            <span>
+    <div className="flex flex-col items-start gap-2">
+      <ul className="grid w-full grid-cols-[minmax(0,1fr)_auto_auto] gap-x-5 text-base">
+        {shown.map((one, index) => (
+          <li
+            key={index}
+            ref={index === doneAtFirst ? next : undefined}
+            tabIndex={index === doneAtFirst ? -1 : undefined}
+            className="col-span-3 grid grid-cols-subgrid items-baseline py-2 outline-none max-md:flex max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-0.5"
+          >
+            <span className="text-pretty max-md:basis-full">
               {one.operation === 'send'
                 ? place.kind === 'calendar'
                   ? `Sent what ${one.agent ?? 'your assistant'} prepared, once you approved it`
@@ -680,16 +692,26 @@ export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[]
                 : one.operation === 'discard'
                   ? `Moved a draft ${one.agent ?? 'your assistant'} wrote to Deleted Items, as it wasn’t sent`
                   : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
-              <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
             </span>
-            {one.link && (
-              <a href={one.link} target="_blank" rel="noreferrer" className={cn('w-fit shrink-0 rounded-sm text-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-                Open in Outlook
-              </a>
-            )}
+            <span className="text-sm whitespace-nowrap text-muted-foreground">{dateOf(one.at)} at {timeOf(one.at)}</span>
+            <span>
+              {one.link && (
+                <a href={one.link} target="_blank" rel="noreferrer" className={cn('rounded-sm text-sm font-semibold whitespace-nowrap text-primary-ink hover:underline', focusRing)}>
+                  Open in Outlook
+                </a>
+              )}
+            </span>
           </li>
         ))}
       </ul>
+      {shown.length < done.length && (
+        <button type="button" className={cn(inlineLink, 'text-sm')} onClick={() => {
+          setAll(true);
+          requestAnimationFrame(() => next.current?.focus());
+        }}>
+          Show all {done.length}
+        </button>
+      )}
     </div>
   );
 }
@@ -703,8 +725,9 @@ const filterFrom = 10;
  * the space's group on the account's page: what it reaches now, by name, on request, with those already
  * there marked, a filter when the list is long, and where on the service's own page you let Homing
  * reach more (trip). One the service stopped letting Homing into asks you to sign in again first.
+ * Whatever goes beside Add, such as Remove from the space, follows the list while it's open.
  */
-export function ChooseFrom({ space, account, kind, open, requested, trip, actions }: {
+export function ChooseFrom({ space, account, kind, open, requested, trip, actions, beside }: {
   space: Pick<SpaceData, 'id' | 'name' | 'personal'>;
   account: ConnectionData;
   kind: ConnectorData['chosen'][number];
@@ -712,6 +735,7 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
   requested: boolean;
   trip?: string;
   actions?: PartActions;
+  beside?: ReactNode;
 }) {
   const here = space.personal ? 'your personal space' : space.name;
   const [list, setList] = useState<PlaceToChooseData[]>();
@@ -771,10 +795,14 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
       {cut ? `let Homing into fewer ${kind.places} on ${account.vendor}` : list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
     </a>
   );
+  const adds = usable && !list && !problem && actions;
   return (
     <div className="flex flex-col gap-3">
-      {usable && !list && !problem && actions && (
-        <Button variant="outline" size="sm" className="self-start" disabled={asking} onClick={() => look(true)}>Add {kind.places}</Button>
+      {adds && (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+          <Button variant="outline" size="sm" disabled={asking} onClick={() => look(true)}><Plus data-icon="inline-start" />Add {kind.places}</Button>
+          {beside}
+        </div>
       )}
       {!usable && (
         <div className="flex flex-col items-start gap-2">
@@ -819,9 +847,9 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
           ) : (
             <ul className="flex flex-col gap-1.5">
               {matching.slice(0, shown).map((place) => (
-                <li key={place.resource} className="flex flex-col gap-1 rounded-lg bg-card py-1 pr-1 pl-3">
+                <li key={place.resource} className="flex flex-col gap-1 rounded-xl bg-card py-1.5 pr-1.5 pl-3.5">
                   <div className="flex min-h-8 items-center gap-3">
-                    <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{place.name}</span>
+                    <span className="min-w-0 flex-1 text-base [overflow-wrap:anywhere]">{place.name}</span>
                     {place.added ? (
                       <span className="flex items-center gap-1 pr-2 text-sm text-muted-foreground">
                         <Check aria-hidden="true" className="size-4" />Added
@@ -845,6 +873,7 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
           <p role="status" className="sr-only">{added && `${added} is added to ${here}, only for you.`}</p>
         </div>
       )}
+      {!adds && beside}
     </div>
   );
 }
