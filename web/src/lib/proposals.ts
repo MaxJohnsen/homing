@@ -186,8 +186,8 @@ export interface RunData {
   shown: string;
 }
 
-/** The button that lets a tool run at once from now on, and runs it: "Always allow save_issue", or for one its server marks as only reading, "Always accept get_issue". */
-export const alwaysButton = (run: Pick<RunData, 'tool' | 'onlyReads'>) => `Always ${run.onlyReads ? 'accept' : 'allow'} ${run.tool}`;
+/** The button that allows a tool from now on, so it runs without asking you, and runs it: "Always allow save_issue". */
+export const alwaysButton = (run: Pick<RunData, 'tool'>) => `Always allow ${run.tool}`;
 
 /** Someone an email or an invitation goes to: their name as the assistant or the email had it, their address, and whether they're outside the account's organization, or for a personal account, anyone but itself. */
 export interface Recipient {

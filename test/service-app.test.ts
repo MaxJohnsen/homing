@@ -135,7 +135,7 @@ test('Ana adds Acme’s Linear by its address and signs in there, and context in
   const context = await contextFor(ana, acme);
   assert.ok(
     context.includes(
-      `The user's service "Acme’s Linear" in Acme (space:${acme}), through its own MCP server at linear.service.test/mcp, is connected to Homing: \`read\` place:${listed[0].id} lists what it can do and how to ask it. What the user accepted runs at once, and anything else waits for them.`,
+      `The user's service "Acme’s Linear" in Acme (space:${acme}), through its own MCP server at linear.service.test/mcp, is connected to Homing: \`read\` place:${listed[0].id} lists what it can do and how to ask it. What the user allowed runs without asking, and anything else asks them first.`,
     ),
     context,
   );
