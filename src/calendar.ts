@@ -7,9 +7,9 @@
 // agenda reads to an assistant is in mcp.ts.
 
 import { createHash } from 'node:crypto';
-import type { Audience, Envelope, Found, Item, NeverRead, Party, SendWords, Waits, Words } from './connectors.ts';
-import { peopleLine, recipientLine } from './framing.ts';
-import { neverReadSender, outside } from './mail.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, SendAsked, SendWords, Waits, Words } from './connectors.ts';
+import { inList, peopleLine, recipientLine, setApart } from './framing.ts';
+import { neverReadSender, outside, outsideAsked, recipientAsked } from './mail.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
 import { answerZone, isZone, offsetIn, stamped, wallTime, when } from './times.ts';
 
@@ -404,39 +404,8 @@ export const eventSorts: Record<OutgoingEvent['what'], string> = {
  * a change changes, and the answer. Nothing of it waits anywhere before it's sent.
  */
 export function eventWords(event: OutgoingEvent): SendWords {
-  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
-  const change = event.change ?? {};
-  const changes = [
-    change.subject !== undefined && 'subject',
-    (change.start !== undefined || change.allDay !== undefined) && 'time',
-    change.where !== undefined && 'where',
-    change.teams !== undefined && 'teams',
-    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
-    change.text !== undefined && 'text',
-  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
   return {
-    card: () => ({
-      what: event.what,
-      from: event.from,
-      personal: event.personal,
-      subject: event.subject,
-      start: event.start,
-      end: event.end,
-      allDay: event.allDay,
-      days: event.days,
-      zone: event.zone,
-      where: event.where,
-      teams: event.teams,
-      organizer: event.organizer && person(event.organizer),
-      attendees: event.attendees.map(person),
-      optional: event.optional.map(person),
-      removed: event.removed.map(person),
-      rooms: event.rooms.map(person),
-      text: event.text,
-      changes: event.what === 'update' ? changes : [],
-      answer: event.answer,
-      link: event.link,
-    }),
+    card: () => eventCard(event),
     said: (recipientsAtMost = Infinity) => {
       const who = peopleLine([...event.attendees, ...event.optional], recipientsAtMost);
       const at = whenOf(timesOf(event));
@@ -458,6 +427,116 @@ export function eventWords(event: OutgoingEvent): SendWords {
     refused: "Tell the user; don't propose it again unless they ask.",
     lookIn: 'their calendar in Outlook',
   };
+}
+
+/** What goes from a calendar as its card and page show it. */
+function eventCard(event: OutgoingEvent) {
+  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
+  const change = event.change ?? {};
+  const changes = [
+    change.subject !== undefined && 'subject',
+    (change.start !== undefined || change.allDay !== undefined) && 'time',
+    change.where !== undefined && 'where',
+    change.teams !== undefined && 'teams',
+    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
+    change.text !== undefined && 'text',
+  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
+  return {
+    what: event.what,
+    from: event.from,
+    personal: event.personal,
+    subject: event.subject,
+    start: event.start,
+    end: event.end,
+    allDay: event.allDay,
+    days: event.days,
+    zone: event.zone,
+    where: event.where,
+    teams: event.teams,
+    organizer: event.organizer && person(event.organizer),
+    attendees: event.attendees.map(person),
+    optional: event.optional.map(person),
+    removed: event.removed.map(person),
+    rooms: event.rooms.map(person),
+    text: event.text,
+    changes: event.what === 'update' ? changes : [],
+    answer: event.answer,
+    link: event.link,
+  };
+}
+
+/** What goes from a calendar, as its card shows it. */
+export type EventCard = ReturnType<typeof eventCard>;
+
+/** What a change to a meeting changes, as the page says it. */
+const changesSaid = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' } as const;
+
+/**
+ * How Homing asks the person in the conversation to send what goes from a calendar (spec §6), from
+ * what its card shows, as its decision page says it: the question, who prepared it as what, from
+ * whom to whom, when in their own time zone, where, the rooms, whether it has a Teams link, its
+ * subject and the text that goes with it.
+ */
+export function eventAsked(send: EventCard, assistant: string, zone: string): SendAsked {
+  const changes = send.changes.map((change) => changesSaid[change]);
+  const what =
+    send.what === 'invitation' ? 'an invitation to a new meeting'
+    : send.what === 'update' ? `a change to a meeting you organize${changes.length ? `: it changes ${inList(changes)}` : ''}`
+    : send.what === 'cancellation' ? 'cancelling a meeting you organize'
+    : 'your answer to an invitation';
+  const outside = outsideAsked(send);
+  const rows = [
+    `From: ${send.from}`,
+    ...(send.what === 'answer' && send.organizer ? [`To: ${recipientAsked(send.organizer, outside)}`] : []),
+    `When: ${askedWhen(send, zone)}`,
+    ...(send.where ? [`Where: ${send.where}`] : []),
+    ...send.rooms.map((room) => `${send.rooms.length === 1 ? 'Room' : 'Rooms'}: ${recipientAsked(room, outside)}`),
+    `Teams: ${send.teams ? 'With a Teams link' : 'No Teams link'}`,
+    ...send.attendees.map((person) => `${send.what === 'invitation' ? 'To' : 'Invited'}: ${recipientAsked(person, outside)}`),
+    ...send.optional.map((person) => `Optional: ${recipientAsked(person, outside)}`),
+    ...send.removed.map((person) => `No longer invited: ${recipientAsked(person, outside)}`),
+  ];
+  return {
+    question: questionAsked(send),
+    details: [
+      `${assistant} prepared it for you as ${what}.`,
+      rows.join('\n'),
+      send.removed.length ? 'Those no longer invited are told it’s cancelled for them.' : undefined,
+      `Subject: ${send.subject ?? '(no subject)'}`,
+      send.text ? setApart(send.what === 'answer' ? 'Your message to its organizer' : send.what === 'cancellation' ? 'Your message to everyone invited' : 'Its text', send.text) : undefined,
+    ].filter((part): part is string => Boolean(part)),
+  };
+}
+
+/** The question, as the card asks it: "Send this invitation from ana@acme.no?" */
+function questionAsked(send: EventCard): string {
+  if (send.what === 'invitation') return `Send this invitation from ${send.from}?`;
+  if (send.what === 'update') return send.removed.length ? 'Send this change to everyone it reaches?' : 'Send this change to everyone invited?';
+  if (send.what === 'cancellation') return 'Send this cancellation to everyone invited?';
+  const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
+  return send.organizer?.address ? `${answer} this invitation from ${send.organizer.address}?` : `${answer} this invitation?`;
+}
+
+/**
+ * When an event is, in the person's own time zone, as the decision page says it: "Tue, Jan 12,
+ * 10:00 AM – 11:00 AM GMT+1", or for one all day, its days as its calendar has them.
+ */
+function askedWhen(event: Pick<EventCard, 'start' | 'end' | 'allDay' | 'days'>, zone: string): string {
+  if (!event.start) return 'At a time Homing couldn’t read';
+  const dayAndTime = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: zone });
+  const timeAndZone = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: zone });
+  const wholeDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const dayIn = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: zone });
+  const [start, end] = [new Date(event.start), event.end ? new Date(event.end) : null];
+  if (event.allDay) {
+    const dayLength = 24 * 60 * 60 * 1000;
+    const first = event.days ? new Date(`${event.days.first}T00:00:00Z`) : new Date(Math.round(start.getTime() / dayLength) * dayLength);
+    const last = event.days ? new Date(first.getTime() + (event.days.count - 1) * dayLength) : end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
+    return last > first ? `${wholeDay.format(first)} – ${wholeDay.format(last)}, all day` : `${wholeDay.format(first)}, all day`;
+  }
+  if (!end) return dayAndTime.format(start);
+  const zoneName = timeAndZone.formatToParts(end).find((part) => part.type === 'timeZoneName')?.value ?? '';
+  return dayIn.format(start) === dayIn.format(end) ? `${dayAndTime.format(start)} – ${timeAndZone.format(end)}` : `${dayAndTime.format(start)} – ${dayAndTime.format(end)} ${zoneName}`.trim();
 }
 
 /**

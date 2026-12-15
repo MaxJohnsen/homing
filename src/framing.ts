@@ -43,3 +43,11 @@ export function peopleLine(people: Party[], atMost = Infinity): string {
 
 /** "Ben Ek" <ben@beta.test>, as a list of recipients says each. */
 export const recipientLine = (party: Party) => (party.name && party.name !== party.address ? `${quoted(party.name)} <${oneLine(party.address ?? '')}>` : `<${oneLine(party.address ?? '')}>`);
+
+/** Text from elsewhere, set apart from Homing's own words, every line of it, never cut: the exact change. */
+export function setApart(label: string, text: string): string {
+  return `${label}:\n${text.replace(/\r\n?/g, '\n').split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')}`;
+}
+
+/** "a, b and c". */
+export const inList = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''));

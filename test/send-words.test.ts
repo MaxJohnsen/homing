@@ -1,10 +1,11 @@
-// How the card and the page word what waits to be sent (spec §6): each kind in its own words, an
-// email in Outlook's words for where its draft is, and what goes from a calendar in the calendar's,
-// so the code every send shares names no system. Ana's email to Gunnar, and her invitation, read
+// How the card, the page and the question in the conversation word what waits to be sent (spec §6):
+// each kind in its own words, an email in Outlook's words for where its draft is, and what goes from
+// a calendar in the calendar's, so the code every send shares names no system. Ana's email to Gunnar, and her invitation, read
 // word for word the same however they ended.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { questionOf } from '../src/asking.ts';
 
 type Said = { kind: string; heading: string; detail: string } | undefined;
 
@@ -135,4 +136,13 @@ test('a send that ended never reads as waiting, even taken over without its kind
   assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'rejected')), { kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent.' });
   assert.deepEqual(outcomeOf(proposal(null as unknown as object, 'expired')), { kind: 'expired', heading: 'This expired', detail: 'Nothing was sent.' });
   assert.equal(outcomeOf(proposal(null as unknown as object, 'open')), undefined);
+});
+
+test('the question asked in the conversation is each kind’s own, and a send holding no kind Homing knows isn’t asked', () => {
+  const asked = (send: object | null) => questionOf(proposal(send as object, 'open', { request: null, member: null, run: null, include: null }) as never, 'Europe/Oslo');
+  assert.ok(asked(email)!.message.startsWith('Send this email from ana.berg@acme.test?\n\nClaude wrote it for you as a new email.\n\n'));
+  assert.ok(asked(email)!.message.includes('\n\nIt’s in your Drafts too.\n\n'));
+  assert.ok(asked(invitation)!.message.includes('\nWhen: Tue, Jan 12, 9:00 AM – 10:00 AM GMT+1\nTeams: With a Teams link\nTo: Gunnar Lie <gunnar@northwind.test> (Outside acme.test)\n'));
+  assert.equal(asked(null), undefined);
+  assert.equal(asked({ ...sending, what: 'message' }), undefined);
 });

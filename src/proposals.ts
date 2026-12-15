@@ -1,17 +1,21 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import postgres from 'postgres';
 import { AccessDenied, personOf, type Session } from './db.ts';
 import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused, includesNotOpen, removeInclude, removeRule, rulesFor, rulesIncludedFrom, type Included, type Rule, type RuleKind } from './guidance.ts';
 import { archivePage, archivesSeen, current, itemColumns, publicationOf, publishItem, readPage, termsOf, visible, type Publication } from './knowledge.ts';
 import { readSkill } from './skills.ts';
-import { emailWords, type OutgoingMail } from './mail.ts';
-import { eventWords, type OutgoingEvent } from './calendar.ts';
-import type { SendWords, Unsent } from './connectors.ts';
+import { emailAsked, emailSorts, emailWords, type EmailCard, type OutgoingMail } from './mail.ts';
+import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent } from './calendar.ts';
+import type { SendAsked, SendWords, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
 import { when } from './times.ts';
+
+/** The proposals a call to Homing makes, by their ids, so the call can ask the person about one where they work. */
+export const madeHere = new AsyncLocalStorage<string[]>();
 
 export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send' | 'run tool' | 'move space';
 
@@ -332,6 +336,18 @@ export type Held = OutgoingMail | OutgoingEvent;
 export function outgoingOf(change: Proposal['change']): { held: Held; words: SendWords } | undefined {
   if (change.mail) return { held: change.mail, words: emailWords(change.mail) };
   if (change.event) return { held: change.event, words: eventWords(change.event) };
+  return undefined;
+}
+
+/**
+ * How Homing asks the person in the conversation to send what waits, in its kind's words, by what
+ * its card shows, or undefined for a send of no kind Homing knows. Times are in their time zone.
+ */
+export function sendAskedOf(send: object, assistant: string, zone: string): SendAsked | undefined {
+  const { what } = send as { what?: unknown };
+  if (typeof what !== 'string') return undefined;
+  if (Object.hasOwn(emailSorts, what)) return emailAsked(send as EmailCard, assistant);
+  if (Object.hasOwn(eventSorts, what)) return eventAsked(send as EventCard, assistant, zone);
   return undefined;
 }
 
@@ -2190,6 +2206,7 @@ async function insertProposal(
             ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason})
     returning ${columns(s)}
   `;
+  madeHere.getStore()?.push(inserted.id);
   return inserted;
 }
 

@@ -5,11 +5,11 @@
 // Graph, stays in microsoft.ts, and what's the same for every system, such
 // as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Audience, Envelope, Found, Item, NeverRead, Party, SendWords, Standing, Words } from './connectors.ts';
-import { peopleLine, quoted } from './framing.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, SendAsked, SendWords, Standing, Unsent, Words } from './connectors.ts';
+import { inList, peopleLine, quoted, setApart } from './framing.ts';
 import { around } from './knowledge.ts';
 import { oneLine, SourceRefused } from './places.ts';
-import { stamped } from './times.ts';
+import { longDay, stamped } from './times.ts';
 
 /** How Homing words a mailbox and the emails in it. */
 export const mailbox: Words = {
@@ -340,24 +340,8 @@ export const emailSorts = { email: 'an email' };
  * where its draft opens, and once it ended without going, what became of its draft.
  */
 export function emailWords(mail: OutgoingMail): SendWords {
-  const personal = mail.personal === true;
-  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
   return {
-    card: (draft) => ({
-      what: 'email' as const,
-      kind: mail.kind,
-      from: mail.from,
-      personal,
-      to: people(mail.to),
-      cc: people(mail.cc),
-      bcc: people(mail.bcc),
-      subject: mail.subject,
-      text: mail.text,
-      quoting: mail.quoting,
-      attachments: mail.attachments,
-      link: mail.link,
-      draft,
-    }),
+    card: (draft) => emailCard(mail, draft),
     // Proposed before Homing kept its draft's fingerprint, there's nothing to check the draft against.
     unchecked: mail.shown ? undefined : 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.',
     missing: 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.',
@@ -399,6 +383,70 @@ export function emailWords(mail: OutgoingMail): SendWords {
       slow: (seconds) => `Homing couldn't move its draft to Deleted Items within ${seconds} seconds, so it's still in their Drafts for now.`,
       problem: (problem) => `Homing couldn't move its draft to Deleted Items now: ${problem}`,
     },
+  };
+}
+
+/** An email that waits to be sent as its card and page show it, with what became of its draft. */
+function emailCard(mail: OutgoingMail, draft: Unsent | null) {
+  const personal = mail.personal === true;
+  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
+  return {
+    what: 'email' as const,
+    kind: mail.kind,
+    from: mail.from,
+    personal,
+    to: people(mail.to),
+    cc: people(mail.cc),
+    bcc: people(mail.bcc),
+    subject: mail.subject,
+    text: mail.text,
+    quoting: mail.quoting,
+    attachments: mail.attachments,
+    link: mail.link,
+    draft,
+  };
+}
+
+/** An email that waits to be sent, as its card shows it. */
+export type EmailCard = ReturnType<typeof emailCard>;
+
+/** Someone it goes to, as the card shows them: their full address, with their name when it says more, and whether they're outside. */
+export function recipientAsked(person: { name: string | null; address: string | null; outside: boolean }, outside: string): string {
+  const named = person.name && person.name !== person.address;
+  return `${named ? `${person.name} <${person.address}>` : person.address}${person.outside ? ` (${outside})` : ''}`;
+}
+
+/** "Outside acme.no", or from a personal account, "Outside". */
+export const outsideAsked = (send: { personal: boolean; from: string }) => (send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`);
+
+/**
+ * How Homing asks the person in the conversation to send an email that waits (spec §6), from what
+ * its card shows, as its decision page says it: who wrote it as what, every recipient, its subject
+ * and text, what it quotes and takes along, and that its draft is in Drafts.
+ */
+export function emailAsked(send: EmailCard, assistant: string): SendAsked {
+  const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
+  const outside = outsideAsked(send);
+  const lists = ([['To', send.to], ['Cc', send.cc], ['Bcc', send.bcc]] as const).filter(([, people]) => people.length > 0);
+  const files = send.attachments.filter((one) => !one.inline).map((one) => one.name ?? 'a file without a name');
+  const images = send.attachments.filter((one) => one.inline).length;
+  const along = images ? [...files, images === 1 ? 'an image in the text' : `${images} images in the text`] : files;
+  const { quoting } = send;
+  const thread = quoting
+    ? `Below it, the thread it ${send.kind === 'forward' ? 'forwards' : 'answers'}, starting with ${quoting.from ? `${quoting.from.name ?? quoting.from.address}’s email` : 'the email'}` +
+      `${quoting.at ? ` of ${longDay(quoting.at)}` : ''}${quoting.subject ? `, “${quoting.subject}”` : ''}.`
+    : undefined;
+  return {
+    question: `Send this email from ${send.from}?`,
+    details: [
+      `${assistant} wrote it for you as ${what}.`,
+      [`From: ${send.from}`, ...lists.flatMap(([name, people]) => people.map((person) => `${name}: ${recipientAsked(person, outside)}`))].join('\n'),
+      `Subject: ${send.subject ?? '(no subject)'}`,
+      send.text ? setApart('Its text', send.text) : undefined,
+      thread,
+      along.length ? `It takes along ${inList(along)}.` : undefined,
+      'It’s in your Drafts too.',
+    ].filter((part): part is string => Boolean(part)),
   };
 }
 

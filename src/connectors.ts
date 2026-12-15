@@ -425,6 +425,15 @@ export interface SendWords {
 }
 
 /**
+ * How Homing asks the person in the conversation to send something that waits, in its kind's words,
+ * from what its card shows (spec §6): the question, and what goes, as its decision page says it.
+ */
+export interface SendAsked {
+  question: string;
+  details: string[];
+}
+
+/**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
  * §8), or newest first, for a search by days or by where (§10). Homing keeps where reading began,
  * the place it reached and what is never read; the connector lists, and withholds what's never read

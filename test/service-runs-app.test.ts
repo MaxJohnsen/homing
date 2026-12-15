@@ -161,12 +161,12 @@ test('read runs only what Ana allowed: for any other tool it proposes nothing, a
   assert.equal(
     text,
     `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it asks the user first unless they allow it in Homing, at ${new URL(`/connections/${connection}`, homing.url)}. ` +
-      `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card or at the link it gives.`,
+      `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card, in the conversation or at the link it gives.`,
   );
   // A reference that carries its arguments names them, for service.run to take.
   const carried = `service:${place}:save_issue:${Buffer.from('{"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"}').toString('base64url')}`;
   assert.ok(
-    (await claude.call('read', { ref: carried })).text.endsWith(`\`act\` service.run with tool service:${place}:save_issue and input {"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"} asks the user, who decides on a card or at the link it gives.`),
+    (await claude.call('read', { ref: carried })).text.endsWith(`\`act\` service.run with tool service:${place}:save_issue and input {"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"} asks the user, who decides on a card, in the conversation or at the link it gives.`),
   );
   assert.deepEqual(linear.called, []);
   assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
