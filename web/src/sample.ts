@@ -1207,9 +1207,12 @@ const spaceOf = (id: string) => {
   const space = sampleSpaces.find((one) => one.id === id)!;
   return { id: space.id, name: space.name, personal: space.personal };
 };
-const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting'>> = {
-  microsoft: { service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
-  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: null },
+const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting' | 'actingSaid'>> = {
+  microsoft: {
+    service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
+  },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
   github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
   service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
 };
@@ -1316,7 +1319,7 @@ export const manyYours: YourConnectionsData = {
 
 /** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
 // Slack's own choices: the app Ana set up for acme.slack.com, which she may offer to three spaces, and how to set up another, in Slack's words.
-const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, through Homing at homing.acme.no.\n';
+const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, and send what I approve, through Homing at homing.acme.no.\n';
 export const sampleOwnApps = {
   tenant: { one: 'workspace', many: 'workspaces' },
   registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: 'acme', name: 'Acme' }, { id: 'website', name: 'Website' }, { id: 'family', name: 'Berg family' }] }],

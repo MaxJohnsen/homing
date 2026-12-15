@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { AlreadyApplies } from '@/components/already-applies';
 import { emailView } from '@/components/email-send';
 import { eventView } from '@/components/event-send';
+import { messageView } from '@/components/message-send';
 import { OnlyYou } from '@/components/only-you';
 import { ProposedChange } from '@/components/proposed-change';
 import { RuleReach } from '@/components/rule-reach';
@@ -623,7 +624,7 @@ export interface SendView<Send extends SendData> {
 }
 
 /** How the card and the page show what waits to be sent, by what it is. */
-const sendViewOf = (send: SendData) => (send.what === 'email' ? emailView : eventView) as SendView<SendData>;
+const sendViewOf = (send: SendData) => (send.what === 'email' ? emailView : send.what === 'message' ? messageView : eventView) as SendView<SendData>;
 
 /** Something to send, as its kind shows it: who wants it as what, exactly what goes, and what's left to do. */
 function SendDetails({ send, assistant }: { send: SendData; assistant: string }) {

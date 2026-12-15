@@ -2,9 +2,10 @@ import type { ConversionData } from '@/components/share-space-fields';
 import type { RuleKind } from '@/components/proposed-change';
 import type { Place, Who } from '@/components/space-fields';
 import { eventSends, type EventSendData } from './calendar.ts';
+import { goesTo, messageSends, type ChatWhere, type MessageSendData } from './chat.ts';
 import { emailSends, type EmailSendData } from './mail.ts';
 
-export type { EmailSendData, EventSendData };
+export type { EmailSendData, EventSendData, MessageSendData };
 
 /** A change an assistant proposed, as the decision page and the card show it. */
 export interface ProposalData {
@@ -96,7 +97,7 @@ export interface ProposalData {
   } | null;
   /** Several related changes decided at once: each as it is now, and what they add up to. */
   plan?: PlanData | null;
-  /** Something to send from one of your places, an email or what goes from your calendar: exactly what goes, and once you sent it, how that ended. */
+  /** Something to send from one of your places, an email, what goes from your calendar or a message: exactly what goes, and once you sent it, how that ended. */
   send?: SendData | null;
   /** A call to one of your services: exactly what runs, and once you ran it, how that ended. */
   run?: RunData | null;
@@ -213,7 +214,7 @@ export interface Sending {
   link: string | null;
 }
 
-export type SendData = EmailSendData | EventSendData;
+export type SendData = EmailSendData | EventSendData | MessageSendData;
 
 /**
  * How the card and the page word something to send of one kind, such as an email or what goes from
@@ -240,10 +241,10 @@ export interface SendWords<Send extends SendData> {
 }
 
 /** How the card and the page word what waits to be sent, by what it is. */
-export const sendWordsOf = (send: SendData): SendWords<SendData> => (send.what === 'email' ? emailSends : eventSends) as SendWords<SendData>;
+export const sendWordsOf = (send: SendData): SendWords<SendData> => (send.what === 'email' ? emailSends : send.what === 'message' ? messageSends : eventSends) as SendWords<SendData>;
 
 /** What waits to be sent, as Home and the heading name it. */
-export const sendsSaid: Record<SendData['what'], string> = { ...emailSends.sorts, ...eventSends.sorts };
+export const sendsSaid: Record<SendData['what'], string> = { ...emailSends.sorts, ...eventSends.sorts, ...messageSends.sorts };
 
 /**
  * A plan, as the decision page and the card show it: the space it creates, if it does, each change
@@ -375,8 +376,10 @@ export interface WaitingData extends Pick<ProposalData, 'id' | 'assistant' | 'sp
   spaceId: string;
   /** For a plan: how many changes it makes in its space. The text is the space it creates, if it creates one. */
   changes?: number | null;
-  /** For something to send: what it is. The text is its subject. */
+  /** For something to send: what it is. The text is its subject, or a message's text. */
   sends?: SendData['what'] | null;
+  /** For a message: where it goes. */
+  where?: ChatWhere | null;
   /** For a tool to run: the service, by your name for it. The text is the tool. */
   service?: string | null;
   /** For a space: whether you asked for it. */
@@ -406,6 +409,7 @@ export function wantsTo(
     plan?: Pick<PlanData, 'create' | 'steps'> | null;
     changes?: number | null;
     sends?: SendData['what'] | null;
+    where?: ChatWhere | null;
     send?: Pick<SendData, 'what'> | null;
     service?: string | null;
     run?: Pick<RunData, 'tool' | 'service'> | null;
@@ -413,7 +417,11 @@ export function wantsTo(
   withPlace = true,
 ): string {
   const { assistant, action, kind, request } = proposal;
-  if (action === 'send') return `${assistant} wants to send ${sendsSaid[proposal.send?.what ?? proposal.sends ?? 'email']}`;
+  if (action === 'send') {
+    // A message says where it goes: "Claude wants to send a message in acme-launch".
+    const where = proposal.send && 'where' in proposal.send ? (proposal.send as MessageSendData).where : proposal.where;
+    return `${assistant} wants to send ${sendsSaid[proposal.send?.what ?? proposal.sends ?? 'email']}${where ? ` ${goesTo(where)}` : ''}`;
+  }
   if (action === 'run') {
     const service = proposal.run?.service ?? proposal.service;
     return `${assistant} wants to run ${proposal.run?.tool ?? proposal.text ?? 'a tool'}${service ? ` in ${service}` : ''}`;

@@ -7,6 +7,7 @@
 @source "./components/already-applies.tsx";
 @source "./components/email-send.tsx";
 @source "./components/event-send.tsx";
+@source "./components/message-send.tsx";
 @source "./components/only-you.tsx";
 @source "./components/proposal.tsx";
 @source "./components/proposed-change.tsx";

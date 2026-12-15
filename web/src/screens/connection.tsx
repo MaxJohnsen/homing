@@ -148,7 +148,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
                   </li>
                 ))}
               </ul>
-              {data.acting === false && connected && !data.needs && actions && <LetAct act={() => actions.signInAgain(true)} />}
+              {data.acting === false && connected && !data.needs && actions && <LetAct said={data.actingSaid} act={() => actions.signInAgain(true)} />}
             </Group>
           )}
           {data.spaces.length > 0 && <UsedIn data={data} spaces={spaces} actions={actions} />}
@@ -532,8 +532,8 @@ function UsedIn({ data, spaces, actions }: { data: ConnectionPageData; spaces: S
   );
 }
 
-/** Letting Homing act for you with an account that only reads, on its system's page for the same account. */
-function LetAct({ act }: { act: () => ReturnType<SignInAgain> }) {
+/** Letting Homing act for you with an account that only reads, on its system's page for the same account, saying what that allows. */
+function LetAct({ said, act }: { said?: string | null; act: () => ReturnType<SignInAgain> }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   return (
@@ -545,7 +545,7 @@ function LetAct({ act }: { act: () => ReturnType<SignInAgain> }) {
         setBusy(false);
         if ('problem' in answer) setProblem(answer.problem);
       }}>Let Homing act for you</Button>
-      <p className="text-sm text-pretty text-muted-foreground">Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.</p>
+      {said && <p className="text-sm text-pretty text-muted-foreground">{said}</p>}
       {problem && <FieldError>{problem}</FieldError>}
     </div>
   );

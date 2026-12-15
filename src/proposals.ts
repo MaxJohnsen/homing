@@ -6,6 +6,7 @@ import { archivePage, archivesSeen, current, itemColumns, publicationOf, publish
 import { readSkill } from './skills.ts';
 import { emailAsked, emailSorts, emailWords, type EmailCard, type OutgoingMail } from './mail.ts';
 import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent } from './calendar.ts';
+import { messageAsked, messageSorts, messageWords, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
 import type { SendAsked, SendWords, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
@@ -81,7 +82,7 @@ export interface Proposal {
    * everyone and whether it's a space's rules or a skill, but never what it points to. A share
    * that ended when its page moved keeps the space the page moved to.
    */
-  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange> & Partial<MoveChange>;
+  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; message?: OutgoingMessage; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange> & Partial<MoveChange>;
   /** For something to send, the place it goes from, such as the mailbox an email's draft is in. For a tool to run, the service. */
   placeId: string | null;
   /**
@@ -321,21 +322,23 @@ export interface Place {
 
 /**
  * Proposes sending what others would get from one of the person's places, for them to approve (spec
- * §6): an email its draft holds, in the mailbox the draft is in, or an invitation, a change or
- * cancellation, or an answer, from their calendar. Never a request: only they send from their own places.
+ * §6): an email its draft holds, in the mailbox the draft is in, an invitation, a change or
+ * cancellation, or an answer, from their calendar, or a message in their chat. Never a request: only
+ * they send from their own places.
  */
-export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent })): Promise<Proposal> {
-  const change = 'mail' in input ? { mail: input.mail } : { event: input.event };
+export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent } | { message: OutgoingMessage })): Promise<Proposal> {
+  const change = 'mail' in input ? { mail: input.mail } : 'event' in input ? { event: input.event } : { message: input.message };
   return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
 }
 
-/** What a send proposal holds, with what approving it is checked against: an email's draft, or what goes from a calendar. */
-export type Held = OutgoingMail | OutgoingEvent;
+/** What a send proposal holds, with what approving it is checked against: an email's draft, what goes from a calendar, or a message. */
+export type Held = OutgoingMail | OutgoingEvent | OutgoingMessage;
 
 /** What a send proposal holds, and how Homing words it, by what it holds, or undefined for any other proposal. */
 export function outgoingOf(change: Proposal['change']): { held: Held; words: SendWords } | undefined {
   if (change.mail) return { held: change.mail, words: emailWords(change.mail) };
   if (change.event) return { held: change.event, words: eventWords(change.event) };
+  if (change.message) return { held: change.message, words: messageWords(change.message) };
   return undefined;
 }
 
@@ -348,6 +351,7 @@ export function sendAskedOf(send: object, assistant: string, zone: string): Send
   if (typeof what !== 'string') return undefined;
   if (Object.hasOwn(emailSorts, what)) return emailAsked(send as EmailCard, assistant);
   if (Object.hasOwn(eventSorts, what)) return eventAsked(send as EventCard, assistant, zone);
+  if (Object.hasOwn(messageSorts, what)) return messageAsked(send as MessageCard, assistant, zone);
   return undefined;
 }
 
@@ -1540,7 +1544,7 @@ export async function searchProposals(s: Session, query: string, options: { spac
   // Someone has only a few waiting, so their words are matched as they are, without an index.
   const words = s.tx`to_tsvector('simple', concat_ws(' ',
     change->>'text', change->>'name', change->>'personName', change->>'email', reason, change->'mail'->>'subject', change->'mail'->>'text',
-    change->'event'->>'subject', change->'event'->>'text', change->'tool'->>'name',
+    change->'event'->>'subject', change->'event'->>'text', change->'message'->>'text', change->'message'->'where'->>'name', change->'tool'->>'name',
     (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', change->'event'->'attendees', '[]')) person),
     (select c.body from content c where c.id = proposals.item_id and ${visible(s, 'c')}),
     (select t.title from tasks t where t.id = proposals.task_id and ${visible(s, 't')}),
@@ -1641,8 +1645,13 @@ export interface Waiting {
   included: 'rules' | 'skill' | null;
   /** For a plan: how many changes it makes in its space. The text is the space it creates, if it creates one. */
   changes: number | null;
-  /** For something to send: what it is, an email, or an invitation, a change, a cancellation or an answer from a calendar. The text is its subject. */
-  sends: 'email' | OutgoingEvent['what'] | null;
+  /**
+   * For something to send: what it is, an email, an invitation, a change, a cancellation or an answer
+   * from a calendar, or a message. The text is its subject, or a message's text.
+   */
+  sends: 'email' | OutgoingEvent['what'] | 'message' | null;
+  /** For a message: where it goes, as its chat words it. */
+  where: Conversation | null;
   /** For a tool to run: the service, by the person's name for it. The text is the tool's name. */
   service: string | null;
   /** For a request: whether it's sent, whether the person asked themselves, and who asked when it's someone else they know. */
@@ -1663,11 +1672,12 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     select p.id, p.space_id, s.name as space, s.private_to is not null and s.parent_id is null as personal,
            case when above.private_to is not null and above.parent_id is null then 'your personal space' else above.name end as within,
            p.action, coalesce(p.change->>'kind', rule.kind, 'preference') as kind,
-           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->'tool'->>'name', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
+           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->'message'->>'text', p.change->'tool'->>'name', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
                     (select t.body from content t where t.page_id = p.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
                     case when p.action in ('archive space', 'share space', 'move space') then s.name end, included.name) as text,
            included.kind as included, p.agent, case when p.action = 'plan' then jsonb_array_length(p.change->'steps') end as changes,
-           case when p.action = 'send' then coalesce(p.change->'event'->>'what', 'email') end as sends, service.name as service,
+           case when p.action = 'send' then coalesce(p.change->'event'->>'what', case when p.change ? 'message' then 'message' end, 'email') end as sends,
+           p.change->'message'->'where' as "where", service.name as service,
            coalesce((p.change->>'asked')::boolean, false) as asked, p.change->>'member' as member, p.request, p.state = 'requested' as sent, p.private_to,
            coalesce(p.requested_at, p.created_at) as created_at
     from proposals p

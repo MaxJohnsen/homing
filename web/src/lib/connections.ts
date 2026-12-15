@@ -14,6 +14,8 @@ export interface ConnectionData {
   can: string[];
   /** Whether you let Homing act for you with it, or null where there's nothing more to allow. */
   acting: boolean | null;
+  /** What letting Homing act for you allows, in a sentence. */
+  actingSaid?: string | null;
   status: 'connected' | 'needs attention';
   connectedAt: string;
   refreshedAt: string;

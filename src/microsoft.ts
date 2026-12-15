@@ -208,6 +208,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
       'Calendars.ReadWrite': 'read and change your calendar',
     },
     acting,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
     auth: {
       callback: callbackPath,
       scopes,
