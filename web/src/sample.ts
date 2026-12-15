@@ -5,7 +5,7 @@ import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
-import type { EmailSendData, EventSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
+import type { EmailSendData, EventSendData, MessageSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
 import type { DeletionData, SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
@@ -1025,6 +1025,32 @@ const sampleEmail = sendProposal.send as EmailSendData;
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+// Claude wrote a reply to Cara's message in acme-launch for Ana to send in Slack; one in the channel itself; and how sending each ended.
+const sampleSlackSend: MessageSendData = {
+  what: 'message',
+  from: 'acme.slack.com',
+  personal: false,
+  link: null,
+  app: 'Slack',
+  where: { sort: 'channel', name: 'acme-launch', private: true, shared: true },
+  people: 38,
+  answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. Ben can’t make the 12th, and the test plan isn’t done, so I’ve asked QA to …' },
+  goes: 'under it',
+  text: 'Thanks Cara, the 19th works for me. I’ll move the room booking, and *I’ll* tell Gunnar it’s a week later.',
+  outcome: null,
+  endedAt: null,
+  problem: null,
+  shown: 'c0ffee12',
+};
+export const messageProposal: ProposalData = { ...sendProposal, id: 'send-message', send: sampleSlackSend };
+export const channelMessageProposal: ProposalData = {
+  ...messageProposal,
+  send: { ...sampleSlackSend, where: { sort: 'channel', name: 'design-reviews', private: false, shared: false }, people: 12, answers: null, goes: 'conversation', text: 'Design review for the Northwind site moves to Thursday 19 December, 10:00.\n\nSame room, same agenda.' },
+};
+export const sentMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'sent', endedAt: '2026-12-04T14:10:00+01:00' } };
+export const refusedMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'refused', endedAt: '2026-12-04T14:10:00+01:00', problem: 'the thread is locked' } };
+export const unclearMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'unknown', endedAt: '2026-12-04T14:10:00+01:00' } };
+
 // Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't allowed.
 export const runProposal: ProposalData = {
   id: 'run-1',

@@ -63,7 +63,7 @@ function MessageShown({ send, settled = false }: { send: MessageSendData; settle
   const count = peopleIn(send);
   return (
     <div className="flex flex-col gap-3">
-      <dl className="flex flex-col gap-2">
+      <dl className="flex flex-col gap-3">
         <div className="flex flex-col gap-0.5">
           <dt className="text-sm text-muted-foreground">To</dt>
           <dd className="min-w-0 text-base break-words">

@@ -1025,15 +1025,15 @@ export function mcpServer(
         'Whether a proposal still waits, and how it ended, comes from Homing: `read` it, not what you said before.\n' +
         '- Mail and chat, where `context` names one: mail.send, mail.reply and mail.forward write an email as a draft, and message.send a message, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
         '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
-        '- Services, whose tools `read` of the service lists: service.run runs one if the user allowed it, and otherwise once they run that exact call.\n' +
-        '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject.\n' +
+        '- Services, whose tools `read` of the service lists: service.run runs one the user allowed, and otherwise once they run that exact call.\n' +
+        '- Learning from a mailbox in order: mailbox.list gives the next stretch, or a look at one subject.\n' +
         '- Never read, only if the user asks: mailbox.never_read adds a sender or folder, chat.never_read a conversation.\n' +
         "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
         "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
         'nothing changes until the user approves the exact change in Homing, and nobody can approve it for them. ' +
         "A member's change to a space's shared rules becomes a request to its admins. Don't offer a rule only for the user instead: that isn't the same thing.\n" +
         '- Sharing: knowledge.publish and task.share propose sharing a private item or task with everyone in its space, and the user approves exactly what is shared. ' +
-        'Everyone who can open its space sees it, up to the first closed space above, so share an item where it is.\n' +
+        'Everyone who can open its space sees it, which takes in the spaces above it up to the first closed one, so share an item where it is.\n' +
         '- People and spaces: members.change proposes adding or removing someone, or making them an admin or a member; ' +
         'space.create, space.suggest, space.rename, space.share, space.move, space.archive and space.export create, suggest, rename, share, move, archive and export a space; ' +
         "space.model_off keeps one from Homing's own model; page.archive and page.move archive or move a page.\n" +
