@@ -5,7 +5,7 @@
 // what's the same for every system, such as finding places and framing, is in
 // places.ts and mcp.ts.
 
-import type { Found, Item, Party, Words } from './connectors.ts';
+import type { Found, Item, NeverRead, Party, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
 import { stamped } from './times.ts';
@@ -21,6 +21,15 @@ export const chat: Words = {
   related: 'thread',
   keeps: 'who wrote it, when, where and the sentences with the words you quote, or its opening',
 };
+
+/**
+ * Whether a conversation is on a chat's never-read list, by the system's id. Its connector withholds
+ * it wherever it reads the chat: a message there, its thread and those before it, what a message
+ * elsewhere shares from it, and what a search finds there.
+ */
+export function neverReadConversation(conversation: string, never: NeverRead | undefined): boolean {
+  return never?.some((entry) => 'conversation' in entry && entry.conversation === conversation) ?? false;
+}
 
 /**
  * Where a message is: a channel, by its name, private or not and whether it's shared with another
@@ -56,6 +65,8 @@ export interface Message {
   files: string[];
   /** A placeholder the chat left where a message with replies was deleted. */
   deleted?: boolean;
+  /** How many messages it shares from a conversation on the never-read list, which Homing leaves out. */
+  leftOut?: number;
 }
 
 /**
@@ -105,13 +116,24 @@ export function messageItem(message: Message, where: Conversation, related: Mess
     text: message.deleted ? null : message.text,
     related: related.map(messageFound),
     moreRelated: more,
-    ...(message.deleted
-      ? { withheld: 'The message was deleted, so only its thread is left.' }
-      : by === 'system'
-        ? { withheld: 'The system wrote it itself, such as a line saying who joined, so it isn’t anyone’s message.' }
-        : othersWords(message) && { withheld: 'The message has no text of its own, only what it attaches, such as another message shared into it: the text below is that, not what its author wrote.' }),
+    ...(withheldOf(message) && { withheld: withheldOf(message) }),
     excerpt: (words) => messageExcerpt(message, where, words),
   };
+}
+
+/**
+ * What Homing says of a message before anything from it: that it was deleted, that the system wrote
+ * it, or that its text is only what it attaches; and that it leaves out what it shares from a
+ * conversation on the never-read list.
+ */
+function withheldOf(message: Message): string | undefined {
+  const said = message.deleted
+    ? 'The message was deleted, so only its thread is left.'
+    : message.by === 'system'
+      ? 'The system wrote it itself, such as a line saying who joined, so it isn’t anyone’s message.'
+      : othersWords(message) ? 'The message has no text of its own, only what it attaches, such as another message shared into it: the text below is that, not what its author wrote.' : undefined;
+  const left = message.leftOut ? `It shares ${message.leftOut === 1 ? 'a message' : `${message.leftOut} messages`} from a conversation on the user's never-read list, which Homing leaves out.` : undefined;
+  return [said, left].filter(Boolean).join(' ') || undefined;
 }
 
 /**

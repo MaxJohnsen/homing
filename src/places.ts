@@ -80,15 +80,19 @@ export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
-  const standard = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard;
-  return standard && (place.neverRead ?? Object.keys(standard).map((name) => ({ standard: name })));
+  const never = kindOf(connectors.get(place.connector), place.kind)?.neverRead;
+  return never && (place.neverRead ?? Object.keys(never.standard ?? {}).map((name) => ({ standard: name })));
 }
 
-/** An entry of what's never read in a place as people see it: a sender, a folder by its name, or one the system makes, by Homing's name for it. */
-export function entryName(connectors: Connectors, place: Pick<Place, 'connector' | 'kind'>, entry: NeverRead[number]): string {
+/**
+ * An entry of what's never read in a place as people see it: a sender, a folder by its name, one the
+ * system makes, by Homing's name for it, or a conversation by its name, on one line.
+ */
+export function entryName(connectors: Connectors, place: Pick<Place, 'connector' | 'kind'>, entry: NeverRead[number] | { conversation: string; name?: string }): string {
   if ('sender' in entry) return entry.sender;
   if ('folder' in entry) return entry.folder;
-  const standard = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard ?? {};
+  if ('conversation' in entry) return oneLine(entry.name ?? entry.conversation);
+  const standard = kindOf(connectors.get(place.connector), place.kind)?.neverRead?.standard ?? {};
   return Object.hasOwn(standard, entry.standard) ? standard[entry.standard] : entry.standard;
 }
 
@@ -634,6 +638,35 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
   return row?.neverRead ?? null;
 }
 
+/** What asking a place for its conversations gave: those found, by name, and whether there are more, or why it couldn't. */
+export type ConversationsFound = { conversations: { id: string; name: string }[]; cut?: boolean } | { problem: Problem };
+
+/**
+ * Conversations of one of the person's places whose never-read list takes them, such as a chat's, for
+ * them or their assistant, as its owner: those the account is in, for them to choose from, recorded
+ * as listing it, or one by its id or a channel's name, recorded as a read, as the system has it now.
+ * Or why the system couldn't be asked.
+ */
+export async function conversationsFor(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  named?: { id: string } | { channel: string },
+): Promise<ConversationsFound> {
+  const connector = broker.connectors.get(place.connector);
+  const kind = kindOf(connector, place.kind);
+  const conversations = kind?.neverRead?.conversations;
+  if (place.status === 'needs attention') return { problem: 'needs attention' };
+  if (!connector?.ready || !conversations) return { problem: 'not set up' };
+  if (!grants(place, kind?.needs)) return { problem: 'not allowed' };
+  try {
+    return await asOwner(broker, connector, principal, place, named ? 'read' : 'list', timeLimit(discoverTimeLimit), (access) => conversations(access, named));
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { problem: problem === 'gone' ? 'failed' : problem };
+  }
+}
+
 /**
  * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
  * one person in an hour, and how long, in milliseconds, until it asks again.
@@ -874,7 +907,7 @@ export function problemText(
       return `${vendor} didn't let Homing ${verb} ${box}${outcome}: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
     case 'never read':
       // A kind without a never-read list withholds by a fixed rule, such as a repository's files that may hold a secret.
-      return kind?.inOrder || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
+      return kind?.neverRead || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':

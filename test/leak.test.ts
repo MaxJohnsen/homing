@@ -2598,6 +2598,46 @@ describe('through a chat', () => {
     }
     assert.equal((await admin`select private_to from sources where id = ${anas.source}`)[0].privateTo, ana.id);
   });
+
+  // Last, since Cara then has a chat of her own in Acme.
+  test('what’s never read in Ana’s chat is hers alone: Cara, in the same channel with her own Slack, reads it and learns nothing of the list, with or without row-level security', async () => {
+    const [channel] = anas.message.split('/');
+    const person = slack.person(anas.person.workspace, 'Cara at Acme');
+    slack.join(channel, person);
+    const { url } = await setUpSlack(slack, cara.browser, anas.space, anas.person.workspace);
+    const callback = new URL(slack.signIn(url, person));
+    assert.equal((await cara.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${anas.space}/connections?connection=connected`);
+    const [{ place }] = await admin<{ place: string }[]>`select p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${cara.id} and c.provider = 'slack'`;
+    // Ana's assistant puts the channel on her chat's never-read list, as she said.
+    await as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select change_never_read(${anas.place}::uuid, true, ${s.tx.json({ conversation: channel, name: '#acme-launch' })}, '[]')`);
+    const hers = { person: cara.id, agent: 'Claude', clientId: 'claude' };
+    for (const sql of [db, admin]) {
+      const anasRead = await readFor(broker(sql), { person: ana.id, agent: 'Claude', clientId: 'claude' }, { connector: 'slack', place: anas.place, id: anas.message });
+      assert.equal(anasRead && 'problem' in anasRead && anasRead.problem, 'never read');
+      const read = await readFor(broker(sql), hers, { connector: 'slack', place, id: anas.message });
+      assert.equal(read && 'item' in read && read.item.text, 'Acme launches on 1 March.');
+      await as({ person: cara.id, agent: 'Claude' }, async (s) => {
+        assert.deepEqual((await placesFor(s)).map((one) => [one.place, one.neverRead]), [[place, null]]);
+        assert.deepEqual((await connectionsOf(s)).flatMap((one) => one.places.map((where) => where.neverRead)), [null]);
+      }, sql);
+      // Nor do Cara or Ben change Ana's list, as themselves or their assistants.
+      for (const who of [cara, ben]) {
+        for (const principal of [{ person: who.id, agent: 'Claude' }, { person: who.id, direct: true as const }]) {
+          await assert.rejects(as(principal, (s) => s.tx`select change_never_read(${anas.place}::uuid, false, ${s.tx.json({ conversation: channel })}, '[]')`, sql), refused);
+          await assert.rejects(as(principal, (s) => s.tx`select change_never_read(${anas.place}::uuid, true, ${s.tx.json({ conversation: 'C0THEIRS1', name: '#theirs' })}, '[]')`, sql), refused);
+        }
+      }
+    }
+    for (const who of [cara, ben]) {
+      assert.equal((await as(who, (s) => s.tx`select never_read from readings`)).length, 0);
+      assert.equal((await who.browser.json(`/api/places/${anas.place}/never-read`)).status, 404);
+    }
+    assert.doesNotMatch(JSON.stringify((await cara.browser.json(`/api/connections/${(await admin<{ id: string }[]>`select connection_id as id from places where id = ${place}`)[0].id}`)).body), /acme-launch/);
+    const [{ neverRead }] = await admin<{ neverRead: { conversation: string; by: string }[] }[]>`
+      select r.never_read from readings r where r.private_to = ${ana.id} and r.kind = 'chat'
+    `;
+    assert.deepEqual(neverRead.map(({ conversation, by }) => [conversation, by]), [[channel, 'Claude']]);
+  });
 });
 
 describe('through a list by where', () => {

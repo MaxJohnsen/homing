@@ -3,7 +3,7 @@ import { Shell } from '@/components/app-shell';
 import { failed, LoadFailed, ScreenHeader } from '@/components/screen';
 import { api, ApiError } from '@/lib/api';
 import { recallConnecting, recallConnectingAt, startConnecting, type CatalogData, type ListedYours } from '@/lib/catalog';
-import { connectionNotices, nameOf, signInAgain, spaceNamed, type ConnectionPageData, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
+import { connectionNotices, nameOf, signInAgain, spaceNamed, type ConnectionPageData, type ConversationsToChoose, type ListedData, type NoSignature, type PlaceToChooseData, type ServiceToolsData, type SpaceConnectionsData, type SuggestedSignature, type YourConnectionsData, type YoursData } from '@/lib/connections';
 import type { IncludableData, IncludeSummary, WaitingSkill, RuleActions, RuleData, SkillData, SkillSummary } from '@/lib/guidance';
 import type { ChangeData, NewPage, OverviewData, PageActions, PageData, PageOrder, PagesData, SourceData, SourcesData, WriteOverview } from '@/lib/knowledge';
 import { reload, useLoad } from '@/lib/load';
@@ -541,7 +541,7 @@ function connectionPageActions(id: string): ConnectionPageActions {
  * What a connection's parts do through one of its places, such as saving a mailbox's signature or
  * letting a service's tool run at once, then showing them as they are now.
  */
-function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead' | 'suggestSignature' | 'signature' | 'tools' | 'acceptTools'> {
+function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead' | 'conversations' | 'suggestSignature' | 'signature' | 'tools' | 'acceptTools'> {
   return {
     neverRead: async (placeId, change, entry) => {
       try {
@@ -550,6 +550,13 @@ function placeActions(fresh: () => Promise<void>): Pick<PartActions, 'neverRead'
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) await fresh();
         return error instanceof Error ? error.message : 'Something went wrong. Try again.';
+      }
+    },
+    conversations: async (placeId) => {
+      try {
+        return await api<ConversationsToChoose>(`/api/places/${placeId}/never-read`);
+      } catch {
+        return { problem: 'unreachable' };
       }
     },
     suggestSignature: async (placeId) => {

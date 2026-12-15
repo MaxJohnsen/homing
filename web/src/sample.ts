@@ -1366,11 +1366,21 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 // Connected, and used in no space yet.
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
+// The conversations she's in on Acme's Slack, for its never-read list.
+export const sampleConversations = [
+  { conversation: 'C07GEN', name: '#general', listed: false },
+  { conversation: 'C07HR', name: '#acme-hr', listed: true },
+  { conversation: 'C07LAUNCH', name: '#acme-launch', listed: false },
+  { conversation: 'D07BEN', name: 'Ben Moe', listed: true },
+  { conversation: 'D07CARA', name: 'Cara Lund', listed: false },
+  { conversation: 'G07TEAM', name: 'Ben Moe, Cara Lund', listed: false },
+];
+
 // Acme's Slack, which reads her messages in Acme and Website.
 export const sampleSlackPage: ConnectionPageData = page(
   sampleYours.connections[1],
   [usedFor('acme', ['chat']), usedFor('website', ['chat'])],
-  [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }],
+  [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: [{ conversation: 'C07HR', name: '#acme-hr', by: 'Claude', at: '2026-11-18T09:12:00Z' }, { conversation: 'D07BEN', name: 'Ben Moe', by: null, at: '2026-11-20T16:40:00Z' }], done: [] }],
   { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' } },
 );
 

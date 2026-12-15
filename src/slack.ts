@@ -11,11 +11,12 @@
 // a day and whenever Slack refuses it, which needs nothing of the app. Then
 // Slack's Web API reads a message with its thread, or with the ten before it,
 // its markup made readable and people and conversations by name, which Homing
-// remembers for a while. What's about messaging in general is in chat.ts.
+// remembers for a while, and withholds the conversations on the person's
+// never-read list. What's about messaging in general is in chat.ts.
 
 import { stringify } from 'yaml';
-import { chat, messageItem, type Conversation, type Message, type Writer } from './chat.ts';
-import type { Access, Client, Connector, Grant, Item, Party, Tokens } from './connectors.ts';
+import { chat, messageItem, neverReadConversation, type Conversation, type Message, type Writer } from './chat.ts';
+import type { Access, Client, Connector, Grant, Item, NeverRead, Party, Tokens } from './connectors.ts';
 import { oneLine } from './places.ts';
 import { stamped } from './times.ts';
 
@@ -149,7 +150,13 @@ export function slackConnector(site = 'https://slack.com'): Connector {
       chat: {
         words: chat,
         needs: scopes,
-        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related }),
+        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related, never: access.neverRead }),
+        // What the person never wants read there: conversations, by Slack's id, nothing to start with.
+        neverRead: {
+          takes: ['conversation'],
+          conversationOf: (item) => idParts.exec(item)?.[1],
+          conversations: async (access, named) => conversationsOf(await usingSlack(site, access, memory), named),
+        },
       },
     },
     refused: (error) => {
@@ -318,11 +325,16 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
 /** How many conversations a message mentions Homing asks Slack about in one use, besides those it remembers. */
 const mentionsLookedUp = 10;
 
-/** One use of the account's chat: Slack as its owner, at most so many requests, and who's who there. */
+/**
+ * One use of the account's chat: Slack as its owner, at most so many requests, and who's who there.
+ * A conversation may come with what a list of them said of it, which Homing then needn't ask for, and
+ * many people's names may be asked for at once.
+ */
 interface Using {
   call(method: string, args: Record<string, string>): Promise<Record<string, unknown>>;
   person(id: string): Promise<Person | null>;
-  conversation(id: string): Promise<Remembered | null>;
+  people(ids: string[]): Promise<void>;
+  conversation(id: string, listed?: Record<string, unknown>): Promise<Remembered | null>;
   mention(id: string): Promise<Remembered | null>;
 }
 
@@ -370,16 +382,20 @@ async function usingSlack(site: string, access: Access, memory: Map<string, Know
   };
   const person = (id: string) =>
     remembered(known.people, asking.people, id, () => ask('users.info', { user: id }).then((body) => personIn(body.user) ?? Promise.reject(new SlackUnreachable('users.info')), unknown));
-  const conversation = (id: string) =>
+  const conversation = (id: string, listed?: Record<string, unknown>) =>
     remembered(known.conversations, asking.conversations, id, async (): Promise<Remembered | null> => {
-      let body: Record<string, unknown>;
-      try {
-        body = await ask('conversations.info', { channel: id });
-      } catch (error) {
-        if (error instanceof SlackRefused && notThere.has(error.code)) return null;
-        throw error;
+      // What a list said of it, unless it left out who a direct message is with, or else what Slack says of it alone.
+      let channel = listed && !(listed.is_im === true && typeof listed.user !== 'string') ? listed : undefined;
+      if (!channel) {
+        let body: Record<string, unknown>;
+        try {
+          body = await ask('conversations.info', { channel: id });
+        } catch (error) {
+          if (error instanceof SlackRefused && notThere.has(error.code)) return null;
+          throw error;
+        }
+        channel = body.channel as Record<string, unknown> | undefined;
       }
-      const channel = body.channel as Record<string, unknown> | undefined;
       if (typeof channel !== 'object' || channel === null) throw new SlackUnreachable('conversations.info');
       // Its flags, never its id's first letter, say what it is.
       if (channel.is_im === true) return { sort: 'direct message' as const, people: typeof channel.user === 'string' ? [channel.user] : [] };
@@ -407,7 +423,107 @@ async function usingSlack(site: string, access: Access, memory: Map<string, Know
     if (answer === null && known.absent.size < namesKnown) known.absent.add(id);
     return answer;
   };
-  return { call: ask, person, conversation, mention };
+  // Many people's names at once, when more than a few aren't remembered: from the workspace's list of people, a page at a time,
+  // until it has them all, so one request names up to a page of them. Those it doesn't find are asked for one by one.
+  const people = async (ids: string[]) => {
+    const wanted = new Set(ids.filter((id) => !known.people.has(id)));
+    if (wanted.size <= fewPeople) return;
+    let cursor: string | undefined;
+    for (let page = 0; page < pagesListed && wanted.size; page++) {
+      const body = await ask('users.list', { limit: String(pageLength), ...(cursor && { cursor }) });
+      if (!Array.isArray(body.members)) throw new SlackUnreachable('users.list');
+      for (const member of body.members as unknown[]) {
+        const id = (member as { id?: unknown } | null)?.id;
+        const found = personIn(member);
+        if (typeof id !== 'string' || !found || !wanted.delete(id)) continue;
+        if (known.people.size < namesKnown) known.people.set(id, found);
+      }
+      cursor = cursorIn(body);
+      if (!cursor) break;
+    }
+  };
+  return { call: ask, person, people, conversation, mention };
+}
+
+/** Where a list goes on, as Slack documents it: only its cursor says there's more. */
+function cursorIn(body: Record<string, unknown>): string | undefined {
+  const cursor = (body.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
+  return typeof cursor === 'string' && cursor ? cursor : undefined;
+}
+
+/** How many pages of a list of conversations, or of people, one use asks Slack for at most, and how many each holds. */
+const pagesListed = 5;
+const pageLength = 200;
+/** How many people Homing doesn't remember it asks for one by one, rather than in the workspace's list of people. */
+const fewPeople = 5;
+
+/** A conversation's id as Slack gives it. */
+const conversationShape = /^[A-Z][A-Z0-9]{1,40}$/;
+
+/**
+ * The conversations the person is in, for them to choose from for the never-read list, by name as
+ * Homing reads it: a channel as # and its name, a direct message by the other person's name, and a
+ * group conversation by the names of the people in it besides them. Archived ones are left out. It
+ * asks as little as it can: the list a page at a time, the names of people Homing doesn't remember
+ * from the workspace's list of people, and each group conversation's members. One it couldn't name
+ * within what one use may ask is left out, and the list says there are more, as it does past five
+ * pages. With an id, only that conversation, as Slack says it is, which needn't be one the person is
+ * in, such as a public channel; with a name, only the person's channel by that name, without #, in
+ * any case.
+ */
+export async function conversationsOf(use: Using, named?: { id: string } | { channel: string }): Promise<{ conversations: { id: string; name: string }[]; cut?: boolean }> {
+  if (named && 'id' in named) {
+    const one = conversationShape.test(named.id) ? await use.conversation(named.id) : null;
+    return { conversations: one ? [{ id: named.id, name: await conversationName(use, one) }] : [] };
+  }
+  const wanted = named && named.channel.trim().replace(/^#/, '').toLowerCase();
+  const isWanted = (one: Record<string, unknown>) => typeof one.name === 'string' && one.is_im !== true && one.is_mpim !== true && oneLine(one.name).toLowerCase() === wanted;
+  const method = 'users.conversations';
+  const listed: Record<string, unknown>[] = [];
+  let cursor: string | undefined;
+  let cut = false;
+  for (let page = 0; ; page++) {
+    if (page === pagesListed) {
+      cut = true;
+      break;
+    }
+    const body = await use.call(method, { types: wanted === undefined ? 'public_channel,private_channel,mpim,im' : 'public_channel,private_channel', exclude_archived: 'true', limit: String(pageLength), ...(cursor && { cursor }) });
+    const { channels } = body;
+    if (!Array.isArray(channels) || !channels.every((one) => typeof one === 'object' && one !== null && typeof one.id === 'string' && conversationShape.test(one.id))) throw new SlackUnreachable(method);
+    listed.push(...(channels as Record<string, unknown>[]));
+    cursor = cursorIn(body);
+    // A channel by its name ends the list once it's found.
+    if (!cursor || (wanted !== undefined && listed.some(isWanted))) break;
+  }
+  if (wanted !== undefined) {
+    const found = listed.find(isWanted);
+    return { conversations: found ? [{ id: found.id as string, name: `#${oneLine(found.name as string)}` }] : [] };
+  }
+  // What Homing didn't get to name within what one use may ask, or because Slack didn't answer, which leaves it out this time.
+  const unnamed = (error: unknown): typeof notLookedUp => {
+    if (error instanceof AskedEnough || error instanceof SlackUnreachable) return notLookedUp;
+    throw error;
+  };
+  const groups = listed.filter((one) => one.is_mpim === true);
+  const others = listed.filter((one) => one.is_mpim !== true);
+  // First what the list says itself, then everyone in a direct message at once, then each group conversation's members, then names.
+  const known = new Map<string, Remembered | null | typeof notLookedUp>();
+  for (const [at, one] of (await Promise.all(others.map((one) => use.conversation(one.id as string, one).catch(unnamed)))).entries()) known.set(others[at].id as string, one);
+  await use.people([...known.values()].flatMap((one) => (one && one !== notLookedUp && 'people' in one ? one.people : []))).catch(unnamed);
+  for (const [at, one] of (await Promise.all(groups.map((one) => use.conversation(one.id as string, one).catch(unnamed)))).entries()) known.set(groups[at].id as string, one);
+  const names = await Promise.all(listed.map((one) => {
+    const where = known.get(one.id as string);
+    return where && where !== notLookedUp ? conversationName(use, where).catch(unnamed) : where;
+  }));
+  const conversations = listed.flatMap((one, at) => (typeof names[at] === 'string' ? [{ id: one.id as string, name: names[at] }] : []));
+  return { conversations, ...((cut || names.includes(notLookedUp)) && { cut: true }) };
+}
+
+/** A conversation by name as Homing reads it: a channel as # and its name, and any other by the people in it besides the person, or someone unknown. */
+async function conversationName(use: Using, where: Remembered): Promise<string> {
+  if (where.sort === 'channel') return where.name ? `#${where.name}` : '#a channel without a name';
+  const names = await Promise.all(where.people.map(async (id) => (await use.person(id))?.name ?? 'someone unknown'));
+  return names.join(', ') || 'someone unknown';
 }
 
 /** The most characters of a name Homing keeps. */
@@ -426,8 +542,8 @@ function personIn(user: unknown): Person | undefined {
   return { name: name ?? null, bot: bot === true };
 }
 
-/** A message as Slack gives it, with its ts. */
-type Raw = Record<string, unknown> & { ts: string };
+/** A message as Slack gives it, with its ts, and how many messages Homing took out of what it shares, if any. */
+type Raw = Record<string, unknown> & { ts: string; [leftOut]?: number };
 
 /** A page of messages as Slack documents it: each an object with its ts, and the cursor to the next, if there is one. Anything else is no answer. */
 function messagesIn(method: string, body: Record<string, unknown>): { messages: Raw[]; next?: string } {
@@ -475,16 +591,20 @@ const notLookedUp = Symbol('not looked up');
  * says how many it didn't look up. Undefined when it isn't there, or the conversation isn't, for the
  * person.
  */
-export async function readMessage(use: Using, id: string, { related }: { related: boolean }): Promise<Item | undefined> {
+export async function readMessage(use: Using, id: string, { related, never }: { related: boolean; never?: NeverRead }): Promise<Item | 'withheld' | undefined> {
   const [, conversation, first, second] = idParts.exec(id) ?? [];
   if (!conversation || first === second) return undefined;
+  // A conversation on the never-read list is never asked for, whatever the rest of the id says.
+  if (neverReadConversation(conversation, never)) return 'withheld';
   const [found, where] = await Promise.all([second ? inThread(use, conversation, first, second) : onItsOwn(use, conversation, first, related), use.conversation(conversation)]);
   if (!found) return undefined;
   // Slack just gave the conversation's messages, so it's there: saying next that it isn't is no answer.
   if (!where) throw new SlackUnreachable('conversations.info');
   const writers = (raw: Raw) => (writerKind(raw) === 'person' && typeof raw.user === 'string' ? [raw.user] : []);
-  const kept = related ? found.related : [];
-  const shown = [found.message, ...kept];
+  // Nothing a message shares from a conversation on the never-read list is shown, nor its people looked up.
+  const message = withoutNeverRead(found.message, never);
+  const kept = related ? found.related.map((raw) => (raw === found.message ? message : withoutNeverRead(raw, never))) : [];
+  const shown = [message, ...kept];
   // Everyone Homing names, as few times as it can, in this order, so what a message says can't keep its authors from being
   // named: who the conversation is named by, who wrote what it shows, and then who's mentioned there.
   const people = [...new Set([...('people' in where ? where.people : []), ...shown.flatMap(writers), ...shown.flatMap((raw) => mentioned(raw).people)])];
@@ -511,9 +631,28 @@ export async function readMessage(use: Using, id: string, { related }: { related
   const messageOf = (raw: Raw) => messageIn(raw, conversation, names, (person) => named.get(person));
   const party = (person: string): Party => (named.get(person) === notLookedUp ? { name: null, address: null, notLookedUp: true } : { name: names.person(person) ?? null, address: null });
   const at: Conversation = where.sort === 'channel' ? where : { sort: where.sort, people: where.people.map(party) };
-  const item = messageItem(messageOf(found.message), at, kept.map(messageOf), related ? found.more : { earlier: false, later: false });
+  const item = messageItem(messageOf(message), at, kept.map(messageOf), related ? found.more : { earlier: false, later: false });
   const unnamed = [...named.values(), ...channelNames.values()].filter((one) => one === notLookedUp).length;
   return unnamed ? { ...item, namesNotLookedUp: unnamed } : item;
+}
+
+/** How many messages a message shared from a conversation on the never-read list, which Homing took out of it. */
+const leftOut = Symbol('left out');
+
+/**
+ * A message without what it attaches from a conversation on the never-read list: a message shared
+ * from there, or a link to one there that Slack previewed, each by the conversation Slack says it's
+ * from or its link names. Saying how many it took out.
+ */
+function withoutNeverRead(raw: Raw, never: NeverRead | undefined): Raw {
+  if (!never?.length || !Array.isArray(raw.attachments)) return raw;
+  const fromNeverRead = (attachment: unknown) => {
+    const { channel_id: channel, from_url: link } = (typeof attachment === 'object' && attachment !== null ? attachment : {}) as Record<string, unknown>;
+    const linked = typeof link === 'string' ? /\/archives\/([A-Z][A-Z0-9]{1,40})(?:[/?#]|$)/.exec(link)?.[1] : undefined;
+    return [channel, linked].some((one) => typeof one === 'string' && neverReadConversation(one, never));
+  };
+  const attachments = (raw.attachments as unknown[]).filter((one) => !fromNeverRead(one));
+  return attachments.length === raw.attachments.length ? raw : { ...raw, attachments, [leftOut]: raw.attachments.length - attachments.length };
 }
 
 /** Whether a message began a thread or is in one, so it reads with its thread. */
@@ -682,6 +821,7 @@ function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: 
     edited: typeof edited === 'string' && tsShape.test(edited) ? timeOf(edited) : null,
     files,
     ...(kind === 'deleted' && { deleted: true }),
+    ...(raw[leftOut] && { leftOut: raw[leftOut] }),
   };
 }
 

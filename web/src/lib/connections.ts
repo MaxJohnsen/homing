@@ -97,11 +97,17 @@ export interface DoneData {
   link: string | null;
 }
 
-/** One entry of what's never read: a sender, by an address or a domain, or a folder, by name. */
-export type NeverReadEntry = { sender: string } | { folder: string };
+/** One entry of what's never read: in a mailbox, a sender, by an address or a domain, or a folder, by name; in a chat, a conversation, by the system's id. */
+export type NeverReadEntry = { sender: string } | { folder: string } | { conversation: string };
 
-/** What Homing never reads in a place, with who added each entry and when, beside those it starts with: your assistant by name, or null for you. */
-export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string })[];
+/**
+ * What Homing never reads in a place, with who added each entry and when, beside those it starts
+ * with: your assistant by name, or null for you. A conversation has its name as Homing read it.
+ */
+export type NeverReadData = (NeverReadEntry & { name?: string; by?: string | null; at?: string })[];
+
+/** The conversations you're in at a chat, for its never-read list, by name, each saying whether it's on it, and whether there are more than Homing lists at once, or why Homing couldn't ask. */
+export type ConversationsToChoose = { conversations: { conversation: string; name: string; listed: boolean }[]; cut: boolean } | { problem: 'sign in' | 'unreachable' };
 
 /**
  * A service this Homing is set up to reach: its connector, its name, whose page signing in is on, and

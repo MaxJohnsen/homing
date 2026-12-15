@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { listed, markedAs, nameOf, needsSaid, spaceNamed, type ConnectionNotice, type ConnectionPageData, type PartData, type PlaceData, type ServiceSignIn } from '@/lib/connections';
 import { Link } from '@/lib/router';
 import type { SpaceSummary } from '@/lib/spaces';
-import { AskToLearn, ChooseFrom, choosingNext, DoneLately, NeverRead, Notice, notices, serviceNotices, ServiceTools, Signature, SignInAt, type PartActions } from '@/screens/connection-parts';
+import { AskToLearn, ChooseFrom, choosingNext, DoneLately, NeverRead, NeverReadChat, Notice, notices, serviceNotices, ServiceTools, Signature, SignInAt, type PartActions } from '@/screens/connection-parts';
 import type { SignInAgain } from '@/screens/your-connections';
 
 /** What one connection's page does. Each resolves to a message to show, or nothing when it worked. */
@@ -269,11 +269,17 @@ function Parts({ data, part, place, connected, signsIn, actions }: { data: Conne
     );
   }
   if (part.kind === 'chat') {
+    const conversations = part.neverRead?.length ?? 0;
     return (
       <>
         <Card id={id} title="Messages">
           <p className="max-w-[65ch] text-base text-pretty">Your assistant reads your messages here when it asks Homing to. Homing posts nothing.</p>
         </Card>
+        {part.neverRead && (
+          <Card id={`${id}-never`} title="Never read" fold={conversations ? `${conversations} ${conversations === 1 ? 'conversation' : 'conversations'}` : 'Nothing'}>
+            <NeverReadChat place={place} account={data} list={part.neverRead} actions={actions} />
+          </Card>
+        )}
         {done}
       </>
     );
