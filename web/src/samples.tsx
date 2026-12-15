@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleConversations, manyConversations, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleConversations, manyConversations, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse, sampleOfferedSlackPage, sampleNoAppSlackPage } from '@/sample';
 import { sampleChanges, sampleDeletion, sampleDeletionRefused, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -127,23 +127,27 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/mailbox/unused': { label: 'A mailbox used in no space yet', render: () => <SampleConnection data={sampleUnusedPage} /> },
   '/connections/mailbox/disconnecting': { label: 'Disconnecting a mailbox, which asks first', render: () => <SampleConnection data={sampleMailboxPage} disconnecting /> },
   '/connections/mailbox/connected': { label: 'A mailbox, just after signing in again', render: () => <SampleConnection data={sampleMailboxPage} notice="connected" /> },
+  '/connections/mailbox/done': { label: 'Done for you lately, all 20 it keeps', render: () => <SampleConnection data={sampleMailboxPage} allDone /> },
   '/connections/mailbox/signature': { label: 'A mailbox without a signature, whose field suggests the one its sent emails share', render: () => <SampleConnection data={withSignature(null)} /> },
   '/connections/mailbox/signature/web': { label: 'A suggestion with a logo from the web, and an image Homing left out', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => sampleWebSignature } }} /> },
   '/connections/mailbox/signature/too-long': { label: 'A mailbox whose sent emails end with more than a signature', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'too long' as const }) } }} /> },
   '/connections/mailbox/signature/saved': { label: 'A mailbox with its signature saved, logo and all', render: () => <SampleConnection data={withSignature(sampleSignature)} /> },
   '/connections/mailbox/signature/text': { label: 'A mailbox with a signature written as text', render: () => <SampleConnection data={withSignature(samplePlainSignature)} /> },
   '/connections/mailbox/signature/none': { label: 'A mailbox whose sent emails share no signature to suggest', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none shared' as const }) } }} /> },
-  '/connections/slack': { label: 'Your Slack, with two conversations never read', render: () => <SampleConnection data={sampleSlackPage} /> },
+  '/connections/slack': { label: 'Your Slack, with two conversations never read, signed in with your own app, offered to Acme', render: () => <SampleConnection data={sampleSlackPage} /> },
   '/connections/slack/never-read-many': {
     label: 'Your Slack, in hundreds of conversations, more than Homing could name at once',
     render: () => <SampleConnection data={sampleSlackPage} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, conversations: (_place, words) => conversationsNamed(manyConversations, true, words) } }} />,
   },
   '/connections/slack/never-read-empty': { label: 'Your Slack, with nothing on its never-read list', render: () => <SampleConnection data={{ ...sampleSlackPage, parts: [{ ...sampleSlackPage.parts[0], neverRead: [] }] }} /> },
+  '/connections/slack/offered': { label: 'Your Slack, signed in with an app offered to you', render: () => <SampleConnection data={sampleOfferedSlackPage} /> },
+  '/connections/slack/no-app': { label: 'Your Slack, with no app left for its workspace', render: () => <SampleConnection data={sampleNoAppSlackPage} /> },
   '/connections/service': { label: 'A service through its own server, and what it can do', render: () => <SampleConnection data={sampleServicePage} /> },
   '/connections/service/many': { label: 'A service with hundreds of tools, some allowed and some changed since', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} /> },
   '/connections/service/allow-all': { label: 'Allowing all of a service’s tools that change something, which asks first', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} allowingAll="all" /> },
   '/connections/service/allow-again': { label: 'Allowing again all of a service’s tools that change something and changed since, which asks first', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} allowingAll="again" /> },
   '/connections/service/by-address': { label: 'A service connected by the address of its MCP server', render: () => <SampleConnection data={sampleByAddressPage} /> },
+  '/connections/service/needs-you': { label: 'A service that needs you to sign in', render: () => <SampleConnection data={{ ...sampleServicePage, status: 'needs attention', needs: 'sign in' }} needs={1} /> },
   '/connections/github': { label: 'A GitHub account, with repositories in two spaces', render: () => <SampleConnection data={sampleGitHubPage} /> },
   '/connections/github/choosing': { label: 'Back from GitHub, choosing repositories for Acme', render: () => <SampleConnection data={sampleGitHubPage} notice="connected" choose="acme" actions={sampleConnectionPageActions({ places: sampleRepositoriesInAcme })} /> },
   '/connections/github/which': { label: 'Back from GitHub, asking which space the repositories are for', render: () => <SampleConnection data={sampleGitHubPage} notice="connected" /> },
@@ -153,6 +157,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/github/more': { label: 'Back from letting Homing into more repositories on GitHub', render: () => <SampleConnection data={sampleGitHubPage} notice="more" choose="acme" actions={sampleConnectionPageActions({ places: sampleRepositoriesInAcme })} /> },
   '/connections/github/requested': { label: 'Back from GitHub, where installing became a request to the organization’s owners', render: () => <SampleConnection data={sampleGitHubPage} notice="requested" choose="acme" actions={sampleConnectionPageActions({ places: [] })} /> },
   '/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <SampleConnection data={sampleGitHubPage} choose="acme" actions={sampleConnectionPageActions({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /> },
+  '/connections/github/removing': { label: 'GitHub, Remove from Acme asking first', render: () => <SampleConnection data={sampleGitHubPage} removingFrom="acme" /> },
   '/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <SampleConnection data={{ ...sampleGitHubPage, status: 'needs attention', needs: 'sign in' }} needs={1} /> },
   '/home/connection-needs-you': { label: 'Home, with changes waiting and connections that need you', render: () => <InApp waiting={3} needs={2}><Home data={{ name: 'Ana Berg', waiting: sampleWaiting, assistants: 2, mcpUrl: sampleAccount.mcpUrl, changes: sampleChanges.slice(0, 3), moreChanges: true, connections: sampleYoursNeedingYou.connections.filter((connection) => connection.needs) }} signInAgain={sampleSignInAgain} /></InApp> },
   '/connections/add': { label: 'Add a connection: the services this Homing can connect', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} /></InApp> },
@@ -504,10 +509,21 @@ function slackWith(registrations: OwnApp[], yours = true): CatalogEntry {
 }
 
 /** One connection's page in the app, with Connections current in the sidebar. */
-function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, allowingAll, needs = 0 }: { data: ConnectionPageData; notice?: ConnectionNotice; choose?: string; part?: string; actions?: ConnectionPageActions; disconnecting?: boolean; allowingAll?: 'all' | 'again'; needs?: number }) {
+function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, allowingAll, allDone, removingFrom, needs = 0 }: {
+  data: ConnectionPageData;
+  notice?: ConnectionNotice;
+  choose?: string;
+  part?: string;
+  actions?: ConnectionPageActions;
+  disconnecting?: boolean;
+  allowingAll?: 'all' | 'again';
+  allDone?: boolean;
+  removingFrom?: string;
+  needs?: number;
+}) {
   return (
     <InApp route={{ name: 'connection', id: data.id }} needs={needs}>
-      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} allowingAll={allowingAll} />
+      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} allowingAll={allowingAll} allDone={allDone} removingFrom={removingFrom} />
     </InApp>
   );
 }
