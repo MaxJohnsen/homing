@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import postgres from 'postgres';
 import { AccessDenied, personOf, type Session } from './db.ts';
 import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused, includesNotOpen, removeInclude, removeRule, rulesFor, rulesIncludedFrom, type Included, type Rule, type RuleKind } from './guidance.ts';
@@ -12,6 +13,9 @@ import { conversionOf, makeCollaborative, type RulesLeaving } from './share-spac
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
 import { when } from './times.ts';
+
+/** The proposals a call to Homing makes, by their ids, so the call can ask the person about one where they work. */
+export const madeHere = new AsyncLocalStorage<string[]>();
 
 export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send' | 'run tool' | 'move space';
 
@@ -2241,6 +2245,7 @@ async function insertProposal(
             ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason})
     returning ${columns(s)}
   `;
+  madeHere.getStore()?.push(inserted.id);
   return inserted;
 }
 

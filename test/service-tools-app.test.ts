@@ -108,7 +108,7 @@ test('before Ana allows anything nothing runs, and once she allows Linear’s re
   assert.ok(!before.includes('## Run without asking'), before);
   const waits = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
   assert.ok(waits.text.startsWith('get_issue isn\'t one the user allowed in the user\'s service "Acme’s Linear", so it asks them first.'), waits.text);
-  assert.ok(waits.text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and the same input asks the user, who decides on a card or at the link it gives.`), waits.text);
+  assert.ok(waits.text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and the same input asks the user, who decides on a card, in the conversation or at the link it gives.`), waits.text);
   assert.deepEqual(linear.called, []);
   assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
 
@@ -145,7 +145,7 @@ test('before Ana allows anything nothing runs, and once she allows Linear’s re
 
   // Taking it back: it waits again, and its reference says which arguments service.run takes.
   assert.equal((await accept(ana, place, 'get_issue', null)).status, 200);
-  assert.ok((await claude.call('read', { ref: again })).text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and input {"id":"WEB-41"} asks the user, who decides on a card or at the link it gives.`));
+  assert.ok((await claude.call('read', { ref: again })).text.endsWith(`\`act\` service.run with tool service:${place}:get_issue and input {"id":"WEB-41"} asks the user, who decides on a card, in the conversation or at the link it gives.`));
   assert.deepEqual(linear.called, ['get_issue', 'get_issue']);
 });
 
