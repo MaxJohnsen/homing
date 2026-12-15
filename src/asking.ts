@@ -5,8 +5,9 @@
 // state Homing gave it, which Homing signs and checks, since it comes back through the client.
 
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
-import { hides } from './framing.ts';
-import type { proposalData } from './proposals.ts';
+import { hides, inList, setApart } from './framing.ts';
+import { sendAskedOf, type proposalData } from './proposals.ts';
+import { longDay } from './times.ts';
 
 /** A proposal as its decision page and card show it. */
 type Shown = ReturnType<typeof proposalData>;
@@ -37,12 +38,15 @@ export function formOf(question: Question) {
  * that needs more than a choice, such as a space they can change before creating it, a plan, or
  * sharing a space, for one they can only decline, and for one with nothing left to decide. Times are
  * in their own time zone, and a question with characters that hide or turn text around isn't asked,
- * since only the decision page can set them apart.
+ * since only the decision page can set them apart. Something to send is asked in its kind's words,
+ * and one of no kind Homing knows isn't asked.
  */
 export function questionOf(proposal: Shown, zone: string): Question | undefined {
   if (proposal.state !== 'open' || ['space', 'convert', 'plan'].includes(proposal.action) || declineOnly(proposal) || isGone(proposal)) return undefined;
+  const sent = proposal.send ? sendAskedOf(proposal.send, proposal.assistant, zone) : undefined;
+  if (proposal.action === 'send' && !sent) return undefined;
   const choices = choicesOf(proposal);
-  const parts = [questionLine(proposal), ...wanted(proposal), ...detailsOf(proposal, zone), footerOf(proposal)].filter((part): part is string => Boolean(part));
+  const parts = [sent?.question ?? questionLine(proposal), ...wanted(proposal), ...(sent?.details ?? detailsOf(proposal)), footerOf(proposal)].filter((part): part is string => Boolean(part));
   const message = parts.join('\n\n');
   return hides(message) ? undefined : { message, choices };
 }
@@ -129,18 +133,10 @@ function choicesOf(proposal: Shown): Choice[] {
   }
 }
 
-/** The question, as the card asks it: "Run save_issue in Acme’s Linear?" */
+/** The question, as the card asks it: "Run save_issue in Acme’s Linear?" Something to send asks it in its kind's words. */
 function questionLine(proposal: Shown): string {
   const place = placeOf(proposal);
-  const { send, run, member, move, include } = proposal;
-  if (send) {
-    if (send.what === 'email') return `Send this email from ${send.from}?`;
-    if (send.what === 'invitation') return `Send this invitation from ${send.from}?`;
-    if (send.what === 'update') return send.removed.length ? 'Send this change to everyone it reaches?' : 'Send this change to everyone invited?';
-    if (send.what === 'cancellation') return 'Send this cancellation to everyone invited?';
-    const answer = { accept: 'Accept', tentative: 'Tentatively accept', decline: 'Decline' }[send.answer ?? 'accept'];
-    return send.organizer?.address ? `${answer} this invitation from ${send.organizer.address}?` : `${answer} this invitation?`;
-  }
+  const { run, member, move, include } = proposal;
   if (run) return `Run ${run.tool} in ${run.service}?`;
   if (member) {
     const who = member.name ?? member.email ?? 'them';
@@ -205,21 +201,12 @@ function wantsTo(proposal: Shown): string {
   return `${assistant} wants to ${what} ${action === 'add' ? 'to' : action === 'remove' ? 'from' : 'in'} ${place}`;
 }
 
-/** Text from elsewhere, set apart from Homing's own words, every line of it, never cut: the exact change. */
-function setApart(label: string, text: string): string {
-  return `${label}:\n${text.replace(/\r\n?/g, '\n').split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')}`;
-}
-
-/** "a, b and c". */
-const inList = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? ''));
-
 const plural = (n: number, thing: string) => `${n} ${thing}${n === 1 ? '' : 's'}`;
 
-/** The exact change and what it means, as the decision page shows it. */
-function detailsOf(proposal: Shown, zone: string): string[] {
+/** The exact change and what it means, as the decision page shows it. Something to send says it in its kind's words. */
+function detailsOf(proposal: Shown): string[] {
   const place = placeOf(proposal);
-  const { assistant, send, run, member, publication, task, archive, move, page, include } = proposal;
-  if (send) return send.what === 'email' ? emailDetails(send, assistant) : eventDetails(send, assistant, zone);
+  const { assistant, run, member, publication, task, archive, move, page, include } = proposal;
   if (run) return runDetails(run, assistant);
   if (member) {
     const who = member.name ?? member.email ?? 'They';
@@ -234,7 +221,7 @@ function detailsOf(proposal: Shown, zone: string): string[] {
   }
   if (publication) return sharingDetails(place, publication);
   if (task) {
-    const due = task.due ? `, due ${dayOf(task.due)}` : '';
+    const due = task.due ? `, due ${longDay(task.due)}` : '';
     return [setApart(`Task${due}`, task.description ? `${task.title}\n\n${task.description}` : task.title), `${whoWillSee(place, task.audience)} Any of them can tick it off.`];
   }
   if (archive) {
@@ -293,100 +280,6 @@ function footerOf(proposal: Shown): string {
   if (action === 'publish' || action === 'task') return `Only you can share it. ${assistant} can’t do it for you, and until you do, it stays only yours.`;
   if (sending(proposal)) return `Only the admins of ${placeOf(proposal)} change its shared rules, so this asks them. Nothing changes until one of them approves it.`;
   return `Only you can approve this. ${assistant} can’t do it for you.`;
-}
-
-type EmailSend = Extract<NonNullable<Shown['send']>, { what: 'email' }>;
-type EventSend = Exclude<NonNullable<Shown['send']>, EmailSend>;
-type Recipient = EmailSend['to'][number];
-
-/** Someone it goes to: their full address, with their name when it says more, and whether they're outside. */
-function recipient(person: Recipient, outside: string): string {
-  const named = person.name && person.name !== person.address;
-  return `${named ? `${person.name} <${person.address}>` : person.address}${person.outside ? ` (${outside})` : ''}`;
-}
-
-/** "Outside acme.no", or from a personal account, "Outside". */
-const outsideOf = (send: { personal: boolean; from: string }) => (send.personal ? 'Outside' : `Outside ${send.from.slice(send.from.lastIndexOf('@') + 1)}`);
-
-function emailDetails(send: EmailSend, assistant: string): string[] {
-  const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
-  const outside = outsideOf(send);
-  const lists = ([['To', send.to], ['Cc', send.cc], ['Bcc', send.bcc]] as const).filter(([, people]) => people.length > 0);
-  const files = send.attachments.filter((one) => !one.inline).map((one) => one.name ?? 'a file without a name');
-  const images = send.attachments.filter((one) => one.inline).length;
-  const along = images ? [...files, images === 1 ? 'an image in the text' : `${images} images in the text`] : files;
-  const { quoting } = send;
-  const quoted = quoting
-    ? `Below it, the thread it ${send.kind === 'forward' ? 'forwards' : 'answers'}, starting with ${quoting.from ? `${quoting.from.name ?? quoting.from.address}’s email` : 'the email'}` +
-      `${quoting.at ? ` of ${dayOf(quoting.at)}` : ''}${quoting.subject ? `, “${quoting.subject}”` : ''}.`
-    : undefined;
-  return [
-    `${assistant} wrote it for you as ${what}.`,
-    [`From: ${send.from}`, ...lists.flatMap(([name, people]) => people.map((person) => `${name}: ${recipient(person, outside)}`))].join('\n'),
-    `Subject: ${send.subject ?? '(no subject)'}`,
-    send.text ? setApart('Its text', send.text) : undefined,
-    quoted,
-    along.length ? `It takes along ${inList(along)}.` : undefined,
-    'It’s in your Drafts too.',
-  ].filter((part): part is string => Boolean(part));
-}
-
-/** What a change to a meeting changes, as the page says it. */
-const changesSaid = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' } as const;
-
-function eventDetails(send: EventSend, assistant: string, zone: string): string[] {
-  const changes = send.changes.map((change) => changesSaid[change]);
-  const what =
-    send.what === 'invitation' ? 'an invitation to a new meeting'
-    : send.what === 'update' ? `a change to a meeting you organize${changes.length ? `: it changes ${inList(changes)}` : ''}`
-    : send.what === 'cancellation' ? 'cancelling a meeting you organize'
-    : 'your answer to an invitation';
-  const outside = outsideOf(send);
-  const rows = [
-    `From: ${send.from}`,
-    ...(send.what === 'answer' && send.organizer ? [`To: ${recipient(send.organizer, outside)}`] : []),
-    `When: ${eventWhen(send, zone)}`,
-    ...(send.where ? [`Where: ${send.where}`] : []),
-    ...send.rooms.map((room) => `${send.rooms.length === 1 ? 'Room' : 'Rooms'}: ${recipient(room, outside)}`),
-    `Teams: ${send.teams ? 'With a Teams link' : 'No Teams link'}`,
-    ...send.attendees.map((person) => `${send.what === 'invitation' ? 'To' : 'Invited'}: ${recipient(person, outside)}`),
-    ...send.optional.map((person) => `Optional: ${recipient(person, outside)}`),
-    ...send.removed.map((person) => `No longer invited: ${recipient(person, outside)}`),
-  ];
-  return [
-    `${assistant} prepared it for you as ${what}.`,
-    rows.join('\n'),
-    send.removed.length ? 'Those no longer invited are told it’s cancelled for them.' : undefined,
-    `Subject: ${send.subject ?? '(no subject)'}`,
-    send.text ? setApart(send.what === 'answer' ? 'Your message to its organizer' : send.what === 'cancellation' ? 'Your message to everyone invited' : 'Its text', send.text) : undefined,
-  ].filter((part): part is string => Boolean(part));
-}
-
-/**
- * When an event is, in the person's own time zone, as the decision page says it: "Tue, Jan 12,
- * 10:00 AM – 11:00 AM GMT+1", or for one all day, its days as its calendar has them.
- */
-function eventWhen(event: Pick<EventSend, 'start' | 'end' | 'allDay' | 'days'>, zone: string): string {
-  if (!event.start) return 'At a time Homing couldn’t read';
-  const dayAndTime = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: zone });
-  const timeAndZone = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: zone });
-  const wholeDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-  const dayIn = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: zone });
-  const [start, end] = [new Date(event.start), event.end ? new Date(event.end) : null];
-  if (event.allDay) {
-    const dayLength = 24 * 60 * 60 * 1000;
-    const first = event.days ? new Date(`${event.days.first}T00:00:00Z`) : new Date(Math.round(start.getTime() / dayLength) * dayLength);
-    const last = event.days ? new Date(first.getTime() + (event.days.count - 1) * dayLength) : end ? new Date(Math.round(end.getTime() / dayLength) * dayLength - dayLength) : first;
-    return last > first ? `${wholeDay.format(first)} – ${wholeDay.format(last)}, all day` : `${wholeDay.format(first)}, all day`;
-  }
-  if (!end) return dayAndTime.format(start);
-  const zoneName = timeAndZone.formatToParts(end).find((part) => part.type === 'timeZoneName')?.value ?? '';
-  return dayIn.format(start) === dayIn.format(end) ? `${dayAndTime.format(start)} – ${timeAndZone.format(end)}` : `${dayAndTime.format(start)} – ${dayAndTime.format(end)} ${zoneName}`.trim();
-}
-
-/** "January 12, 2027", from a day or a moment. */
-function dayOf(at: string): string {
-  return new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(/^\d{4}-\d{2}-\d{2}$/.test(at) ? `${at}T12:00:00Z` : at));
 }
 
 function runDetails(run: NonNullable<Shown['run']>, assistant: string): string[] {

@@ -392,6 +392,48 @@ export interface Sent {
 }
 
 /**
+ * How Homing words one thing that waits to be sent, such as an email or what goes from a calendar,
+ * made for what its send proposal holds: what it is, where it waits, why it can't go, what became of
+ * it once it ended and where to look when Homing can't tell. The code every send shares says only
+ * these, so it names no system, and each kind says its own.
+ */
+export interface SendWords {
+  /** What the card and the page show of it, besides how sending it ended, with what became of its draft, if it has one. */
+  card(draft: Unsent | null): object;
+  /** For its owner: why it can't be sent, when what it holds can't be checked any more, such as a draft proposed before Homing kept its fingerprint. */
+  unchecked?: string;
+  /** For its owner, of what waits as a draft: why it can't be sent while Homing can't find the draft in the system. Without it, Homing says so plainly. */
+  missing?: string;
+  /** For its owner, of what waits as a draft: why pressing Send sends nothing once they took the draft over in the system's own app, by how. Without it, Homing says so plainly. */
+  taken?: Record<Taken, string>;
+  /** For an assistant, in one line: what goes, from where, to the first so many it reaches. */
+  said(recipientsAtMost?: number): string;
+  /** For an assistant, while it waits: that nothing has been sent, and where it waits meanwhile. */
+  waiting: string;
+  /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
+  unsent(draft: Unsent | null): string;
+  /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". Without it, Homing says so plainly. */
+  takenOver?: Record<Taken, string>;
+  /** For an assistant, once it went: what went, after "and", with a sentence naming it by its reference, which `named` gives for what it is. */
+  went(named: (what: string) => string): string;
+  /** For an assistant, once the system refused it: what's left of it, and what to do. */
+  refused: string;
+  /** For an assistant, when Homing can't tell whether it went: where the user looks. */
+  lookIn: string;
+  /** For an assistant, of what waits as a draft: why Homing hasn't moved the draft of one that ended, as it was too slow or by a problem in words. */
+  undiscarded?: { slow(seconds: number): string; problem(problem: string): string };
+}
+
+/**
+ * How Homing asks the person in the conversation to send something that waits, in its kind's words,
+ * from what its card shows (spec §6): the question, and what goes, as its decision page says it.
+ */
+export interface SendAsked {
+  question: string;
+  details: string[];
+}
+
+/**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
  * §8), or newest first, for a search by days or by where (§10). Homing keeps where reading began,
  * the place it reached and what is never read; the connector lists, and withholds what's never read

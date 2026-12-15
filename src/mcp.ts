@@ -57,17 +57,18 @@ import {
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { moveOf, moveSpace, spaceMoved, type Move, type MoveEffects, type MovedRule, type MovedSkill } from './move-space.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { cantSend, decide, madeHere, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
+import { cantSend, decide, madeHere, NotSuggested, openProposals, outgoingOf, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, organizingSkill, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
 import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, tasksWaiting, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, placeSpace, renameSpace, sameName, spaceNameLength, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView } from './spaces.ts';
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
-import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
-import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Tool, Value, Waits, Words } from './connectors.ts';
+import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
+import { recipientLine } from './framing.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
-import { endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { emailSorts, endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
 import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Stands, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
@@ -877,8 +878,8 @@ export function mcpServer(
       if (connector && Object.values(connector.kinds).some((kind) => kind.catalog)) return readTool(broker, principal, links, ref, input);
       if (input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, as `read` of the service gives it.', 'bad input');
       if (connector) return readConnected(broker, principal, links, ref);
-      // An email that waits is looked at first, so one the user took over in Outlook says so, and one they approved, left unsettled,
-      // is settled by checking, never by sending. Reading changes nothing in the mailbox, only how Homing records the proposal.
+      // A draft that waits is looked at first, so one the user took over in the system's own app says so, and one they approved, left unsettled,
+      // is settled by checking, never by sending. Reading changes nothing in the place, only how Homing records the proposal.
       const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1]?.toLowerCase();
       if (proposal) {
         await lookAtSend(broker, principal.person, proposal);
@@ -1041,7 +1042,7 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       recorded(async ({ proposal }) => {
-        // The person opening it: an email they took over in Outlook ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        // The person opening it: a draft they took over in the system's own app ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
         await lookAtSend(broker, principal.person, proposal);
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await settleRun(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
@@ -1501,7 +1502,7 @@ async function contextFor(sql: Sql, broker: Broker, principal: AgentPrincipal, l
   const day = { now, today, dayEnds: midnightIn(dayAfter(today), zone) };
   const began = performance.now();
   const live = waitingIn(broker, principal, day).then((found) => ({ found, ms: Math.round(performance.now() - began) }));
-  // An email of the user's that waits, which they took over in Outlook, ends first, within the time a place has, so no part of the answer offers it.
+  // A draft of the user's that waits, which they took over in the system's own app, ends first, within the time a place has, so no part of the answer offers it.
   await lookAtSends(broker, principal.person, searchTimeLimit);
   let opened = '';
   let nothing = false;
@@ -1979,14 +1980,8 @@ const dayBefore = (value: string) => utcDay(new Date(Date.parse(value) - dayLeng
 /** A day's weekday, from YYYY-MM-DD: "Wednesday". */
 const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 
-/** What a change waiting for the user would send, as it's said there. */
-const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = {
-  email: 'an email',
-  invitation: 'an invitation',
-  update: 'a change to an event',
-  cancellation: 'a cancellation of an event',
-  answer: 'an answer to an invitation',
-};
+/** What a change waiting for the user would send, as it's said there, in its kind's words. */
+const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = { ...emailSorts, ...eventSorts };
 
 /**
  * A change waiting for the user's decision in a few words, as Homing's home says who wants what:
@@ -2914,8 +2909,8 @@ async function suggestArchiving(s: Session, links: Links, input: z.infer<typeof 
 
 /**
  * Withdraws a proposal or request of the user's that still waits, which decides nothing (spec §6),
- * then, outside the transaction that withdrew it, an email that waited leaves no draft behind: when
- * Homing can't move its draft now, or within a few seconds, it says so in one line.
+ * then, outside the transaction that withdrew it, a draft that waited to be sent leaves nothing
+ * behind: when Homing can't move it now, or within a few seconds, it says so in one line.
  */
 async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
   try {
@@ -2924,11 +2919,12 @@ async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: 
     if (!withdrawn) throw new Refused('There is no proposal of the user\'s with that reference.', 'not found');
     const left = await discardUnsent(broker, principal.person, proposalId).catch((error: unknown) => void console.error(error));
     const now = (await withPrincipal(broker.sql, principal, (s) => readProposal(s, proposalId))) ?? withdrawn;
-    const unmoved = !left
+    const undiscarded = outgoingOf(now.change)?.words.undiscarded;
+    const unmoved = !left || !undiscarded
       ? ''
       : left.problem === 'slow'
-        ? ` Homing couldn't move its draft to Deleted Items within ${discardWait / 1000} seconds, so it's still in their Drafts for now.`
-        : ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connection(left.place.connection))}`;
+        ? ` ${undiscarded.slow(discardWait / 1000)}`
+        : ` ${undiscarded.problem(problemText(links.connectors, left.place, left.problem, 'acting', links.connection(left.place.connection)))}`;
     const text = `Withdrawn: ${describeProposal(now)} (${ref('proposal', proposalId)}). ${outcome(now, links)}${unmoved}`;
     const done = { heading: 'Withdrawn', detail: 'It ended, and nothing changed.' };
     return { content: [{ type: 'text', text }], ...(card && { structuredContent: { done, note: text } }) };
@@ -3237,22 +3233,7 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
     return `A plan of ${total} changes, decided together: ${change.space ? `create a space called ${quote(change.space.name)} here, then in it: ` : ''}${steps.join('; ')}`;
   }
   if (proposal.action === 'add space') return `Create a space called ${quote(change.name!)}, ${change.who === 'just me' ? 'just for the user' : 'with others'}${change.closed ? ', closed' : ''}`;
-  if (proposal.action === 'send' && change.mail) {
-    const { mail } = change;
-    const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
-    const everyone = [...mail.to, ...mail.cc, ...mail.bcc];
-    return `Send ${what} from ${plainLine(mail.from)} to ${peopleLine(everyone, recipientsAtMost) || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
-  }
-  if (proposal.action === 'send' && change.event) {
-    const { event } = change;
-    const who = peopleLine([...event.attendees, ...event.optional], recipientsAtMost);
-    const when = whenOf(timesOf(event));
-    if (event.what === 'answer') return `Send the user's answer, ${answerSaid[event.answer ?? 'accept']}, to ${event.organizer ? recipientLine(event.organizer) : 'its organizer'}, for ${quoted(event.subject ?? '')}, ${when}${event.text ? ', with a message' : ''}`;
-    const what = { invitation: 'an invitation', update: 'a change', cancellation: 'a cancellation' }[event.what];
-    const removed = event.removed.length ? `, and a cancellation to ${peopleLine(event.removed, recipientsAtMost)}, no longer invited` : '';
-    const rooms = event.rooms.length ? `, with the room ${peopleLine(event.rooms, recipientsAtMost)}` : '';
-    return `Send ${what} from ${plainLine(event.from)} to ${who || 'nobody'}${removed}, for ${quoted(event.subject ?? '')}, ${when}${rooms}`;
-  }
+  if (proposal.action === 'send') return sendWordsOf(proposal).said(recipientsAtMost);
   if (proposal.action === 'run tool' && change.tool) return `Run ${change.tool.name} in the user's service ${quoted(proposal.service ?? 'service')}, with ${argumentsSaid(change.tool.arguments)}`;
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
@@ -3293,7 +3274,7 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
 
 /**
  * A proposal in one line, as lists of them give it: a plan by how many changes of each kind it
- * makes, and an email to send by its first few recipients, so a big one doesn't fill every answer
+ * makes, and something to send by its first few recipients, so a big one doesn't fill every answer
  * while it waits, and any other as describeProposal says it. read gives each whole.
  */
 function inShort(proposal: Proposal): string {
@@ -3373,7 +3354,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     return `It waits for the user until ${when(proposal.expiresAt, 'day')}, but it can't be approved as it is: ${proposal.move.problem} ` +
       'Nothing has moved. If the user still wants it moved, withdraw it with proposal.withdraw and propose it again.';
   }
-  // What can't go or run any more, such as an event changed in Outlook, an email Homing can't check or a tool changed since, can only be declined.
+  // What can't go or run any more, such as an event changed meanwhile, a draft Homing can't check or a tool changed since, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : proposal.action === 'run tool' && proposal.state === 'open' ? proposal.result : null;
   if (cant && proposal.action === 'run tool') {
     return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, give \`act\` service.run the call again.`;
@@ -3387,7 +3368,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
   switch (proposal.state) {
     case 'open':
-      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has been sent${proposal.change.mail ? '; the draft is in their Drafts' : ''}.`;
+      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. ${sendWordsOf(proposal).waiting}`;
       if (proposal.action === 'run tool') return `Waiting for the user to run it or not, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has run.`;
       return proposal.request
         ? `Waiting for the user to send this request to the space's admins, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`
@@ -3456,11 +3437,9 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${when(proposal.decidedAt!, 'day')}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
     }
     case 'taken over': {
-      // The user took the draft over in Outlook, so it's theirs: said as Homing found it, so it's never written again behind their back.
-      const found = `Homing found on ${when(proposal.decidedAt!, 'day')} that`;
-      if (proposal.draft === 'sent') return `${found} it was sent from Outlook, not by Homing, so it ended. Don't write it again.`;
-      if (proposal.draft === 'kept') return `${found} it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.`;
-      return `${found} the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.`;
+      // The user took the draft over in the system's own app, so it's theirs: said as Homing found it.
+      const taken = proposal.draft === 'sent' || proposal.draft === 'kept' ? proposal.draft : 'gone';
+      return `Homing found on ${when(proposal.decidedAt!, 'day')} that ${sendWordsOf(proposal).takenOver?.[taken] ?? "it was taken over, so it ended, and Homing sent nothing. Don't write it again unless the user asks."}`;
     }
     case 'expired':
       return proposal.action === 'add space'
@@ -3469,38 +3448,22 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
 }
 
-/**
- * That Homing sent nothing, and for an email, what became of its draft once its send ended: in
- * Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written
- * again, deleted or moved there, or still in Drafts as far as Homing knows.
- */
-function unsentSaid(proposal: Proposal): string {
-  if (!proposal.change.mail) return ' Nothing was sent.';
-  switch (proposal.draft) {
-    case 'discarded':
-      return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
-    case 'kept':
-      return ' Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
-    case 'sent':
-      return " It was sent from Outlook already, though not by Homing: don't write it again.";
-    case 'gone':
-      return ' Nothing was sent, and its draft was deleted or moved in Outlook.';
-    default:
-      return ' Nothing was sent, and the draft is still in their Drafts.';
-  }
-}
+/** How Homing words what a send proposal holds, for an agent, by what it holds, and plainly when it holds no kind Homing knows. */
+const sendWordsOf = (proposal: Proposal): SendWords => outgoingOf(proposal.change)?.words ?? unknownSend;
 
-/** What went once it was sent, for an agent: the sent email, or the event it made, changed, cancelled or answered. */
-function wentSaid(proposal: Proposal): string {
-  const event = proposal.change.event;
-  // By its reference, unless the system gave it an id that names nothing.
-  const named = (what: string) => (proposal.result ? ` The ${what} is ${proposal.result}, which \`read\` opens.` : '');
-  if (!event) return `it was sent.${named('sent email')}`;
-  if (event.what === 'invitation') return `the event was made and the invitations sent.${named('event')}`;
-  if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}.${named('event')}`;
-  if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
-  return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer.${named('event')}`;
-}
+/** A send that holds no kind Homing knows, said plainly, so it never fails what reads it. */
+const unknownSend: SendWords = {
+  card: () => ({}),
+  said: () => "Send something Homing can't show, since it holds no kind of send Homing knows",
+  waiting: 'Nothing has been sent.',
+  unsent: () => 'Nothing was sent.',
+  went: () => 'it was sent.',
+  refused: "Tell the user; don't propose it again unless they ask.",
+  lookIn: 'the place it was sent from',
+};
+
+/** That Homing sent nothing, once a send ended without going, and what became of what it held, in its kind's words. */
+const unsentSaid = (proposal: Proposal) => ` ${sendWordsOf(proposal).unsent(proposal.draft)}`;
 
 /** A call's arguments on one line, as JSON with sorted keys, cut at so many characters, saying so. */
 function argumentsSaid(args: Record<string, unknown>, most = Infinity): string {
@@ -3562,11 +3525,12 @@ function sentSaid(proposal: Proposal): string {
   const approved = `The user approved sending it on ${when(proposal.decidedAt!, 'day')}`;
   switch (proposal.outcome) {
     case 'sent':
-      return `${approved}, and ${wentSaid(proposal)}`;
+      // By its reference, unless the system gave it an id that names nothing.
+      return `${approved}, and ${sendWordsOf(proposal).went((what) => (proposal.result ? ` The ${what} is ${proposal.result}, which \`read\` opens.` : ''))}`;
     case 'refused':
-      return `${approved}, but it wasn't sent: ${proposal.result}.${proposal.change.mail ? " The draft is still in their Drafts. Tell the user; don't write it again unless they ask." : " Tell the user; don't propose it again unless they ask."}`;
+      return `${approved}, but it wasn't sent: ${proposal.result}. ${sendWordsOf(proposal).refused}`;
     case 'unknown':
-      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in ${proposal.change.mail ? 'their Sent Items' : 'their calendar'} in Outlook.`;
+      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in ${sendWordsOf(proposal).lookIn}.`;
     default:
       return `${approved}, and Homing is sending it now. \`read\` it again in a few minutes to learn how it ended. Never write it again meanwhile.`;
   }
@@ -4808,15 +4772,6 @@ function waitSaid(links: Links, place: Place, retryAfter?: number): string {
   return retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
 }
 
-/** People as a list of recipients says them, the first so many and how many more. */
-function peopleLine(people: Party[], atMost = Infinity): string {
-  const more = people.length - atMost;
-  return more > 0 ? `${people.slice(0, atMost).map(recipientLine).join(', ')} and ${more} more` : people.map(recipientLine).join(', ');
-}
-
-/** "Ben Ek" <ben@beta.test>, as a list of recipients says each. */
-const recipientLine = (party: Party) => (party.name && party.name !== party.address ? `${quoted(party.name)} <${plainLine(party.address ?? '')}>` : `<${plainLine(party.address ?? '')}>`);
-
 /**
  * Writes an email in the user's mailbox at once, as a draft, as the user: a new one from the mailbox
  * they name or their only one, or a reply or forward of an email by its reference. It's never sent
@@ -5141,15 +5096,6 @@ function marksSaid(marks: Marks): string {
     marks.flag && { flagged: 'flagged', done: 'its flag marked done', none: 'its flag cleared' }[marks.flag],
   ].filter(Boolean).join(', and ');
 }
-
-/** An answer to an invitation, as Homing says it. */
-const answerSaid: Record<NonNullable<OutgoingEvent['answer']>, string> = { accept: 'accepting', tentative: 'tentatively accepting', decline: 'declining' };
-
-/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, as its own time zone has them. */
-const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'days' | 'zone' | 'iana'>) => {
-  const at = (value: string | null) => (value === null ? null : new Date(value));
-  return { start: at(event.start), end: at(event.end), allDay: event.allDay, days: event.days, zone: event.zone, iana: event.iana };
-};
 
 /** Where the user lets Homing act, when a place to act in isn't there yet. */
 async function calendarToAct(broker: Broker, principal: AgentPrincipal, links: Links, action: string, named: string | undefined): Promise<Place> {
