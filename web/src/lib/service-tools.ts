@@ -2,13 +2,25 @@
 type Taken = { onlyReads: boolean; runs: string | null; changed: boolean };
 
 /**
- * A service's tools that its server marks as only reading, and of those, the ones Accept all takes:
- * those you never accepted, never one the server changed since you did, which you read again on its
- * own row; and the ones Take back all takes back: those that run at once.
+ * Of a group of a service's tools, the ones its button to take all takes: those you never accepted or
+ * allowed, never one the server changed since you did, which you read again on its own row; and the
+ * ones Take back all takes back: those that run at once.
  */
+const takenAll = <Tool extends Taken>(tools: Tool[]) => ({
+  waiting: tools.filter((tool) => tool.runs === null && !tool.changed),
+  running: tools.filter((tool) => tool.runs !== null),
+});
+
+/** A service's tools that its server marks as only reading, and those Accept all and Take back all take of them. */
 export function readingTools<Tool extends Taken>(tools: Tool[]) {
   const reads = tools.filter((tool) => tool.onlyReads);
-  return { reads, waiting: reads.filter((tool) => tool.runs === null && !tool.changed), running: reads.filter((tool) => tool.runs !== null) };
+  return { reads, ...takenAll(reads) };
+}
+
+/** A service's tools that change something, or that its server doesn't say only read, and those Allow all and Take back all take of them. */
+export function changingTools<Tool extends Taken>(tools: Tool[]) {
+  const changing = tools.filter((tool) => !tool.onlyReads);
+  return { changing, ...takenAll(changing) };
 }
 
 /** How many of its tools the server marks as only reading, as Connections says it: "120 of its 363 tools", "its one tool", "all 4 of its tools". */

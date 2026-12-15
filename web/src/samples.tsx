@@ -136,6 +136,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/slack': { label: 'Your Slack', render: () => <SampleConnection data={sampleSlackPage} /> },
   '/connections/service': { label: 'A service through its own server, and what it can do', render: () => <SampleConnection data={sampleServicePage} /> },
   '/connections/service/many': { label: 'A service with hundreds of tools, some running at once', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} /> },
+  '/connections/service/allow-all': { label: 'Allowing all of a service’s tools that change something, which asks first', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} allowingAll /> },
   '/connections/service/by-address': { label: 'A service connected by the address of its MCP server', render: () => <SampleConnection data={sampleByAddressPage} /> },
   '/connections/github': { label: 'A GitHub account, with repositories in two spaces', render: () => <SampleConnection data={sampleGitHubPage} /> },
   '/connections/github/choosing': { label: 'Back from GitHub, choosing repositories for Acme', render: () => <SampleConnection data={sampleGitHubPage} notice="connected" choose="acme" actions={sampleConnectionPageActions({ places: sampleRepositoriesInAcme })} /> },
@@ -492,10 +493,10 @@ function slackWith(registrations: OwnApp[], yours = true): CatalogEntry {
 }
 
 /** One connection's page in the app, with Connections current in the sidebar. */
-function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, needs = 0 }: { data: ConnectionPageData; notice?: ConnectionNotice; choose?: string; part?: string; actions?: ConnectionPageActions; disconnecting?: boolean; needs?: number }) {
+function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, allowingAll, needs = 0 }: { data: ConnectionPageData; notice?: ConnectionNotice; choose?: string; part?: string; actions?: ConnectionPageActions; disconnecting?: boolean; allowingAll?: boolean; needs?: number }) {
   return (
     <InApp route={{ name: 'connection', id: data.id }} needs={needs}>
-      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} />
+      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} allowingAll={allowingAll} />
     </InApp>
   );
 }
