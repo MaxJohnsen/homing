@@ -9,7 +9,7 @@
 // the rules.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import type { ClientOptions } from '@modelcontextprotocol/client';
 import { authDatabaseUrl } from '../src/db.ts';
 import { startServer, type Homing } from '../src/server.ts';
@@ -154,7 +154,7 @@ test('Ana sees on the card that it starts a conversation with Ben Moe, presses S
     what: 'message', from: address, personal: false, link: null, app: 'Slack',
     where: { sort: 'direct message', people: [{ name: 'Ben Moe', address: null }] }, people: 2, answers: null, goes: 'conversation',
     person: { name: 'Ben Moe', full: 'Benjamin Moe', title: 'Product designer', external: false, starts: true },
-    text: 'Hi Ben, could you bring the new checkout flow on Thursday?', outcome: null, endedAt: null, problem: null,
+    text: 'Hi Ben, could you bring the new checkout flow on Thursday?', draft: null, outcome: null, endedAt: null, problem: null,
   });
   // Home and context say it goes to Ben, and context says a message can go to someone by their name.
   const [waiting] = (await w.ana.browser.json('/api/waiting')).body.waiting;
@@ -423,6 +423,59 @@ test('Slack answering the opening with a conversation with someone else posts no
   await w.claude.close();
 });
 
+test('Homing posts only in the direct message Send looked at: another that Slack opens, one gone for Ana, or one started just before the opening posts nothing, and says why', async () => {
+  const w = await world();
+  const other = 'Slack opened another conversation with Ben Moe than the one Homing checked, so it wasn’t posted';
+  // Slack opens another direct message with Ben than the one it was proposed for, where Ana wrote since.
+  const d1 = slack.direct(w.people.ana, w.people.ben);
+  slack.post(d1, { user: w.people.ben, text: 'Lunch?' });
+  const opened = await proposed(w, { to: 'Ben Moe', text: 'Sure, 12:00.' });
+  const d2 = slack.direct(w.people.ana, w.people.ben);
+  slack.post(d2, { user: w.people.ana, text: 'Sure, noon works.' });
+  const before = posts();
+  slack.openNextAs = d2;
+  const sent = await sendOnCard(w, opened);
+  assert.deepEqual([sent.proposal!.send.outcome, sent.proposal!.send.problem], ['refused', other]);
+  assert.deepEqual(await stateOf(opened), { state: 'approved', outcome: 'refused', result: other });
+  const read = (await w.claude.call('read', { ref: `proposal:${opened}` })).text;
+  assert.ok(read.includes(other), read);
+  assert.deepEqual([anasIn(w, d1), anasIn(w, d2).map((raw) => raw.text)], [[], ['Sure, noon works.']]);
+
+  // The one it was proposed for is gone for Ana, and she has another with Ben, where she wrote since: Send checks the one it was proposed for.
+  const gone = await proposed(w, { to: 'Ben Moe', text: 'Sure, 12:30.' });
+  slack.leave(d1, w.people.ana);
+  const notFound = 'When you pressed Send, Slack couldn’t find that conversation for you, so nothing was sent.';
+  assert.deepEqual(await sendOnCard(w, gone).then(({ failed, text }) => ({ failed, text })), { failed: true, text: notFound });
+  assert.deepEqual(await stateOf(gone), { state: 'open', outcome: null, result: notFound });
+
+  // To Cara, with no direct message, Send finds none, and Ana starts one with her just before the opening.
+  const none = await proposed(w, { to: 'Cara Lund', text: 'Hi Cara.' });
+  const shown = (await w.claude.card('approval', { proposal: none })).proposal!;
+  let started: string | undefined;
+  slack.beforeNextOpen = () => {
+    started = slack.direct(w.people.ana, w.people.cara);
+    slack.post(started, { user: w.people.ana, text: 'Hi Cara, me first.' });
+  };
+  const first = await w.claude.card('decide', { proposal: none, approve: true, shown: shown.send.shown });
+  const cara = 'Slack opened another conversation with Cara Lund than the one Homing checked, so it wasn’t posted';
+  assert.deepEqual([first.proposal!.send.outcome, first.proposal!.send.problem], ['refused', cara]);
+  assert.deepEqual(anasIn(w, started!).map((raw) => raw.text), ['Hi Cara, me first.']);
+  assert.equal(posts(), before);
+  await w.claude.close();
+});
+
+test('to someone with no direct message when it was proposed, who started one since, it goes in that one, once', async () => {
+  const w = await world();
+  const id = await proposed(w, { to: 'Ben Moe', text: 'Could you bring the checkout flow?' });
+  const direct = slack.direct(w.people.ana, w.people.ben);
+  slack.post(direct, { user: w.people.ben, text: 'Hi Ana, about Thursday?' });
+  const before = posts();
+  assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+  assert.equal(posts(), before + 1);
+  assert.deepEqual(anasIn(w, direct).map((raw) => raw.text), ['Could you bring the checkout flow?']);
+  await w.claude.close();
+});
+
 test('Send looks at the person again: Ben renamed or deactivated since it was proposed sends nothing, and it waits only to be declined', async () => {
   const w = await world();
   const [renamed, deactivated] = [await proposed(w, { to: 'Ben Moe', text: 'Renamed.' }), await proposed(w, { to: 'Cara Lund', text: 'Deactivated.' })];
@@ -526,4 +579,69 @@ test('the question in the conversation says who, by their full name too, and tha
   assert.deepEqual(anasIn(w, directWith(w, w.people.ben)!).map((raw) => raw.text), ['Hi Ben.']);
   await code.close();
   await w.claude.close();
+});
+
+// Issue #192, piece two, PR 3, for a message to someone by their name: what's written there since, and Ana writing there
+// herself, count only once there is a conversation with them.
+describe('ending once Ana wrote to them herself', () => {
+  const wrote = 'You wrote there yourself, so Homing won’t send it.';
+  const endedAs = async (id: string) => (await admin<{ state: string; draft: string | null }[]>`select state, draft from proposals where id = ${id}`)[0];
+  const keepsNewest = async (id: string) => (await admin<{ kept: boolean }[]>`select change -> 'message' ? 'newest' as kept from proposals where id = ${id}`)[0].kept;
+
+  test('with no direct message when it was proposed, nothing counts until there is one, and then all of it does', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: 'Ben Moe', text: 'Could you bring the checkout flow?' });
+    assert.equal(await keepsNewest(id), false);
+    const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+    assert.deepEqual([card.state, card.send.since, card.send.problem], ['open', undefined, null]);
+    // Ben starts the conversation: that's written since, and ends nothing.
+    const direct = slack.direct(w.people.ana, w.people.ben);
+    slack.post(direct, { user: w.people.ben, text: 'Hi Ana, about Thursday?' });
+    const since = (await w.claude.card('approval', { proposal: id })).proposal!.send.since;
+    assert.deepEqual([since.count, since.more, since.latest.by.name], [1, false, 'Ben Moe']);
+    assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 1);
+    // Ana answers him herself: Home ends it, and Send opens and posts nothing.
+    slack.post(direct, { user: w.people.ana, text: 'Yes, I’ll bring it.' });
+    assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
+    assert.deepEqual(await endedAs(id), { state: 'taken over', draft: 'sent' });
+    const before = [opens(), posts()];
+    const { failed, text } = await sendOnCard(w, id);
+    assert.deepEqual({ failed, text }, { failed: true, text: wrote });
+    assert.deepEqual([opens(), posts()], before);
+    await w.claude.close();
+  });
+
+  test('with more direct messages than Homing looks through, Send can’t tell whether Ana wrote to Ben past the cut, so it opens and posts nothing', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: 'Ben Moe', text: 'Could you bring the checkout flow?' });
+    for (let n = 0; n < 9_991; n++) slack.direct(w.people.ana, w.people.cara);
+    const direct = slack.direct(w.people.ana, w.people.ben);
+    slack.post(direct, { user: w.people.ana, text: 'Bring the flow please.' });
+    const before = [opens(), posts()];
+    const said = 'Homing couldn’t look through all your direct messages to check whether you wrote to Ben Moe yourself, so nothing was sent.';
+    const { failed, text } = await sendOnCard(w, id);
+    assert.deepEqual({ failed, text }, { failed: true, text: said });
+    assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: said });
+    assert.deepEqual([opens(), posts()], before);
+    assert.deepEqual(anasIn(w, direct).map((raw) => raw.text), ['Bring the flow please.']);
+    await w.claude.close();
+  });
+
+  test('with a direct message there already, it’s looked at as any: Ana writing before it was proposed ends nothing, and after it does', async () => {
+    const w = await world();
+    const direct = slack.direct(w.people.ana, w.people.ben);
+    slack.post(direct, { user: w.people.ana, text: 'Lunch on Friday?' });
+    const id = await proposed(w, { to: 'Ben Moe', text: 'Or Thursday?' });
+    assert.equal(await keepsNewest(id), true);
+    assert.equal((await w.claude.card('approval', { proposal: id })).proposal!.state, 'open');
+    slack.post(direct, { user: w.people.ben, text: 'Friday works.' });
+    assert.equal((await w.claude.card('approval', { proposal: id })).proposal!.send.since.count, 1);
+    slack.post(direct, { user: w.people.ana, text: 'Great, Friday then.' });
+    const before = [opens(), posts()];
+    const { failed, text } = await sendOnCard(w, id);
+    assert.deepEqual({ failed, text }, { failed: true, text: wrote });
+    assert.deepEqual(await endedAs(id), { state: 'taken over', draft: 'sent' });
+    assert.deepEqual([opens(), posts()], before);
+    await w.claude.close();
+  });
 });

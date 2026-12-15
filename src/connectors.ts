@@ -346,23 +346,28 @@ export interface Action<Input = never, Output = unknown> {
  */
 export interface Sends<Held = never> {
   needs: string[];
+  /** How long, in milliseconds, what's proposed waits before it expires, for a kind that goes stale sooner than the 7 days any proposal waits, such as a message. */
+  waits?: number;
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
   /**
    * Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed
-   * meanwhile, or undefined when it can, asked as they approve it, just before it's marked sending. A
-   * kind may keep in memory what it found, such as the newest message where a message goes, which a
-   * look after no answer starts from. Not for what waits as a draft, which `taken` looks at.
+   * meanwhile, or undefined when it can, asked as they approve it, after `taken` looked, just before
+   * it's marked sending. Not for what waits as a draft, which `taken` looks at.
    */
   check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
   /**
-   * For what waits as a draft, such as an email: whether its owner took it over in the system's own
-   * app, by looking, never changing anything: sent from there or on its way, changed there, or moved
-   * out of where drafts wait; missing when the system doesn't have it just now, as while it's being
-   * sent, or since it was deleted. Undefined while it's still a draft as Homing wrote it, where
-   * drafts wait.
+   * Whether its owner took over what waits, by looking, never changing anything, in what the kind
+   * says that means. For an email's draft: sent from the system's own app or on its way, changed
+   * there, or moved out of where drafts wait; missing when the system doesn't have it just now, as
+   * while it's being sent, or since it was deleted. For a message: its owner wrote where it goes
+   * themselves since it was proposed, or the message it answers was changed or deleted. Undefined
+   * while it still waits as Homing wrote it, or, for a kind that says it, what others added where it
+   * goes since it was proposed, which ends nothing. Sending, as its owner presses Send, a kind may look
+   * further, and say why it can't go when it still couldn't see all it must, so it waits only to be
+   * declined.
    */
-  taken?(access: Access, held: Held): Promise<Taken | 'missing' | undefined>;
+  taken?(access: Access, held: Held, sending?: boolean): Promise<Taken | 'missing' | { since: Since } | { cant: string } | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
@@ -389,8 +394,22 @@ export interface Sends<Held = never> {
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
 
-/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it out of there. */
+/**
+ * How its owner took over what waited, in what its kind says: for an email's draft, sent it, changed
+ * it and kept it where drafts wait, or deleted or moved it out of there; for a message, wrote where it
+ * goes themselves, or the message it answers was changed, or deleted.
+ */
 export type Taken = Exclude<Unsent, 'discarded'>;
+
+/**
+ * What others wrote where a message goes since it was proposed, as a look found it: how many, at
+ * least, whether there were more than a look reads, and the newest, by who wrote it and when.
+ */
+export interface Since {
+  count: number;
+  more: boolean;
+  latest: { by: Party | null; at: string };
+}
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't
@@ -414,7 +433,7 @@ export interface SendWords {
   unchecked?: string;
   /** For its owner, of what waits as a draft: why it can't be sent while Homing can't find the draft in the system. Without it, Homing says so plainly. */
   missing?: string;
-  /** For its owner, of what waits as a draft: why pressing Send sends nothing once they took the draft over in the system's own app, by how. Without it, Homing says so plainly. */
+  /** For its owner: why pressing Send sends nothing once they took it over, by how, such as a draft they changed in the system's own app. Without it, Homing says so plainly. */
   taken?: Record<Taken, string>;
   /** For an assistant, in one line: what goes, from where, to the first so many it reaches. */
   said(recipientsAtMost?: number): string;
@@ -424,8 +443,10 @@ export interface SendWords {
   shows?: string;
   /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
   unsent(draft: Unsent | null): string;
-  /** For an assistant, of what waits as a draft: how its owner took it over in the system's own app, after "Homing found on Dec 4, 2026 that". Without it, Homing says so plainly. */
+  /** For an assistant: how its owner took it over, after "Homing found on Dec 4, 2026 that", such as a draft they changed in the system's own app. Without it, Homing says so plainly. */
   takenOver?: Record<Taken, string>;
+  /** For an assistant, while it waits: what others wrote where it goes since it was proposed, as a look found it, in a sentence. */
+  since?(since: Since): string;
   /** For an assistant, once it went: what went, after "and", with a sentence naming it by its reference, which `named` gives for what it is. */
   went(named: (what: string) => string): string;
   /** For an assistant, once the system refused it: what's left of it, and what to do. */

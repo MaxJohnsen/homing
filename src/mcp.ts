@@ -57,7 +57,7 @@ import {
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { moveOf, moveSpace, spaceMoved, type Move, type MoveEffects, type MovedRule, type MovedSkill } from './move-space.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { cantSend, decide, madeHere, NotSuggested, openProposals, outgoingOf, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
+import { cantSend, decide, madeHere, NotSuggested, openProposals, outgoingOf, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, sinceOf, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, organizingSkill, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
 import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, tasksWaiting, type Task } from './tasks.ts';
@@ -67,7 +67,7 @@ import { kindOf, type Broker } from './connections.ts';
 import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
 import { recipientLine } from './framing.ts';
-import { chat, goesTo, messageGoes, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
+import { chat, goesTo, messageGoes, messageSince, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
 import type { ToSend } from './slack.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
 import { emailSorts, endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
@@ -902,7 +902,7 @@ export function mcpServer(
       if (connector && Object.values(connector.kinds).some((kind) => kind.catalog)) return readTool(broker, principal, links, ref, input);
       if (input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, as `read` of the service gives it.', 'bad input');
       if (connector) return readConnected(broker, principal, links, ref);
-      // A draft that waits is looked at first, so one the user took over in the system's own app says so, and one they approved, left unsettled,
+      // What waits is looked at first, so a draft the user took over in the system's own app, or a message they answered themselves, says so, and one they approved, left unsettled,
       // is settled by checking, never by sending. Reading changes nothing in the place, only how Homing records the proposal.
       const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1]?.toLowerCase();
       if (proposal) {
@@ -1071,7 +1071,7 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       recorded(async ({ proposal }) => {
-        // The person opening it: a draft they took over in the system's own app ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        // The person opening it: what they took over ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
         await lookAtSend(broker, principal.person, proposal);
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await settleRun(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
@@ -1531,7 +1531,7 @@ async function contextFor(sql: Sql, broker: Broker, principal: AgentPrincipal, l
   const day = { now, today, dayEnds: midnightIn(dayAfter(today), zone) };
   const began = performance.now();
   const live = waitingIn(broker, principal, day).then((found) => ({ found, ms: Math.round(performance.now() - began) }));
-  // A draft of the user's that waits, which they took over in the system's own app, ends first, within the time a place has, so no part of the answer offers it.
+  // What waits for the user that they took over, such as a draft in the system's own app, ends first, within the time a place has, so no part of the answer offers it.
   await lookAtSends(broker, principal.person, searchTimeLimit);
   let opened = '';
   let nothing = false;
@@ -2040,7 +2040,7 @@ function decisionSaid(one: Waiting): string {
     'archive page': 'archive a page',
     'reopen page': 'reopen a page',
     plan: `make ${counted(one.changes ?? 0, 'change', 'changes')} as one decision${named && `, creating a space called ${named}`}`,
-    send: `send ${sendsSaid[one.sends ?? 'email']}${one.where ? ` ${goesTo(one.where)}` : ''}${named && `, ${named}`}`,
+    send: `send ${sendsSaid[one.sends ?? 'email']}${one.where ? ` ${goesTo(one.where)}` : ''}${named && `, ${named}`}${one.since ? `; ${messageSince(one.since)}` : ''}`,
     'run tool': `run ${named || 'a tool'}${one.service ? ` in ${quoted(one.service, 100)}` : ''}`,
   }[one.action];
   return `${who} ${asks ? 'asks' : 'wants'} to ${one.request && one.yours ? `ask the admins to ${what}` : what}`;
@@ -3401,7 +3401,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
   switch (proposal.state) {
     case 'open':
-      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. ${sendWordsOf(proposal).waiting}`;
+      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. ${sendWordsOf(proposal).waiting}${sinceSaid(proposal)}`;
       if (proposal.action === 'run tool') return `Waiting for the user to run it or not, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has run.`;
       return proposal.request
         ? `Waiting for the user to send this request to the space's admins, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`
@@ -3494,6 +3494,13 @@ const unknownSend: SendWords = {
   refused: "Tell the user; don't propose it again unless they ask.",
   lookIn: 'the place it was sent from',
 };
+
+/** What others wrote where a send that waits goes since it was proposed, as the last look found it, in its kind's words, or nothing. */
+function sinceSaid(proposal: Proposal): string {
+  const since = sinceOf(proposal);
+  const said = since && sendWordsOf(proposal).since?.(since);
+  return said ? ` ${said}` : '';
+}
 
 /** That Homing sent nothing, once a send ended without going, and what became of what it held, in its kind's words. */
 const unsentSaid = (proposal: Proposal) => ` ${sendWordsOf(proposal).unsent(proposal.draft)}`;
@@ -5027,13 +5034,16 @@ async function messageAction(broker: Broker, principal: AgentPrincipal, links: L
     if (acted.done === 'withheld') return refusedWith(`That conversation is on the never-read list of the user's chat ${placeName(place)}, so Homing sends nothing there. Nothing waits.`, 'never read');
     if ('refused' in acted.done) return refusedWith(acted.done.refused, acted.done.refusal);
     const message: OutgoingMessage = { ...acted.done.message, shown: crypto.randomUUID(), at: new Date().toISOString() };
-    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, message }));
+    // It waits as long as its kind says: a message goes stale within a day.
+    const waits = kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.waits;
+    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, message, waits }));
     const where = card
       ? `Homing shows them the exact message in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
       : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
     const said =
       `Wrote a message for the user's chat ${placeName(place)}, ${messageGoes(message)}. Nothing has been posted: it waits for the user to send it (${ref('proposal', proposal.id)}) until ${when(proposal.expiresAt)}. ${where}\n\n` +
-      'Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again.';
+      'Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again. ' +
+      'It ends by itself if they write there first.';
     return card
       ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
       : { content: [{ type: 'text', text: said }] };

@@ -16,12 +16,16 @@
 // never-read list, and posts what the person approved, escaped so it mentions
 // nobody, in a channel, in answer to a message, or to someone by their name,
 // opening the direct message with them only then, looking for it after an
-// answer that never came rather than posting again. What's about messaging in
+// answer that never came rather than posting again. What waits to be posted
+// waits a day, and ends sooner once the person wrote there themselves or the
+// message it answers changed, which a look tells on Slack's own clock,
+// counting what others wrote there meanwhile. What's about messaging in
 // general is in chat.ts.
 
+import { createHash } from 'node:crypto';
 import { stringify } from 'yaml';
-import { addresseeSaid, answerLands, chat, messageItem, messageRefused, neverReadConversation, openingOf, type Addressee, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
-import type { Access, Action, Client, Connector, Grant, Item, NeverRead, Party, Sends, Sent, Tokens } from './connectors.ts';
+import { addresseeSaid, answerLands, chat, messageItem, messageRefused, messageWaits, neverReadConversation, openingOf, type Addressee, type Conversation, type Message, type MessageAsked, type OutgoingMessage, type Writer } from './chat.ts';
+import type { Access, Action, Client, Connector, Grant, Item, NeverRead, Party, Sends, Sent, Since, Taken, Tokens } from './connectors.ts';
 import { oneLine, quoted } from './places.ts';
 import { stamped } from './times.ts';
 
@@ -148,9 +152,10 @@ const forADay = (token: string): Tokens => ({ access: token, refresh: token, exp
 export function slackConnector(site = 'https://slack.com'): Connector {
   // The names of people and conversations Homing remembers, for each connection.
   const memory = new Map<string, Known>();
-  // The newest message where each message Homing posts goes, as it was as the person approved it, and the conversation that's in,
-  // by what sending it checks it against; and the direct message Slack opened for one to someone by their name.
-  const newest = new Map<string, Newest>();
+  // For a message to someone by their name, by what sending it checks it against: the direct message Send's look read, or
+  // null for none, which each such look sets afresh before the post; and the direct message Slack opened for it, which a look
+  // after no answer looks in.
+  const looked = new Map<string, string | null>();
   const opened = new Map<string, string>();
   return {
     id: 'slack',
@@ -205,13 +210,16 @@ export function slackConnector(site = 'https://slack.com'): Connector {
           // What a message would be, as the person approves it: Slack is asked only what reading asks, and nothing is posted.
           send: { needs: ['chat:write'], run: async (access, asked) => toSend(site, access, memory, asked) } satisfies Action<ToSend, MessageAsked | 'withheld'>,
         },
-        // Posting what the person approved, once, after reading where it goes as they approve it, and looking for it when Slack didn't answer.
+        // Posting what the person approved, once, after looking where it goes as they approve it, and looking for it when Slack
+        // didn't answer. A message waits a day, and ends sooner once its owner wrote there or the message it answers changed.
         sends: {
           needs: ['chat:write'],
+          waits: messageWaits,
           personal: () => false,
-          check: async (access, held) => newestBefore(await usingSlack(site, access, memory), held, newest),
-          send: async (access, held) => post(site, access, memory, held, newest, opened),
-          went: async (access, held, approved) => wentWhere(await usingSlack(site, access, memory), access.resource, held, approved, newest, opened),
+          taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory), access.resource, held, sending, looked),
+          check: async (access, held) => stillThere(await usingSlack(site, access, memory), held),
+          send: async (access, held) => post(site, access, memory, held, looked, opened),
+          went: async (access, held) => wentWhere(await usingSlack(site, access, memory), access.resource, held, opened),
           refusal: postRefusal,
         } satisfies Sends<OutgoingMessage>,
       },
@@ -830,7 +838,21 @@ export async function readMessage(use: Using, id: string, { related, never }: { 
   const at: Conversation = where.sort === 'channel' ? channelOf(where) : { sort: where.sort, people: where.people.map(party) };
   const item = messageItem(messageOf(message), at, kept.map(messageOf), related ? found.more : { earlier: false, later: false });
   const unnamed = [...named.values(), ...channelNames.values()].filter((one) => one === notLookedUp).length;
-  return unnamed ? { ...item, namesNotLookedUp: unnamed } : item;
+  // What it says as Slack keeps it, for a message proposed in answer to it, which never goes beyond this file.
+  return Object.assign(unnamed ? { ...item, namesNotLookedUp: unnamed } : item, { [keptText]: typeof message.text === 'string' ? message.text : '' });
+}
+
+/** A message's text as Slack keeps it, beside what reading it gives. */
+const keptText = Symbol('kept text');
+
+/**
+ * A fingerprint of what a message says, as Slack keeps it, with people, conversations and groups by
+ * their ids, never the names Slack may show beside them, which change when they're renamed: the same
+ * as long as nobody changed what it says, whatever else changed about it.
+ */
+export function saidPrint(text: string): string {
+  const byIds = text.replace(/<([@#][A-Z0-9]+|!subteam\^[A-Z0-9]+)\|[^<>]*>/g, '<$1>');
+  return createHash('sha256').update(byIds.normalize('NFC')).digest('base64url');
 }
 
 /** A channel as chat.ts words it. */
@@ -986,23 +1008,25 @@ interface Names {
   channel(id: string): string | null | undefined;
 }
 
+/** The name an app chose for a message it wrote, on one line, cut to nameLength, or null for none. */
+function appNameOf(raw: Raw): string | null {
+  const chosen = [raw.username, (raw.bot_profile as { name?: unknown } | undefined)?.name].find((value) => typeof value === 'string' && oneLine(value));
+  return typeof chosen === 'string' ? Array.from(oneLine(chosen)).slice(0, nameLength).join('') : null;
+}
+
 /** A message as chat.ts takes it: its id, thread, time, who wrote it, its text made readable, when it was edited and its files by name. */
 function messageIn(raw: Raw, conversation: string, names: Names, personOf: (id: string) => Person | null | typeof notLookedUp | undefined): Message {
   const thread = typeof raw.thread_ts === 'string' && tsShape.test(raw.thread_ts) ? raw.thread_ts : undefined;
   const began = thread === raw.ts || (thread === undefined && Number(raw.reply_count) > 0);
   const kind = writerKind(raw);
-  const appName = () => {
-    const chosen = [raw.username, (raw.bot_profile as { name?: unknown } | undefined)?.name].find((value) => typeof value === 'string' && oneLine(value));
-    return typeof chosen === 'string' ? Array.from(oneLine(chosen)).slice(0, nameLength).join('') : null;
-  };
   let by: Writer = null;
   if (kind === 'system') by = 'system';
-  else if (kind === 'app') by = { app: appName() };
+  else if (kind === 'app') by = { app: appNameOf(raw) };
   else if (kind === 'person') {
     const person = personOf(raw.user as string);
     // A person's user that's an app's, whose name says nothing of who wrote it.
     if (person === notLookedUp) by = { person: { name: null, address: null, notLookedUp: true } };
-    else by = person?.bot ? { app: person.name ?? appName() } : person ? { person: { name: person.name, address: null } } : null;
+    else by = person?.bot ? { app: person.name ?? appNameOf(raw) } : person ? { person: { name: person.name, address: null } } : null;
   }
   const edited = (raw.edited as { ts?: unknown } | undefined)?.ts;
   const files = Array.isArray(raw.files)
@@ -1129,8 +1153,12 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
       edited: found.fields.some(([label]) => label === 'Edited'),
       reply: found.envelope.id.split('/').length === 3,
       text: openingOf(found.text ?? ''),
+      id: found.envelope.id.split('/').at(-1)!,
+      fingerprint: saidPrint((found as Item & { [keptText]?: string })[keptText] ?? ''),
     };
   }
+  // The newest message where it goes now, by Slack's own clock, so a look later tells what came there since.
+  const newest = await newestWhere(use, conversation, thread);
   return {
     message: {
       from: asked.from,
@@ -1141,6 +1169,7 @@ async function toSend(site: string, access: Access, memory: Map<string, Known>, 
       people: where.sort === 'channel' ? where.members : people.length + 1,
       answers,
       text: asked.text,
+      newest,
     },
   };
 }
@@ -1174,6 +1203,8 @@ async function toPerson(use: Using, access: Access, asked: ToSend, person: Liste
       person: { id: person.id, name, full, title: person.title, external: person.external, starts: direct === null },
       answers: null,
       text: asked.text,
+      // The newest message there now, so a look later tells what came since; a direct message there's none of yet has none.
+      ...(direct !== null && { newest: await newestWhere(use, direct, null) }),
     },
   };
 }
@@ -1324,11 +1355,16 @@ async function channelNamed(use: Using, wanted: string, from: string): Promise<s
 /** Text as Slack takes it to show as it is: &, < and > escaped, so nothing in it becomes a mention, a link's label or a date. */
 export const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-/** Slack didn't answer for the token Homing took just before the post, or for the read before it, so nothing was posted. */
+/**
+ * Nothing was posted: Slack didn't answer for the token Homing took just before the post, or for the
+ * read before it, or opened another conversation than the one Send's look read, which says why.
+ */
 class NotPosted extends Error {
   override name = 'NotPosted';
-  constructor() {
-    super('Slack didn’t answer just before the post.');
+  readonly why?: string;
+  constructor(why?: string) {
+    super('Nothing was posted.');
+    this.why = why;
   }
 }
 
@@ -1342,14 +1378,11 @@ class NotOpened extends Error {
   }
 }
 
-/** The most messages whose newest neighbor as the person approved them, or the direct message opened for them, Homing remembers. */
+/** The most messages whose direct message Send's look read, or Slack opened, Homing remembers. */
 const postsKept = 1_000;
 
-/** The newest message where a message goes, by its ts, and the conversation that's in, or null for a direct message there was none of yet. */
-interface Newest {
-  conversation: string | null;
-  ts: string;
-}
+/** Why a message to someone isn't posted in the direct message Slack opened: it isn't the one Send's look read. */
+const notLookedAt = (name: string) => `Slack opened another conversation with ${name} than the one Homing checked, so it wasn’t posted`;
 
 /** Remembers what's kept by a message Homing posts, at most so many, the oldest forgotten first. */
 function keep<T>(kept: Map<string, T>, shown: string, value: T) {
@@ -1359,37 +1392,34 @@ function keep<T>(kept: Map<string, T>, shown: string, value: T) {
 }
 
 /**
- * As the person approves a message, before anything is marked (spec §6): the newest message where it
- * goes, as Slack has it then, which a look after an answer that never came starts from, kept in
- * memory by what sending checks it against. For a message to someone by their name, where is the
- * direct message the person has with them now, as the list of their direct messages says, or none
- * yet, which opens nothing. Why it can't go, when Slack says the message it answers is gone, or no
- * longer finds the conversation for the person, or the conversation is on their never-read list, said
- * as it was when they pressed Send, since Homing never checks it again; so is why it can't go to
- * someone by their name, as Slack says of them then. Slack not answering, or asking Homing to wait,
- * throws, so the message still waits and nothing was posted; so does a token Slack refused, which is
- * renewed and asked again.
+ * As the person approves a message, after Homing looked whether they answered there themselves (spec
+ * §6): why it can't go, when Slack says the message it answers is gone, or no longer finds the
+ * conversation for the person, or the conversation is on their never-read list, said as it was when
+ * they pressed Send, since Homing never checks it again; so is why it can't go to someone by their
+ * name, as Slack says of them then. The conversation is the one it was proposed for, or, for a
+ * message to someone the person had none with then, the direct message they have now, as the list of
+ * their direct messages says, or none yet, which opens nothing. Slack not answering, or asking Homing to wait, throws, so the message
+ * still waits and nothing was posted; so does a token Slack refused, which is renewed and asked again.
  */
-async function newestBefore(use: Using, held: OutgoingMessage, newest: Map<string, Newest>): Promise<string | undefined> {
+async function stillThere(use: Using, held: OutgoingMessage): Promise<string | undefined> {
   if (held.person) {
     const gone = await personGone(use, held.person);
     if (gone) return gone;
   }
-  let last: Newest;
   try {
+    // The conversation it was proposed for, or, to someone there was none with then, the one they have now, if any.
     let conversation = held.conversation;
-    if (held.person) {
+    if (conversation === null && held.person) {
       const direct = await directWith(use, held.person.id);
       if (direct !== 'cut') conversation = direct;
     }
-    last = { conversation, ts: conversation === null ? '0.000000' : await newestWhere(use, conversation, held.thread) };
+    if (conversation !== null) await newestWhere(use, conversation, held.thread);
   } catch (error) {
     if (error instanceof SlackWithheld) return 'When you pressed Send, the conversation was on your never-read list, so Homing sent nothing there.';
     if (error instanceof SlackRefused && error.code === 'thread_not_found') return 'When you pressed Send, the message it answers was gone from Slack, so nothing was sent.';
     if (error instanceof SlackRefused && error.code === 'channel_not_found') return 'When you pressed Send, Slack couldn’t find that conversation for you, so nothing was sent.';
     throw error;
   }
-  keep(newest, held.shown, last);
   return undefined;
 }
 
@@ -1422,13 +1452,15 @@ async function personGone(use: Using, person: Addressee): Promise<string | undef
  * Posts what the person approved, once (spec §6), the last thing it asks Slack, since a token Slack
  * refuses runs it all again once renewed. For a message to someone by their name, Slack first opens
  * the direct message with them, which gives the one there is, or a new one, and is safe to ask again;
- * and where that isn't the conversation the person's approval read, Homing reads its newest message,
- * which a look after no answer starts from. It goes escaped, so it mentions nobody, in its thread or
- * the conversation, and never also to the channel. Slack not answering for the token, the opening or
- * the read before the post means nothing was posted. Once Slack answers, what it stored is compared
- * with what was sent, and a difference is logged, without either.
+ * it's posted only in the conversation Send's look read: the one it was proposed for, or, when there
+ * was none then, the one the look found, or, when it found none, a new one with nothing in it yet,
+ * which Homing reads to tell. Anything else posts nothing, and says why. It goes escaped, so it
+ * mentions nobody, in its thread or the conversation, and never also to the channel. Slack not
+ * answering for the token, the opening or the read before the post means nothing was posted. Once
+ * Slack answers, what it stored is compared with what was sent, and a difference is logged, without
+ * either.
  */
-async function post(site: string, access: Access, memory: Map<string, Known>, held: OutgoingMessage, newest: Map<string, Newest>, opened: Map<string, string>): Promise<Sent> {
+async function post(site: string, access: Access, memory: Map<string, Known>, held: OutgoingMessage, looked: Map<string, string | null>, opened: Map<string, string>): Promise<Sent> {
   // Nothing was posted yet: any trouble but a token Slack refused, or a conversation on the never-read list, means it wasn't.
   const before = <T>(work: () => Promise<T>) =>
     work().catch((error: unknown) => {
@@ -1438,9 +1470,12 @@ async function post(site: string, access: Access, memory: Map<string, Known>, he
   const use = await before(() => usingSlack(site, access, memory));
   let conversation = held.conversation;
   if (held.person) {
+    // What Send's look just read: none means it didn't look, so nothing is posted.
+    const read = held.conversation ?? looked.get(held.shown);
+    if (read === undefined) throw new NotPosted();
     const direct = await openWith(use, held.person.id);
+    if (read !== null ? direct !== read : (await before(() => newestWhere(use, direct, null))) !== noneYet) throw new NotPosted(notLookedAt(held.person.name));
     keep(opened, held.shown, direct);
-    if (newest.get(held.shown)?.conversation !== direct) keep(newest, held.shown, { conversation: direct, ts: await before(() => newestWhere(use, direct, null)) });
     conversation = direct;
   }
   if (conversation === null) throw new NotPosted();
@@ -1492,46 +1527,161 @@ async function newestWhere(use: Using, conversation: string, thread: string | nu
   return page.messages[0]?.ts ?? '0.000000';
 }
 
-/** How many messages a look after an answer that never came reads, newest first in a conversation, or oldest first in a thread. */
+/** How many messages a page of a look holds. */
 const lookedAt = 100;
-
-/** A ts a minute before a time, which a look starts from once Homing no longer knows the newest message as the person approved it. */
-const aMinuteBefore = (approved: Date) => `${Math.max(0, Math.floor(approved.getTime() / 1000) - 60)}.000000`;
 
 /**
  * Whether a message Homing posted went, by looking once where it goes, never by posting again. For a
  * message to someone by their name, that's the direct message Slack opened for it, or, once Homing no
  * longer knows that, the one the person has with them, as the list of their direct messages says; with
- * none, Homing can't tell. It looks from the newest message there as they approved it, or, once Homing
- * no longer knows that, from a minute before they approved it.
+ * none, Homing can't tell. It looks from the newest message there when it was proposed, which the
+ * proposal keeps, or from the start of a direct message there was none of then. Homing posts only in
+ * the conversation it was proposed for, when there was one, so in another it can't tell.
  */
-async function wentWhere(use: Using, me: string, held: OutgoingMessage, approved: Date, newest: Map<string, Newest>, opened: Map<string, string>): Promise<Sent | undefined> {
+async function wentWhere(use: Using, me: string, held: OutgoingMessage, opened: Map<string, string>): Promise<Sent | undefined> {
   let conversation = opened.get(held.shown) ?? held.conversation;
   if (conversation === null && held.person) {
     const direct = await directWith(use, held.person.id);
     conversation = direct === 'cut' ? null : direct;
   }
   if (conversation === null) return undefined;
-  const last = newest.get(held.shown);
-  return lookFor(use, me, conversation, held.thread, held.text, last?.conversation === conversation ? last.ts : aMinuteBefore(approved));
+  const from = conversation === held.conversation ? held.newest : held.conversation === null ? noneYet : undefined;
+  return from === undefined ? undefined : lookFor(use, me, conversation, held.thread, held.text, from);
 }
+
+/** Where a look starts in a direct message there was none of when a message to someone was proposed: before anything in it. */
+const noneYet = '0.000000';
 
 /**
  * Whether a message Homing posted went, by looking once where it goes, never by posting again (spec
- * §6): a message there by the person, newer than from, the newest there as they approved it, or, once
- * Homing no longer knows that, a minute before they approved it, in that thread, or outside any
- * thread, whose text is the text sent, as Slack stores it. The oldest of those, since Homing posts
- * once and a later one is the person's own; undefined when there's none, as Homing can't tell.
+ * §6): a message there by the person, newer than from, the newest there when it was proposed, in that
+ * thread, or outside any thread, whose text is the text sent, as Slack stores it. Pressing Send looked
+ * first that the person wrote nothing there since, so one of theirs is what Homing posted. The oldest
+ * of those, since Homing posts once and a later one is the person's own; undefined when there's none,
+ * as Homing can't tell.
  */
 async function lookFor(use: Using, me: string, conversation: string, thread: string | null, text: string, from: string): Promise<Sent | undefined> {
   const method = thread !== null ? 'conversations.replies' : 'conversations.history';
   const page = messagesIn(method, await use.call(method, { channel: conversation, ...(thread !== null && { ts: thread }), oldest: from, limit: String(lookedAt) }));
   const [first] = page.messages
     .filter((raw) => order(raw.ts, from) > 0 && raw.user === me && writerKind(raw) === 'person')
-    .filter((raw) => (thread !== null ? raw.thread_ts === thread && raw.ts !== thread : raw.thread_ts === undefined || raw.thread_ts === raw.ts))
+    .filter((raw) => whereItGoes(raw, thread))
     .filter((raw) => typeof raw.text === 'string' && sameText(text, raw.text))
     .sort((a, b) => order(a.ts, b.ts));
   return first && sentAs(conversation, thread, first.ts);
+}
+
+/** Whether a message is where a message Homing posts goes: in its thread, but not the message that began it, or outside any thread. */
+const whereItGoes = (raw: Raw, thread: string | null) => (thread !== null ? raw.thread_ts === thread && raw.ts !== thread : raw.thread_ts === undefined || raw.thread_ts === raw.ts);
+
+/** How many pages of what came where a message goes a look reads, at most, as the person presses Send. */
+const pagesAtSend = 5;
+
+/** Why a message can't go once a look as the person pressed Send couldn't read all that came where it goes since it was proposed. */
+const tooMuchSince = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
+
+/**
+ * Whether the person answered where a message of theirs waits to go, by looking, never changing
+ * anything (spec §6), on Slack's own clock. In its thread, from the message it answers on, and from
+ * the newest there when it was proposed once a page from the message it answers doesn't reach that
+ * far. In the conversation, what came after the newest there when it was proposed, in whatever order
+ * Slack gives its pages, and the message it answers asked for by itself. Sent when they wrote there
+ * themselves since, in that thread, or outside any thread; kept when the message it answers says
+ * something else than it did, its mentions and conversations by id; gone when it was deleted.
+ * Otherwise what others wrote there since, how many and the newest, by who and when, which ends
+ * nothing, or undefined for nothing. Where Slack won't say, as for a conversation on the never-read
+ * list, or one it no longer finds for the person, it says nothing either: Send then says why. A look
+ * reads one page, and says there's more beyond it; as the person presses Send, it reads on, up to
+ * pagesAtSend pages, and says why it can't go when its pages still didn't end. For a message to
+ * someone the person had no direct message with when it was proposed, there's nothing to look at
+ * until there's one, as the list of their direct messages says, and then all of it came since; as
+ * they press Send, it keeps which one it read, or that there was none, which is all the post takes.
+ */
+async function takenWhere(use: Using, me: string, held: OutgoingMessage, sending = false, looked?: Map<string, string | null>): Promise<Taken | { since: Since } | { cant: string } | undefined> {
+  const { thread, answers } = held;
+  let { conversation, newest } = held;
+  if (conversation === null) {
+    if (!held.person) return undefined;
+    // Afresh for each look as the person presses Send, so the post never takes what an earlier one read.
+    if (sending) looked?.delete(held.shown);
+    let direct: string | null | 'cut';
+    try {
+      direct = await directWith(use, held.person.id);
+    } catch (error) {
+      if (error instanceof SlackRefused && error.code === 'channel_not_found') return undefined;
+      throw error;
+    }
+    if (direct === 'cut') return sending ? { cant: `Homing couldn’t look through all your direct messages to check whether you wrote to ${held.person.name} yourself, so nothing was sent.` } : undefined;
+    if (sending && looked) keep(looked, held.shown, direct);
+    if (direct === null) return undefined;
+    conversation = direct;
+    newest = noneYet;
+  }
+  if (!newest) return undefined;
+  // The message it answers, when Homing kept what it says, and isn't the thread's first, which a thread always gives.
+  const answered = answers?.id && answers.fingerprint !== undefined ? answers.id : undefined;
+  const method = thread !== null ? 'conversations.replies' : 'conversations.history';
+  // A page from where the look starts, or on from a cursor; a thread's first page starts with its first message, whatever else it holds.
+  const pageFrom = async (from: Record<string, string>) => {
+    const page = messagesIn(method, await use.call(method, { channel: conversation, ...(thread !== null && { ts: thread }), ...from, limit: String(lookedAt) }));
+    if (thread !== null && from.cursor === undefined && page.messages[0]?.ts !== thread) throw new SlackUnreachable(method);
+    return page;
+  };
+  const sinceProposed = (raw: Raw) => order(raw.ts, newest) > 0;
+  const mine = (raw: Raw) => raw.user === me && writerKind(raw) === 'person';
+  const read = new Map<string, Raw>();
+  let next: string | undefined;
+  // The message it answers as Slack has it now, or undefined once it's gone.
+  let found: Raw | undefined;
+  try {
+    let from: Record<string, string> = thread !== null && answered !== undefined && answered !== thread ? { oldest: answered, inclusive: 'true' } : { oldest: newest };
+    let page = await pageFrom(from);
+    for (const raw of page.messages) read.set(raw.ts, raw);
+    // A thread is oldest first: from the message it answers, a page that goes on without reaching past newest is asked again from there.
+    if (thread !== null && page.next !== undefined && from.inclusive && !page.messages.some(sinceProposed)) {
+      from = { oldest: newest };
+      page = await pageFrom(from);
+      for (const raw of page.messages) read.set(raw.ts, raw);
+    }
+    for (let pages = 1; sending && page.next !== undefined && pages < pagesAtSend; pages++) {
+      page = await pageFrom({ ...from, cursor: page.next });
+      for (const raw of page.messages) read.set(raw.ts, raw);
+    }
+    next = page.next;
+    if (thread !== null) found = answered !== undefined ? read.get(answered) : undefined;
+    // In a conversation, the message it answers by itself, unless the person wrote there since, which ends it anyway.
+    else if (answered !== undefined && ![...read.values()].some((raw) => sinceProposed(raw) && whereItGoes(raw, null) && mine(raw))) {
+      const one = messagesIn(method, await use.call(method, { channel: conversation, oldest: answered, latest: answered, inclusive: 'true', limit: '1' }));
+      found = one.messages.find((raw) => raw.ts === answered);
+    }
+  } catch (error) {
+    // No thread by its first message any more: the message it answers, or the thread it's in, was deleted.
+    if (error instanceof SlackRefused && error.code === 'thread_not_found') return answered !== undefined ? 'gone' : undefined;
+    if (error instanceof SlackWithheld || (error instanceof SlackRefused && error.code === 'channel_not_found')) return undefined;
+    throw error;
+  }
+  const since = [...read.values()].filter((raw) => sinceProposed(raw) && whereItGoes(raw, thread));
+  if (since.some(mine)) return 'sent';
+  if (answered !== undefined) {
+    if (!found || writerKind(found) === 'deleted') return 'gone';
+    if (saidPrint(typeof found.text === 'string' ? found.text : '') !== answers!.fingerprint) return 'kept';
+  }
+  // All that came since was read only once the pages ended, whatever order Slack gave them in.
+  const all = next === undefined;
+  if (sending && !all) return { cant: tooMuchSince };
+  // The newest by when it was written, among what was read, never by where it was on a page.
+  const others = since.filter((raw) => raw.user !== me && (writerKind(raw) === 'person' || writerKind(raw) === 'app')).sort((a, b) => order(a.ts, b.ts));
+  const latest = others.at(-1);
+  if (!latest) return undefined;
+  return { since: { count: others.length, more: !all, latest: { by: await writerOf(use, latest), at: timeOf(latest.ts).toISOString() } } };
+}
+
+/** Who wrote a message, as a look says it: a person by their name, as Homing remembers it or Slack says, or an app by the name it chose. */
+async function writerOf(use: Using, raw: Raw): Promise<Party | null> {
+  if (writerKind(raw) === 'app') return { name: appNameOf(raw), address: null, app: true };
+  // A name Slack doesn't give now is someone Homing doesn't name.
+  const person = await use.person(raw.user as string).catch(() => null);
+  return person?.bot ? { name: person.name, address: null, app: true } : { name: person?.name ?? null, address: null };
 }
 
 /** Whether a grapheme is an emoji, which Slack keeps by its name. */
@@ -1643,7 +1793,7 @@ function openRefusal(code: string | undefined): string {
 function postRefusal(error: unknown): string | undefined {
   // Refused before Slack was asked anything.
   if (error instanceof SlackWithheld) return 'the conversation is on your never-read list, so Homing sends nothing there';
-  if (error instanceof NotPosted) return 'Slack didn’t answer just before Homing would have posted it, so it wasn’t posted';
+  if (error instanceof NotPosted) return error.why ?? 'Slack didn’t answer just before Homing would have posted it, so it wasn’t posted';
   if (error instanceof NotOpened) return openRefusal(error.code);
   if (error instanceof SlackUnreachable) return error.limited ? 'Slack asked Homing to wait before posting more, so it wasn’t posted' : undefined;
   return error instanceof SlackRefused ? refusedPost(error.code) : undefined;

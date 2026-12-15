@@ -157,16 +157,12 @@ const secondsOf = (ts: string) => Number(ts.split('.')[0]);
 
 /**
  * Homing stopped right after marking Ana's message sending, which she approved so many seconds after
- * a message there was written, by Slack's clock, and her assistant proposed an hour before that; so,
- * started again, Homing knows nothing of where it goes as she approved it. Then `read` settles it.
+ * a message there was written, by Slack's clock; so, started again, Homing knows only what the proposal
+ * keeps of where it goes. Then `read` settles it.
  */
 async function settledAfterRestart(w: World, id: string, after: string, seconds: number): Promise<void> {
   await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`);
-  const proposedAt = new Date((secondsOf(after) - 3_600) * 1000).toISOString();
-  await admin`
-    update proposals set outcome_at = to_timestamp(${secondsOf(after) + seconds}), change = jsonb_set(change, '{message,at}', to_jsonb(${proposedAt}::text))
-    where id = ${id}
-  `;
+  await admin`update proposals set outcome_at = to_timestamp(${secondsOf(after) + seconds}) where id = ${id}`;
   await w.claude.call('read', { ref: `proposal:${id}` });
 }
 
@@ -187,7 +183,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
         `Nothing has been posted: it waits for the user to send it \\(proposal:${id}\\) until [^.]+\\. Homing shows them the exact message in a card here, to send or not\\.`,
     ),
   );
-  assert.ok(answer.text.endsWith('Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again.'), answer.text);
+  assert.ok(answer.text.endsWith('Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again. It ends by itself if they write there first.'), answer.text);
   // Proposing asked Slack only what reading asks: nothing that writes.
   assert.equal(posts(), asked['chat.postMessage'] ?? 0);
   assert.deepEqual(Object.keys(slack.asked).filter((method) => (slack.asked[method] ?? 0) !== (asked[method] ?? 0)).filter((method) => !/^(conversations\.(history|replies|info)|users\.info)$/.test(method)), []);
@@ -200,7 +196,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
     what: 'message', from: address, personal: false, link: null, app: 'Slack',
     where: { sort: 'channel', name: 'acme-launch', private: true, shared: true }, people: 40,
     answers: { by: { name: 'Cara Lund', address: null }, at: new Date(Number(review.split('.')[0]) * 1000).toISOString(), edited: true, reply: false, text: 'Review moved to 19 December. Can everyone make it?' },
-    goes: 'under it', person: null, text: 'Thanks Cara, the 19th works for me.', outcome: null, endedAt: null, problem: null,
+    goes: 'under it', person: null, text: 'Thanks Cara, the 19th works for me.', draft: null, outcome: null, endedAt: null, problem: null,
   });
   // Home lists it by where it goes, with its text, and so does context.
   const [waiting] = (await w.ana.browser.json('/api/waiting')).body.waiting;
@@ -288,7 +284,7 @@ describe('once', () => {
     await w.claude.close();
   });
 
-  test('a send left unfinished is settled by looking from a minute before Ana approved it, never by posting', async () => {
+  test('a send left unfinished is settled after a restart by looking from the newest message there when it was proposed, which the proposal keeps, never by posting', async () => {
     const w = await world();
     const before = posts();
     // Homing stopped after marking it sending, and the message is there, posted just after she approved it: as found, it went.
@@ -296,12 +292,22 @@ describe('once', () => {
     const ts = slack.post(w.channel, { user: w.people.ana, text: 'Left unfinished.', thread: w.review, more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
     await settledAfterRestart(w, id, ts, -30);
     assert.deepEqual(await stateOf(id), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${w.review}/${ts}`) });
-    // Ana wrote "On it." in the thread herself after it was proposed, and minutes before she approved the same text: that's
-    // hers, not what Homing posted, so Homing can't tell.
+    // It looks from what the proposal kept, not from when she approved it: a message there an hour before she approved, and after
+    // it was proposed, is found, as Send looked first that she wrote nothing there herself meanwhile.
+    const kept = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Kept from proposing.' });
+    const early = slack.post(w.channel, { user: w.people.ana, text: 'Kept from proposing.', thread: w.review, more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
+    await settledAfterRestart(w, kept, early, 3_600);
+    assert.deepEqual(await stateOf(kept), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${w.review}/${early}`) });
+    // Ana's own same text from before it was proposed isn't it, so Homing can't tell.
+    const old = slack.post(w.channel, { user: w.people.ana, text: 'Said before.', thread: w.review });
+    const said = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Said before.' });
+    await settledAfterRestart(w, said, old, 60);
+    assert.deepEqual(await stateOf(said), cantTell);
+    // Ana wrote "On it." in the thread herself after it was proposed: pressing Send ends it, and nothing is posted.
     const onIt = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'On it.' });
-    const hers = slack.post(w.channel, { user: w.people.ana, text: 'On it.', thread: w.review });
-    await settledAfterRestart(w, onIt, hers, 5 * 60);
-    assert.deepEqual(await stateOf(onIt), cantTell);
+    slack.post(w.channel, { user: w.people.ana, text: 'On it.', thread: w.review });
+    assert.deepEqual(await refusedOnCard(w, onIt), { failed: true, text: 'You wrote there yourself, so Homing won’t send it.' });
+    assert.equal((await stateOf(onIt)).state, 'taken over');
     assert.equal(posts(), before);
     await w.claude.close();
   });
@@ -337,12 +343,13 @@ describe('once', () => {
     assert.equal((await sendOnCard(w, noTs)).proposal!.send.outcome, 'sent');
     const [found] = anasIn(w, w.channel).filter((raw) => raw.text === 'Without a ts.');
     assert.deepEqual(await stateOf(noTs), { state: 'approved', outcome: 'sent', result: w.ref(`${w.channel}/${w.review}/${found.ts}`) });
-    assert.equal(slack.asked['conversations.replies'], looked + 2);
+    // Opening the card looks, Send looks and checks, and after no answer, looks for it once.
+    assert.equal(slack.asked['conversations.replies'], looked + 4);
     assert.equal(posts(), before + 2);
     await w.claude.close();
   });
 
-  test('Slack not answering at the token check or the read before the post leaves the message waiting, posts nothing, and Send later sends it once', async () => {
+  test('Slack not answering at the token check or the look before the post leaves the message waiting, posts nothing, and Send later sends it once', async () => {
     const w = await world();
     const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Once Slack is back.' });
     const before = posts();
@@ -352,12 +359,14 @@ describe('once', () => {
     const checks = slack.asked['auth.test'] ?? 0;
     slack.outage(w.workspace);
     assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
-    assert.equal(slack.asked['auth.test'], checks + 1);
+    // Opening the card asked for the token to look, and so did Send.
+    assert.equal(slack.asked['auth.test'], checks + 2);
     // The token works, and Slack is down for the read before the post.
     await admin`update credentials set access_expires_at = now() + interval '1 day' where connection_id = ${w.connection}`;
     const reads = slack.asked['conversations.replies'] ?? 0;
     assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
-    assert.equal(slack.asked['conversations.replies'], reads + 1);
+    // Opening the card looked, and so did Send, which went no further.
+    assert.equal(slack.asked['conversations.replies'], reads + 2);
     slack.outage(w.workspace, 0);
     assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
     assert.equal(posts(), before);
@@ -436,8 +445,10 @@ test('an archived channel, one Ana left, a locked thread, a workspace that forbi
 
 test('Slack asking Homing to wait is a refusal: one post a second in a channel', async () => {
   const w = await world();
-  const [first, second] = [await proposed(w, { to: 'acme-launch', text: 'One.' }), await proposed(w, { to: 'acme-launch', text: 'Two.' })];
+  // The second is proposed once the first went, since what Ana sends there ends what waits for the channel.
+  const first = await proposed(w, { to: 'acme-launch', text: 'One.' });
   assert.equal((await sendOnCard(w, first)).proposal!.send.outcome, 'sent');
+  const second = await proposed(w, { to: 'acme-launch', text: 'Two.' });
   const sent = await sendOnCard(w, second);
   assert.deepEqual([sent.proposal!.send.outcome, sent.proposal!.send.problem], ['refused', 'Slack asked Homing to wait before posting more, so it wasn’t posted']);
   assert.deepEqual(anasIn(w, w.channel).map((raw) => raw.text), ['One.']);
@@ -467,8 +478,8 @@ test('a name that differs by a hidden character, two that look the same, and a c
   });
   // A channel by name, with or without its #, is found.
   assert.ok(proposalIn((await w.claude.send({ to: '#acme-launch', text: 'Hi.' })).text));
-  // Only the list of her channels was asked, and the one found: no messages.
-  assert.equal(slack.asked['conversations.history'] ?? 0, asked['conversations.history'] ?? 0);
+  // Only the list of her channels was asked, and the one found, with the newest message there, by its ts.
+  assert.equal(slack.asked['conversations.history'] ?? 0, (asked['conversations.history'] ?? 0) + 1);
   assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 1);
   await w.claude.close();
 });
@@ -560,15 +571,6 @@ async function waitsOnlyToBeDeclined(w: World, id: string, said: string) {
   assert.equal(posts(), asked);
 }
 
-test('the message it answers removed before Ana presses Send: it waits only to be declined, and nothing is posted', async () => {
-  const w = await world();
-  const lone = slack.post(w.channel, { user: w.people.cara, text: 'A lone question?' });
-  const id = await proposed(w, { to: w.ref(`${w.channel}/${lone}`), text: 'An answer to it.' });
-  slack.remove(w.channel, lone);
-  await waitsOnlyToBeDeclined(w, id, 'When you pressed Send, the message it answers was gone from Slack, so nothing was sent.');
-  await w.claude.close();
-});
-
 test('Ana leaving the private channel before she presses Send: it waits only to be declined, and nothing is posted, even once she joins again', async () => {
   const w = await world();
   const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'After leaving.' });
@@ -658,4 +660,351 @@ describe('asked in the conversation', () => {
       await w.claude.close();
     });
   }
+});
+
+// Issue #192, piece two, PR 3: a message waits a day, and ends sooner, by itself, when Ana writes there
+// herself or the message it answers is changed or deleted. What others wrote there since is said, and
+// ends nothing.
+describe('waiting a day, and ending once Ana answered', () => {
+  /** What Homing tells the user, and her assistant, once she wrote there herself. */
+  const wrote = 'You wrote there yourself, so Homing won’t send it.';
+  const wroteTold = "that the user wrote there themselves since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.";
+  /** And once the message it answers changed or went. */
+  const changed = 'The message it answers was changed or deleted, so Homing won’t send it.';
+  const changedTold = "that the message it answers was changed or deleted since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.";
+
+  /** The proposal's state, and what became of it once taken over. */
+  const endedAs = async (id: string) => (await admin<{ state: string; draft: string | null; outcome: string | null }[]>`select state, draft, outcome from proposals where id = ${id}`)[0];
+
+  test('Ana answers Cara in Slack herself, and her card, Home, context and read each end the reply that waits, saying she wrote there, and Send does nothing', async () => {
+    const w = await world();
+    const before = posts();
+    const ended: string[] = [];
+    for (const where of ['card', 'Home', 'context', 'read'] as const) {
+      const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: `Thanks Cara, from ${where}.` });
+      slack.post(w.channel, { user: w.people.ana, text: 'Works for me, see you on the 19th.', thread: w.review });
+      if (where === 'card') {
+        const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+        assert.deepEqual([card.state, card.send.draft, card.send.since], ['taken over', 'sent', undefined]);
+      } else if (where === 'Home') {
+        assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
+      } else if (where === 'context') {
+        const context = (await w.claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
+        assert.ok(context.includes(`(proposal:${id}): Homing found on `) && context.includes(wroteTold), context);
+        assert.ok(!context.includes(`from ${where}."`), context);
+      } else {
+        const read = (await w.claude.call('read', { ref: `proposal:${id}` })).text;
+        assert.match(read, new RegExp(`Homing found on [^.]+ ${wroteTold.replace(/[.']/g, (c) => `\\${c}`)}`));
+      }
+      assert.deepEqual(await endedAs(id), { state: 'taken over', draft: 'sent', outcome: null }, where);
+      ended.push(id);
+    }
+    // With the card open from before she wrote, Send looks first, ends it and posts nothing.
+    const open = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara, from Send.' });
+    const { shown } = (await w.claude.card('approval', { proposal: open })).proposal!.send;
+    slack.post(w.channel, { user: w.people.ana, text: 'On it myself.', thread: w.review });
+    assert.deepEqual(await w.claude.card('decide', { proposal: open, approve: true, shown }).then(({ failed, text }) => ({ failed, text })), { failed: true, text: wrote });
+    assert.deepEqual(await endedAs(open), { state: 'taken over', draft: 'sent', outcome: null });
+    // Send does nothing, and the page says why, without buttons to press.
+    for (const id of ended) {
+      assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: wrote });
+      const page = (await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal;
+      assert.deepEqual([page.state, page.send.draft], ['taken over', 'sent']);
+    }
+    assert.equal(posts(), before);
+    await w.claude.close();
+  });
+
+  test('Cara changing or deleting the message it answers ends it, and Ben writing in the thread doesn’t: the card, read and context say how many wrote since, and Send still sends', async () => {
+    const w = await world();
+    const before = posts();
+    // Ben writes in the thread: it waits, and says so.
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara.' });
+    const bens = slack.post(w.channel, { user: w.people.ben, text: 'I’ll book the room.', thread: w.review });
+    const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+    assert.deepEqual([card.state, card.send.since], ['open', { count: 1, more: false, latest: { by: { name: 'Ben Moe', address: null }, at: new Date(secondsOf(bens) * 1000).toISOString() } }]);
+    const since = `1 new message there since, the latest from "Ben Moe" at ${at(bens)}.`;
+    const read = (await w.claude.call('read', { ref: `proposal:${id}` })).text;
+    assert.ok(read.includes(`Nothing has been posted. ${since}`), read);
+    const context = (await w.claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
+    assert.ok(context.includes(`Claude wants to send a message in "acme-launch", "Thanks Cara."; ${since.slice(0, -1)}`), context);
+    // A second one from Ben counts as two, the latest his.
+    await aSecond();
+    slack.post(w.channel, { user: w.people.ben, text: 'Done.', thread: w.review });
+    assert.equal((await w.claude.card('approval', { proposal: id })).proposal!.send.since.count, 2);
+    // It still sends, once.
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.equal(posts(), before + 1);
+
+    // Cara changes what her message says: a reply to it that waits ends.
+    const edited = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Before Cara changed it.' });
+    slack.edit(w.channel, w.review, 'Review moved to 20 December.');
+    assert.deepEqual(await refusedOnCard(w, edited), { failed: true, text: changed });
+    assert.deepEqual(await endedAs(edited), { state: 'taken over', draft: 'kept', outcome: null });
+    const told = (await w.claude.call('read', { ref: `proposal:${edited}` })).text;
+    assert.ok(told.includes(changedTold), told);
+    // A reply Cara deletes, and a message without replies Cara deletes, each end what answers them.
+    const caras = slack.post(w.channel, { user: w.people.cara, text: 'Can someone take notes?', thread: w.review });
+    const toReply = await proposed(w, { to: w.ref(`${w.channel}/${w.review}/${caras}`), text: 'I will.' });
+    const lone = slack.post(w.channel, { user: w.people.cara, text: 'A lone question?' });
+    const toLone = await proposed(w, { to: w.ref(`${w.channel}/${lone}`), text: 'An answer to it.' });
+    slack.remove(w.channel, caras);
+    slack.remove(w.channel, lone);
+    for (const gone of [toReply, toLone]) {
+      const page = (await w.ana.browser.json(`/api/proposals/${gone}`)).body.proposal;
+      assert.deepEqual([page.state, page.send.draft], ['taken over', 'gone']);
+      assert.deepEqual(await refusedOnCard(w, gone), { failed: true, text: changed });
+    }
+    // Cara's first message, began a thread and since deleted, leaves a placeholder: what answers it ends too.
+    const placeholder = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Under a deleted one.' });
+    slack.remove(w.channel, w.review);
+    assert.deepEqual(await refusedOnCard(w, placeholder), { failed: true, text: changed });
+    assert.equal(posts(), before + 1);
+    await w.claude.close();
+  });
+
+  test('Ana writing in another thread ends nothing; for a channel by its name, only Ana writing outside threads ends it', async () => {
+    const w = await world();
+    const other = slack.post(w.channel, { user: w.people.ben, text: 'Another topic.' });
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'In Cara’s thread.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'In Ben’s thread.', thread: other });
+    slack.post(w.channel, { user: w.people.ana, text: 'In the channel itself.' });
+    const named = await proposed(w, { to: 'acme-launch', text: 'In the channel.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'In Ben’s thread, also sent to the channel.', thread: other, broadcast: true });
+    slack.post(w.channel, { user: w.people.ana, text: 'Again in Ben’s thread.', thread: other });
+    for (const one of [id, named]) assert.equal((await w.claude.card('approval', { proposal: one })).proposal!.state, 'open');
+    assert.equal((await w.ana.browser.json('/api/waiting')).body.waiting.length, 2);
+    // Ana writes in the channel outside threads: the one for the channel ends, and the one for Cara's thread sends.
+    slack.post(w.channel, { user: w.people.ana, text: 'Hello all.' });
+    assert.deepEqual(await refusedOnCard(w, named), { failed: true, text: wrote });
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    await w.claude.close();
+  });
+
+  test('one Ana forgets waits a day, then is gone from Home, and context tells Claude it expired; anything else waits 7 days', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Forgotten.' });
+    const [{ waits }] = await admin<{ waits: string }[]>`select (expires_at - created_at)::text as waits from proposals where id = ${id}`;
+    assert.match(waits, /^(1 day|24:00:0\d|23:59:59)/);
+    // The card says when, which it's given as the proposal has it.
+    const [{ expires }] = await admin<{ expires: Date }[]>`select expires_at as expires from proposals where id = ${id}`;
+    assert.equal(new Date((await w.claude.card('approval', { proposal: id })).proposal!.expiresAt).getTime(), expires.getTime());
+    // A day later.
+    await admin`update proposals set created_at = created_at - interval '1 day', expires_at = expires_at - interval '1 day' where id = ${id}`;
+    assert.deepEqual((await w.ana.browser.json('/api/waiting')).body.waiting, []);
+    const context = (await w.claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
+    assert.match(context, new RegExp(`\\(proposal:${id}\\): Nobody decided it before [^,]+, so it expired and nothing changed\\. Nothing was posted\\.`));
+    assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: 'This expired, so nothing was sent.' });
+    assert.equal((await w.claude.card('approval', { proposal: id })).proposal!.state, 'expired');
+
+    // Only a send waits less than 7 days, and nothing waits longer; left out, it's 7 days.
+    const claude = { person: w.ana.id, agent: 'Claude' };
+    const insert = (action: string, expires: string | null) =>
+      as(claude, (s) => s.tx<{ waits: string }[]>`
+        insert into proposals (space_id, private_to, action, place_id, change, expires_at)
+        values (${w.acme}, ${w.ana.id}, ${action}, ${action === 'send' ? w.place : null}, '{"kind":"preference","text":"Short."}', ${expires === null ? null : s.tx`clock_timestamp() + ${expires}::interval`})
+        returning (expires_at - created_at)::text as waits
+      `);
+    assert.match((await insert('send', null))[0].waits, /^7 days/);
+    assert.match((await insert('add rule', null))[0].waits, /^7 days/);
+    assert.match((await insert('send', '1 hour'))[0].waits, /^01:00:0/);
+    await assert.rejects(insert('add rule', '1 day'), { message: 'only a send waits less, and never more than 7 days' });
+    await assert.rejects(insert('send', '8 days'), { message: 'only a send waits less, and never more than 7 days' });
+    await assert.rejects(insert('send', '-1 minute'), { message: 'only a send waits less, and never more than 7 days' });
+    await w.claude.close();
+  });
+
+  test('only Homing, for Ana, ends one: never her assistant, Cara, or one that no longer waits', async () => {
+    const w = await world();
+    const open = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Waits.' });
+    const takeOver = (principal: Parameters<typeof as>[0], id: string) => as(principal, (s) => s.tx`update proposals set state = 'taken over', draft = 'sent' where id = ${id}`);
+    await assert.rejects(takeOver({ person: w.ana.id, agent: 'Claude' }, open), { message: 'only Homing, for the person it\'s for, ends a send they took over' });
+    assert.equal((await takeOver({ person: w.cara.id }, open)).count, 0);
+    assert.equal((await endedAs(open)).state, 'open');
+    // Approved and sending, sent, declined, withdrawn and expired: none ends so.
+    const sending = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Sending.' });
+    await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${sending}`);
+    const sent = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Sent.' });
+    assert.equal((await sendOnCard(w, sent)).proposal!.send.outcome, 'sent');
+    const declined = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Declined.' });
+    await as({ ...w.ana, direct: true }, (s) => s.tx`update proposals set state = 'rejected' where id = ${declined}`);
+    const withdrawn = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Withdrawn.' });
+    await w.claude.call('act', { action: 'proposal.withdraw', input: { proposal: `proposal:${withdrawn}` } });
+    const expired = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Expired.' });
+    await admin`update proposals set expires_at = now() - interval '1 minute' where id = ${expired}`;
+    for (const id of [sending, sent, declined, withdrawn, expired]) {
+      await assert.rejects(takeOver({ person: w.ana.id }, id), { message: 'only a send that waits is taken over, with what became of it' }, id);
+    }
+    // Homing, for her, does: once she wrote there.
+    slack.post(w.channel, { user: w.people.ana, text: 'Done myself.', thread: w.review });
+    assert.deepEqual(await refusedOnCard(w, open), { failed: true, text: wrote });
+    await w.claude.close();
+  });
+
+  test('a slow Slack costs the card 3 seconds and ends nothing; with Slack down, Send sends nothing', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Slowly.' });
+    slack.post(w.channel, { user: w.people.ben, text: 'Meanwhile.', thread: w.review });
+    slack.delay = 6_000;
+    const started = performance.now();
+    const card = (await w.claude.card('approval', { proposal: id })).proposal!;
+    const took = performance.now() - started;
+    assert.ok(took >= 2_900 && took < 5_500, `${took} ms`);
+    assert.deepEqual([card.state, card.send.since], ['open', undefined]);
+    // The look goes on, and ends nothing once it's done.
+    await new Promise((resolve) => setTimeout(resolve, 3_500));
+    slack.delay = 0;
+    assert.equal((await endedAs(id)).state, 'open');
+    // Slack down: Send sends nothing, and it still waits.
+    slack.outage(w.workspace);
+    const before = posts();
+    assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: 'Slack didn’t answer, so nothing was sent. Try again in a moment.' });
+    slack.outage(w.workspace, 0);
+    assert.equal(posts(), before);
+    assert.deepEqual(await stateOf(id), { state: 'open', outcome: null, result: null });
+    await w.claude.close();
+  });
+
+  test('Ana writing between the message it answers and the proposal ends nothing, and writing after it does, in a direct message and in answer to a reply', async () => {
+    const w = await world();
+    const dm = slack.direct(w.people.ana, w.people.cara);
+    const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
+    const caras = slack.post(w.channel, { user: w.people.cara, text: 'Can someone take notes?', thread: w.review });
+    const where = [w.ref(`${dm}/${asked}`), w.ref(`${w.channel}/${w.review}/${caras}`)];
+    // Ana wrote there after the message it answers, before it was proposed.
+    slack.post(dm, { user: w.people.ana, text: 'Let me check.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Let me check.', thread: w.review });
+    const ids = [await proposed(w, { to: where[0], text: 'Friday works.' }), await proposed(w, { to: where[1], text: 'I will.' })];
+    const stateOnCard = async (id: string) => (await w.claude.card('approval', { proposal: id })).proposal!.state;
+    assert.deepEqual([await stateOnCard(ids[0]), await stateOnCard(ids[1])], ['open', 'open']);
+    // Ana writes there after it was proposed: each ends.
+    slack.post(dm, { user: w.people.ana, text: 'Yes, Friday.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'Taking them.', thread: w.review });
+    assert.deepEqual([await stateOnCard(ids[0]), await stateOnCard(ids[1])], ['taken over', 'taken over']);
+    for (const id of ids) assert.equal((await endedAs(id)).draft, 'sent');
+    await w.claude.close();
+  });
+
+  test('in a thread longer than a page, Ana answering a reply ends it, and Send reads on to her own message', async () => {
+    const w = await world();
+    const before = posts();
+    // In answer to Cara's reply, with 105 more after it: the look asks again from where it was proposed, and finds Ana's.
+    const caras = slack.post(w.channel, { user: w.people.cara, text: 'Can someone take notes?', thread: w.review });
+    for (let n = 0; n < 105; n++) slack.post(w.channel, { user: w.people.ben, text: `Chatter ${n}.`, thread: w.review });
+    const toReply = await proposed(w, { to: w.ref(`${w.channel}/${w.review}/${caras}`), text: 'I will take notes.' });
+    slack.post(w.channel, { user: w.people.ana, text: 'I can take the notes.', thread: w.review });
+    assert.deepEqual([(await w.claude.card('approval', { proposal: toReply })).proposal!.state, (await endedAs(toReply)).draft], ['taken over', 'sent']);
+    assert.deepEqual(await refusedOnCard(w, toReply), { failed: true, text: wrote });
+
+    // 100 replies by Ben, then Ana's: the card says more than a page came, and Send reads on, finds hers, and ends it.
+    const inThread = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks Cara.' });
+    for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Reply ${n}.`, thread: w.review });
+    slack.post(w.channel, { user: w.people.ana, text: 'Works for me.', thread: w.review });
+    const card = (await w.claude.card('approval', { proposal: inThread })).proposal!;
+    assert.deepEqual([card.state, card.send.since.count, card.send.since.more], ['open', 99, true]);
+    const context = (await w.claude.call('context', { request: 'Answer Cara', space: `space:${w.acme}` })).text;
+    assert.ok(context.includes('"Thanks Cara."; More than 99 new messages there since, the latest from "Ben Moe" at '), context);
+    assert.deepEqual(await refusedOnCard(w, inThread), { failed: true, text: wrote });
+    assert.deepEqual(await endedAs(inThread), { state: 'taken over', draft: 'sent', outcome: null });
+    assert.equal(posts(), before);
+    await w.claude.close();
+  });
+
+  // Slack doesn't say in which order history pages from oldest: newest first, as the stand-in has it, or forward from there.
+  for (const forward of [false, true]) {
+    const order = forward ? 'history paging forward from where it was proposed' : 'history newest first';
+    test(`in the channel by its name, more than a page since: Send reads on to Ana's own message, or, past five pages, sends nothing (${order})`, async () => {
+      const w = await world();
+      slack.historyForward = forward;
+      try {
+        const before = posts();
+        // Ben, then Cara: the latest is Cara's, by when it was written, wherever it is on the page.
+        const latest = await proposed(w, { to: 'acme-launch', text: 'Who is first?' });
+        slack.post(w.channel, { user: w.people.ben, text: 'Me.' });
+        slack.post(w.channel, { user: w.people.cara, text: 'Then me.' });
+        const since = (await w.claude.card('approval', { proposal: latest })).proposal!.send.since;
+        assert.deepEqual([since.count, since.more, since.latest.by.name], [2, false, 'Cara Lund']);
+
+        // 100 others, then Ana, then 100 others: whichever page comes first, the card says more, and Send reads on to hers.
+        const inChannel = await proposed(w, { to: 'acme-launch', text: 'Launch is on Friday.' });
+        for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert ${n}.` });
+        slack.post(w.channel, { user: w.people.ana, text: 'Launch is Friday, folks.' });
+        for (let n = 0; n < 100; n++) slack.post(w.channel, { user: w.people.ben, text: `Alert again ${n}.` });
+        const card = (await w.claude.card('approval', { proposal: inChannel })).proposal!;
+        assert.deepEqual([card.state, card.send.since.count, card.send.since.more], ['open', 100, true]);
+        assert.deepEqual(await refusedOnCard(w, inChannel), { failed: true, text: wrote });
+        assert.deepEqual(await endedAs(inChannel), { state: 'taken over', draft: 'sent', outcome: null });
+
+        // 600 since: past five pages, nothing is sent, and it waits only to be declined, which Claude is told.
+        const tooMuch = await proposed(w, { to: 'acme-launch', text: 'Lost in the noise.' });
+        for (let n = 0; n < 600; n++) slack.post(w.channel, { user: w.people.ben, text: `Noise ${n}.` });
+        const said = 'So much was written there since that Homing couldn’t check whether you answered yourself, so nothing was sent.';
+        assert.deepEqual(await refusedOnCard(w, tooMuch), { failed: true, text: said });
+        assert.deepEqual(await stateOf(tooMuch), { state: 'open', outcome: null, result: said });
+        const page = (await w.ana.browser.json(`/api/proposals/${tooMuch}`)).body.proposal;
+        assert.equal(page.send.problem, said);
+        const read = (await w.claude.call('read', { ref: `proposal:${tooMuch}` })).text;
+        assert.ok(read.includes(`It can't be sent: ${said}`) && read.includes('If the user still wants it sent, propose it again.'), read);
+        assert.equal(posts(), before);
+      } finally {
+        slack.historyForward = false;
+      }
+      await w.claude.close();
+    });
+
+    test(`in a direct message, the message it answers is checked by itself however far back, and more since than a page still says so, and Send reads on and sends once (${order})`, async () => {
+      const w = await world();
+      slack.historyForward = forward;
+      try {
+        const dm = slack.direct(w.people.ana, w.people.cara);
+        const asked = slack.post(dm, { user: w.people.cara, text: 'Lunch on Friday?' });
+        const dinner = slack.post(dm, { user: w.people.cara, text: 'Dinner too?' });
+        // More than five pages after the messages it answers, before it was proposed.
+        for (let n = 0; n < 520; n++) slack.post(dm, { user: w.people.cara, text: `Chatter ${n}.` });
+        const toSend = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday works.' });
+        const edited = await proposed(w, { to: w.ref(`${dm}/${dinner}`), text: 'Dinner works too.' });
+        for (let n = 0; n < 101; n++) slack.post(dm, { user: w.people.cara, text: `Hello ${n}?` });
+        const card = (await w.claude.card('approval', { proposal: toSend })).proposal!;
+        assert.deepEqual([card.state, card.send.since.count, card.send.since.more, card.send.since.latest.by.name], ['open', 100, true, 'Cara Lund']);
+        // Cara changes the message one answers, 600 messages back: that one ends, and the other doesn't.
+        slack.edit(dm, dinner, 'Dinner on Saturday?');
+        assert.deepEqual(await refusedOnCard(w, edited), { failed: true, text: changed });
+        assert.deepEqual(await endedAs(edited), { state: 'taken over', draft: 'kept', outcome: null });
+        const before = posts();
+        assert.equal((await sendOnCard(w, toSend)).proposal!.send.outcome, 'sent');
+        assert.equal(posts(), before + 1);
+        // Ana answers herself, with more than five pages after the message it answers.
+        const answered = await proposed(w, { to: w.ref(`${dm}/${asked}`), text: 'Friday it is.' });
+        slack.post(dm, { user: w.people.ana, text: 'Yes, Friday works for me.' });
+        assert.equal((await w.claude.card('approval', { proposal: answered })).proposal!.state, 'taken over');
+        assert.deepEqual(await endedAs(answered), { state: 'taken over', draft: 'sent', outcome: null });
+        assert.equal(posts(), before + 1);
+      } finally {
+        slack.historyForward = false;
+      }
+      await w.claude.close();
+    });
+  }
+
+  test('an app’s name in what others wrote since is on one line, and cut as reading cuts it', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'Thanks.' });
+    slack.post(w.channel, { text: 'Deploy done', thread: w.review, more: { subtype: 'bot_message', bot_id: 'B0X', username: 'Deploy\n bot '.repeat(40) } });
+    const { by } = (await w.claude.card('approval', { proposal: id })).proposal!.send.since.latest;
+    assert.equal(Array.from(by.name as string).length, 100);
+    assert.ok(!(by.name as string).includes('\n') && by.app, by.name);
+    await w.claude.close();
+  });
+
+  test('a message proposed before Homing kept where it stood can’t be sent, and says to write it again', async () => {
+    const w = await world();
+    const id = await proposed(w, { to: w.ref(`${w.channel}/${w.review}`), text: 'From before.' });
+    await admin`update proposals set change = change #- '{message,newest}' where id = ${id}`;
+    const said = 'Homing can’t check this message any more, so it won’t send it. Ask your assistant to write it again.';
+    const asked = { ...slack.asked };
+    assert.deepEqual(await refusedOnCard(w, id), { failed: true, text: said });
+    assert.deepEqual(slack.asked, asked);
+    assert.equal(posts(), asked['chat.postMessage'] ?? 0);
+    await w.claude.close();
+  });
 });

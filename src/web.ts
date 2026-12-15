@@ -224,7 +224,8 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const missing = { message: 'There’s nothing for you to decide here.' };
 
     if (req.method === 'GET') {
-      // A send is settled first, as it ended: an email the person took over in Outlook ends, one left unsettled is settled by checking,
+      // A send is settled first, as it ended: what the person took over ends, such as an email changed in Outlook or a message they
+      // answered themselves, one left unsettled is settled by checking,
       // never by sending, and one that won't go leaves no draft.
       await lookAtSend(app, person, id);
       await settleSend(app, person, id).catch((error: unknown) => console.error(error));

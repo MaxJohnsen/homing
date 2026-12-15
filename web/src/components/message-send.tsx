@@ -1,17 +1,18 @@
 import { cn } from 'cn';
 import { Fragment, type ReactNode } from 'react';
 import type { SendView } from '@/components/proposal';
-import { personOf, type ChatPerson } from '@/lib/chat';
+import { expiresSaid, personOf, sinceSaid, type ChatPerson } from '@/lib/chat';
 import type { MessageSendData } from '@/lib/proposals';
 
 const when = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 /**
  * A message waiting for you to send it: who wrote it as what, where it goes, the message it answers,
- * and exactly what it says, then that it isn't in the chat until you send it. One that can't go any
- * more says why, and can only be declined.
+ * and exactly what it says, then what others wrote there since, if Homing found any, and that it
+ * isn't in the chat until you send it, and when it expires, in your own time zone. One that can't go
+ * any more says why, and can only be declined.
  */
-function MessageSendDetails({ send, assistant }: { send: MessageSendData; assistant: string }) {
+function MessageSendDetails({ send, assistant, expiresAt }: { send: MessageSendData; assistant: string; expiresAt?: string }) {
   return (
     <>
       <p className="text-base">{assistant} wrote it for you as {send.answers ? 'a reply' : 'a new message'}.</p>
@@ -19,9 +20,24 @@ function MessageSendDetails({ send, assistant }: { send: MessageSendData; assist
       {send.problem ? (
         <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
       ) : (
-        <p className="text-sm text-muted-foreground">It isn’t in <bdi>{send.app}</bdi> until you send it.</p>
+        <div className="flex flex-col gap-2">
+          {send.since && <Since since={send.since} />}
+          <p className="text-sm text-muted-foreground">
+            It isn’t in <bdi>{send.app}</bdi> until you send it.{expiresAt && ` It expires ${expiresSaid(new Date(expiresAt))}.`}
+          </p>
+        </div>
       )}
     </>
+  );
+}
+
+/** What others wrote where it goes since it was proposed, the newest by name, isolated, and when, in your own time zone. Nothing it holds back. */
+function Since({ since }: { since: NonNullable<MessageSendData['since']> }) {
+  const { many, latest, at } = sinceSaid(since);
+  return (
+    <p className="text-base">
+      {many}, the latest from <bdi>{latest}</bdi> {at}.
+    </p>
   );
 }
 

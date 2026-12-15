@@ -9,15 +9,16 @@
 // whether it went, it looks once, and a send left unsettled is settled later
 // the same way, never by sending. A send that ends without going leaves no
 // draft of Homing's behind, and a draft the person took over in the system's
-// own app ends, left to them. What's said of what waits is its kind's own, in
-// the words outgoingOf gives, so nothing here names a system.
+// own app ends, left to them, as does a message they answered there themselves.
+// What's said of what waits is its kind's own, in the words outgoingOf gives,
+// so nothing here names a system.
 
 import postgres from 'postgres';
 import { ConnectionUnusable, kindOf, timeLimit, Unanswered, type Broker } from './connections.ts';
-import type { Access, Sends, Sent, Taken } from './connectors.ts';
+import type { Access, Sends, Sent, Since, Taken } from './connectors.ts';
 import { withPrincipal } from './db.ts';
 import { asOwner, grants, placeById, problemOf, referenceTo, type Place, type Problem } from './places.ts';
-import { cantSend, missingPlainly, outgoingOf, readProposal, Undecidable, type Held, type Proposal, type ProposalView } from './proposals.ts';
+import { cantSend, keepSince, missingPlainly, outgoingOf, readProposal, Undecidable, type Held, type Proposal, type ProposalView } from './proposals.ts';
 import { accessibleSpaces } from './spaces.ts';
 
 /** How long checking what waits may take, and sending it. */
@@ -113,8 +114,9 @@ const unanswered = (error: unknown): never => {
 /**
  * Approves sending what a send proposal holds, as the person, from its card or its page, and sends it
  * (spec §6). First, outside any transaction, Homing checks it can send from the place, and that it can
- * still go as it was shown: a draft the person took over in the system's own app since, sent,
- * changed, deleted or moved there, is never sent, and its proposal ends so; one Homing can't check,
+ * still go as it was shown: what the person took over since, such as a draft they sent, changed,
+ * deleted or moved in the system's own app, or a message they answered there themselves, is never
+ * sent, and its proposal ends so; one Homing can't check,
  * an event changed or gone, or an invitation whose start passed, is never sent either, and the
  * proposal stays open, saying why, to be declined. Then, in one transaction, the person's decision,
  * exactly as shown, marks it approved and sending. Then Homing sends it once, outside any
@@ -138,21 +140,19 @@ export async function approveSend(
   if (cant) throw new Undecidable('changed', cant);
   if (decision.shown !== found.held.shown) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
 
+  // Looked at first, so what its owner took over since, such as a draft they sent or a message they wrote there themselves, never goes.
   if (takesOver(broker, found.place)) {
     // A look of its own, never one under way, which may have looked before the person last changed it.
-    const taken = await lookOnce(broker, person, found).catch(unanswered);
-    if (typeof taken === 'object') throw new Undecidable('changed', taken.problem);
+    const taken = await lookOnce(broker, person, found, true).catch(unanswered);
+    if (typeof taken === 'object' && 'problem' in taken) throw new Undecidable('changed', taken.problem);
+    if (typeof taken === 'object' && 'cant' in taken) await onlyToDecline(broker, person, proposalId, taken.cant);
     if (taken === 'missing') throw new Undecidable('changed', `${found.words.missing ?? missingPlainly} Nothing was sent.`);
-    if (taken) throw new Undecidable('decided', found.words.taken?.[taken] ?? takenPlainly);
-  } else {
+    if (typeof taken === 'string') throw new Undecidable('decided', found.words.taken?.[taken] ?? takenPlainly);
+  }
+  if (kindOf(broker.connectors.get(found.place.connector), found.place.kind)?.sends?.check) {
     const why = await looking(broker, person, found.place, async (sends, access) => sends.check?.(access, found.held, found.agent ?? 'your assistant'));
     if (typeof why === 'object') throw new Undecidable('changed', why.problem);
-    if (why) {
-      await withPrincipal(broker.sql, { person }, (s) => s.tx`
-        update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
-      `);
-      throw new Undecidable('changed', why);
-    }
+    if (why) await onlyToDecline(broker, person, proposalId, why);
   }
 
   const approved = await withPrincipal(broker.sql, { person, direct: true }, async (s) => {
@@ -168,6 +168,14 @@ export async function approveSend(
 
   await record(broker, person, proposalId, await send(broker, person, found, approved));
   return withPrincipal(broker.sql, { person }, (s) => readProposal(s, proposalId));
+}
+
+/** Records why what waits can't go, found as its owner pressed Send, so it waits only to be declined and is never checked again, and says it. */
+async function onlyToDecline(broker: Broker, person: string, proposalId: string, why: string): Promise<never> {
+  await withPrincipal(broker.sql, { person }, (s) => s.tx`
+    update proposals set result = ${why} where id = ${proposalId}::uuid and state = 'open' and outcome is null and result is null
+  `);
+  throw new Undecidable('changed', why);
 }
 
 /**
@@ -230,13 +238,17 @@ export async function settleSend(broker: Broker, person: string, proposalId: str
   if (ended) await record(broker, person, proposalId, ended);
 }
 
-/** Whether what waits in a place is a draft its owner can take over in the system's own app, such as an email. */
+/** Whether its owner can take over what waits in a place, such as an email's draft in the system's own app, or a message they answer there themselves. */
 function takesOver(broker: Broker, place: Place): boolean {
   return Boolean(kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.taken);
 }
 
-/** What a look found: how the person took the draft over, that it's missing for now, or nothing, or why Homing couldn't look. */
-type Seen = Taken | 'missing' | undefined | { problem: string };
+/**
+ * What a look found: how the person took it over, that its draft is missing for now, what others wrote
+ * where it goes since, or nothing; why it can't go, found as the person pressed Send; or why Homing
+ * couldn't look.
+ */
+type Seen = Taken | 'missing' | { since: Since } | { cant: string } | undefined | { problem: string };
 
 /** How long a draft may be missing before Homing ends its send as deleted or moved: longer than sending one takes. */
 const missingFor = '10 minutes';
@@ -244,19 +256,26 @@ const missingFor = '10 minutes';
 const recordWait = 2_000;
 
 /**
- * Looks once whether the person took over in the system's own app the draft a send proposal holds,
- * while it waits, and if so ends it so, recording what Homing found: sent from there or on its way,
- * changed there, or deleted or moved out of where drafts wait. Homing only looks, as the person, with
+ * Looks once whether the person took over what a send proposal holds, while it waits, and if so ends
+ * it so, recording what Homing found, in its kind's terms: for a draft, sent from the system's own app
+ * or on its way, changed there, or deleted or moved out of where drafts wait; for a message, written
+ * there by the person themselves, or the message it answers changed or deleted. What others wrote
+ * where a message goes meanwhile is kept for what shows it, and ends nothing. Homing only looks, as the person, with
  * nothing of the database held meanwhile, and never moves, deletes or sends such a draft. Then,
  * briefly, under the proposal's own lock, which discarding a draft takes too, it reads that the send
  * still waits and records what it found, so a send approved meanwhile is never ended. A draft the
  * system doesn't have, as while it's being sent, ends as deleted or moved only once it's been missing for a while, and
  * until then the proposal says Homing couldn't find it. Ending it is Homing's own record, for the
- * person, never through an assistant. What it found, or { problem } when Homing couldn't look.
+ * person, never through an assistant. Sending, as the person presses Send, the kind may look further,
+ * and say why it can't go, which approving records. What it found, or { problem } when Homing couldn't look.
  */
-async function lookOnce(broker: Broker, person: string, found: Found): Promise<Seen> {
-  const seen = await looking(broker, person, found.place, async (sends, access) => sends.taken?.(access, found.held));
-  if (typeof seen === 'object') return seen;
+async function lookOnce(broker: Broker, person: string, found: Found, sending = false): Promise<Seen> {
+  const looked = await looking(broker, person, found.place, async (sends, access) => sends.taken?.(access, found.held, sending));
+  if (typeof looked === 'object' && 'problem' in looked) return looked;
+  // What others wrote where it goes ends nothing: it's kept for what shows it, while it waits.
+  keepSince(found.id, typeof looked === 'object' && 'since' in looked ? looked.since : undefined);
+  if (typeof looked === 'object' && 'cant' in looked) return looked;
+  const seen = typeof looked === 'object' ? undefined : looked;
   return withPrincipal(broker.sql, { person }, async (s) => {
     await s.tx`select set_config('lock_timeout', ${`${recordWait}ms`}, true), pg_advisory_xact_lock(hashtextextended(${`homing.draft ${found.id}`}, 0))`;
     const [now] = await s.tx<{ state: string; draft: Taken | null; waits: boolean; missing: boolean; longMissing: boolean }[]>`
@@ -312,7 +331,8 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
 export async function lookAtSend(broker: Broker, person: string, proposalId: string): Promise<void> {
   const look = async () => {
     const found = await sendOf(broker, person, proposalId);
-    if (!found || found.state !== 'open' || found.outcome !== null || !found.held.shown || !takesOver(broker, found.place)) return;
+    // One that waits only to be declined, for why Homing found as its owner pressed Send, is never looked at again.
+    if (!found || found.state !== 'open' || found.outcome !== null || found.result !== null || !found.held.shown || !takesOver(broker, found.place)) return;
     await sharedLook(broker, person, found);
   };
   await within(look().catch((error: unknown) => void console.error(error)), lookWait);
@@ -324,7 +344,7 @@ const lookAtOnce = 3;
 
 /**
  * Where what waits for the person is listed, such as Home, the list of what waits, and `context`:
- * whether they took over in the system's own app any of their own drafts that wait to be sent, the newest few,
+ * whether they took over any of their own drafts or messages that wait to be sent, the newest few,
  * which ends those (spec §6). Looks at a few at a time, as the person, sharing any look already
  * under way, and waits at most so long for all of it; the looks go on after that. Never throws, and
  * asks nothing of any system when nothing of the person's waits so.
@@ -334,8 +354,10 @@ export async function lookAtSends(broker: Broker, person: string, wait = lookWai
     const ids = await withPrincipal(broker.sql, { person }, (s) => s.tx<{ id: string }[]>`
       select id from proposals
       where private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)}) and action = 'send' and state = 'open' and expires_at > now()
-        -- Only an email waits as a draft, and one Homing can't check isn't looked at.
-        and outcome is null and change -> 'mail' ? 'shown'
+        -- Only an email's draft and a message are taken over, and one Homing can't check isn't looked at: a message to someone
+        -- the person had no direct message with when it was proposed has no newest, and is.
+        and outcome is null and result is null
+        and (change -> 'mail' ? 'shown' or change -> 'message' ? 'newest' or (change -> 'message' ? 'person' and change #> '{message,conversation}' = 'null'::jsonb))
       order by created_at desc
       limit ${lookMost}
     `);

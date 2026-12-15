@@ -458,7 +458,8 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'waiting': {
-        // Home and the list of what waits: an email the person took over in Outlook ends first, within a few seconds.
+        // Home and the list of what waits: what the person took over ends first, within a few seconds, such as an email they
+        // changed in Outlook, or a message they answered in the chat themselves.
         await lookAtSends(app, person);
         const { waiting, connections } = await read(async (s) => ({ waiting: await waitingFor(s), connections: await connectionsOf(s) }));
         json(res, 200, {
