@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { scopes } from '../src/slack.ts';
-import { askSlack, reading } from './slack-live.ts';
+import { askSlack, postToSlack, reading } from './slack-live.ts';
 import { SlackStandIn } from './slack.ts';
 
 let slack: SlackStandIn;
@@ -44,7 +44,7 @@ test('the live check answers each question, and prints no name, id, word of a me
     'auth.test answers ok: yes',
     'a user token, not a rotating one: yes',
     'the token holds every scope connecting asks for: yes',
-    'the token holds the search scopes: yes; todos:read: yes; anything else: no',
+    'the token holds the search scopes: yes; todos:read: yes; what acting asks for: yes; anything else: no',
     "a ts that isn't there, asked as latest: gives the nearest older message: yes; gives nothing: no",
     "a ts that isn't there, as both bounds: 0 messages",
     'ten quick conversations.history requests: 10 passed, 0 asked to wait',
@@ -72,7 +72,7 @@ test('the live check answers each question, and prints no name, id, word of a me
   assert.deepEqual(reading, scopes);
   const narrow: string[] = [];
   await askSlack(slack.url, slack.tokenFor(ana, scopes), (line) => narrow.push(line));
-  for (const answer of ['the token holds every scope connecting asks for: yes', 'the token holds the search scopes: no; todos:read: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
+  for (const answer of ['the token holds every scope connecting asks for: yes', 'the token holds the search scopes: no; todos:read: no; what acting asks for: no; anything else: no', 'assistant.search.context: not granted', 'todos.list: not granted']) {
     assert.ok(narrow.includes(answer), `${answer}\n\n${narrow.join('\n')}`);
   }
 
@@ -82,4 +82,28 @@ test('the live check answers each question, and prints no name, id, word of a me
   await askSlack(slack.url, token, (line) => revoked.push(line));
   assert.equal(revoked[1], 'auth.test answers ok: no (token_revoked)');
   assert.equal(revoked.length, 3);
+});
+
+test('the live check’s posting part posts only in a channel with nobody else in it, says what Slack stored, and prints no word of it or id', async () => {
+  const workspace = slack.workspace('posting');
+  const [ana, cara] = [slack.person(workspace, 'Ana Berg'), slack.person(workspace, 'Cara Lund')];
+  const token = slack.tokenFor(ana);
+  const shared = slack.channel(workspace, 'shared', [ana, cara]);
+  const lines: string[] = [];
+  await postToSlack(slack.url, token, shared, (line) => lines.push(line));
+  assert.deepEqual(lines, ['the channel has only you in it: no (more_members), so nothing was posted']);
+  assert.deepEqual(slack.messagesIn(shared), []);
+  const alone = slack.channel(workspace, 'alone', [ana]);
+  lines.length = 0;
+  await postToSlack(slack.url, token, alone, (line) => lines.push(line));
+  const said = lines.join('\n');
+  for (const secret of [token, ana.id, alone, workspace.id, 'Shipped', 'example.com', 'A reply']) assert.ok(!said.includes(secret), `it printed ${secret}`);
+  for (const answer of [
+    'the message has user: yes; bot_id: yes; app_id: yes; a subtype: no',
+    '&amp; stored once: yes; a typed mention and <!channel> stay escaped: yes; a typed @channel stays plain: yes',
+    'a bare link is stored as <link>: yes; as <link|link>: no; otherwise: no',
+    'an emoji is stored as a :name:: yes; as it was sent: no',
+    '4,000 characters as sent is one message: yes',
+    "a reply sent with the first message's ts lands in its thread: yes",
+  ]) assert.ok(lines.includes(answer), `${answer}\n\n${said}`);
 });

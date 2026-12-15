@@ -55,7 +55,7 @@ import {
   type Item,
   type Source,
 } from '../src/knowledge.ts';
-import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, proposeMove } from '../src/proposals.ts';
+import { decide, openProposals, proposeSend, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, proposeMove } from '../src/proposals.ts';
 import { approveRun, settleRun } from '../src/running.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks, tasksWaiting } from '../src/tasks.ts';
@@ -2833,5 +2833,106 @@ describe('through what waits', () => {
       assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
       await theirs.close();
     }
+  });
+});
+
+describe('a message to send through a chat', () => {
+  // Ana let Homing act for her in Slack, and her assistant writes a reply to Cara's message in
+  // acme-launch, which waits for Ana, and then she sends it. Cara, in Acme and in the same channel,
+  // with her own Slack connected in Acme, and Ben, at Beta, see nothing of it before, meanwhile or
+  // after, through their assistants, the app or the database, and nobody but Ana sends it.
+  let slack: SlackStandIn;
+  let homing: Homing;
+  let ana: Member, cara: Member, ben: Member;
+  let acme: string, beta: string;
+  let anas: { connection: string; place: string };
+  let channel: string, review: string;
+
+  /** Someone sets up Slack for the workspace in a space and connects their account, letting Homing act for them if told. */
+  const connectSlack = async (who: Member, space: string, person: SlackPerson, act: boolean) => {
+    const { url } = await setUpSlack(slack, who.browser, space, person.workspace);
+    const back = new URL(slack.signIn(url, person));
+    assert.equal((await who.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
+      select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack' and c.revoked_at is null
+    `;
+    if (act) {
+      const started = await startConnecting(who, 'slack', space, { again: connection, act: true });
+      const again = new URL(slack.signIn(started.body.url as string, person));
+      assert.equal((await who.browser.fetch(again.pathname + again.search)).headers.get('location'), `/connections/${connection}?connection=connected`);
+    }
+    return { connection, place };
+  };
+
+  before(async () => {
+    slack = await new SlackStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slackSite: slack.url, cardClients: [assistants.claude.client_id], ...testAssistants });
+    [ana, cara, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara'), await member(homing.url, 'Ben')];
+    acme = await as({ ...ana, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+    await as({ ...ana, direct: true }, (s) => addMember(s, acme, cara.id));
+    beta = await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const workspace = slack.workspace('acme-send');
+    const people = { ana: slack.person(workspace, 'Ana Berg'), cara: slack.person(workspace, 'Cara Lund') };
+    channel = slack.channel(workspace, 'acme-launch', [people.ana, people.cara], { private: true });
+    review = slack.post(channel, { user: people.cara, text: 'Review moved to Thursday.' });
+    anas = await connectSlack(ana, acme, people.ana, true);
+    await connectSlack(cara, acme, people.cara, false);
+  });
+
+  after(async () => {
+    await homing.close();
+    await slack.close();
+  });
+
+  test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
+    const open = async (who: Member) => {
+      const assistant = new Assistant(homing.url, assistants.claude);
+      await assistant.connect(who.browser);
+      return assistant.open();
+    };
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answersOf = async (who: Member, space: string, assistant: typeof claude) => [
+      (await assistant.call('context', { request: 'What did Ana tell Cara about Thursday?', space: `space:${space}` })).text,
+      (await assistant.call('search', { query: 'Thursday works' })).text,
+      ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
+    ];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+
+    const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works for me.' } });
+    const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    assert.deepEqual(await answers(), before);
+
+    // Neither reads, decides or withdraws it by its id, through their assistant or the app, any more than one that doesn't exist.
+    const nobody = crypto.randomUUID();
+    for (const [who, theirs] of [[cara, carasClaude], [ben, bensClaude]] as const) {
+      assert.deepEqual(await theirs.call('read', { ref: `proposal:${id}` }), await theirs.call('read', { ref: `proposal:${nobody}` }));
+      const withdrawn = await theirs.call('act', { action: 'proposal.withdraw', input: { proposal: `proposal:${id}` } });
+      assert.deepEqual(withdrawn, await theirs.call('act', { action: 'proposal.withdraw', input: { proposal: `proposal:${nobody}` } }));
+      for (const path of [`/api/proposals/${id}`, `/api/proposals/${id}/decide`]) {
+        const tried = await who.browser.json(path, path.endsWith('decide') ? { approve: true } : undefined);
+        const none = await who.browser.json(path.replace(id, nobody), path.endsWith('decide') ? { approve: true } : undefined);
+        assert.deepEqual([tried.status, tried.body], [none.status, none.body], path);
+      }
+      // homing_app, as them or their assistant, selects no row of it.
+      for (const principal of [{ person: who.id }, { person: who.id, agent: 'Claude' }]) {
+        assert.deepEqual([...(await as(principal, (s) => s.tx`select id from proposals where id = ${id}`))], []);
+      }
+    }
+    // Cara's assistant can't propose a message from Ana's chat, though it's in Acme, where Cara is.
+    const held = (await admin<{ change: { message: object } }[]>`select change from proposals where id = ${id}`)[0].change.message;
+    await assert.rejects(as({ person: cara.id, agent: 'Claude' }, (s) => proposeSend(s, { spaceId: acme, placeId: anas.place, message: held as never })), { message: "that place isn't yours in this space" });
+    // Nor does Ana's own assistant approve it, or mark it sending, past the card.
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`), refused);
+    assert.equal((await admin<{ state: string }[]>`select state from proposals where id = ${id}`)[0].state, 'open');
+    assert.equal(slack.asked['chat.postMessage'] ?? 0, 0);
+
+    // Ana sends it, on her own page, once.
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(slack.asked['chat.postMessage'], 1);
+    assert.deepEqual(await answers(), before);
+    for (const one of [claude, carasClaude, bensClaude]) await one.close();
   });
 });

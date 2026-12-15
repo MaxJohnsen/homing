@@ -1,6 +1,7 @@
 // Sending what the person approved (spec §6, guarantee 1): an email their
-// assistant wrote as a draft in their own mailbox, or an invitation, a change
-// or cancellation others get, or an answer, in their own calendar. A send
+// assistant wrote as a draft in their own mailbox, an invitation, a change or
+// cancellation others get, or an answer, in their own calendar, or a message in
+// their chat. A send
 // proposal shows it to them exactly. Approving, on the card or the page,
 // checks it can still go as shown, outside any transaction, then marks the
 // proposal approved and sending, sends it once, outside any transaction, and

@@ -275,7 +275,11 @@ function Parts({ data, part, place, connected, signsIn, actions, allowingAll }: 
     return (
       <>
         <Card id={id} title="Messages">
-          <p className="max-w-[65ch] text-base text-pretty">Your assistant reads your messages here when it asks Homing to. Homing posts nothing.</p>
+          <p className="max-w-[65ch] text-base text-pretty">
+            {data.acting
+              ? 'Your assistant reads your messages here when it asks Homing to, and writes messages that Homing sends as you only after you approve each one.'
+              : 'Your assistant reads your messages here when it asks Homing to. Homing posts nothing.'}
+          </p>
         </Card>
         {part.neverRead && (
           <Card id={`${id}-never`} title="Never read" fold={conversations ? `${conversations} ${conversations === 1 ? 'conversation' : 'conversations'}` : 'Nothing'}>

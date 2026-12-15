@@ -184,7 +184,7 @@ export function AddConnection({ entry, space, notice, at, start, forget, offer, 
 /** What your assistant can then do there, as the decision says it. */
 function whatThen(entry: CatalogEntry): string {
   if (entry.connector === 'microsoft') return 'Your assistant can then learn from your mailbox when you ask it to. Choose what Homing may do there.';
-  if (entry.connector === 'slack') return 'Homing may then read your messages when your assistant asks, and posts nothing.';
+  if (entry.connector === 'slack') return 'Homing may then read your messages when your assistant asks. It posts nothing until you let it act for you, and then only what you approve.';
   if (entry.chosen.length) return `Your assistant can then read the ${entry.chosen[0].places} you add, when it asks Homing to.`;
   if (entry.connector !== 'service') return `Your assistant can then use what ${entry.name} offers there.`;
   return `Your assistant can then use what ${entry.name} offers there${entry.does ? `, such as ${entry.does}` : ''}. Each thing it can do asks you first, in the conversation, until you allow it.`;
