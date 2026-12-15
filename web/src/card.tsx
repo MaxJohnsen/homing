@@ -74,7 +74,7 @@ function Card() {
                     ? `The user ${approve ? 'pressed Send on' : 'decided not to send'} proposal:${proposal.id} in Homing's card. \`read\` it to learn how it ended.`
                     : proposal.action === 'run'
                       ? approve
-                        ? `The user ran proposal:${proposal.id} in Homing's card${always ? ', and let its tool run at once from now on' : ''}. \`read\` it to learn how it ended and what the service answered.`
+                        ? `The user ran proposal:${proposal.id} in Homing's card${always ? ', and allowed its tool, so it runs without asking from now on' : ''}. \`read\` it to learn how it ended and what the service answered.`
                         : `The user decided not to run proposal:${proposal.id} in Homing's card.`
                       : `The user ${approve ? 'approved' : 'rejected'} proposal:${proposal.id} in Homing's card.`,
               }],

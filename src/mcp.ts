@@ -513,7 +513,7 @@ const serviceRunInput = z.strictObject({
   tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
   input: z.record(z.string(), z.unknown()).describe(`The tool's arguments, as \`read\` of the tool gives its input, at most ${argumentsMost.toLocaleString('en-US')} characters as JSON`),
 }).describe(
-  "For service.run: runs a tool in the user's service, as the user. One they let run at once runs now, and its answer comes as `read` with input gives it. " +
+  "For service.run: runs a tool in the user's service, as the user. One they allowed runs now, without asking them, and its answer comes as `read` with input gives it. " +
     'Any other waits for them to run exactly that call or not, on a card',
 );
 
@@ -694,7 +694,7 @@ const decideInput = z.object({
     .object({ in: z.uuid().nullable(), closed: z.boolean(), rules: z.enum(['keep', 'share', 'drop']) })
     .optional()
     .describe('Where a space from the personal space goes, and what becomes of its rules, as the person set it on the card'),
-  always: z.boolean().optional().describe('For a tool to run: true to let it run at once from now on, as Connections does, and run it now'),
+  always: z.boolean().optional().describe('For a tool to run: true to always allow it, as Connections does, so it runs without asking from now on, and run it now'),
 });
 
 /** Each tool's input. */
@@ -860,7 +860,7 @@ export function mcpServer(
         'Reads a space, a page, an item with its history, a source, or a proposal and whether it was approved, by its reference. ' +
         'A document opens a stretch at a time, and its answer says how to go on. ' +
         "A microsoft:… reference opens an email live in the user's mailbox, with its thread, or an event in their calendar, a slack:… reference a message in their chat, with its thread, " +
-        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks if the user lets it run at once; ' +
+        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks if the user allowed it; ' +
         '`act` service.run asks them to run any other.',
       inputSchema: readInput,
       annotations: { readOnlyHint: true },
@@ -939,7 +939,7 @@ export function mcpServer(
         'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before.\n' +
         '- Mail, in a mailbox `context` names: mail.send, mail.reply and mail.forward write an email as a draft, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
         '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
-        '- Services, whose tools `read` of the service lists: service.run runs one with its arguments, at once if the user lets it, and otherwise once they run that exact call.\n' +
+        '- Services, whose tools `read` of the service lists: service.run runs one with its arguments if the user allowed it, and otherwise once they run that exact call.\n' +
         '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject; mailbox.never_read adds a sender or a folder Homing never reads, only when the user says so.\n' +
         "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
         "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
@@ -3415,7 +3415,7 @@ function argumentsSaid(args: Record<string, unknown>, most = Infinity): string {
 /** How running a tool the user decided ended, for an agent: never to be run again. */
 function ranSaid(proposal: Proposal | ProposalView): string {
   const day = when(proposal.decidedAt!, 'day');
-  const allowed = 'run' in proposal && proposal.run?.allowed ? ' It runs at once from now on, as the user allowed it.' : '';
+  const allowed = 'run' in proposal && proposal.run?.allowed ? ' The user allowed it, so it runs without asking from now on.' : '';
   switch (proposal.outcome) {
     case 'sent':
       return `The user ran it on ${day}, once${proposal.result ? `, and ${proposal.result}` : ''}.${allowed}`;
@@ -3827,7 +3827,7 @@ const serversOwn = "Names, inputs and descriptions are the server's own, written
 /**
  * A tool on one line: its name, the inputs it takes, required ones first, up to three, each by a name
  * Homing takes for one, the start of its description, quoted, and whether it changed since the user
- * accepted it, or runs at once though it changes something.
+ * allowed it, or runs without asking though it changes something.
  */
 function toolLine(place: Place, tool: Tool): string {
   const input = (tool.input ?? {}) as { properties?: unknown; required?: unknown };
@@ -3838,7 +3838,7 @@ function toolLine(place: Place, tool: Tool): string {
   const more = properties.length - shown.length;
   const first = tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '';
   const said = plainLine(first) ? `: ${quoted(first, describedShown)}` : '';
-  const why = changedSince(place, tool) ? '. Changed since the user accepted it' : runsAtOnce(place, tool) && !tool.onlyReads ? '. Changes something: the user allowed it to run at once' : '';
+  const why = changedSince(place, tool) ? '. Changed since the user allowed it' : runsAtOnce(place, tool) && !tool.onlyReads ? '. Changes something, and the user allowed it' : '';
   return `- ${tool.name}(${[...shown, ...(more ? [`and ${more} more`] : [])].join(', ')})${said}${why}`;
 }
 
@@ -3850,7 +3850,7 @@ const serverSaid = (place: Place) => `its MCP server at ${plainLine(shownAddress
 
 /**
  * What one of the user's services can do, as its server lists it now, by its place:… reference, or
- * service:…, grouped by whether a tool runs at once, each on one line, or names only past about 8,000
+ * service:…, grouped by whether a tool runs without asking, each on one line, or names only past about 8,000
  * characters, saying how to find by words. Anyone else's, or a place that isn't a service, gets the
  * same answer as one that doesn't exist.
  */
@@ -3869,13 +3869,13 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
     `# What ${serviceSaid(place)} can do`,
     `${counting(tools.length)} ${tools.length === 1 ? 'tool' : 'tools'}, as ${serverSaid(place)} lists them now. ${serversOwn}`,
     ...(leftOut ? [`It lists ${counting(leftOut)} more that Homing leaves out, by a name Homing doesn't take or that two tools share, or an input or a description too large.`] : []),
-    `To ask one that runs at once, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
-    `The user accepts a tool that only reads, or allows one that changes something to run at once, in Homing, at ${links.connection(place.connection)}. ` +
+    `To ask one the user allowed, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
+    `The user allows a tool in Homing, at ${links.connection(place.connection)}, so it runs without asking. ` +
       'Until then, `act` service.run with the tool and its arguments asks them to run that one call or not.',
   ];
   const groups = (line: (tool: Tool) => string, join: string) => [
-    ...(now.length ? ['', `## Run at once: the user accepted them (${now.length})`, now.map(line).join(join)] : []),
-    ...(waits.length ? ['', `## Wait for the user (${waits.length})`, waits.map(line).join(join)] : []),
+    ...(now.length ? ['', `## Run without asking: the user allowed them (${now.length})`, now.map(line).join(join)] : []),
+    ...(waits.length ? ['', `## Ask the user first (${waits.length})`, waits.map(line).join(join)] : []),
   ];
   const lines = groups((one) => toolLine(place, one), '\n');
   if (lines.join('\n').length <= toolsShown) return { content: [{ type: 'text', text: [...head, ...lines].join('\n') }] };
@@ -3912,8 +3912,8 @@ async function findTools(broker: Broker, principal: AgentPrincipal, links: Links
       type: 'text',
       text: [
         `## Tools of ${serviceSaid(place)} with those words`,
-        `As ${serverSaid(place)} lists them now. ${serversOwn} \`read\` ${place.connector}:${place.place}:<name> gives one whole, and says whether it runs at once.`,
-        ...shown.map(({ tool }) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs at once' : '. Waits for the user')),
+        `As ${serverSaid(place)} lists them now. ${serversOwn} \`read\` ${place.connector}:${place.place}:<name> gives one whole, and says whether it runs without asking.`,
+        ...shown.map(({ tool }) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs without asking' : '. Asks the user first')),
         ...(scored.length > shown.length ? [`${counting(scored.length - shown.length)} more have some of the words: give more of them to narrow it.`] : []),
       ].join('\n'),
     }],
@@ -4103,13 +4103,13 @@ async function inputOf(broker: Broker, principal: AgentPrincipal, place: Place, 
   return tool ? fenced(withoutHidden(JSON.stringify(tool.input, null, 2)), 'json') : ["Homing couldn't get it just now."];
 }
 
-/** Why a tool the server lists doesn't run at once, in a sentence: it changed since the user accepted it, they haven't accepted it, or it changes something, and where they let it. */
+/** Why a tool the server lists asks the user first, in a sentence: it changed since they allowed it, they haven't allowed it, or it changes something, and where they allow it. */
 function whyItWaits(place: Place, tool: Tool, links: Links): string {
   const at = `in Homing, at ${links.connection(place.connection)}`;
   const service = serviceSaid(place);
-  if (changedSince(place, tool)) return `${tool.name} changed in ${service} since the user accepted it, so it doesn't run at once until they accept it again ${at}.`;
-  if (tool.onlyReads) return `${tool.name} isn't one the user accepted to run at once in ${service}. They accept it ${at}.`;
-  return `${tool.name} changes something in ${service}, or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to ${at}.`;
+  if (changedSince(place, tool)) return `${tool.name} changed in ${service} since the user allowed it, so it asks them first until they allow it again ${at}.`;
+  if (tool.onlyReads) return `${tool.name} isn't one the user allowed in ${service}, so it asks them first. They allow it ${at}.`;
+  return `${tool.name} changes something in ${service}, or its server doesn't say it only reads, so it asks the user first unless they allow it ${at}.`;
 }
 
 /** Every key and every text in a call's arguments, however deep. */
@@ -4150,7 +4150,7 @@ async function proposeCall(broker: Broker, principal: AgentPrincipal, links: Lin
   }
 }
 
-/** A tool as `read` gives it alone: whether it runs at once, its whole description, fenced, and its input as the server lists it. */
+/** A tool as `read` gives it alone: whether it runs without asking, its whole description, fenced, and its input as the server lists it. */
 async function describeTool(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, name: string): Promise<CallToolResult> {
   const offered = await catalogFor(broker, principal, place);
   if ('problem' in offered) return notAsked(broker, links, offered, 'reading');
@@ -4158,7 +4158,7 @@ async function describeTool(broker: Broker, principal: AgentPrincipal, links: Li
   if (!tool) return refusedWith(`${capitalize(serviceSaid(place))} doesn't offer ${name} now. \`read\` place:${place.place} lists what it offers.`, 'not found');
   const reference = `${place.connector}:${place.place}:${name}`;
   const runs = runsAtOnce(place, tool)
-    ? `It runs at once: the user ${tool.onlyReads ? 'accepted it, as its server marks it as only reading' : 'allowed it, though it changes something'}. To ask it, \`read\` ${reference} with its arguments as \`input\`, at most ${counting(argumentsMost)} characters as JSON.`
+    ? `It runs without asking: the user allowed it, ${tool.onlyReads ? 'and its server marks it as only reading' : 'though it changes something'}. To ask it, \`read\` ${reference} with its arguments as \`input\`, at most ${counting(argumentsMost)} characters as JSON.`
     : `${whyItWaits(place, tool, links)} \`act\` service.run with ${reference} and its arguments asks them to run that call or not.`;
   return {
     content: [{
@@ -4532,7 +4532,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
       for (const place of working) {
         said.push(
           `The user's ${words.place} ${placeName(place)}${connectedIn(spaces, place)}${throughSaid[place.kind]?.(place) ?? ''} is connected to Homing: ` +
-            `\`read\` place:${place.place} lists what it can do and how to ask it. What the user accepted runs at once, and anything else waits for them.`,
+            `\`read\` place:${place.place} lists what it can do and how to ask it. What the user allowed runs without asking, and anything else asks them first.`,
         );
       }
     } else if (working.length) {

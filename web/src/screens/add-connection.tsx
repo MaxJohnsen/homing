@@ -187,7 +187,7 @@ function whatThen(entry: CatalogEntry): string {
   if (entry.connector === 'slack') return 'Homing may then read your messages when your assistant asks, and posts nothing.';
   if (entry.chosen.length) return `Your assistant can then read the ${entry.chosen[0].places} you add, when it asks Homing to.`;
   if (entry.connector !== 'service') return `Your assistant can then use what ${entry.name} offers there.`;
-  return `Your assistant can then use what ${entry.name} offers there${entry.does ? `, such as ${entry.does}` : ''}. Each thing it can do asks you first, in the conversation, until you let it run at once.`;
+  return `Your assistant can then use what ${entry.name} offers there${entry.does ? `, such as ${entry.does}` : ''}. Each thing it can do asks you first, in the conversation, until you allow it.`;
 }
 
 /** Where you'll sign in: a listed service's sign-in host, or a system's own page. */
