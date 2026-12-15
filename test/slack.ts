@@ -262,7 +262,7 @@ export class SlackStandIn {
   private readonly conversations = new Map<string, Kept>();
   /** Each workspace's requests to each method in the last minute, by when. */
   private readonly recent = new Map<string, number[]>();
-  /** Lower limits a minute, by method, as a test sets them. */
+  /** Limits a minute, by method, in place of Slack's, as a test sets them. */
   readonly limits: Record<string, number> = {};
   /** Workspaces Slack can't serve for now, by the status it answers with. */
   private readonly outages = new Map<string, number>();

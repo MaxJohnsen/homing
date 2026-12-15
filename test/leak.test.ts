@@ -3065,12 +3065,14 @@ describe('a message to send through a chat', () => {
   // Ana let Homing act for her in Slack, and her assistant writes a reply to Cara's message in
   // acme-launch, which waits for Ana, and then she sends it. Cara, in Acme and in the same channel,
   // with her own Slack connected in Acme, and Ben, at Beta, see nothing of it before, meanwhile or
-  // after, through their assistants, the app or the database, and nobody but Ana sends it.
+  // after, through their assistants, the app or the database, and nobody but Ana sends it. Once it's
+  // sent, it's in Slack, where Cara's own search finds it, as Slack itself shows it to her.
   let slack: SlackStandIn;
   let homing: Homing;
   let ana: Member, cara: Member, ben: Member;
   let acme: string, beta: string;
   let anas: { connection: string; place: string };
+  let caras: { connection: string; place: string };
   let channel: string, review: string;
   let inSlack: { ana: SlackPerson; cara: SlackPerson };
 
@@ -3103,7 +3105,9 @@ describe('a message to send through a chat', () => {
     channel = slack.channel(workspace, 'acme-launch', [people.ana, people.cara], { private: true });
     review = slack.post(channel, { user: people.cara, text: 'Review moved to Thursday.' });
     anas = await connectSlack(ana, acme, people.ana, true);
-    await connectSlack(cara, acme, people.cara, false);
+    caras = await connectSlack(cara, acme, people.cara, false);
+    // Cara's search asks her Slack each time, more often than Slack's ten a minute: Slack always answers here, so its silence never hides a difference.
+    slack.limits[searchMethod] = 1000;
   });
 
   after(async () => {
@@ -3154,9 +3158,37 @@ describe('a message to send through a chat', () => {
     ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
   ];
 
+  /**
+   * Cara's and Ben's answers, with what Cara's search found live in her own Slack apart: Homing's
+   * answers, and the lines of the messages her Slack found, newest first. Slack answered, every time.
+   */
+  const apart = ([carasAnswers, bensAnswers]: string[][]) => {
+    const search = carasAnswers[1];
+    const at = search.search(/\n\n(## Messages in|Nothing in) the user's chat acme-send\.slack\.com/);
+    assert.ok(at > 0, search);
+    const chat = search.slice(at + 2).split('\n');
+    return { answers: [[carasAnswers[0], search.slice(0, at), ...carasAnswers.slice(2)], bensAnswers], chat: chat.filter((line) => line.startsWith('- ')) };
+  };
+  type Apart = ReturnType<typeof apart>;
+
+  /**
+   * Once Ana's message is in Slack, Homing's answers to Cara and Ben are as before, and Cara's Slack
+   * finds one message more, the newest, as Slack shows it to her: Ana's, where it went, with the text
+   * that went, by the reference of the message Slack keeps.
+   */
+  const sentShows = (now: Apart, before: Apart, conversation: string, where: string, text: string) => {
+    assert.deepEqual(now.answers, before.answers);
+    const posted = slack.messagesIn(conversation).at(-1)!;
+    assert.deepEqual([posted.user, posted.text], [inSlack.ana.id, text]);
+    const thread = typeof posted.thread_ts === 'string' && posted.thread_ts !== posted.ts ? `${posted.thread_ts}/` : '';
+    assert.match(now.chat[0] ?? '', /^- \d{4}-\d\d-\d\d \d\d:\d\d, /);
+    assert.equal(now.chat[0].replace(/^- [^,]+, /, ''), `"Ana Berg" in ${where}: "${text}" (slack:${caras.place}:${conversation}/${thread}${posted.ts})`);
+    assert.deepEqual(now.chat.slice(1), before.chat);
+  };
+
   test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
     const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
-    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const answers = async () => apart([await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)]);
     const before = await answers();
 
     const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works for me.' } });
@@ -3193,13 +3225,13 @@ describe('a message to send through a chat', () => {
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(slack.asked['chat.postMessage'], 1);
-    assert.deepEqual(await answers(), before);
+    sentShows(await answers(), before, channel, '"acme-launch"', 'Thursday works for me.');
     await onlyAnas(id, false);
   });
 
   test('Cara and Ben learn nothing of Ana’s message ending, or of what Cara wrote there since, and neither can end it', async () => {
     const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
-    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const answers = async () => apart([await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)]);
     const before = await answers();
 
     const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, again.' } });
@@ -3228,7 +3260,7 @@ describe('a message to send through a chat', () => {
 
   test('Cara and Ben learn nothing of Ana’s message replaced, or of the text she changed it to, and neither can change or replace it', async () => {
     const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
-    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const answers = async () => apart([await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)]);
     const before = await answers();
 
     const first = /proposal:([0-9a-f-]{36})/.exec((await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, first.' } })).text)![1];
@@ -3253,7 +3285,8 @@ describe('a message to send through a chat', () => {
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown, text: 'Thursday works, as Ana wrote it.' });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(sent.body.proposal.send.revised, 'Thursday works, as Ana wrote it.');
-    assert.deepEqual(await answers(), before);
+    // Only the text that went is in Slack: what her assistant wrote, first and second, never is.
+    sentShows(await answers(), before, channel, '"acme-launch"', 'Thursday works, as Ana wrote it.');
     await onlyAnas(id, false);
     for (const who of [cara, ben]) assert.equal((await who.browser.json(`/api/proposals/${id}`)).status, 404);
   });
@@ -3265,7 +3298,7 @@ describe('a message to send through a chat', () => {
       (await assistant.call('search', { query: 'Thursday works' })).text,
       ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
     ];
-    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const answers = async () => apart([await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)]);
     const before = await answers();
     const opened = slack.asked['conversations.open'] ?? 0;
 
@@ -3288,7 +3321,7 @@ describe('a message to send through a chat', () => {
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(slack.asked['conversations.open'], opened + 1);
-    assert.deepEqual(await answers(), before);
+    sentShows(await answers(), before, slack.directBetween(inSlack.ana, inSlack.cara)!, 'a direct message', 'Thursday works, between us.');
     await onlyAnas(id, false);
     for (const one of [claude, carasClaude, bensClaude]) await one.close();
   });
