@@ -4,12 +4,15 @@ export class ApiError extends Error {
   readonly code?: string;
   /** The form field the message is about, if any. */
   readonly field?: string;
+  /** All Homing answered, such as what is there now. */
+  readonly body: Record<string, unknown>;
 
   constructor(status: number, body: { message?: string; code?: string; field?: string }) {
     super(body.message ?? 'Something went wrong. Try again.');
     this.status = status;
     this.code = body.code;
     this.field = body.field;
+    this.body = body;
   }
 }
 

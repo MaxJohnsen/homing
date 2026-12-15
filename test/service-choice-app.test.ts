@@ -346,6 +346,27 @@ test('searching a service’s tools finds by name and by description, every matc
   }
 });
 
+test('the page looking again right after a change doesn’t count toward how often Homing asks, and never asks the server fresh uncounted', async () => {
+  const limited = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, ...testAssistants, logRequests: false, serviceAsks: 2 });
+  try {
+    const w = await connected(undefined, limited);
+    const page = (query = '') => w.ana.browser.json(`/api/places/${w.place}/tools${query}`);
+    // The page's list, counted once, and choosing, which asks the list fresh, counted once more.
+    const first = await page();
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal((await w.ana.browser.json(`/api/places/${w.place}/tools/choice`, { choice: 'reads', listed: first.body.listed })).status, 200);
+    const asked = linear.asked.length;
+    // Looking again after it asks nothing more and isn't refused, however often.
+    for (let n = 0; n < 3; n++) assert.equal((await page('?again')).body.choice, 'reads');
+    assert.equal(linear.asked.length, asked);
+    // Both counted asks are used, so a fresh list waits, with again too.
+    assert.deepEqual((await page('?fresh')).body, { problem: 'busy', minutes: 60 });
+    assert.deepEqual((await page('?fresh&again')).body, { problem: 'busy', minutes: 60 });
+  } finally {
+    await limited.close();
+  }
+});
+
 test('before Ana first chooses, the page shows the choice that fits what she allowed with the fewest tools set apart, and her first change keeps it without changing what runs', async () => {
   const w = await connected();
   // As she allowed tools before there was a choice: three of the four that only read, and one that changes something.
