@@ -3181,6 +3181,10 @@ describe('a message to send through a chat', () => {
       assert.equal(tried.status, 404);
     }
     assert.equal(slack.asked['conversations.open'] ?? 0, opened);
+    // Cara's assistant can't propose Ana's message to her from Ana's chat, nor Ana's own assistant approve it past the card.
+    const held = (await admin<{ change: { message: object } }[]>`select change from proposals where id = ${id}`)[0].change.message;
+    await assert.rejects(as({ person: cara.id, agent: 'Claude' }, (s) => proposeSend(s, { spaceId: acme, placeId: anas.place, message: held as never })), { message: "that place isn't yours in this space" });
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`), refused);
 
     const page = await ana.browser.json(`/api/proposals/${id}`);
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
