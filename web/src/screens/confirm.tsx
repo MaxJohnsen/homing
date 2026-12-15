@@ -60,7 +60,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
     setAllowing(false);
     setBusy(false);
   };
-  // Always accepting one its server marks as only reading runs it at once; always allowing one that changes something asks first.
+  // Always allow runs one its server marks as only reading at once; for one that changes something it asks first.
   const always = () => (proposal.run?.onlyReads ? choose(true, true) : setAllowing(true));
 
   return (

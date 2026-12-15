@@ -43,7 +43,7 @@ const kindSaid: Record<string, string> = { mailbox: 'mailbox', calendar: 'calend
  * name, with its one action as the page's main action, and shows no part that would ask the service.
  * One used in no space has no parts, and is used in one from here.
  */
-export function Connection({ data, spaces, notice, choose, part, actions, disconnecting = false }: {
+export function Connection({ data, spaces, notice, choose, part, actions, disconnecting = false, allowingAll }: {
   data: ConnectionPageData;
   /** Your spaces, as the sidebar has them. */
   spaces: SpaceSummary[];
@@ -56,6 +56,8 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
   actions?: ConnectionPageActions;
   /** Asking whether to disconnect it, as a sample shows. */
   disconnecting?: boolean;
+  /** Asking whether to allow all of a service's tools that change something, or all of those that changed since you allowed them again, as a sample shows. */
+  allowingAll?: 'all' | 'again';
 }) {
   const kinds = data.parts.map((one) => one.kind);
   const [current, setCurrent] = useState(part && kinds.includes(part) ? part : kinds[0]);
@@ -132,7 +134,7 @@ export function Connection({ data, spaces, notice, choose, part, actions, discon
           ) : data.spaces.length === 0 ? (
             <Unused data={data} spaces={spaces} actions={actions} />
           ) : partShown && (
-            <Parts data={data} part={partShown} place={placeOf(partShown)} connected={connected} signsIn={signsIn} actions={actions?.parts} />
+            <Parts data={data} part={partShown} place={placeOf(partShown)} connected={connected} signsIn={signsIn} actions={actions?.parts} allowingAll={allowingAll} />
           )}
         </div>
         <div className="contents min-[1180px]:flex min-[1180px]:flex-col min-[1180px]:gap-4">
@@ -211,7 +213,7 @@ function Group({ title, className, children }: { title: string; className?: stri
 }
 
 /** The parts of an account Homing uses in your spaces, such as a mailbox's: each a card, in the order of what you do with them. */
-function Parts({ data, part, place, connected, signsIn, actions }: { data: ConnectionPageData; part: PartData; place: PlaceData; connected: boolean; signsIn: boolean; actions?: PartActions }) {
+function Parts({ data, part, place, connected, signsIn, actions, allowingAll }: { data: ConnectionPageData; part: PartData; place: PlaceData; connected: boolean; signsIn: boolean; actions?: PartActions; allowingAll?: 'all' | 'again' }) {
   const id = `part-${part.kind}`;
   const done = part.done.length > 0 && (
     <Card id={`${id}-done`} title="Done for you lately" fold={`The last on ${dateOf(part.done[0].at)}`}>
@@ -263,7 +265,7 @@ function Parts({ data, part, place, connected, signsIn, actions }: { data: Conne
         {signsIn || !actions ? (
           <p className="text-base">Homing asks {data.entry?.name ?? 'its server'} what it can do once you sign in again.</p>
         ) : (
-          <ServiceTools place={place} service={data.entry?.name ?? null} actions={actions} />
+          <ServiceTools place={place} service={data.entry?.name ?? null} actions={actions} allowingAll={allowingAll} />
         )}
       </Card>
     );

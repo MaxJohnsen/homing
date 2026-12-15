@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
 import { Check, Copy, X } from 'lucide-react';
-import { readingMarked, readingTools } from '@/lib/service-tools';
+import { changingTools, readingMarked, readingTools } from '@/lib/service-tools';
 import { dateOf, focusRing, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
@@ -27,7 +27,7 @@ export interface PartActions {
   signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
   /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
   tools: (placeId: string) => Promise<ServiceToolsData>;
-  /** Lets tools that only read run at once, allows one that changes something, or takes them back, each as it was shown, or says why not. */
+  /** Allows tools that only read or that change something, or takes them back, each as it was shown, or says why not. */
   acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
@@ -599,24 +599,34 @@ const doneSaid: Record<string, string> = {
   'calendar.respond': 'answered an invitation',
 };
 
-/** How many tools of each kind a service shows before Show all. */
+/** How many tools of each kind a service shows before Show all, after those that changed since you allowed them, which always show. */
 const toolsAtFirst = 5;
 
 /** "1 runs", "3 run": how many tools do something, as the tools' parts say it. */
 const runCount = (n: number) => `${n} ${n === 1 ? 'runs' : 'run'}`;
 
+/** Those a button allows, of how many in its group: "all 102", "both", or "the other 3" beside others there. */
+const allOf = (n: number, of: number) => (n < of ? `the other ${n}` : n === 2 ? 'both' : `all ${n}`);
+
 /**
  * What a service can do, as its MCP server lists it now, asked when the part shows: its tools that
  * only read, as the server marks them, and those that change something, each with the start of what
- * the server says it does, quoted, and how it stands. You let one that only reads run at once, or all
- * those waiting in one go, and always allow one that changes something, one at a time, which asks
- * first, since it then runs without asking you. Any other asks you first, in the conversation. A tool
- * the server changed since waits again until you take it as it is now. The service goes by its name,
- * or as "its server" for one connected by its address.
+ * the server says it does, quoted, and how it stands, those the server changed since you allowed them
+ * first. You allow one that only reads, or several in one go, at once; allowing one that changes
+ * something, or several in one go, asks first, since they then run without asking you. Any other asks
+ * you first, in the conversation. The service goes by its name, or as "its server" for one connected
+ * by its address.
  */
-export function ServiceTools({ place, service, actions }: { place: PlaceData; service: string | null; actions: PartActions }) {
+export function ServiceTools({ place, service, actions, allowingAll: asked }: {
+  place: PlaceData;
+  service: string | null;
+  actions: PartActions;
+  /** Asking whether to allow all that change something, or all of those that changed since you allowed them again, as a sample shows. */
+  allowingAll?: 'all' | 'again';
+}) {
   const [shown, setShown] = useState<ServiceToolsData>();
   const [allowing, setAllowing] = useState<ServiceToolData>();
+  const [allowingAll, setAllowingAll] = useState(asked);
   const [all, setAll] = useState<Record<string, boolean>>({});
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -637,44 +647,45 @@ export function ServiceTools({ place, service, actions }: { place: PlaceData; se
     setProblem(answer);
     if (!answer) {
       setAllowing(undefined);
+      setAllowingAll(undefined);
       setShown(await actions.tools(place.id));
+    } else if (tools.length > 1) {
+      // None of them was taken, such as one that changed since the page showed it: the list as it is now, when Homing can ask.
+      setAllowingAll(undefined);
+      const now = await actions.tools(place.id);
+      if ('tools' in now) setShown(now);
     }
     setBusy(false);
   };
   const id = `tools-${place.id}`;
   const Named = service ?? 'Its server';
   const named = service ?? 'its server';
+  const there = service ? `in ${service}` : 'there';
   const tools = shown && 'tools' in shown ? shown.tools : [];
-  const { reads, waiting, running } = readingTools(tools);
-  const changing = tools.filter((tool) => !tool.onlyReads);
-  const allowed = changing.filter((tool) => tool.runs !== null);
+  const { reads, changed: readsChanged, waiting, running } = readingTools(tools);
+  const { changing, changed: changingChanged, waiting: unallowed, running: allowed } = changingTools(tools);
+  const allUnallowed = allOf(unallowed.length, changing.length);
+  const allChanged = allOf(changingChanged.length, changingChanged.length);
   const row = (tool: ServiceToolData) => {
     const runs = tool.runs !== null;
-    // Changed since you took it as it's marked now: let it run again, or allow it again. One that lost its mark since you let it run is Always allow, which asks first.
-    const again = tool.changed && tool.accepted === (tool.onlyReads ? 'reads' : 'changes');
-    const action = runs ? 'Take back' : tool.onlyReads ? `Run at once${again ? ' again' : ''}` : again ? 'Allow again' : 'Always allow';
+    // One that lost its only-reads mark since you allowed it is in Change something now, so allowing it again asks first.
+    const action = runs ? 'Take back' : tool.changed ? 'Allow again' : 'Always allow';
     return (
       <li key={tool.name} className="flex flex-col gap-2 rounded-xl bg-card py-2.5 pr-2.5 pl-3.5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
           <div className="flex min-w-0 basis-full flex-col sm:basis-auto sm:flex-1">
             <span className="text-base font-semibold [overflow-wrap:anywhere]">{tool.name}</span>
             {tool.said && <span className="truncate text-sm text-muted-foreground" title={tool.said}>“{tool.said}”</span>}
-            {tool.changed && (
-              <span className="text-sm text-pretty text-destructive">
-                {Named} changed this tool since you {tool.accepted === 'changes' ? 'allowed it' : 'let it run at once'}, so it asks you first again.
-              </span>
-            )}
+            {tool.changed && <span className="text-sm text-pretty text-destructive">Changed since you allowed it, so it asks you first again.</span>}
           </div>
-          <span className={cn('text-sm whitespace-nowrap', !runs && 'text-muted-foreground')}>
-            {runs ? (tool.onlyReads ? 'Runs at once' : 'Runs without asking you') : 'Asks you first'}
-          </span>
+          <span className={cn('text-sm whitespace-nowrap', !runs && 'text-muted-foreground')}>{runs ? 'Runs without asking you' : 'Asks you first'}</span>
           <Button
             variant="outline"
             size="sm"
             className="ml-auto shrink-0"
             disabled={busy}
             aria-label={`${action} ${tool.name}`}
-            onClick={() => (runs ? take([tool], null) : tool.onlyReads ? take([tool], 'reads') : setAllowing(tool))}
+            onClick={() => (runs ? take([tool], null) : tool.onlyReads ? take([tool], 'reads') : (setAllowing(tool), setAllowingAll(undefined)))}
           >
             {action}
           </Button>
@@ -683,7 +694,7 @@ export function ServiceTools({ place, service, actions }: { place: PlaceData; se
           <div role="alertdialog" aria-label={`Let ${tool.name} run without asking you?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
             <p className="text-pretty">
               <span className="font-semibold">Let {tool.name} run without asking you?</span>{' '}
-              It changes something {service ? `in ${service}` : 'there'}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
+              It changes something {there}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
             </p>
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep asking</Button>
@@ -694,9 +705,11 @@ export function ServiceTools({ place, service, actions }: { place: PlaceData; se
       </li>
     );
   };
-  const group = (key: string, title: string, said: string, list: ServiceToolData[], controls?: ReactNode) => {
+  // A group lists those that changed since you allowed them first, all of them, under how many and what allows them again.
+  const group = (key: string, title: string, said: string, list: ServiceToolData[], controls: ReactNode, changed: ServiceToolData[], again: ReactNode) => {
     if (list.length === 0) return null;
-    const listed = all[key] ? list : list.slice(0, toolsAtFirst);
+    const rest = list.slice(changed.length);
+    const listed = all[key] ? rest : rest.slice(0, toolsAtFirst);
     return (
       <div role="group" aria-labelledby={`${id}-${key}`} className="flex flex-col gap-3 rounded-[14px] bg-muted p-3 sm:p-4">
         <div className="flex flex-col items-start gap-2">
@@ -706,8 +719,15 @@ export function ServiceTools({ place, service, actions }: { place: PlaceData; se
           </div>
           {controls}
         </div>
-        <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>
-        {listed.length < list.length && (
+        {changed.length > 0 && (
+          <div className="flex flex-col items-start gap-2">
+            <span className="text-sm">{changed.length} changed since you allowed {changed.length === 1 ? 'it' : 'them'}.</span>
+            {again}
+            <ul aria-label={`Changed since you allowed ${changed.length === 1 ? 'it' : 'them'}`} className="flex flex-col gap-1.5 self-stretch">{changed.map(row)}</ul>
+          </div>
+        )}
+        {listed.length > 0 && <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>}
+        {listed.length < rest.length && (
           <Button variant="ghost" size="sm" className="-ml-3 self-start text-primary-ink" onClick={() => setAll({ ...all, [key]: true })}>Show all {list.length}</Button>
         )}
       </div>
@@ -733,15 +753,52 @@ export function ServiceTools({ place, service, actions }: { place: PlaceData; se
       ) : (
         <>
           <p className="max-w-[65ch] text-base text-pretty">
-            {Named} lists {tools.length === 1 ? '1 tool' : `${tools.length} tools`}, in its own words. Your assistant runs one at once only if you let it, and only while {named} lists it as it is now. Any other reaches you in the conversation first, where you run it once, always allow it or decline.
+            {Named} lists {tools.length === 1 ? '1 tool' : `${tools.length} tools`}, in its own words. Your assistant runs one without asking you only if you allowed it, and only while {named} lists it as it is now. Any other asks you first, in the conversation, where you run it once, always allow it or decline.
           </p>
-          {group('reads', 'Only read', `${Named} marks ${readingMarked(reads.length, tools.length)} as only reading, which is its word for them.${running.length ? ` ${runCount(running.length)} at once.` : ''}`, reads, (waiting.length > 1 || running.length > 1) && (
+          {group('reads', 'Only read', `${Named} marks ${readingMarked(reads.length, tools.length)} as only reading, which is its word for them.${running.length ? ` ${runCount(running.length)} without asking you.` : ''}`, reads, (waiting.length > 1 || running.length > 1) && (
             <div className="flex flex-wrap gap-2">
-              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>{waiting.length < reads.length ? `Let the other ${waiting.length} run at once` : waiting.length === 2 ? 'Let both run at once' : `Let all ${waiting.length} run at once`}</Button>}
+              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>Allow {allOf(waiting.length, reads.length)}</Button>}
               {running.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
             </div>
+          ), readsChanged, readsChanged.length > 1 && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => take(readsChanged, 'reads')}>Allow {allOf(readsChanged.length, readsChanged.length)} again</Button>
           ))}
-          {group('changes', 'Change something', `These change something ${service ? `in ${service}` : 'there'}, or ${named} doesn’t say they only read.${allowed.length ? ` ${runCount(allowed.length)} without asking you.` : ''}`, changing)}
+          {group('changes', 'Change something', `These change something ${there}, or ${named} doesn’t say they only read.${allowed.length ? ` ${runCount(allowed.length)} without asking you.` : ''}`, changing, (unallowed.length > 1 || allowed.length > 1) && (
+            <>
+              <div className="flex flex-wrap gap-2">
+                {unallowed.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => (setAllowingAll('all'), setAllowing(undefined))}>Allow {allUnallowed}</Button>}
+                {allowed.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(allowed, null)}>Take back all</Button>}
+              </div>
+              {allowingAll === 'all' && unallowed.length > 1 && (
+                <div role="alertdialog" aria-label={`Let ${allUnallowed} run without asking you?`} className="flex flex-col gap-2 self-stretch rounded-lg bg-card p-3 text-sm">
+                  <p className="max-w-[65ch] text-pretty">
+                    <span className="font-semibold">Let {allUnallowed} run without asking you?</span>{' '}
+                    Each changes something {there}, or {named} doesn’t say it only reads. Your assistant can then run any of them whenever it decides to, as the server lists them now, and Homing won’t ask you first or be able to undo what they do. A tool the server adds or changes later still asks you first.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowingAll(undefined)}>Keep asking</Button>
+                    <Button variant="destructive" size="sm" disabled={busy} onClick={() => take(unallowed, 'changes')}>Allow {allUnallowed}</Button>
+                  </div>
+                </div>
+              )}
+            </>
+          ), changingChanged, changingChanged.length > 1 && (
+            <>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => (setAllowingAll('again'), setAllowing(undefined))}>Allow {allChanged} again</Button>
+              {allowingAll === 'again' && (
+                <div role="alertdialog" aria-label={`Let ${allChanged} run without asking you again?`} className="flex flex-col gap-2 self-stretch rounded-lg bg-card p-3 text-sm">
+                  <p className="max-w-[65ch] text-pretty">
+                    <span className="font-semibold">Let {allChanged} run without asking you again?</span>{' '}
+                    They changed since you allowed them. Each changes something {there}, or {named} doesn’t say it only reads. Your assistant can then run any of them whenever it decides to, as the server lists them now, and Homing won’t ask you first or be able to undo what they do. A tool the server adds or changes later still asks you first.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowingAll(undefined)}>Keep asking</Button>
+                    <Button variant="destructive" size="sm" disabled={busy} onClick={() => take(changingChanged, 'changes')}>Allow {allChanged} again</Button>
+                  </div>
+                </div>
+              )}
+            </>
+          ))}
           {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
         </>
       )}

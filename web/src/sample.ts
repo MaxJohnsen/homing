@@ -1025,7 +1025,7 @@ const sampleEmail = sendProposal.send as EmailSendData;
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
-// Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't let run at once.
+// Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't allowed.
 export const runProposal: ProposalData = {
   id: 'run-1',
   assistant: 'Claude',
@@ -1065,7 +1065,7 @@ export const runProposal: ProposalData = {
 
 const sampleRun = runProposal.run as RunData;
 
-// One its server marks as only reading, which she hasn't accepted; the call once she ran it, and allowed it from then on; declined; and one whose server changed it since.
+// One its server marks as only reading, which she hasn't allowed; the call once she ran it, and allowed it from then on; declined; and one whose server changed it since.
 export const readsRunProposal: ProposalData = {
   ...runProposal,
   id: 'run-2',
@@ -1167,26 +1167,29 @@ export const cancelProposal: ProposalData = {
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
 };
 
-// What Acme's Linear can do, as its server lists it: two tools Ana accepted, one the server changed since, one that lost its only-reads mark since she accepted it, a comment tool she allowed, and one it leaves out.
+// What Acme's Linear can do, as its server lists it: two tools Ana allowed that only read, two the server changed since, one that lost its only-reads mark since she allowed it, a comment tool she allowed and one changed since, and one it leaves out.
 export const sampleServiceTools: ServiceToolsData = {
   tools: [
     { name: 'get_issue', said: 'Retrieve an issue by its identifier, with its status, assignee and due date', onlyReads: true, fingerprint: 'a', runs: 'reads', accepted: 'reads', changed: false },
     { name: 'list_issues', said: 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words', onlyReads: true, fingerprint: 'b', runs: 'reads', accepted: 'reads', changed: false },
     { name: 'list_comments', said: 'List comments for a specific Linear issue', onlyReads: true, fingerprint: 'c', runs: null, accepted: null, changed: false },
     { name: 'get_release', said: 'Retrieve a release by its identifier', onlyReads: true, fingerprint: 'd', runs: null, accepted: 'reads', changed: true },
+    { name: 'get_project', said: 'Retrieve a project by its identifier, with its milestones', onlyReads: true, fingerprint: 'i', runs: null, accepted: 'reads', changed: true },
     { name: 'save_comment', said: 'Create or update a comment on a Linear issue', onlyReads: false, fingerprint: 'e', runs: 'changes', accepted: 'changes', changed: false },
-    { name: 'list_cycles', said: 'Retrieve the cycles of a team, and mark one as current', onlyReads: false, fingerprint: 'h', runs: null, accepted: 'reads', changed: true },
     { name: 'save_issue', said: 'Create or update a Linear issue. If `id` is given, the issue is updated; otherwise a new one is created', onlyReads: false, fingerprint: 'f', runs: null, accepted: null, changed: false },
+    { name: 'list_cycles', said: 'Retrieve the cycles of a team, and mark one as current', onlyReads: false, fingerprint: 'h', runs: null, accepted: 'reads', changed: true },
     { name: 'delete_attachment', said: 'Delete an attachment by its identifier', onlyReads: false, fingerprint: 'g', runs: null, accepted: null, changed: false },
+    { name: 'save_project', said: 'Create or update a project, and notify its members', onlyReads: false, fingerprint: 'j', runs: null, accepted: 'changes', changed: true },
   ],
   leftOut: 1,
 };
 
-// A service with hundreds of tools, as an accounting system's server lists them: 120 it marks as only reading, 33 of which Ana accepted, and 243 that change something.
+// A service with hundreds of tools, as an accounting system's server lists them: 120 it marks as only reading, 33 of which Ana allowed and 4 that changed since,
+// and 243 that change something, 12 of which she allowed and 3 that changed since, listed far down by the server.
 export const manyServiceTools: ServiceToolsData = {
   tools: [
-    ...Array.from({ length: 120 }, (_, n) => ({ name: `get_record_${n + 1}`, said: 'Retrieve a record by its identifier', onlyReads: true, fingerprint: `r${n}`, runs: n < 33 ? ('reads' as const) : null, accepted: n < 33 ? ('reads' as const) : null, changed: false })),
-    ...Array.from({ length: 243 }, (_, n) => ({ name: `update_record_${n + 1}`, said: 'Create or update a record', onlyReads: false, fingerprint: `c${n}`, runs: null, accepted: null, changed: false })),
+    ...Array.from({ length: 120 }, (_, n) => ({ name: `get_record_${n + 1}`, said: 'Retrieve a record by its identifier', onlyReads: true, fingerprint: `r${n}`, runs: n < 33 ? ('reads' as const) : null, accepted: n < 33 || n >= 110 && n < 114 ? ('reads' as const) : null, changed: n >= 110 && n < 114 })),
+    ...Array.from({ length: 243 }, (_, n) => ({ name: `update_record_${n + 1}`, said: 'Create or update a record', onlyReads: false, fingerprint: `c${n}`, runs: n < 12 ? ('changes' as const) : null, accepted: n < 12 || n >= 200 && n < 203 ? ('changes' as const) : null, changed: n >= 200 && n < 203 })),
   ],
   leftOut: 0,
 };
