@@ -131,6 +131,7 @@ const methods: Record<string, { json?: boolean }> = {
   'oauth.v2.access': {},
   'auth.test': { json: true },
   'users.info': {},
+  'users.list': {},
   'users.conversations': {},
   'conversations.info': {},
   'conversations.members': {},
@@ -143,6 +144,7 @@ const tiers: Record<string, number> = {
   'oauth.v2.access': 600,
   'auth.test': 300,
   'users.info': 100,
+  'users.list': 20,
   'users.conversations': 50,
   'conversations.info': 50,
   'conversations.members': 100,
@@ -521,7 +523,7 @@ export class SlackStandIn {
     if (answer.ok === true && bad?.only.test(method)) {
       if (bad.how === 'not JSON') return { status: 200, body: '<html><body>Something went wrong</body></html>', headers };
       if (bad.how === 'empty with a cursor') return { status: 200, body: { ...answer, messages: [], has_more: true, response_metadata: { next_cursor: cursorTo(`${this.second}.000000`) } }, headers };
-      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels' }[method];
+      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.list': 'members', 'users.conversations': 'channels' }[method];
       if (documented) delete answer[documented];
     }
     return { status: 200, body: answer, headers };
@@ -569,6 +571,11 @@ export class SlackStandIn {
         if (person.hidden) return { ok: false, error: 'user_not_visible' };
         return { ok: true, user: userOf(person) };
       }
+      case 'users.list': {
+        if (!has('users:read')) return missing('users:read');
+        const everyone = [...this.people.values()].filter((one) => one.workspace.id === me.workspace.id && !one.hidden);
+        return this.page('members', everyone, args, userOf);
+      }
       case 'users.conversations': {
         const types = (args.types ?? 'public_channel').split(',');
         for (const type of types) {
@@ -577,7 +584,9 @@ export class SlackStandIn {
           if (!has(readScope[sort])) return missing(readScope[sort]);
         }
         const mine = [...this.conversations.values()].filter((one) => one.workspace.id === me.workspace.id && one.members.has(me.id) && types.some((type) => typeOf[type as keyof typeof typeOf] === one.sort));
-        return this.page('channels', mine, args, conversationOf, (one) => !(args.exclude_archived === 'true' && one.archived));
+        // A direct message in a list says who it's with, as Slack's own examples show it.
+        const listed = (one: Kept) => ({ ...conversationOf(one), ...(one.sort === 'im' && { user: [...one.members].find((id) => id !== me.id) ?? me.id }) });
+        return this.page('channels', mine, args, listed, (one) => !(args.exclude_archived === 'true' && one.archived));
       }
       case 'conversations.info':
       case 'conversations.members':

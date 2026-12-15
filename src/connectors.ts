@@ -198,6 +198,8 @@ export interface PlaceKind {
   search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
+  /** For a kind with a never-read list of its own (spec §8): what goes on it, and what it starts with. */
+  neverRead?: NeverReads;
   /**
    * Another kind of the same account whose never-read list applies here too, such as a calendar
    * following its mailbox's, so someone never read in one is never read in the other. The connector
@@ -441,11 +443,6 @@ export interface SendAsked {
  */
 export interface InOrder {
   /**
-   * The folders the never-read list starts with, which the system makes itself, by the system's own
-   * name for each and how Homing names it, such as a mailbox's junkemail, Junk Email.
-   */
-  standard: Record<string, string>;
-  /**
    * For a kind listed by where: the parts every place of the kind has, by the name where takes and how
    * Homing says it, such as a mailbox's inbox, the inbox, which a path may also start with. A kind
    * whose places have only parts of their own, by a path, such as a chat's channels, has it with none.
@@ -530,12 +527,36 @@ export interface Standing {
 }
 
 /**
- * What's never read in a place, whoever asks, until its owner takes it off: senders by an address
- * or a domain, which covers its subdomains, and folders, with every folder in them, by name, or, for
- * one the system makes, by the system's own name for it. Each one the person or their assistant
- * added says who did, their assistant by name or null for the person, and when.
+ * What's never read in a place, whoever asks, until its owner takes it off: in a mailbox, senders by
+ * an address or a domain, which covers its subdomains, and folders, with every folder in them, by
+ * name, or, for one the system makes, by the system's own name for it; in a chat, conversations, by
+ * the system's id, with the name Homing read when it was added. Each one the person or their
+ * assistant added says who did, their assistant by name or null for the person, and when.
  */
-export type NeverRead = (({ sender: string } | { folder: string } | { standard: string }) & { by?: string | null; at?: string })[];
+export type NeverRead = (({ sender: string } | { folder: string } | { standard: string } | { conversation: string; name: string }) & { by?: string | null; at?: string })[];
+
+/**
+ * What a kind's never-read list takes: the sorts of entry, such as a mailbox's senders and folders, or
+ * a chat's conversations, and the folders it starts with, which the system makes itself, by the
+ * system's own name for each and how Homing names it, such as a mailbox's junkemail, Junk Email.
+ */
+export interface NeverReads {
+  takes: ('sender' | 'folder' | 'conversation')[];
+  standard?: Record<string, string>;
+  /**
+   * For a list that takes conversations: the conversation an item is in, by the item's id, or
+   * undefined for an id that names none.
+   */
+  conversationOf?(item: string): string | undefined;
+  /**
+   * For a list that takes conversations: those the account is in, by name as Homing reads it, on one
+   * line, for its owner to choose from, or only those whose name holds the words given, and whether
+   * the system couldn't list them all; or, by its id, only that one, if the account reaches it; or a
+   * channel by the system's own name for it, with any other that shows as the same name, and whether
+   * the list was cut before it was looked through.
+   */
+  conversations?(access: Access, named?: { id: string } | { channel: string } | { matching: string }): Promise<{ conversations: { id: string; name: string }[]; cut?: boolean }>;
+}
 
 /** What Homing hands a connector for one use of a place. */
 export interface Access {
@@ -672,6 +693,12 @@ export interface Item {
    * own words. Said before anything from it, and a source keeps nothing of it.
    */
   unread?: string;
+  /**
+   * Why a source keeps nothing of it, as all it says is withheld by the place's never-read list, such
+   * as a message that only shares one from a conversation there, in Homing's own words. Citing it is
+   * refused as never read, and `read` doesn't offer it.
+   */
+  onlyNeverRead?: string;
   /**
    * That it's the place's own guidance for assistants, such as a repository's AGENTS.md, which `read`
    * frames as the place's, never Homing's. Still outside content.
