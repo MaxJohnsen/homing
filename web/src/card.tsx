@@ -54,15 +54,17 @@ function Card() {
         done={done}
         onOpen={(link) => void app.openLink({ url: link }).catch(() => {})}
         message={message}
-        decide={async (approve, onlyHere, space, share, always) => {
+        decide={async (approve, onlyHere, space, share, always, text) => {
           if (!proposal) return;
           const result = await app
-            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.move?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }) } })
+            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.move?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }), ...(text !== undefined && { text }) } })
             .catch(() => undefined);
           if (!result) return 'Homing couldn’t be reached. Try again.';
           const decided = (result.structuredContent as Shown | undefined)?.proposal;
           if (decided) setProposal(decided);
-          if (result.isError) return result.content.map((block) => (block.type === 'text' ? block.text : '')).join(' ');
+          // A text you set that can't go is said under its field.
+          const field = (result.structuredContent as { field?: string } | undefined)?.field;
+          if (result.isError) return { field, message: result.content.map((block) => (block.type === 'text' ? block.text : '')).join(' ') };
           // So the assistant knows without asking. Hosts that don't take it lose nothing.
           app
             .updateModelContext({

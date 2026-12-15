@@ -13,6 +13,7 @@
 // What's said of what waits is its kind's own, in the words outgoingOf gives,
 // so nothing here names a system.
 
+import { isDeepStrictEqual } from 'node:util';
 import postgres from 'postgres';
 import { ConnectionUnusable, kindOf, timeLimit, Unanswered, type Broker } from './connections.ts';
 import type { Access, Sends, Sent, Since, Taken } from './connectors.ts';
@@ -40,8 +41,8 @@ const takenPlainly = 'It was taken over, so Homing won’t send it.';
 /** The person's own send proposal, as it stands, with what it holds, how Homing words it and the place it goes from, or undefined. */
 async function sendOf(broker: Broker, person: string, proposalId: string) {
   return withPrincipal(broker.sql, { person }, async (s) => {
-    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result' | 'draft' | 'change'> & { placeId: string; state: Proposal['state'] })[]>`
-      select id, place_id, agent, outcome, outcome_at, result, draft, change,
+    const [row] = await s.tx<(Pick<Proposal, 'id' | 'agent' | 'outcome' | 'outcomeAt' | 'result' | 'draft' | 'change' | 'revised' | 'replacedBy'> & { placeId: string; state: Proposal['state'] })[]>`
+      select id, place_id, agent, outcome, outcome_at, result, draft, change, revised, replaced_by,
              case when state = 'open' and expires_at <= now() then 'expired' else state end as state
       from proposals
       where id = ${proposalId}::uuid and action = 'send' and private_to = ${person}::uuid and space_id in (${accessibleSpaces(s)})
@@ -49,11 +50,35 @@ async function sendOf(broker: Broker, person: string, proposalId: string) {
     const outgoing = row && outgoingOf(row.change);
     if (!row || !outgoing) return undefined;
     const place = await placeById(s, row.placeId);
-    return place && { ...row, ...outgoing, place };
+    if (!place) return undefined;
+    // What went is what the person set on the card, when they changed it there, so a look after a lost answer looks for that.
+    const revised = row.revised === null ? undefined : sendsOf(broker, place)?.revise?.(outgoing.held, row.revised);
+    return { ...row, ...outgoing, ...(revised && !('refused' in revised) && { held: revised }), place };
   });
 }
 
 type Found = NonNullable<Awaited<ReturnType<typeof sendOf>>>;
+
+/** What a place's kind does for what waits there, as its connector does it, whether or not Homing can use it now. */
+const sendsOf = (broker: Broker, place: Place) => kindOf(broker.connectors.get(place.connector), place.kind)?.sends as Sends<Held> | undefined;
+
+/** Why the text the person set on the card can't go, in words for them, said under its field. Nothing was sent. */
+export class TextRefused extends Error {}
+
+/**
+ * What goes once the person changed its text on the card, for a kind they change there, by the same
+ * checks the assistant's text passed, and the text they set, or null when it's what was proposed.
+ * Asks the system nothing.
+ */
+function revisedTo(broker: Broker, found: Found, text: string): { held: Held; revised: string | null } {
+  // Lines end as the assistant's do.
+  const set = text.replace(/\r\n?/g, '\n');
+  const revise = sendsOf(broker, found.place)?.revise;
+  if (!revise) throw new Undecidable('changed', 'This can’t be changed here, so nothing was sent.');
+  const held = revise(found.held, set);
+  if ('refused' in held) throw new TextRefused(held.refused);
+  return isDeepStrictEqual(held, found.held) ? { held: found.held, revised: null } : { held, revised: set };
+}
 
 /** What a place does for what waits there, as its connector does it, or why Homing can't use it now. */
 function sendsIn(broker: Broker, place: Place & { removed: boolean }): { sends: Sends<Held> } | { unusable: 'removed' | 'not set up' | 'needs attention' | 'not allowed' } {
@@ -118,8 +143,11 @@ const unanswered = (error: unknown): never => {
  * deleted or moved in the system's own app, or a message they answered there themselves, is never
  * sent, and its proposal ends so; one Homing can't check,
  * an event changed or gone, or an invitation whose start passed, is never sent either, and the
- * proposal stays open, saying why, to be declined. Then, in one transaction, the person's decision,
- * exactly as shown, marks it approved and sending. Then Homing sends it once, outside any
+ * proposal stays open, saying why, to be declined. One replaced by a newer one for the same place
+ * sends nothing. For a kind whose owner changes its text on the card, such as a message, what goes is
+ * the text they set there, checked as the assistant's was before the system is asked anything; a
+ * refusal sends nothing. Then, in one transaction, the person's decision, exactly as shown, marks it
+ * approved and sending, and keeps the text they set. Then Homing sends it once, outside any
  * transaction, and records how it ended. 'not a send' for any other proposal, and undefined for none
  * of theirs.
  */
@@ -127,11 +155,12 @@ export async function approveSend(
   broker: Broker,
   person: string,
   proposalId: string,
-  decision: { shown?: string; decidedIn?: string },
+  decision: { shown?: string; decidedIn?: string; text?: string },
 ): Promise<ProposalView | undefined | 'not a send'> {
   const found = await sendOf(broker, person, proposalId);
   if (!found) return 'not a send';
   if (found.state === 'expired') throw new Undecidable('expired', 'This expired, so nothing was sent.');
+  if (found.state === 'withdrawn' && found.replacedBy) throw new Undecidable('decided', `${found.agent ?? 'Your assistant'} wrote a new one for the same place, so nothing was sent.`);
   if (found.state === 'withdrawn') throw new Undecidable('decided', 'It was withdrawn, so nothing was sent.');
   if (found.state === 'taken over' && found.draft && found.draft !== 'discarded') throw new Undecidable('decided', found.words.taken?.[found.draft] ?? takenPlainly);
   if (found.state !== 'open') throw new Undecidable('decided', 'This was already decided.');
@@ -139,6 +168,8 @@ export async function approveSend(
   const cant = cantSend({ ...found, missingSince: null });
   if (cant) throw new Undecidable('changed', cant);
   if (decision.shown !== found.held.shown) throw new Undecidable('changed', 'This changed after you opened it. Check it again before sending it.');
+  // The text as the person set it on the card, checked before anything is asked of the system.
+  const { held, revised } = decision.text === undefined ? { held: found.held, revised: null } : revisedTo(broker, found, decision.text);
 
   // Looked at first, so what its owner took over since, such as a draft they sent or a message they wrote there themselves, never goes.
   if (takesOver(broker, found.place)) {
@@ -160,13 +191,15 @@ export async function approveSend(
       select state, result, expires_at <= now() as expired, missing_since is not null as missing from proposals where id = ${proposalId}::uuid and private_to = ${person}::uuid for update
     `;
     if (!row || row.state !== 'open' || row.expired || row.result || row.missing) throw new Undecidable('decided', 'This was decided or changed meanwhile, so nothing was sent.');
+    // What the person set on the card is kept as it's marked sending, so a lost answer is looked for by the text that went.
     const [marked] = await s.tx<{ outcomeAt: Date }[]>`
-      update proposals set state = 'approved', outcome = 'sending', decided_in = ${decision.decidedIn ?? null} where id = ${proposalId}::uuid returning outcome_at
+      update proposals set state = 'approved', outcome = 'sending', decided_in = ${decision.decidedIn ?? null}${revised === null ? s.tx`` : s.tx`, revised = ${revised}`}
+      where id = ${proposalId}::uuid returning outcome_at
     `;
     return marked.outcomeAt;
   }).catch(unanswered);
 
-  await record(broker, person, proposalId, await send(broker, person, found, approved));
+  await record(broker, person, proposalId, await send(broker, person, { ...found, held }, approved));
   return withPrincipal(broker.sql, { person }, (s) => readProposal(s, proposalId));
 }
 

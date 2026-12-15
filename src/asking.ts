@@ -18,17 +18,24 @@ export interface Choice {
   title: string;
 }
 
-/** What Homing asks: the decision page in words, and the card's buttons as the choices. */
+/**
+ * What Homing asks: the decision page in words, the card's buttons as the choices, and for what the
+ * person changes before sending it, as a message, its text, which they can change as the card lets them.
+ */
 export interface Question {
   message: string;
   choices: Choice[];
+  text?: string;
 }
 
-/** The form a question is asked with: one field, the person's choice. */
+/** The form a question is asked with: the person's choice, and the text they can change first, filled in as it was written. */
 export function formOf(question: Question) {
   return {
     type: 'object' as const,
-    properties: { decision: { type: 'string' as const, title: 'Your decision', oneOf: question.choices } },
+    properties: {
+      decision: { type: 'string' as const, title: 'Your decision', oneOf: question.choices },
+      ...(question.text !== undefined && { text: { type: 'string' as const, title: 'Its text', description: 'You can change it before you choose Send.', default: question.text } }),
+    },
     required: ['decision'],
   };
 }
@@ -48,7 +55,7 @@ export function questionOf(proposal: Shown, zone: string): Question | undefined 
   const choices = choicesOf(proposal);
   const parts = [sent?.question ?? questionLine(proposal), ...wanted(proposal), ...(sent?.details ?? detailsOf(proposal)), footerOf(proposal)].filter((part): part is string => Boolean(part));
   const message = parts.join('\n\n');
-  return hides(message) ? undefined : { message, choices };
+  return hides(message) ? undefined : { message, choices, ...(sent?.text !== undefined && { text: sent.text }) };
 }
 
 /** What deciding checks the proposal against, as its card sends it: the rule, the text or task shared, what an include brings in, and the rest by their own. */

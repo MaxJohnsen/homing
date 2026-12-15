@@ -125,7 +125,7 @@ import {
   type WaitingIn,
 } from './places.ts';
 import { approveRun, settleRun } from './running.ts';
-import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend, TextRefused } from './sending.ts';
 import { signatureOf } from './signatures.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
@@ -531,7 +531,7 @@ const messageSendInput = z.strictObject({
   text: z.string().max(50_000).describe(
     "What it says, as plain text, exactly as it goes, at most 4,000 characters. It mentions nobody: write names as plain text. The chat's own marks, such as *bold*, show as the chat shows them",
   ),
-}).describe("For message.send: a message as the user, in a channel, to someone or in answer to a message. Only the user sends it, on a card, never you. To change one that waits for the user, withdraw it and write it again");
+}).describe("For message.send: a message as the user, in a channel, to someone or in answer to a message. Only the user sends it, on a card, never you, and they may change its text first. To change one that waits for the user, write it again for the same place, which replaces it");
 
 const serviceRunInput = z.strictObject({
   tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
@@ -721,6 +721,7 @@ const decideInput = z.object({
     .optional()
     .describe('Where a space from the personal space goes, and what becomes of its rules, as the person set it on the card'),
   always: z.boolean().optional().describe('For a tool to run: true to always allow it, as Connections does, so it runs without asking from now on, and run it now'),
+  text: z.string().max(50_000).optional().describe('For a message to send: its text as the person set it on the card, which is what goes'),
 });
 
 /** Each tool's input. */
@@ -1089,10 +1090,15 @@ export function mcpServer(
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         _meta: onlyTheCard,
       },
-      recorded(async ({ proposal, approve, shown, onlyHere, space, share, always }) => {
+      recorded(async ({ proposal, approve, shown, onlyHere, space, share, always, text }) => {
         // The person pressed the button, so it is their own decision, made in this assistant's card.
-        const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve, shown, onlyHere, space, share, always });
-        if ('refused' in made) return { ...(await cardAnswer(sql, principal, proposal, findAccount)), ...refusedWith(made.refused, made.refusal) };
+        const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve, shown, onlyHere, space, share, always, text });
+        if ('refused' in made) {
+          // A text the person set that can't go is said under its field.
+          const card = await cardAnswer(sql, principal, proposal, findAccount);
+          const field = made.field && card.structuredContent ? { structuredContent: { ...card.structuredContent, field: made.field } } : {};
+          return { ...card, ...field, ...refusedWith(made.refused, made.refusal) };
+        }
         // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
         return cardAnswer(sql, principal, proposal, findAccount, made.decided);
       }),
@@ -1178,11 +1184,11 @@ async function decideFor(
   principal: AgentPrincipal,
   { notifier, findAccount }: { notifier?: Notifier; findAccount?: FindAccount },
   proposal: string,
-  decision: { approve: boolean; shown?: string; onlyHere?: boolean; space?: z.infer<typeof decideInput>['space']; share?: z.infer<typeof decideInput>['share']; always?: boolean },
-): Promise<{ decided: ProposalView | undefined } | { refused: string; refusal: Refusal }> {
-  const { approve, shown, onlyHere, space, share, always } = decision;
+  decision: { approve: boolean; shown?: string; onlyHere?: boolean; space?: z.infer<typeof decideInput>['space']; share?: z.infer<typeof decideInput>['share']; always?: boolean; text?: string },
+): Promise<{ decided: ProposalView | undefined } | { refused: string; refusal: Refusal; field?: 'text' }> {
+  const { approve, shown, onlyHere, space, share, always, text } = decision;
   try {
-    const sent = approve ? await approveSend(broker, principal.person, proposal, { shown, decidedIn: principal.agent }) : 'not a send';
+    const sent = approve ? await approveSend(broker, principal.person, proposal, { shown, decidedIn: principal.agent, text }) : 'not a send';
     const ran = approve && sent === 'not a send' ? await approveRun(broker, principal.person, proposal, { shown, always, decidedIn: principal.agent }) : 'not a run';
     const decided =
       sent !== 'not a send'
@@ -1197,6 +1203,7 @@ async function decideFor(
     await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
     return { decided };
   } catch (error) {
+    if (error instanceof TextRefused) return { refused: error.message, refusal: 'bad input', field: 'text' };
     const message =
       error instanceof Undecidable || error instanceof SpaceRefused
         ? error.message
@@ -1256,7 +1263,10 @@ async function answerAsked(
   else if (!choice) first = `The user didn't decide it when Homing asked them in the conversation, so it still waits for them. ${link}`;
   else if (digest(question.message) !== asked.said) first = `What Homing asked the user in the conversation changed before they answered, so nothing was decided, and it still waits for them. ${link}`;
   else {
-    const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve: choice.const !== 'reject', always: choice.const === 'always', shown: shownOf(proposalData(view)) });
+    // The text they set in the form, for what they change before sending it, as on the card.
+    const given = response.kind === 'elicit' ? response.content?.text : undefined;
+    const text = question.text !== undefined && typeof given === 'string' ? given : undefined;
+    const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve: choice.const !== 'reject', always: choice.const === 'always', shown: shownOf(proposalData(view)), ...(choice.const !== 'reject' && text !== undefined && { text }) });
     first = 'refused' in made
       ? `The user chose ${choice.title} when Homing asked them in the conversation, but Homing didn't do it: ${made.refused}`
       : `The user chose ${choice.title} when Homing asked them in the conversation.`;
@@ -3464,6 +3474,8 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       // A share ends when its page moves, since it's shared only in the space it was shown for.
       const moved = proposal.change.movedTo && (proposal.movedTo ? `${proposal.movedTo.personal ? "the user's personal space" : proposal.movedTo.name} (${ref('space', proposal.change.movedTo)})` : 'a space the user can no longer open');
       if (moved) return `Withdrawn on ${when(proposal.decidedAt!, 'day')}, when ${proposal.decidedIn} moved its page to ${moved}, so nothing was shared. If the user still wants it shared, propose it where it is now.`;
+      // Something to send that a newer one for the same place replaced.
+      if (proposal.replacedBy) return `Replaced on ${when(proposal.decidedAt!, 'day')} by ${ref('proposal', proposal.replacedBy)}, which ${proposal.decidedIn ?? 'an assistant'} wrote for the same place, so it ended and nothing was sent from it.`;
       // A suggestion of the assistant's own that was withdrawn counts as turned down.
       const own = (proposal.action === 'add space' || proposal.action === 'archive space' || proposal.action === 'archive page') && !proposal.change.asked;
       const unsent = proposal.action === 'send' ? unsentSaid(proposal) : '';
@@ -3562,7 +3574,8 @@ function repliedSaid(proposal: Proposal): string[] {
 
 /** How sending what the user approved ended, for an agent: never to be sent again. */
 function sentSaid(proposal: Proposal): string {
-  const approved = `The user approved sending it on ${when(proposal.decidedAt!, 'day')}`;
+  // What they set on the card went, not what was proposed: what it says is read where it went.
+  const approved = `The user approved sending it on ${when(proposal.decidedAt!, 'day')}${proposal.revised === null ? '' : ', after changing its text, so it says what they wrote, not what was proposed'}`;
   switch (proposal.outcome) {
     case 'sent':
       // By its reference, unless the system gave it an id that names nothing.
@@ -5040,9 +5053,11 @@ async function messageAction(broker: Broker, principal: AgentPrincipal, links: L
     const where = card
       ? `Homing shows them the exact message in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
       : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
+    // Two never wait for one place: the one that waited there is withdrawn, and says what replaced it.
+    const replaced = proposal.replaced.length ? ` It replaces ${listed(proposal.replaced.map((id) => ref('proposal', id)))}, which waited for the same place and can't be sent any more.` : '';
     const said =
-      `Wrote a message for the user's chat ${placeName(place)}, ${messageGoes(message)}. Nothing has been posted: it waits for the user to send it (${ref('proposal', proposal.id)}) until ${when(proposal.expiresAt)}. ${where}\n\n` +
-      'Only they can send it, so never say it was sent until `read` shows it was. To change it, withdraw it with proposal.withdraw and write it again. ' +
+      `Wrote a message for the user's chat ${placeName(place)}, ${messageGoes(message)}. Nothing has been posted: it waits for the user to send it (${ref('proposal', proposal.id)}) until ${when(proposal.expiresAt)}.${replaced} ${where}\n\n` +
+      'Only they can send it, and they may change its text first, so never say it was sent, or what it said, until `read` shows it. To change it, write it again for the same place, which replaces it. ' +
       'It ends by itself if they write there first.';
     return card
       ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }

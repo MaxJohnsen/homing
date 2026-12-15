@@ -318,6 +318,27 @@ export function messageRefused(text: string, sent: string): { refused: string; r
 }
 
 /**
+ * Why the text the person set on a message's card doesn't go, in words for them, by the same checks
+ * as the assistant's (messageRefused), or undefined when it does. Nothing is sent.
+ */
+export function messageRevised(text: string, sent: string): string | undefined {
+  if (!text.trim()) return 'There’s nothing to send: the text is empty. Nothing was sent.';
+  if (hides(text)) return 'The text has characters that hide or turn text around, so it could say something other than what you see. Type it again without them. Nothing was sent.';
+  if (sent.length > messageLength) return `The text is longer than one message: at most ${messageLength.toLocaleString('en-US')} characters, where &, < and > count as several. Make it shorter. Nothing was sent.`;
+  return undefined;
+}
+
+/**
+ * Where a message goes, as two messages for the same place share it (spec §6): its thread, or the
+ * conversation outside threads, and for one to someone by their name, them, whether or not they had a
+ * conversation yet. A new one for any of these replaces one that waits there.
+ */
+export function placesOf(message: OutgoingMessage): string[] {
+  const where = message.conversation === null ? [] : [message.thread === null ? message.conversation : `${message.conversation}/${message.thread}`];
+  return message.person ? [...where, `@${message.person.id}`] : where;
+}
+
+/**
  * Where an answer to a message goes (spec §6): in a channel, in the message's thread, which the answer
  * begins if it's in none; in a direct message or a group conversation, in the conversation itself,
  * unless the message is in a thread there. The thread by the id of the message that began it, as
@@ -452,6 +473,8 @@ export function messageAsked(send: MessageCard, assistant: string, zone: string)
       setApart('Its text', send.text),
       `It isn’t in ${send.app} until you send it.`,
     ],
+    // A chat has no drafts Homing can write, so the person changes its text here.
+    text: send.text,
   };
 }
 

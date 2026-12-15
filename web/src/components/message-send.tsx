@@ -1,6 +1,10 @@
 import { cn } from 'cn';
-import { Fragment, type ReactNode } from 'react';
-import type { SendView } from '@/components/proposal';
+import { Fragment, useEffect, useId, useRef, type ReactNode } from 'react';
+import type { SendView, TextEdit } from '@/components/proposal';
+import { Button } from '@/components/ui/button';
+import { FieldError } from '@/components/ui/field';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { expiresSaid, personOf, sinceSaid, type ChatPerson } from '@/lib/chat';
 import type { MessageSendData } from '@/lib/proposals';
 
@@ -8,15 +12,16 @@ const when = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', 
 
 /**
  * A message waiting for you to send it: who wrote it as what, where it goes, the message it answers,
- * and exactly what it says, then what others wrote there since, if Homing found any, and that it
- * isn't in the chat until you send it, and when it expires, in your own time zone. One that can't go
- * any more says why, and can only be declined.
+ * and exactly what it says, with Change, which opens it in a field, since a chat has no drafts Homing
+ * can write; then what others wrote there since, if Homing found any, and that it isn't in the chat
+ * until you send it, and when it expires, in your own time zone. One that can't go any more says why,
+ * and can only be declined.
  */
-function MessageSendDetails({ send, assistant, expiresAt }: { send: MessageSendData; assistant: string; expiresAt?: string }) {
+function MessageSendDetails({ send, assistant, expiresAt, edit }: { send: MessageSendData; assistant: string; expiresAt?: string; edit?: TextEdit }) {
   return (
     <>
       <p className="text-base">{assistant} wrote it for you as {send.answers ? 'a reply' : 'a new message'}.</p>
-      <MessageShown send={send} />
+      <MessageShown send={send} edit={send.problem ? undefined : edit} />
       {send.problem ? (
         <p className="rounded-xl bg-muted px-4 py-3 text-base">{send.problem}</p>
       ) : (
@@ -72,9 +77,11 @@ function goes(send: MessageSendData): string {
  * A message as it would go, or went, greyed once it's decided: where it goes, by name, what sort of
  * conversation that is and about how many are in it, the message it answers, by who wrote it, when, in
  * your own time zone, and its opening, and where in that it goes, then its text, set apart, every
- * space as it goes. Every name and word from outside is isolated, so none can turn the text around it.
+ * space as it goes, as you sent it once you did. While it waits, Change opens the text in a field,
+ * and Send sends what the field says; why it can't go shows under the field. Every name and word from
+ * outside is isolated, so none can turn the text around it.
  */
-function MessageShown({ send, settled = false }: { send: MessageSendData; settled?: boolean }) {
+function MessageShown({ send, settled = false, edit }: { send: MessageSendData; settled?: boolean; edit?: TextEdit }) {
   const { where, answers } = send;
   const count = peopleIn(send);
   return (
@@ -104,10 +111,45 @@ function MessageShown({ send, settled = false }: { send: MessageSendData; settle
         )}
       </dl>
       {!send.person && <p className="text-sm text-muted-foreground">{goes(send)}</p>}
-      <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
-        <figcaption className="text-sm text-muted-foreground">Its text</figcaption>
-        <blockquote className="max-w-prose text-base leading-relaxed break-words whitespace-pre-wrap [unicode-bidi:isolate]">{send.text}</blockquote>
-      </figure>
+      {edit?.text !== undefined ? (
+        <TextField edit={edit} text={edit.text} />
+      ) : (
+        <div className="flex flex-col items-stretch gap-2">
+          <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
+            <figcaption className="text-sm text-muted-foreground">Its text</figcaption>
+            <blockquote className="max-w-prose text-base leading-relaxed break-words whitespace-pre-wrap [unicode-bidi:isolate]">{send.revised ?? send.text}</blockquote>
+          </figure>
+          {edit && <Button variant="outline" size="sm" className="self-start" disabled={edit.disabled} onClick={() => edit.onChange(send.text)}>Change</Button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The text in a field, as you change it before sending it, with why it can't go under it, which takes you to it. */
+function TextField({ edit, text }: { edit: TextEdit; text: string }) {
+  const id = useId();
+  const field = useRef<HTMLTextAreaElement>(null);
+  // Why it can't go takes you to it.
+  useEffect(() => {
+    if (edit.problem) field.current?.focus();
+  }, [edit.problem]);
+  return (
+    <div className="flex flex-col gap-2">
+      <Label htmlFor={`${id}-text`} className="text-base">Its text</Label>
+      <Textarea
+        ref={field}
+        id={`${id}-text`}
+        value={text}
+        onChange={(event) => edit.onChange(event.target.value)}
+        rows={3}
+        autoFocus
+        disabled={edit.disabled}
+        aria-invalid={edit.problem ? true : undefined}
+        aria-describedby={edit.problem ? `${id}-problem` : undefined}
+        className="leading-relaxed"
+      />
+      {edit.problem && <FieldError id={`${id}-problem`}>{edit.problem}</FieldError>}
     </div>
   );
 }

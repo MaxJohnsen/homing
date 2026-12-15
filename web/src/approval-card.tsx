@@ -21,7 +21,7 @@ const planStatus = { ...status, rejected: 'Declined' };
 /** Where sending what waits stands, in a word or two, one taken over as its kind says it. */
 function sendStatus(proposal: ProposalData): string {
   if (proposal.state === 'expired') return 'Expired';
-  if (proposal.state === 'withdrawn') return 'Withdrawn';
+  if (proposal.state === 'withdrawn') return proposal.send?.replaced ? 'Replaced' : 'Withdrawn';
   if (proposal.state === 'taken over') return (proposal.send && sendWordsOf(proposal.send).takenOver?.(proposal.send).status) ?? 'Taken over';
   if (proposal.state === 'rejected' || proposal.send?.outcome === 'refused') return 'Not sent';
   if (!proposal.send) return 'Unclear';
@@ -78,6 +78,8 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
   const [problem, setProblem] = useState<{ field?: string; message: string }>();
   const space = draft && proposal?.suggestion ? spaceOf(draft, proposal.suggestion.places) : undefined;
   const [choice, setChoice] = useState<ShareChoice>(firstChoice);
+  // A message's text as you change it, once you chose Change.
+  const [text, setText] = useState<string>();
   const outcome = proposal && outcomeOf(proposal);
   const sending = proposal ? isSending(proposal) : false;
   const buttons = proposal?.conversion
@@ -87,7 +89,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
   const choose = async (approve: boolean, always = false) => {
     if (!decide) return;
     setBusy(true);
-    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal?.conversion ? shareOf(choice, proposal.conversion) : undefined, always);
+    const answer = await decide(approve, onlyHere, approve ? space : undefined, approve && proposal?.conversion ? shareOf(choice, proposal.conversion) : undefined, always, approve ? text : undefined);
     setProblem(typeof answer === 'string' ? { message: answer } : answer);
     setAllowing(false);
     setBusy(false);
@@ -186,6 +188,11 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
             idPrefix="card"
             share={choice}
             onShareChange={setChoice}
+            text={text}
+            onTextChange={(next) => {
+              setText(next);
+              setProblem(undefined);
+            }}
           />
           {sending && <p className="text-sm text-muted-foreground">Only its admins change its shared rules. Nothing changes until one of them approves it.</p>}
           {allowing && proposal.run ? (
@@ -202,7 +209,7 @@ export function ApprovalCard({ proposal, done, decide, onOpen, message: initialM
             </div>
           )}
           {/* Why a send can't go, or a tool can't run, is said once, above the buttons, where it stays. */}
-          {problem && problem.field !== 'name' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
+          {problem && problem.field !== 'name' && problem.field !== 'text' && problem.message !== proposal.send?.problem && problem.message !== proposal.run?.result && <FieldError>{problem.message}</FieldError>}
           {proposal.plan && (
             <p className="text-sm text-muted-foreground">
               {planBlocked(proposal.plan)
