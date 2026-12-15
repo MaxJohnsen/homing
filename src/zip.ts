@@ -200,13 +200,14 @@ interface Bytes {
   close(): void;
 }
 
-/** A file in a zip, as its entry in the list says. */
+/** A file in a zip, as its entry in the list says, with its Unix file type and permissions when it was made on Unix, or else 0. */
 export interface ZipEntry {
   method: number;
   crc: number;
   packed: number;
   size: number;
   local: number;
+  mode: number;
 }
 
 /**
@@ -254,13 +255,31 @@ export class ZipReader {
     }
   }
 
-  /** A zip in memory. */
-  static memory(zip: Buffer, want: (name: string) => boolean, limits: { files: number }): ZipReader {
+  /**
+   * A zip in memory, whole or in the parts it arrived in, which are never copied into one: only what
+   * runs from one part into the next is, when it's read.
+   */
+  static memory(zip: Uint8Array | Uint8Array[], want: (name: string) => boolean, limits: { files: number }): ZipReader {
+    const parts = (Array.isArray(zip) ? zip : [zip]).filter((part) => part.length).map((part) => Buffer.from(part.buffer, part.byteOffset, part.byteLength));
+    // Where each part starts in the zip, and where the last one ends.
+    const starts = [0];
+    for (const part of parts) starts.push(starts.at(-1)! + part.length);
     const bytes: Bytes = {
-      size: zip.length,
+      size: starts.at(-1)!,
       read(at, length) {
-        if (at < 0 || length < 0 || at + length > zip.length) throw new ZipRefused('damaged');
-        return zip.subarray(at, at + length);
+        if (at < 0 || length < 0 || at + length > this.size) throw new ZipRefused('damaged');
+        // The part it starts in.
+        let n = 0;
+        for (let last = parts.length - 1; n < last; ) {
+          const middle = (n + last + 1) >> 1;
+          if (starts[middle] <= at) n = middle;
+          else last = middle - 1;
+        }
+        const within = at - starts[n];
+        if (within + length <= (parts[n]?.length ?? 0)) return parts[n].subarray(within, within + length);
+        const copy = Buffer.alloc(length);
+        for (let done = 0; done < length; n++) done += parts[n].copy(copy, done, done === 0 ? within : 0);
+        return copy;
       },
       close() {},
     };
@@ -354,7 +373,15 @@ function listOf(bytes: Bytes, want: (name: string) => boolean, limits: { files: 
       const name = carry.subarray(46, 46 + nameLength).toString();
       if (want(name)) {
         if (entries.has(name)) throw new ZipRefused('damaged');
-        const entry = { method: carry.readUInt16LE(10), crc: carry.readUInt32LE(16), packed: carry.readUInt32LE(20), size: carry.readUInt32LE(24), local: carry.readUInt32LE(42) };
+        const entry = {
+          method: carry.readUInt16LE(10),
+          crc: carry.readUInt32LE(16),
+          packed: carry.readUInt32LE(20),
+          size: carry.readUInt32LE(24),
+          local: carry.readUInt32LE(42),
+          // Made on Unix, its external attributes hold the file's mode, such as a symbolic link's, in their upper half.
+          mode: carry.readUInt8(5) === 3 ? carry.readUInt32LE(38) >>> 16 : 0,
+        };
         // Past 4 GB, the sizes and where it starts are in ZIP64's extra field, in that order.
         if (entry.size === 0xffffffff || entry.packed === 0xffffffff || entry.local === 0xffffffff) {
           const extra = carry.subarray(46 + nameLength, 46 + nameLength + extraLength);

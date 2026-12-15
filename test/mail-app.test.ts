@@ -19,7 +19,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { vault } from '../src/vault.ts';
 import { addMember, createSpace, removeMember } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, share, until, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, share, until, type Member, startConnecting, connectionPage } from './helpers.ts';
 import { MicrosoftStandIn, type Account, type Email } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -49,7 +49,7 @@ const work = (who: string): Account => ({
 
 /** Someone connects an account in a space, all the way through Microsoft's page. Returns the connection's id. */
 async function connect(who: Member, space: string, account: Account): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
@@ -172,11 +172,12 @@ test('Ana’s assistant answers what Gunnar wrote last week from her mailbox, an
   assert.deepEqual([view.status, view.body.readIn, view.body.agent, view.body.shared], [200, account.address, 'Claude', false]);
   assert.equal((await cara.browser.json(`/api/sources/${sourceId}`)).status, 404);
 
-  // Each use recorded which connection, through which place, for which assistant.
+  // Each use recorded which connection, through which place, for which assistant: each context asked what waits in
+  // the mailbox, as a search, then the search, and the reads.
   const uses = await admin`select connection_id, place_id, space_id, private_to, operation, agent from connection_uses where connection_id = ${connection} order by used_at`;
   assert.deepEqual(
     uses.map((use) => use.operation),
-    ['search', 'read', 'read'],
+    ['search', 'search', 'search', 'read', 'read'],
   );
   for (const use of uses) assert.deepEqual({ ...use, operation: undefined }, { connectionId: connection, placeId: place, spaceId: acme, privateTo: ana.id, operation: undefined, agent: 'Claude' });
 
@@ -413,7 +414,7 @@ describe('a mailbox Homing can’t use gives no mail, and says so to its owner o
     const { acme, account, place, gunnar, claude, carasClaude } = await world();
     microsoft.refuse(account);
     microsoft.expireAccess();
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = await connectionPage(homing.url, place);
     const found = (await claude.call('search', { query: 'Gunnar' })).text;
     assert.equal(found, `Nothing in Homing matches.\n\nThe user's mailbox ${account.address} needs them to sign in to Microsoft again in Homing, at ${signIn}, before Homing can search it.`);
     // From then on Homing doesn't try, and context says what it needs.
@@ -651,6 +652,8 @@ test('an email shorter than a stretch reads whole, as it always has, and from a 
     '```email',
     text,
     '```',
+    '',
+    'Where it stands: this email is the newest in the whole conversation, and the user sent nothing after it.',
     '',
     'To keep something it says, `remember` it with this email\'s reference as a source: Homing keeps the sender, date, subject and the sentences with the words you quote from what its sender wrote.',
   ].join('\n');

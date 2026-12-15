@@ -2,9 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Wordmark } from '@/components/wordmark';
 import { demoHosts, hostBackground } from '@/demo-hosts';
 import type { ProposalData } from '@/lib/proposals';
-import { archiveProposal, blockedPlanProposal, changedSendProposal, convertProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, requestProposal, sendProposal, suggestedSpace, taskProposal, updateProposal } from '@/sample';
-
-type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'done' | 'refused';
+import { archiveProposal, blockedPlanProposal, changedRunProposal, changedSendProposal, convertProposal, declinedRunProposal, declineProposal, includeProposal, invitationProposal, longProposal, memberProposal, pageArchiveProposal, planProposal, proposal, publishProposal, ranProposal, readsRunProposal, requestProposal, runProposal, sendProposal, suggestedSpace, taskProposal, updateProposal, changedMoveProposal, moveProposal } from '@/sample';
+type Sample = 'long' | 'request' | 'space' | 'members' | 'publish' | 'task' | 'archive' | 'convert' | 'page-archive' | 'include' | 'plan' | 'plan-blocked' | 'send' | 'send-changed' | 'invitation' | 'decline' | 'update' | 'run' | 'run-reads' | 'run-allow' | 'run-ran' | 'run-declined' | 'run-changed' | 'done' | 'refused' | 'move' | 'move-changed';
 
 /** What each sample decides on. Done and refused decide nothing. */
 const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
@@ -15,6 +14,8 @@ const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
   publish: publishProposal,
   task: taskProposal,
   archive: archiveProposal,
+  move: moveProposal,
+  'move-changed': changedMoveProposal,
   convert: convertProposal,
   'page-archive': pageArchiveProposal,
   include: includeProposal,
@@ -25,6 +26,12 @@ const samples: Record<Exclude<Sample, 'done' | 'refused'>, ProposalData> = {
   invitation: invitationProposal,
   decline: declineProposal,
   update: updateProposal,
+  run: runProposal,
+  'run-reads': readsRunProposal,
+  'run-allow': runProposal,
+  'run-ran': ranProposal,
+  'run-declined': declinedRunProposal,
+  'run-changed': changedRunProposal,
 };
 
 /**
@@ -80,15 +87,16 @@ function Framed({ host, sample }: { host: string; sample?: Sample }) {
     const post = (message: Omit<Message, 'jsonrpc'>) => frame.current?.contentWindow?.postMessage({ jsonrpc: '2.0', ...message }, '*');
     const asked = (name: unknown, args: Record<string, unknown>) => {
       if (name === 'approval') return { content: [], structuredContent: { proposal: shown } };
-      // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile.
-      if (args.approve && sample === 'send-changed' && !shown.send?.problem) {
+      // Send on the changed sample answers as Homing does when the draft changed in Outlook meanwhile, which made it Ana's.
+      if (args.approve && sample === 'send-changed' && shown.state === 'open') {
         shown = changedSendProposal;
-        return { isError: true, content: [{ type: 'text', text: changedSendProposal.send?.problem ?? '' }], structuredContent: { proposal: shown } };
+        return { isError: true, content: [{ type: 'text', text: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' }], structuredContent: { proposal: shown } };
       }
-      // Not sending an email moves its draft to Deleted Items, as Homing does.
+      // Not sending an email moves its draft to Deleted Items, as Homing does, and running a tool runs it, allowing it from then on if asked.
       const sending = Boolean(shown.request && !shown.request.sent);
       const send = !args.approve && shown.send?.what === 'email' ? { send: { ...shown.send, draft: 'discarded' as const } } : {};
-      shown = sending && args.approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: args.approve ? 'approved' : 'rejected', ...send };
+      const run = shown.run ? { run: { ...shown.run, outcome: args.approve ? ('sent' as const) : null, allowed: args.always === true } } : {};
+      shown = sending && args.approve ? { ...shown, state: 'requested', request: { ...shown.request!, sent: true } } : { ...shown, state: args.approve ? 'approved' : 'rejected', ...send, ...run };
       return { content: [], structuredContent: { proposal: shown } };
     };
     const receive = (event: MessageEvent) => {
@@ -118,7 +126,20 @@ function Framed({ host, sample }: { host: string; sample?: Sample }) {
     window.addEventListener('message', receive);
     // Loaded only once the page listens, so it hears the card's first word.
     frame.current.src = '/card/card.html';
-    return () => window.removeEventListener('message', receive);
+    // Asking first about always allowing a tool shows as when the person presses Always allow, in the card as built.
+    const pressing = sample === 'run-allow'
+      ? setInterval(() => {
+          const button = [...(frame.current?.contentDocument?.querySelectorAll('button') ?? [])].find((one) => one.textContent?.startsWith('Always allow'));
+          if (button) {
+            button.click();
+            clearInterval(pressing);
+          }
+        }, 50)
+      : undefined;
+    return () => {
+      clearInterval(pressing);
+      window.removeEventListener('message', receive);
+    };
   }, [label, theme, variables, sample]);
 
   // The host draws the conversation behind the card, in its own light or dark.

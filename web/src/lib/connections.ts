@@ -1,3 +1,5 @@
+import { api } from '@/lib/api';
+
 /** An account Homing signs in to for you, such as your work Microsoft 365. Never its credentials. */
 export interface ConnectionData {
   id: string;
@@ -36,7 +38,53 @@ export interface PlaceData {
   neverRead?: NeverReadData | null;
   /** What Homing did there for you lately, newest first. */
   done?: DoneData[];
+  /** For a mailbox: the signature Homing adds below what it writes there, or null for none. */
+  signature?: SignatureData | null;
 }
+
+/**
+ * A mailbox's signature: its text, line by line, and unless it's plain text, its HTML, which shows
+ * its images by their content ids, each with its type and bytes in base64.
+ */
+export interface SignatureData {
+  text: string;
+  html: string | null;
+  images: { id: string; type: string; data: string }[];
+}
+
+/**
+ * A tool of a service, as its MCP server lists it now: its name, the start of its description on one
+ * line, the server's own mark that it only reads, what stands for it as it is now, whether it runs at
+ * once because you accepted it as only reading or allowed it though it changes something, how you
+ * took it last, as it was then, and whether it changed since.
+ */
+export interface ServiceToolData {
+  name: string;
+  said: string;
+  onlyReads: boolean;
+  fingerprint: string;
+  runs: 'reads' | 'changes' | null;
+  accepted: 'reads' | 'changes' | null;
+  changed: boolean;
+}
+
+/**
+ * What a service can do, and how many tools its server lists that Homing leaves out, or why Homing
+ * couldn't ask it, with how many minutes to wait when it asked your services as often as it does in an hour.
+ */
+export type ServiceToolsData = { tools: ServiceToolData[]; leftOut: number } | { problem: 'sign in' | 'unreachable' } | { problem: 'busy'; minutes: number };
+
+/** A signature Homing found in the emails you sent, and how many of its images it left out, by why: larger than 200 KB, past five, or not found in the email. */
+export type SuggestedSignature = SignatureData & { left: { large: number; many: number; missing: number } };
+
+/**
+ * Why Homing suggests no signature: the emails you sent lately share no ending, what they share is
+ * too long for a signature, Homing couldn't read the mailbox just now, or the account needs signing in again.
+ */
+export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+
+/** A signature as you save it: written as text, or a suggestion's HTML with its images. */
+export type SavedSignature = { text: string } | { html: string; images: { id: string; data: string }[] };
 
 /**
  * Something Homing did in a place for you: the action, such as mail.move, or send for an email you
@@ -58,19 +106,13 @@ export type NeverReadData = (NeverReadEntry & { by?: string | null; at?: string 
 /**
  * A service this Homing is set up to reach: its connector, its name, whose page signing in is on, and
  * the kinds of place you choose there among those your account reaches, such as repositories, with
- * where on the service's own page you let Homing reach more of them.
+ * whether you let Homing reach more of them on the service's own page.
  */
 export interface ConnectorData {
   id: string;
   name: string;
   vendor: string;
-  chosen: { kind: string; place: string; places: string; more: string | null }[];
-}
-
-/** One of your accounts that reaches places you choose, such as repositories, wherever it's used, and which kinds. */
-export interface ChoosingData {
-  connection: ConnectionData;
-  kinds: string[];
+  chosen: { kind: string; place: string; places: string; more: boolean }[];
 }
 
 /** A place your account reaches, for you to choose: by the service's id and name, and whether it's in the space already. */
@@ -80,30 +122,149 @@ export interface PlaceToChooseData {
   added: boolean;
 }
 
-/** A space's Connections: yours there, what this Homing can connect, and your accounts that reach places you choose. */
+/** What a connection needs of you before Homing uses all of it: signing in again, letting Homing act again, or nothing. */
+export type Needs = 'sign in' | 'acting' | null;
+
+/**
+ * One of your connections, as Connections lists it: what it is, its entry in Homing's list, by its id,
+ * name and mark, or none for one connected by its address, the kind it's grouped under, and what it
+ * needs of you.
+ */
+export interface YoursData extends ConnectionData {
+  entry: { id: string; name: string; mark: string | null } | null;
+  kind: string;
+  needs: Needs;
+}
+
+/**
+ * A space's Connections: yours used there, each with its line in Homing's list, the kinds of place
+ * you choose there, such as repositories, and what of it is used there, such as its mailbox and calendar.
+ */
 export interface SpaceConnectionsData {
-  microsoft: boolean;
-  slack?: boolean;
-  connectors: ConnectorData[];
-  /** Whether you look after this Homing, so you're told how to set it up. */
-  looksAfter: boolean;
-  places: PlaceData[];
-  choosing: ChoosingData[];
+  connections: (YoursData & { what: string | null; chosen: { kind: string; place: string; places: string }[]; places: { id: string; kind: string; name: string | null }[] })[];
 }
 
-/** One of your accounts, with the spaces it's used in. */
-export interface AccountConnectionData extends ConnectionData {
-  places: { id: string; space: { id: string; name: string; personal: boolean } }[];
+/** Your connections, each with the spaces it's used in, of those you can open. */
+export interface YourConnectionsData {
+  connections: (YoursData & { places: { id: string; space: { id: string; name: string; personal: boolean } }[] })[];
 }
 
-export interface ConnectedAccountsData {
-  microsoft: boolean;
-  slack?: boolean;
-  connectors: ConnectorData[];
-  connections: AccountConnectionData[];
+/**
+ * Of Homing's list, what Your connections shows: its kinds in order, the services someone with
+ * nothing connected starts with, and every service this Homing lists, each by its id, name, kind,
+ * line and mark.
+ */
+export interface ListedData {
+  kinds: { id: string; name: string }[];
+  starts: string[];
+  entries: { id: string; name: string; kind: string; what: string; mark: string | null; connector: string }[];
 }
 
-/** What happened when you came back from signing in with a service, such as Microsoft. */
-export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'organization';
+/**
+ * One part of a connection, by its kind, such as its mailbox: one of its places to reach it through
+ * (via), whether the system grants what it needs, how far reading has come, what's never read, what
+ * Homing did through any of its places lately, and a mailbox's signature.
+ */
+export interface PartData {
+  kind: string;
+  via: string;
+  allowed: boolean;
+  reading: { began: string; reached: string } | null;
+  neverRead: NeverReadData | null;
+  done: DoneData[];
+  signature?: SignatureData | null;
+}
 
-export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'organization'];
+/**
+ * One connection's page: what it is, for a service its server's address, the kinds of place you
+ * choose there, such as repositories, the spaces it's used in with what of it is used in each, and its
+ * parts, none while it's used in no space.
+ */
+export interface ConnectionPageData extends YoursData {
+  server: string | null;
+  chosen: ConnectorData['chosen'];
+  /** For a service where you set up the app Homing signs in as, such as Slack, its words for what one is made in and what identifies it. */
+  byPerson?: OwnAppWords;
+  spaces: { id: string; name: string; personal: boolean; places: { id: string; kind: string; name: string | null }[] }[];
+  parts: PartData[];
+}
+
+/** Where a sign-in starts, as Homing answers: the system's page, its host, a service's server, and whether that host is the one Homing's list has. */
+export interface Started {
+  url: string;
+  signInAt: string;
+  server: string | null;
+  asListed: boolean;
+}
+
+/**
+ * Signs in to one of your connections again, or lets Homing act with it, on the system's own page.
+ * Where the page is the one Homing expects, it goes at once; a service's server names its own, so
+ * where you'll sign in is said first. Or why not.
+ */
+export async function signInAgain(connection: string, act = false): Promise<{ signIn: ServiceSignIn } | { problem: string } | undefined> {
+  try {
+    const started = await api<Started>('/api/connections/start', { again: connection, ...(act && { act }) });
+    const go = () => location.assign(started.url);
+    if (started.asListed && !started.server) {
+      go();
+      return undefined;
+    }
+    return { signIn: { at: started.signInAt, server: started.server ?? undefined, go } };
+  } catch (error) {
+    return { problem: error instanceof Error ? error.message : 'Something went wrong. Try again.' };
+  }
+}
+
+/** At a service where you set up the app Homing signs in as, such as Slack, its words: what one is made in, such as a workspace, and what you copy back from it. */
+export interface OwnAppWords {
+  tenant: { one: string; many: string };
+  clientId: string;
+  clientSecret: string;
+}
+
+/**
+ * What happened when you came back from signing in with a service, such as Microsoft, or from its
+ * page where you let Homing reach more, such as GitHub's: more, or a request its owners approve.
+ * With an app you set up, such as for Slack: an account in another workspace than the app's, or the
+ * service not accepting the app. Or, once you chose where to use it, that it's used there, or used
+ * nowhere yet.
+ */
+export type ConnectionNotice = 'connected' | 'declined' | 'not-allowed' | 'expired' | 'failed' | 'unreachable' | 'no-mailbox' | 'another-account' | 'another-workspace' | 'app' | 'organization' | 'more' | 'requested' | 'used' | 'unused';
+
+export const connectionNotices: ConnectionNotice[] = ['connected', 'declined', 'not-allowed', 'expired', 'failed', 'unreachable', 'no-mailbox', 'another-account', 'another-workspace', 'app', 'organization', 'more', 'requested', 'used', 'unused'];
+
+/** Where a service signs you in, as its MCP server names it, which Homing says before you go there: the page's host, and going there. */
+export interface ServiceSignIn {
+  at: string;
+  /** The server's address as it shows, when Homing gave it. */
+  server?: string;
+  go: () => void;
+}
+
+/** "Acme", "Acme and Beta", "Acme, Beta and your personal space". */
+export function listed(names: string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : (names[0] ?? '');
+}
+
+/** A space as a sentence names it: by its name, or "your personal space". */
+export const spaceNamed = (space: { name: string; personal: boolean }) => (space.personal ? 'your personal space' : space.name);
+
+/** What a connection goes by: your name for a service, otherwise the address it reaches, such as a mailbox's. */
+export const nameOf = (connection: Pick<ConnectionData, 'provider' | 'name' | 'address'>) => (connection.provider === 'service' ? (connection.name ?? connection.address) : connection.address);
+
+/** The service a connection is, as Homing's list names it, or as Service for one connected by its address. */
+export const serviceOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'service'>) => connection.entry?.name ?? (connection.provider === 'service' ? 'Service' : connection.service);
+
+/** The name a connection's mark stands for: its service in Homing's list, or for one connected by its address, your name for it. */
+export const markedAs = (connection: Pick<YoursData, 'entry' | 'provider' | 'service' | 'name' | 'address'>) => connection.entry?.name ?? (connection.provider === 'service' ? nameOf(connection) : connection.service);
+
+/** Who stopped letting Homing in: the vendor, such as Microsoft, a listed service by its name, or its server. */
+const whoOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'vendor'>) => (connection.provider === 'service' ? (connection.entry?.name ?? 'Its server') : connection.vendor);
+
+/** Why a connection needs you, as Connections and Home say it, or nothing when it doesn't. */
+export function needsSaid(connection: Pick<YoursData, 'entry' | 'provider' | 'vendor' | 'needs'>): string | undefined {
+  if (connection.needs === 'sign in') return `${whoOf(connection)} stopped letting Homing in, so it isn’t used until you sign in again.`;
+  if (connection.needs === 'acting') return `${whoOf(connection)} no longer lets Homing act for you, so its calendar isn’t used until you allow it again.`;
+  return undefined;
+}

@@ -434,7 +434,9 @@ export async function discardStale(sql: Sql, step = takeOutStep): Promise<number
  * Keeps imports tidy: takes out what imports put in that stopped without finishing, as when
  * Homing stopped on the way, once nothing has been written to them for a while, and removes
  * uploads and exports left on disk. It also forgets uses of connections, and records of assistants'
- * calls, older than 90 days. Now, and every few minutes. Returns how to stop.
+ * calls, older than 90 days, what those calls asked and were answered once it's 30 days old, and
+ * what a service answered a call the person ran once it's a day old. Now, and every few minutes.
+ * Returns how to stop.
  */
 export function keepTidy(sql: Sql): () => void {
   let sweeping = false;
@@ -442,7 +444,7 @@ export function keepTidy(sql: Sql): () => void {
     // A sweep of a big import can take a while, and the next waits until it's done.
     if (sweeping) return;
     sweeping = true;
-    // Uses of connections and assistants' calls are kept for 90 days, whatever else happens here.
+    // Uses of connections and assistants' calls are kept for 90 days, calls' words for 30, and services' answers to runs for a day, whatever else happens here.
     try {
       await sql`select forget_old_uses()`;
     } catch (error) {

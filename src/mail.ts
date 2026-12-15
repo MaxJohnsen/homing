@@ -4,7 +4,7 @@
 // Graph, stays in microsoft.ts, and what's the same for every system, such
 // as finding places and framing, is in places.ts and mcp.ts.
 
-import type { Audience, Envelope, Found, Item, NeverRead, Party, Words } from './connectors.ts';
+import type { Audience, Envelope, Found, Item, NeverRead, Party, Standing, Words } from './connectors.ts';
 import { around } from './knowledge.ts';
 import { oneLine, SourceRefused } from './places.ts';
 import { stamped } from './times.ts';
@@ -38,10 +38,12 @@ export interface Email {
   /** Its first words, as the mailbox gives them. */
   preview: string;
   attachments: string[];
+  /** Sent by the mailbox's owner, as the mailbox keeps what they sent, or their draft, not sent, where the mailbox tells. */
+  own?: 'sent' | 'draft';
 }
 
 /** An email as a list of them shows it, such as a search or its thread. */
-export type EmailSummary = Pick<Email, 'id' | 'subject' | 'from' | 'at' | 'preview'> & { conversation?: string | null };
+export type EmailSummary = Pick<Email, 'id' | 'subject' | 'from' | 'at' | 'preview' | 'own'> & { conversation?: string | null };
 
 /** How many of an email's recipients its audience keeps. */
 const audienceKept = 100;
@@ -52,7 +54,7 @@ export function emailFound(email: EmailSummary): Found {
 }
 
 function envelopeOf(email: EmailSummary, audience: Audience = 'unknown'): Envelope {
-  return { id: email.id, title: email.subject, at: email.at, author: email.from, audience, conversation: email.conversation ?? null };
+  return { id: email.id, title: email.subject, at: email.at, author: email.from, audience, conversation: email.conversation ?? null, ...(email.own && { own: email.own }) };
 }
 
 /** Where an email is: the names of its folder and of every folder it's in, and which of them the system makes itself, by its own names for them. */
@@ -94,10 +96,10 @@ export function neverReadSender(parties: Party[], never: NeverRead): boolean {
 
 /**
  * An email as Homing reads it: its sender, recipients, date, subject and attachments' names, its
- * text, and its thread around it. Who could see it are its To and Cc, unless it names nobody there,
- * as an email sent only as Bcc doesn't.
+ * text, its thread around it, and where its conversation stands, where the mailbox told. Who could
+ * see it are its To and Cc, unless it names nobody there, as an email sent only as Bcc doesn't.
  */
-export function emailItem(email: Email, thread: EmailSummary[], moreInThread: Item['moreRelated']): Item {
+export function emailItem(email: Email, thread: EmailSummary[], moreInThread: Item['moreRelated'], standing?: Standing): Item {
   const recipients = [...email.to, ...email.cc];
   const audience: Audience = recipients.length ? { people: recipients.slice(0, audienceKept), more: Math.max(0, recipients.length - audienceKept) } : 'unknown';
   const fields: Item['fields'] = [['From', { party: email.from }]];
@@ -111,6 +113,7 @@ export function emailItem(email: Email, thread: EmailSummary[], moreInThread: It
     text: email.body,
     related: thread.map((summary) => envelopeOf(summary)),
     moreRelated: moreInThread,
+    ...(standing && { standing }),
     files: email.attachments,
     excerpt: (words) => emailExcerpt(email, words),
   };
@@ -243,9 +246,10 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
 /**
  * An email an assistant writes in the person's mailbox (spec §6): a new one, a reply to its sender
  * or to everyone on it, or a forward, always as a draft first, by the email it answers or forwards,
- * from the mailbox's own address. Its text is plain text, which goes as it is, HTML and all.
+ * from the mailbox's own address. Its text is plain text, which goes as it is, HTML and all, with
+ * the mailbox's signature below it, if it gets one.
  */
-export type Compose = { from: string } & (
+export type Compose = { from: string; signature: Signature | null } & (
   | { kind: 'new'; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string }
   | { kind: 'reply' | 'reply all'; email: string; cc: string[]; bcc: string[]; text: string }
   | { kind: 'forward'; email: string; to: string[]; cc: string[]; bcc: string[]; text: string }
@@ -333,17 +337,140 @@ export interface Marks {
 }
 
 /**
- * Plain text as HTML that shows exactly that text: every character that means something in HTML
- * escaped, a blank line between paragraphs and a line break as one, for where a system takes only
- * HTML, such as the comment above a reply's quoted thread.
+ * Plain text as HTML that shows exactly that text, as Outlook itself writes it: every character that
+ * means something in HTML escaped, each line a paragraph of its own without a margin, and each empty
+ * line one holding a no-break space, since Outlook drops margins and empty paragraphs, so every
+ * blank line stays. For where a system takes only HTML, such as the comment above a reply's quoted thread.
  */
 export function htmlOfText(text: string): string {
   const escaped = (line: string) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   return text
     .replace(/\r\n?/g, '\n')
-    .split(/\n{2,}/)
-    .map((paragraph) => `<p>${paragraph.split('\n').map(escaped).join('<br>')}</p>`)
+    .split('\n')
+    .map((line) => (line.trim() ? `<p style="margin: 0">${escaped(line)}</p>` : emptyLine))
     .join('');
+}
+
+/** An empty line in the HTML Homing writes. */
+const emptyLine = '<p style="margin: 0">&nbsp;</p>';
+
+/** The fonts every email Homing writes is in: Outlook's own default, Aptos, then its default before it, Calibri, and common fallbacks. */
+const mailFonts = ['Aptos', 'Calibri', 'Arial', 'Helvetica', 'sans-serif'];
+
+/** The one font every email Homing writes is in, at Outlook's usual size. */
+export const mailFont = `font-family: ${mailFonts.join(', ')}; font-size: 11pt;`;
+
+/**
+ * The same for Outlook that shows mail with Word, as classic Outlook does, which takes only the
+ * first font and shows Times New Roman when it's missing, as Aptos is before current Microsoft 365:
+ * without Aptos, so it's Calibri. Only Word reads what's within [if mso].
+ */
+const wordFont = `<!--[if mso]><style>div.homing-text { font-family: ${mailFonts.slice(1).join(', ')} !important; }</style><![endif]-->`;
+
+/**
+ * A mailbox's signature, as the person keeps it in Homing: its text, line by line, and unless it's
+ * plain text, its HTML, which shows the images it carries along, each by its content id.
+ */
+export interface Signature {
+  text: string;
+  html: string | null;
+  images: SignatureImage[];
+}
+
+/** An image a signature shows, by its content id, which its HTML names it by, with its type and bytes. */
+export interface SignatureImage {
+  id: string;
+  type: string;
+  bytes: Buffer;
+}
+
+/**
+ * A signature found in the person's sent emails, to suggest, and how many of its images were left
+ * out, by why: larger than an image may be, past the most a signature shows, or not found in the
+ * email, which includes one at an address Homing doesn't keep, such as http.
+ */
+export type SignatureSuggested = Signature & { left: { large: number; many: number; missing: number } };
+
+/**
+ * Why no signature is suggested: the person's recent emails share no ending, what they share is
+ * longer than a signature may be, Homing couldn't read the mailbox just now, or the account needs
+ * signing in again.
+ */
+export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+
+/** The longest a signature's text is, and its HTML. */
+export const signatureLength = 1_000;
+export const signatureHtmlLength = 50_000;
+
+/** The most images a signature shows, and the most each may be. */
+export const signatureImages = { most: 5, bytes: 200 * 1024 };
+
+/** The types of image a signature shows, by the bytes each starts with. */
+const imageTypes: [string, number[]][] = [
+  ['image/png', [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
+  ['image/jpeg', [0xff, 0xd8, 0xff]],
+  ['image/gif', [0x47, 0x49, 0x46, 0x38]],
+];
+
+/** What an image is, by its bytes, whatever it says it is: PNG, JPEG or GIF, or undefined for anything else. */
+export const imageTypeOf = (bytes: Uint8Array) => imageTypes.find(([, start]) => start.every((byte, at) => bytes[at] === byte))?.[0];
+
+/**
+ * The text Homing writes in an email, as HTML in its one font, never what it quotes below it, with
+ * the mailbox's signature below it after one empty line, as HTML, or its text as HTML when it's
+ * plain text: what the card shows, line for line (`signed`).
+ */
+export function mailOfText(text: string, signature: Signature | null = null): string {
+  const above = signature ? aboveSignature(text, signature.text) : text;
+  const lines = above ? htmlOfText(above) : '';
+  const below = signature ? (signature.html ?? htmlOfText(signature.text)) : '';
+  return `${wordFont}<div class="homing-text" style="${mailFont}">${lines}${lines && below ? emptyLine : ''}${below}</div>`;
+}
+
+/** Text's lines as written, without the spaces that end them, and without empty lines around them. Line breaks as \n. */
+const linesOf = (value: string) => value.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trimEnd()).join('\n').trim();
+
+/** The words of text, in lowercase, for telling whether two say the same. */
+const wordsOf = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/**
+ * Whether the text Homing writes already ends with the mailbox's signature, or near enough: among
+ * the text's last lines, one that says what the signature's first line says, such as the person's
+ * name, from which on most of the signature's words follow.
+ */
+export function endsWithSignature(text: string, signature: string): boolean {
+  const own = linesOf(signature);
+  const first = wordsOf(own.split('\n')[0]).join(' ');
+  const last = linesOf(text).split('\n').slice(-(own.split('\n').length + 2));
+  const at = last.findLastIndex((line) => first !== '' && wordsOf(line).join(' ') === first);
+  const following = new Set(wordsOf(last.slice(Math.max(at, 0)).join('\n')));
+  const words = wordsOf(own);
+  return at >= 0 && words.filter((word) => following.has(word)).length * 2 > words.length;
+}
+
+/** Whether text's last line is only the first words of a line, such as the person's first name or whole name before "Ana Berg". */
+export function endsWithStartOf(text: string, line: string): boolean {
+  const written = text.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+  const last = wordsOf(written.slice(written.lastIndexOf('\n') + 1));
+  const first = wordsOf(line);
+  return last.length > 0 && last.every((word, index) => word === first[index]);
+}
+
+/**
+ * The text above the signature Homing adds: without the empty lines that end it, and without a last
+ * line that's only the start of the signature's first line, such as the person's first name below a
+ * sign-off, so "Best regards" and "Ana" above "Ana Berg" end with "Best regards", and the name is
+ * there once. Line breaks as \n.
+ */
+export function aboveSignature(text: string, signature: string): string {
+  const written = text.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+  return endsWithStartOf(written, linesOf(signature).split('\n')[0]) ? written.slice(0, written.lastIndexOf('\n') + 1).replace(/\s+$/, '') : written;
+}
+
+/** The text Homing writes with the signature's text below it after one empty line, as it shows the email. Line breaks as \n. */
+export function signed(text: string, signature: string): string {
+  const above = aboveSignature(text, signature);
+  return above ? `${above}\n\n${linesOf(signature)}` : linesOf(signature);
 }
 
 /** One plain address, nothing a mail program could read as a name and another address. */

@@ -7,7 +7,8 @@ import { Pool } from 'pg';
 import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
 import { callRecorder, callRecordsFromEnvironment, type CallRecords } from './calls.ts';
-import { finishConnecting } from './connections.ts';
+import { catalog, type Catalog } from './catalog.ts';
+import { finishConnecting, finishMore, goMore } from './connections.ts';
 import { connectorsFor, type Connector } from './connectors.ts';
 import { uploads } from './documents.ts';
 import { authDatabaseUrl, connect, type Sql } from './db.ts';
@@ -18,7 +19,8 @@ import { approvalCard, askedOf, mcpServer } from './mcp.ts';
 import { githubFromEnvironment, type GitHubSettings } from './github.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
-import { slackFromEnvironment, type SlackSettings } from './slack.ts';
+import type { Guard } from './guard.ts';
+import { clientDocument, clientDocumentPath } from './service.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
 
@@ -55,12 +57,18 @@ export interface ServerOptions {
   shapeCalls?: typeof askedOf;
   /** How people connect Microsoft 365. By default from MICROSOFT_CLIENT_ID and the settings beside it; null for none. */
   microsoft?: MicrosoftSettings | null;
-  /** How people connect Slack. By default from SLACK_CLIENT_ID and SLACK_CLIENT_SECRET; null for none. */
-  slack?: SlackSettings | null;
+  /** Where Slack is: slack.com, unless a test points it at a stand-in. Each person sets up the app they sign in with. */
+  slackSite?: string;
   /** How people connect GitHub. By default from GITHUB_CLIENT_ID and the settings beside it; null for none. */
   github?: GitHubSettings | null;
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
+  /** The services Homing offers by name: src/catalog.json, unless a test lists its stand-ins. */
+  catalog?: Catalog;
+  /** How requests to a service's MCP server, and the addresses it names, are checked. By default only public addresses, which tests widen to their stand-in. */
+  guard?: Guard;
+  /** How many times an hour Homing asks a person's services for them, lists and calls together: 120, fewer in tests. */
+  serviceAsks?: number;
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
   model?: ModelSettings | null;
 }
@@ -79,11 +87,16 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const secret = options.secret ?? secretFor(configured, options.host);
   const proxies = trustedProxies(options.trustedProxies ?? process.env.HOMING_TRUSTED_PROXIES);
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
-  const slack = options.slack === undefined ? slackFromEnvironment() : (options.slack ?? undefined);
   const github = options.github === undefined ? githubFromEnvironment() : (options.github ?? undefined);
-  const connectors = connectorsFor({ microsoft, slack, github }, options.connectors);
+  // Services read Homing's address once it listens, as their sign-in needs it.
+  const sealing = vault(secret);
+  const connectors = connectorsFor({ microsoft, slack: options.slackSite, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing } }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
+  // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
+  const reaching = [...connectors.values()].filter((connector) => Object.values(connector.kinds).some((kind) => kind.more));
+  const outs = new Map(reaching.map((connector) => [`/connections/${connector.id}/more`, connector]));
+  const backs = new Map(reaching.flatMap((connector) => Object.values(connector.kinds).flatMap((kind) => (kind.more ? [[kind.more.back, connector] as const] : []))));
   const modelSettings = options.model === undefined ? modelFromEnvironment() : (options.model ?? undefined);
   let app: App | undefined;
   let mcp: ReturnType<typeof toNodeHandler>;
@@ -114,11 +127,18 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
         }
         const info: AuthInfo = { token: principal.token, clientId: principal.agent, scopes: [], extra: { principal } };
         await mcp(Object.assign(req, { auth: info }) as IncomingMessage & { auth: AuthInfo }, res);
+      } else if (path === clientDocumentPath) {
+        // How Homing introduces itself to a service's MCP server, which reads it while someone signs in there.
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=3600' }).end(JSON.stringify(clientDocument(app.url)));
       } else if (path.startsWith('/api/auth/') || path.startsWith('/.well-known/')) {
         if (authEndpoints.has(`${req.method} ${path}`)) await auth(req, res);
         else res.writeHead(404).end();
       } else if (callbacks.has(path)) {
         await finishConnecting(app, callbacks.get(path)!, req, res);
+      } else if (outs.has(path)) {
+        await goMore(app, outs.get(path)!, req, res);
+      } else if (backs.has(path)) {
+        await finishMore(app, backs.get(path)!, req, res);
       } else if (path.startsWith('/api/')) {
         await handleApi(app, req, res, path);
       } else {
@@ -151,13 +171,15 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   verifyToken = tokenVerifier(homingAuth, pool, url);
 
   const cards = new Set(options.cardClients ?? cardClients);
-  const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? askedOf });
+  const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? ((name, input) => askedOf(name, input, connectors)) });
   if (records === 'full') {
-    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 90 days.');
+    console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 30 days.');
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
-  const broker = { sql, vault: vault(secret), connectors };
+  // Each person's lists and calls of services, across all of them, counted in the process.
+  const asks = waiting(options.serviceAsks ?? 120, 60 * 60_000);
+  const broker = { sql, vault: sealing, connectors, asks };
   // Links to send a document's file to, kept in sign-in's own store.
   const links = uploads({ authPool: pool, url });
   const handler = createMcpHandler(({ authInfo }) => {
@@ -187,8 +209,11 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   validateHost = hostHeaderValidation(isLocal(url) ? localhostAllowedHostnames() : [url.hostname]);
   const model = modelSettings && modelOf(modelSettings);
   app = {
-    sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, model,
+    sql, auth: homingAuth, authPool: pool, url, mailer, limit: rateLimit ? limiter(20, 10 * 60_000) : () => true, vault: broker.vault, connectors, catalog: options.catalog ?? catalog, model,
     uploads: links, uploadLimit: rateLimit ? limiter(200, 10 * 60_000) : () => true,
+    // On every Homing, local ones too, since it limits what Homing asks other servers, not sign-in.
+    serviceLimit: limiter(10, 60 * 60_000),
+    asks,
   };
   // What imports left on the way, when Homing stopped during one, goes, and keeps going.
   const stopTidying = keepTidy(sql);
@@ -352,6 +377,9 @@ if (import.meta.main) {
   const port = Number(process.env.PORT ?? 4100);
   const homing = await startServer(sql, { port, host: process.env.HOST ?? '127.0.0.1' });
   console.log(`Homing is running at ${homing.url}, with MCP at ${new URL('/mcp', homing.url)}`);
+  if (process.env.SLACK_CLIENT_ID?.trim()) {
+    console.log('SLACK_CLIENT_ID isn’t used any more: each person sets up Slack for their workspace when they add Slack in Connections. Connections made with it keep working. See docs/deployment.md.');
+  }
   const link = await setupLink(sql, homing.url);
   if (link) {
     console.log(`\nCreate the first account with this link. It also looks after this Homing, and works for an hour:\n\n  ${link}\n\nRestart Homing for a new link.\n`);
@@ -363,14 +391,20 @@ if (import.meta.main) {
  * invite link can't be used to check many email addresses for accounts, or sending files to links.
  */
 function limiter(tries: number, windowMs: number): (address: string) => boolean {
+  const wait = waiting(tries, windowMs);
+  return (address) => wait(address) === 0;
+}
+
+/** How long one waits before trying once more, in milliseconds, at most so many tries in the window, or 0 for now, which counts the try. */
+function waiting(tries: number, windowMs: number): (key: string) => number {
   const seen = new Map<string, number[]>();
-  return (address) => {
+  return (key) => {
     const now = Date.now();
-    const recent = (seen.get(address) ?? []).filter((at) => now - at < windowMs);
-    if (recent.length >= tries) return false;
+    const recent = (seen.get(key) ?? []).filter((at) => now - at < windowMs);
+    if (recent.length >= tries) return recent[0] + windowMs - now;
     recent.push(now);
-    seen.set(address, recent);
+    seen.set(key, recent);
     if (seen.size > 10_000) seen.delete(seen.keys().next().value!);
-    return true;
+    return 0;
   };
 }

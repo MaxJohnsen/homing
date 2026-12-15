@@ -10,9 +10,10 @@
 import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
-import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, Unanswered, using, type Broker, type Use } from './connections.ts';
-import type { Access, Attached, Audience, Connector, Connectors, Found, InOrder, Item, Listed, NeverRead, PlaceKind, Value, Words } from './connectors.ts';
+import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, timeLimit, Unanswered, using, type Broker, type TimeLimit, type Use } from './connections.ts';
+import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Standing, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
+import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
 import { accessibleSpaces, spaceView } from './spaces.ts';
 import { stamped } from './times.ts';
@@ -34,6 +35,10 @@ export interface Place {
   /** What the system granted the connection, such as Mail.Read, and the account's directory there. */
   scopes: string[];
   tenant: string;
+  /** Its own guidance for assistants, such as a repository's AGENTS.md, by the ids of what it has, as Homing last read it. */
+  guidance: string[];
+  /** For a service, the tools its owner accepted to run at once, each as it was then, kept with its connection, so every place of it has them. */
+  accepted: Accepted[];
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
    * null before it begins; the stretch handed out now, its token, end and when the hand-out lapses;
@@ -49,9 +54,29 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance, c.accepted,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
+
+/**
+ * A tool of a service its owner accepted to run at once, by its name and its fingerprint as they saw
+ * it: because the server marks it as only reading, or, for one that changes something, because they
+ * allowed it.
+ */
+export interface Accepted {
+  name: string;
+  fingerprint: string;
+  runs: 'reads' | 'changes';
+}
+
+/** Whether a tool runs at once in a place: its owner accepted it exactly as the system lists it now. */
+export const runsAtOnce = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint);
+
+/** Whether its owner accepted a tool once, as it was then, which the system has changed since. */
+export const changedSince = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint !== tool.fingerprint);
+
+/** The start of what a system says a tool does, as people see it: its first line, on one line, at most 200 characters. */
+export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join('');
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
@@ -128,7 +153,7 @@ export async function placesToChoose(broker: Broker, principal: Principal, conne
   const discover = kindOf(connector, kind)?.discover;
   if (!connector || !discover) return undefined;
   if (!connector.ready) throw new ConnectionUnusable('not set up');
-  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, AbortSignal.timeout(discoverTimeLimit), (access) => discover(access, resource));
+  return using(broker, connector, person, { connection: connectionId, resource: connection.account }, undefined, timeLimit(discoverTimeLimit), (access) => discover(access, resource));
 }
 
 /** The most characters of a chosen place's name Homing keeps. */
@@ -136,19 +161,43 @@ const nameLength = 200;
 
 /**
  * Adds a place the person chose in a space, on their private side there: one their account
- * reaches now, as the system lists them, with its name there on one line. As whoever asks, so
- * only the person themselves in Homing's own app adds one, which the database checks. The place's
- * id, or undefined when the space isn't one they can open, or the place isn't one they can choose.
+ * reaches now, as the system lists them, with its name there on one line, and which of its own
+ * guidance for assistants it has. As whoever asks, so only the person themselves in Homing's own
+ * app adds one, which the database checks. The place's id, or undefined when the space isn't one
+ * they can open, or the place isn't one they can choose.
  */
 export async function choosePlace(broker: Broker, principal: Principal, spaceId: string, connectionId: string, kind: string, resource: string): Promise<string | undefined> {
   if (!(await withPrincipal(broker.sql, principal, (s) => spaceView(s, spaceId)))) return undefined;
   const chosen = (await placesToChoose(broker, principal, connectionId, kind, resource))?.places.find((place) => place.resource === resource);
   if (!chosen) return undefined;
   const name = Array.from(oneLine(chosen.name)).slice(0, nameLength).join('') || null;
-  return withPrincipal(broker.sql, principal, async (s) => {
+  const id = await withPrincipal(broker.sql, principal, async (s) => {
     const [{ id }] = await s.tx<{ id: string }[]>`select add_place(${spaceId}::uuid, ${connectionId}::uuid, ${kind}, ${chosen.resource}, ${name}) as id`;
     return id;
   });
+  // Its own guidance for assistants, as it is now, as part of choosing it, so context names it without asking the system. Without an answer, the next search finds it.
+  const place = await withPrincipal(broker.sql, principal, (s) => placeById(s, id));
+  const connector = place && broker.connectors.get(place.connector);
+  const guidance = connector && kindOf(connector, kind)?.guidance;
+  if (place && guidance) {
+    const found = await using(broker, connector, personOf(principal)!, { connection: place.connection, resource: place.resource }, undefined, timeLimit(readTimeLimit), guidance).catch(() => undefined);
+    await keepGuidance(broker, principal, place, found);
+  }
+  return id;
+}
+
+/**
+ * Keeps which of its own guidance for assistants a place has now, as its connector found it, such as
+ * a repository's AGENTS.md, when that changed, as whoever asked, the person or their assistant, on
+ * each of their places for the same thing. Never throws, so it never breaks what it follows.
+ */
+async function keepGuidance(broker: Broker, principal: Principal, place: Place, guidance: string[] | undefined): Promise<void> {
+  if (!guidance || (guidance.length === place.guidance.length && guidance.every((id, n) => id === place.guidance[n]))) return;
+  try {
+    await withPrincipal(broker.sql, principal, (s) => s.tx`select set_guidance(${place.place}::uuid, ${s.tx.array(guidance)}::text[])`);
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 /**
@@ -209,18 +258,19 @@ export function wordsOf(connector: Connector | undefined, kind?: string): Words 
   return { ...plainWords, place: either('place'), places: either('places'), item: either('item'), items: either('items'), anItem: `${kinds[0].anItem} or ${kinds.slice(1).map((words) => words.item).join(' or ')}` };
 }
 
-const plainWords: Words = { place: 'place', places: 'places', item: 'item', items: 'items', anItem: 'an item', title: 'title', keeps: 'its fields' };
+const plainWords: Words = { place: 'place', places: 'places', item: 'item', items: 'items', anItem: 'an item', title: 'title', keeps: 'its fields, and of one with text, the sentences with the words you quote' };
 
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
  * when its owner withdrew a permission; that the sign-in lacks what this use needs besides, which
- * connecting the account again adds; or that the words were too long for the system's search.
+ * connecting the account again adds; that the words were too long for the system's search; or that
+ * the place holds more than Homing searches by words.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'too long' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'too long' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
-export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'never read'): Refusal =>
+export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'): Refusal =>
   ({
     'needs attention': 'needs attention',
     'not set up': 'unreachable',
@@ -230,10 +280,12 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'nev
     slow: 'unreachable',
     unreachable: 'unreachable',
     'too long': 'too much',
+    'too large': 'too much',
     refused: 'refused there',
     failed: 'refused there',
     removed: 'not found',
     'not there': 'not found',
+    'not kept': 'not found',
     'never read': 'never read',
   } as const)[problem];
 
@@ -244,29 +296,53 @@ export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined
 export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
 /**
- * What searching one place found, and how many more the system found without what a reference needs,
- * or why it couldn't search, with how long the system asked Homing to wait.
+ * What searching one place found, and how many more match than it gives, and how many more the
+ * system found without what a reference needs, or why it couldn't, with how long the system asked
+ * Homing to wait, and what it holds too much of when it's too large.
  */
-export type FoundIn = { place: Place; found: Found[]; leftOut?: number } | { place: Place; problem: Problem; retryAfter?: number };
+export type FoundIn = { place: Place; found: Found[]; more?: number; leftOut?: number } | { place: Place; problem: Problem; tooMuch?: TooMuch; retryAfter?: number };
 
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
  * instead, as does one whose sign-in lacks what searching needs, which its owner adds by connecting
- * the account again, and one revoked meanwhile gives nothing. Never throws, so it never breaks the
- * rest of an answer.
+ * the account again, and one revoked meanwhile gives nothing. What a search read also tells which of
+ * its own guidance for assistants a place has now, and a place too large to search is asked, which
+ * is kept when it changed. Never throws, so it never breaks the rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundIn | undefined> => {
-      const kind = kindOf(broker.connectors.get(place.connector), place.kind);
+      const connector = broker.connectors.get(place.connector);
+      const kind = kindOf(connector, place.kind);
       const search = kind?.search;
       if (!search || !searchable(kind, place)) return undefined;
-      const searched = await inTime(broker, principal, place, (access) => search(access, query, shown), searchTimeLimit, kind.searchNeeds);
-      if (!searched) return undefined;
-      if ('problem' in searched) return { place, ...searched };
-      const { found, leftOut } = searched.done;
-      return { place, found, ...(leftOut ? { leftOut } : {}) };
+      // Which of its own guidance for assistants it has, from what the search read, or, for one too
+      // large to search, asked on its own; a failure to tell leaves it as it was.
+      let guidance: string[] | undefined;
+      const told = async (access: Access) => {
+        guidance = await kind.guidance?.(access).catch(() => undefined);
+      };
+      const searched = await inTime(
+        broker,
+        principal,
+        place,
+        async (access) => {
+          try {
+            const done = await search(access, query, shown);
+            await told(access);
+            return done;
+          } catch (error) {
+            if (connector?.refused(error) === 'too large') await told(access);
+            throw error;
+          }
+        },
+        searchTimeLimit,
+        kind.searchNeeds,
+      );
+      if (searched && ('done' in searched || searched.problem === 'too large')) await keepGuidance(broker, principal, place, guidance);
+      if (!searched || 'problem' in searched) return searched && { place, ...searched };
+      return { place, ...searched.done };
     }),
   );
   return found.filter((one) => one !== undefined);
@@ -279,22 +355,36 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
  */
 export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { listed: Listed[]; words: string; capped?: number; stopped?: boolean };
 
-/** What a place gave a search with days: a calendar's agenda, what was in a place read in order, such as a mailbox, or why it gave nothing. */
-export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; problem: Problem };
+/**
+ * What a place gave a search with days: a calendar's agenda, what was in a place read in order, such
+ * as a mailbox, the items of a kind whose items each have a moment, such as a repository's commits,
+ * or why it gave nothing.
+ */
+export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; dated: Dated } | { place: Place; problem: Problem; retryAfter?: number };
+
+/** Whether a kind gives what's in it by days: a calendar's agenda, a kind read in order, or one whose items each have a moment. */
+export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || kind?.inOrder || kind?.between);
 
 /**
  * Lists the person's places from one moment until another, those whose kind gives what's in it by
- * days: a calendar's agenda, in any account, and a kind read in order, such as a mailbox, newest
- * first, at most so many, or with words what its own search finds then. Each as searchPlaces does,
- * all at once, within the time reading an item has, since listing may take a few requests in turn.
+ * days: a calendar's agenda, in any account, a kind read in order, such as a mailbox, newest first,
+ * at most so many, or with words what its own search finds then, and a kind whose items each have a
+ * moment, such as a repository's commits, newest first, at most so many, or with words those that
+ * have them. Each as searchPlaces does, all at once, within the time reading an item has, since
+ * listing may take a few requests in turn.
  */
 export async function searchDays(broker: Broker, principal: AgentPrincipal, places: Place[], window: { from: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundBetween[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundBetween | undefined> => {
-      const { agenda, inOrder } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
+      const { agenda, inOrder, between } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
       if (agenda) {
         const listed = await inTime(broker, principal, place, (access) => agenda(access, window), readTimeLimit);
         return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, agenda: listed.done });
+      }
+      if (between) {
+        const listed = await inTime(broker, principal, place, (access) => between(access, { ...window, most }, words), readTimeLimit);
+        // How long the system asked Homing to wait, which only this list says so far.
+        return listed && ('problem' in listed ? { place, problem: listed.problem, retryAfter: listed.retryAfter } : { place, dated: listed.done });
       }
       if (!inOrder || (words !== undefined && !inOrder.search)) return undefined;
       const asking = { ...window, asking: daysAsking };
@@ -302,7 +392,7 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
         broker,
         principal,
         place,
-        async (access) => (words === undefined ? inOrder.list(access, { ...asking, most, newest: true }) : { ...(await inOrder.search!(access, words, asking)), words }),
+        async (access) => (words === undefined ? everywhere(await inOrder.list(access, { ...asking, most, newest: true })) : { ...everywhere(await inOrder.search!(access, words, asking)), words }),
         readTimeLimit,
       );
       return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, between: listed.done });
@@ -311,11 +401,85 @@ export async function searchDays(broker: Broker, principal: AgentPrincipal, plac
   return found.filter((one) => one !== undefined);
 }
 
+/** What a list without where gives: never nowhere, which only a list by where answers. */
+function everywhere<T extends object>(got: T | Nowhere): T {
+  if ('nowhere' in got) throw new Error('A list without where answered as a list by where.');
+  return got;
+}
+
+/** Where a list by where without days begins: before anything any system keeps. */
+export const fromTheStart = new Date(0);
+
+/**
+ * What a place gave a list by where: what's in that part of it, by the part's own name there if it
+ * says, or that the part isn't there or is on its never-read list, or why it gave nothing.
+ */
+export type FoundWhere = { place: Place; between: Between; where?: string } | { place: Place; nowhere: Nowhere['nowhere'] } | { place: Place; problem: Problem };
+
+/**
+ * Lists one part of the person's places, such as a mailbox's inbox or a folder by its path, in those
+ * whose kind has parts: what's in it newest first, from a moment, or else from the start, until
+ * another, at most so many, or with words what its own search finds there. Each as searchDays does,
+ * all at once, within the time reading an item has. Any other kind gives nothing.
+ */
+export async function searchWhere(broker: Broker, principal: AgentPrincipal, places: Place[], where: string, window: { from?: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundWhere[]> {
+  const found = await Promise.all(
+    places.map(async (place): Promise<FoundWhere | undefined> => {
+      const inOrder = kindOf(broker.connectors.get(place.connector), place.kind)?.inOrder;
+      if (!inOrder?.parts || (words !== undefined && !inOrder.search)) return undefined;
+      const asking = { until: window.until, asking: daysAsking, where };
+      const listed = await inTime(
+        broker,
+        principal,
+        place,
+        async (access): Promise<(Between & { where?: string }) | Nowhere> => {
+          if (words === undefined) return inOrder.list(access, { ...asking, from: window.from ?? fromTheStart, most, newest: true });
+          const got = await inOrder.search!(access, words, { ...asking, from: window.from });
+          return 'nowhere' in got ? got : { ...got, words };
+        },
+        readTimeLimit,
+      );
+      if (!listed) return undefined;
+      if ('problem' in listed) return { place, problem: listed.problem };
+      if ('nowhere' in listed.done) return { place, nowhere: listed.done.nowhere };
+      const { where: named, ...between } = listed.done;
+      return { place, between, where: named };
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
+/** What a place said waits there for its owner, or why it couldn't. */
+export type WaitingIn = { place: Place; waits: Waits[] } | { place: Place; problem: Problem };
+
+/** How many of each list a place gives of what waits there, and how long it asks for more, within the time a search gives it. */
+export const waitingMost = 25;
+const waitingAsking = 1_500;
+
+/**
+ * What waits for the person in each of their own places whose kind says, wherever each is connected:
+ * asked live, as the person, all at once, each within the time a search gives a place, the token
+ * included, and recorded as a search, so a slow one gives that it was slow and never holds up the
+ * rest. Someone with no such places causes no outside request. Never throws.
+ */
+export async function waitingIn(broker: Broker, principal: AgentPrincipal, asked: { now: Date; today: string; dayEnds: Date }): Promise<WaitingIn[]> {
+  const places = await withPrincipal(broker.sql, principal, (s) => placesFor(s)).catch((error: unknown) => (console.error(error), [] as Place[]));
+  const found = await Promise.all(
+    places.map(async (place): Promise<WaitingIn | undefined> => {
+      const waiting = kindOf(broker.connectors.get(place.connector), place.kind)?.waiting;
+      if (!waiting) return undefined;
+      const got = await inTime(broker, principal, place, (access) => waiting(access, { ...asked, most: waitingMost, asking: waitingAsking }));
+      return got && ('problem' in got ? { place, problem: got.problem } : { place, waits: got.done });
+    }),
+  );
+  return found.filter((one) => one !== undefined);
+}
+
 /**
  * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
- * or why it gave nothing, such as that it was slow, unreachable, with how long the system asked
- * Homing to wait, waiting for its owner to sign in again, or that the sign-in lacks what this use
- * also needs, or undefined when it was revoked meanwhile. Never throws.
+ * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
+ * again, or that the sign-in lacks what this use also needs, with how long the system asked Homing
+ * to wait, or undefined when it was revoked meanwhile. Never throws.
  */
 async function inTime<T>(
   broker: Broker,
@@ -324,7 +488,7 @@ async function inTime<T>(
   fn: (access: Access) => Promise<T>,
   limit = searchTimeLimit,
   alsoNeeds?: string[],
-): Promise<{ done: T } | { problem: Problem; retryAfter?: number } | undefined> {
+): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch; retryAfter?: number } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
@@ -332,9 +496,9 @@ async function inTime<T>(
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
   // Connecting again asks for everything Homing uses there, and the account's connection keeps what comes back.
   if (!grants(place, alsoNeeds)) return { problem: 'connect again' };
-  const deadline = AbortSignal.timeout(limit);
+  const deadline = timeLimit(limit);
   const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
-  const late = new Promise<'late'>((resolve) => deadline.addEventListener('abort', () => resolve('late'), { once: true }));
+  const late = new Promise<'late'>((resolve) => deadline.signal.addEventListener('abort', () => resolve('late'), { once: true }));
   try {
     const result = await Promise.race([work, late]);
     if (result === 'late') {
@@ -345,13 +509,18 @@ async function inTime<T>(
     return { done: result };
   } catch (error) {
     const problem = problemOf(connector, place, error);
+    const tooMuch = (error as { tooMuch?: TooMuch } | undefined)?.tooMuch;
     const retryAfter = (error as { retryAfter?: number } | undefined)?.retryAfter;
-    return problem === 'gone' ? undefined : { problem, ...(retryAfter ? { retryAfter } : {}) };
+    return problem === 'gone' ? undefined : { problem, ...(problem === 'too large' && tooMuch && { tooMuch }), ...(retryAfter && { retryAfter }) };
   }
 }
 
-/** What reading an item by its reference gives the person: the item, or why it can't be read, with how long the system asked Homing to wait. */
-export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'never read'; retryAfter?: number };
+/**
+ * What reading an item by its reference gives the person: the item, or why it can't be read, such as
+ * that the system doesn't keep the version its reference is pinned to, with how long the system
+ * asked Homing to wait.
+ */
+export type Read = { place: Place; item: Item } | { place: Place; problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'; retryAfter?: number };
 
 /**
  * Reads an item by its reference, for the person whose place it's in. Undefined when the reference
@@ -366,11 +535,14 @@ export async function readFor(broker: Broker, principal: AgentPrincipal, ref: Re
   const connector = broker.connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   if (!connector?.ready || !kind) return { place, problem: 'not set up' };
+  // A kind with nothing read by reference, whose connector's ids name nothing, never gets here.
+  if (!kind.read) return { place, problem: 'not there' };
   if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
-    const deadline = AbortSignal.timeout(readTimeLimit);
-    const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read(access, ref.id, { related }));
+    const deadline = timeLimit(readTimeLimit);
+    const item = await asOwner(broker, connector, principal, place, 'read', deadline, (access) => kind.read!(access, ref.id, { related }));
     if (item === 'withheld') return { place, problem: 'never read' };
+    if (item === 'not kept') return { place, problem: 'not kept' };
     return item ? { place, item } : { place, problem: 'not there' };
   } catch (error) {
     const problem = problemOf(connector, place, error);
@@ -398,7 +570,7 @@ export async function fileFor(broker: Broker, principal: AgentPrincipal, ref: Re
   if (!connector.ready) return { place, problem: 'not set up' };
   if (!grants(place, kind.needs)) return { place, problem: 'not allowed' };
   try {
-    const found = await asOwner(broker, connector, principal, place, 'read', AbortSignal.timeout(listTimeLimit), (access) => kind.file!(access, ref.id, name, most));
+    const found = await asOwner(broker, connector, principal, place, 'read', timeLimit(listTimeLimit), (access) => kind.file!(access, ref.id, name, most));
     if (found === 'withheld') return { place, problem: 'never read' };
     return found ? { place, file: found } : { place, problem: 'not there' };
   } catch (error) {
@@ -467,7 +639,7 @@ export async function asOwner<T>(
   principal: AgentPrincipal | { person: string; agent?: undefined },
   place: Place,
   operation: Use['operation'],
-  signal: AbortSignal,
+  limit: TimeLimit,
   fn: (access: Access) => Promise<T>,
   agent = principal.agent,
 ): Promise<T> {
@@ -475,7 +647,7 @@ export async function asOwner<T>(
   const neverRead = follows
     ? neverReadIn(broker.connectors, { connector: place.connector, kind: follows, neverRead: await withPrincipal(broker.sql, principal, (s) => neverReadOf(s, place, follows)) })
     : neverReadIn(broker.connectors, place);
-  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent }, signal, fn);
+  return using(broker, connector, principal.person, { ...place, neverRead }, { place: place.place, space: place.space, operation, agent }, limit, fn);
 }
 
 /** What's never read in the place of another kind of the same account and resource, such as its mailbox, as its owner left it, or null for as that kind starts it. */
@@ -487,6 +659,81 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
   return row?.neverRead ?? null;
 }
 
+/**
+ * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
+ * one person in an hour, and how long, in milliseconds, until it asks again.
+ */
+export interface Busy {
+  problem: 'busy';
+  wait: number;
+}
+
+/** What a place can do, as the system lists it, or why Homing couldn't ask. */
+export type Offered = { place: Place; catalog: Catalog } | { place: Place; problem: Problem } | ({ place: Place } & Busy);
+
+/**
+ * What one of the person's places can do, as its system lists it, held for a while unless asked
+ * fresh, for them or their assistant, as its owner, recorded as a read. Each counts toward how often
+ * Homing asks services for the person, but one looked at again to explain what was just asked.
+ */
+export async function catalogFor(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  { fresh = false, again = false }: { fresh?: boolean; again?: boolean } = {},
+): Promise<Offered> {
+  const connector = broker.connectors.get(place.connector);
+  const catalog = kindOf(connector, place.kind)?.catalog;
+  if (place.status === 'needs attention') return { place, problem: 'needs attention' };
+  if (!connector?.ready || !catalog) return { place, problem: 'not set up' };
+  const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
+  if (wait > 0) return { place, problem: 'busy', wait };
+  try {
+    return { place, catalog: await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, fresh)) };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'failed' : problem };
+  }
+}
+
+/** How long asking a tool of a place may take, longer than the call itself, which the connector bounds. */
+const askTimeLimit = 30_000;
+
+/** What asking a tool gave: what the system answered, or that it refused the call, or why there's nothing to show. */
+export type Asked =
+  | { place: Place; answer: { text: string; failed: boolean } | { refused: string } }
+  | { place: Place; problem: Problem | Extract<Answer, { problem: string }>['problem'] }
+  | ({ place: Place } & Busy);
+
+/**
+ * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
+ * arguments, once: only a tool the system lists now exactly as its owner accepted it, or as runs
+ * takes it, such as the person deciding to run what they were shown, which the system is asked for
+ * fresh first, in the same session. The use is the assistant's, or the one given.
+ */
+export async function askTool(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  name: string,
+  args: Record<string, unknown>,
+  { runs = (tool) => runsAtOnce(place, tool), agent = principal.agent }: { runs?: (tool: Tool) => boolean | Promise<boolean>; agent?: string } = {},
+): Promise<Asked> {
+  const connector = broker.connectors.get(place.connector);
+  const call = kindOf(connector, place.kind)?.call;
+  if (place.status === 'needs attention') return { place, problem: 'needs attention' };
+  if (!connector?.ready || !call) return { place, problem: 'not set up' };
+  const wait = broker.asks?.(principal.person) ?? 0;
+  if (wait > 0) return { place, problem: 'busy', wait };
+  try {
+    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, runs), agent);
+    return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { place, problem: problem === 'gone' ? 'failed' : problem };
+  }
+}
+
 /** How long listing one stretch of a place in order, or searching it to follow a subject, may take, and how long either keeps asking the system for more. */
 const listTimeLimit = 40_000;
 const listAsking = 25_000;
@@ -496,7 +743,7 @@ export type ListedIn = { listed: Listed[]; through: Date; partly?: boolean } | {
 
 /** Lists one of the person's places in order, from one moment until another, for their assistant, as searching and reading do. */
 export function listPlace(broker: Broker, principal: AgentPrincipal, place: Place, window: { from: Date; until: Date; most: number }): Promise<ListedIn> {
-  return inOrder(broker, principal, place, 'list', (kind) => (access) => kind.list(access, { ...window, asking: listAsking }));
+  return inOrder(broker, principal, place, 'list', (kind) => async (access) => everywhere(await kind.list(access, { ...window, asking: listAsking })));
 }
 
 /** What the system's own search found in a place to list in order, and whether that's all, or why it couldn't search. */
@@ -504,7 +751,29 @@ export type SearchedIn = { listed: Listed[]; capped?: number; stopped?: boolean 
 
 /** Everything the system's own search finds for some words in one of the person's places, as listing it in order gives it, for their assistant. */
 export function searchInOrder(broker: Broker, principal: AgentPrincipal, place: Place, words: string): Promise<SearchedIn> {
-  return inOrder(broker, principal, place, 'search', ({ search }) => search && ((access) => search(access, words, { asking: listAsking })));
+  return inOrder(broker, principal, place, 'search', ({ search }) => search && (async (access) => everywhere(await search(access, words, { asking: listAsking }))));
+}
+
+/** How long Homing looks at where a list's conversations stand, so it never holds up the list for long. */
+const standingTimeLimit = 3_000;
+
+/**
+ * Where each of these conversations in one of the person's places read in order stands now
+ * (InOrder.standing), for their assistant, as a use of its own, recorded as the list it's for, within
+ * a few seconds: those it could tell by then, by conversation. Never throws: a place that can't tell,
+ * or doesn't in time, tells nothing, and the list goes on without it.
+ */
+export async function standingsIn(broker: Broker, principal: AgentPrincipal, place: Place, conversations: string[], operation: Use['operation']): Promise<Map<string, Standing>> {
+  const connector = broker.connectors.get(place.connector);
+  const standing = kindOf(connector, place.kind)?.inOrder?.standing;
+  if (!connector?.ready || !standing || !conversations.length || place.status === 'needs attention' || !grants(place, kindOf(connector, place.kind)?.needs)) return new Map();
+  try {
+    return await asOwner(broker, connector, principal, place, operation, timeLimit(standingTimeLimit), (access) => standing(access, [...new Set(conversations)]));
+  } catch (error) {
+    // Logged as any use's would be, where it's something to look into.
+    problemOf(connector, place, error);
+    return new Map();
+  }
 }
 
 /** Uses one of the person's places of a kind listed in order, as its owner, for their assistant, within the time a stretch has. */
@@ -522,7 +791,7 @@ async function inOrder<T>(
   if (!connector?.ready || !fn) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
   try {
-    return await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), fn);
+    return await asOwner(broker, connector, principal, place, operation, timeLimit(listTimeLimit), fn);
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
@@ -565,7 +834,7 @@ export async function actIn<I, O>(broker: Broker, principal: AgentPrincipal, pla
   if (!connector?.ready || !run) return { problem: 'not set up' };
   if (!grants(place, run.needs)) return { problem: 'not allowed' };
   try {
-    return { done: await asOwner(broker, connector, principal, place, operation, AbortSignal.timeout(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
+    return { done: await asOwner(broker, connector, principal, place, operation, timeLimit(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
@@ -579,6 +848,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   if (meaning === 'try later') return 'unreachable';
   if (meaning === 'not allowed') return 'withdrawn';
   if (meaning === 'too long') return 'too long';
+  if (meaning === 'too large') return 'too large';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
     return 'refused';
@@ -594,10 +864,20 @@ export function noItem(words: Words): string {
 
 /**
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
- * they sign in or connect again when that's what it needs. Only ever said about the person's own
- * place.
+ * they sign in again, or add the system again in the catalog, when that's what it needs. Only ever
+ * said about the person's own place. An item that isn't there at the version its id is pinned to,
+ * such as a file's at a commit, or whose version the system doesn't keep, may be there as it is now,
+ * which says how to read it. A place too large to search by words says what it holds too much of.
  */
-export function problemText(connectors: Connectors, place: Place, problem: Problem | 'removed' | 'not there' | 'never read', doing: 'searching' | 'reading' | 'listing' | 'acting', signIn?: string): string {
+export function problemText(
+  connectors: Connectors,
+  place: Place,
+  problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read',
+  doing: 'searching' | 'reading' | 'listing' | 'acting',
+  signIn?: string,
+  id?: string,
+  tooMuch?: TooMuch,
+): string {
   const connector = connectors.get(place.connector);
   const kind = kindOf(connector, place.kind);
   const words = wordsOf(connector, place.kind);
@@ -614,9 +894,14 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
   switch (problem) {
     case 'needs attention':
       return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${verb} it.`;
-    case 'connect again':
-      // The page offers no Sign in again for a connection that works, and connecting again is what adds what's missing.
-      return `Homing can't ${verb} ${box} until the user connects ${connector?.name ?? vendor} again in Homing${signIn ? `, at ${signIn}` : ''}: connecting again signs in to the same account and adds what's missing.`;
+    case 'connect again': {
+      // A connection that works has no Sign in again on its page: adding the system again from the catalog, with the app the person
+      // signs in with where they set one up, signs in to the same account and adds what's missing.
+      const name = connector?.name ?? vendor;
+      const byPerson = connector?.auth.byPerson;
+      const app = byPerson ? `, signing in with the ${name} app they use for that ${byPerson.tenant.one}` : '';
+      return `Homing can't ${verb} ${box} until the user connects ${name} again in Homing, under Add a connection${signIn ? `, at ${signIn}` : ''}${app}: connecting again signs in to the same account and adds what's missing.`;
+    }
     case 'not allowed':
       return `${vendor} hasn't allowed Homing to ${verb} ${box}${outcome}. The user allows it ${allow}.`;
     case 'withdrawn':
@@ -627,8 +912,15 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':
+    case 'not kept': {
+      // Asked for at a version, such as a file at a commit: it isn't there then, or the system doesn't keep that version, as after a rewritten history.
+      const pin = id === undefined ? undefined : kind?.pinned?.(id);
+      const now = pin?.now === undefined ? '' : ` \`read\` by its ${words.title ?? 'reference'} alone shows the ${words.item} as it is now: ${referenceTo(place, pin.now)}.`;
+      if (problem === 'not kept') return `${box} doesn't keep that ${pin?.to ?? 'version'} any more, or never had it.${now}`;
+      if (pin) return `that ${words.item} isn't in ${box} at that ${pin.to}.${now}`;
       // Searching again finds only what moved, and so has a new id.
       return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}.${searchable(kind, place) ? ' Search for it again.' : ''}` : '.'}`;
+    }
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
     case 'slow':
@@ -637,6 +929,8 @@ export function problemText(connectors: Connectors, place: Place, problem: Probl
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
     case 'too long':
       return `the words were too long for ${vendor} to ${verb} ${box}${left}. Ask again with fewer words.`;
+    case 'too large':
+      return `Homing doesn't ${verb} ${box} by words: ${(tooMuch && words.tooMuch?.[tooMuch]) ?? 'it holds more than Homing searches'}. \`read\` still opens ${words.anItem} by its ${words.title ?? 'reference'}.`;
     case 'refused':
       return `${vendor} refused ${doing === 'acting' ? 'what Homing asked of' : doing} ${box}${left}. Tell the user if it keeps happening.`;
     case 'failed':
@@ -673,7 +967,8 @@ export class SourceRefused extends Error {
 /**
  * Reads an item for the person and makes the source that keeps it: its reference, what its kind
  * keeps of it with the words given, and who could see it there. So what's kept is what Homing read,
- * never what an assistant said it says.
+ * never what an assistant said it says. A passage of an item's text, such as a file's, is cited by
+ * the id Homing read it at, such as a file's pinned to its commit, ending at the line the words begin on.
  */
 export async function keepSource(broker: Broker, principal: AgentPrincipal, reference: string, words?: string): Promise<KeptSource> {
   const connector = connectorOf(broker.connectors, reference);
@@ -688,15 +983,22 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   if (!its.keeps) throw new SourceRefused(`Nothing was saved: Homing doesn't keep ${its.anItem} as a source. Save what the user wants kept without it.`);
   const read = await readFor(broker, principal, ref, { related: false });
   if (!read) throw new SourceRefused(noItem(named), 'not found');
-  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading')}`, problemRefusal(read.problem));
+  if ('problem' in read) throw new SourceRefused(`Nothing was saved: ${problemText(broker.connectors, read.place, read.problem, 'reading', undefined, ref.id)}`, problemRefusal(read.problem));
   const { item, place } = read;
   // A name Homing didn't look up this time would be kept as nobody's, so nothing is kept until it has them all.
   const unnamed = item.namesNotLookedUp ?? 0;
   if (unnamed) throw new SourceRefused(`Nothing was saved: Homing didn't look up ${unnamed} ${unnamed === 1 ? 'name' : 'names'} in the ${its.item} this time. Try again in a moment.`, 'unreachable');
+  // As this item is worded, for a kind with more than one sort, such as a folder beside files, which isn't kept.
+  const itself = { ...its, ...item.envelope.words };
+  const nothing = nothingKept(item, itself);
+  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`);
+  const kept: { excerpt: string; at?: number } = item.excerpt
+    ? { excerpt: item.excerpt(words) }
+    : item.text === null ? { excerpt: fieldsExcerpt(item, itself, words) } : passageKept(item, item.text, itself, ref.at ?? 0, words);
   return {
     spaceId: place.space,
-    reference: referenceTo(place, item.envelope.id || ref.id),
-    excerpt: item.excerpt ? item.excerpt(words) : fieldsExcerpt(item, wordsOf(connector, place.kind), words),
+    reference: `${referenceTo(place, item.envelope.id || ref.id)}${kept.at === undefined ? '' : `#${kept.at}`}`,
+    excerpt: kept.excerpt,
     connection: place.connection,
     audience: item.envelope.audience === 'unknown' ? null : item.envelope.audience,
     conversation: item.envelope.conversation ?? null,
@@ -704,19 +1006,51 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   };
 }
 
-/** What a source keeps of an item of fields, all of them, one on each line, once the words given are found among them. */
+/**
+ * Why a source keeps nothing of an item, whatever words are given, or undefined when the right words
+ * keep something: an item whose text Homing doesn't read, saying why, a sort of item that isn't kept,
+ * such as a folder, or one whose text has too few words to quote, such as an empty file. `read`
+ * offers `remember` only where this is undefined, so it never offers what `remember` refuses.
+ */
+export function nothingKept(item: Item, words: Words): string | undefined {
+  if (item.unread) return `Homing doesn’t read that ${words.item}’s text, so it keeps nothing of it. ${item.unread}`;
+  if (!words.keeps) return `Homing doesn't keep ${words.anItem} as a source. Save what the user wants kept without it.`;
+  if (!item.excerpt && item.text !== null && !quotable(item.text)) return `that ${words.item} has too few words to quote, so Homing keeps nothing of it.`;
+  return undefined;
+}
+
+/** An item's fields as a source keeps them, one on each line. */
+const fieldLines = (item: Item) => item.fields.map(([label, value]) => `${oneLine(label)}: ${plainValue(value)}`).join('\n');
+
+/** What a source keeps of an item of fields, all of them, once the words given are found among them. */
 function fieldsExcerpt(item: Item, words: Words, quoted?: string): string {
-  const kept = item.fields.map(([label, value]) => `${oneLine(label)}: ${plainValue(value)}`).join('\n');
+  const kept = fieldLines(item);
   if (quoted?.trim() && !oneLine(kept.normalize('NFC')).includes(oneLine(quoted.normalize('NFC')))) {
     throw new SourceRefused(`Nothing was saved: those words aren’t in the ${words.item} as Homing reads it. Quote them exactly as \`read\` shows them, or leave out the excerpt to keep all of it.`);
   }
   return kept;
 }
 
+/**
+ * What a source keeps of an item with text, whose kind keeps nothing its own way, such as a file: its
+ * fields, then the words given, found by Homing in its text as `read` shows it, from the line holding
+ * the point given or else from its start, with what's around them, as a passage of a document is
+ * (`passageIn`), and where the line they begin on starts, so the citation opens at its line. Without
+ * words it keeps nothing, since its fields say nothing of what it says.
+ */
+function passageKept(item: Item, text: string, words: Words, point: number, quoted?: string): { excerpt: string; at: number } {
+  const found = quoted?.trim() ? passageIn(text, point, quoted) : 'length';
+  if (found === 'length') {
+    throw new SourceRefused(`Nothing was saved: citing ${words.anItem} needs the words the knowledge rests on as its excerpt, 12 to 600 characters quoted exactly as \`read\` shows them.`);
+  }
+  if (found === 'missing') throw new SourceRefused(`Nothing was saved: those words aren’t in the ${words.item} as Homing reads it. Quote them exactly as \`read\` shows them, with the reference it gave.`);
+  return { excerpt: `${fieldLines(item)}\n\n${found.words}`, at: found.at };
+}
+
 /** A field's value as a source keeps it, on one line. */
 function plainValue(value: Value): string {
   if ('text' in value) return value.text === null ? 'unknown' : oneLine(value.text);
-  if ('texts' in value) return value.texts.map(oneLine).join(', ');
+  if ('texts' in value) return value.texts.map(oneLine).join(', ') + (value.more || value.over ? ` and ${value.over ? 'over ' : ''}${value.more} more` : '');
   if ('at' in value) return value.at ? stamped(value.at) : 'unknown';
   const party = ({ name, address }: { name: string | null; address: string | null }) => [name && oneLine(name), address && `<${oneLine(address)}>`].filter(Boolean).join(' ') || 'unknown';
   if ('party' in value) return value.party ? party(value.party) : 'unknown';

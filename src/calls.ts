@@ -2,7 +2,8 @@
 // studied. It's its person's own, kept for 90 days, and by default holds the call's shape, never
 // its words: which tool and action, how long it took and how large its answer was, which inputs
 // were given and how long each was, how it ended, by a fixed name for each refusal, and how much
-// the answer held of each kind. Whoever runs a Homing can keep the inputs and answers too.
+// the answer held of each kind. Whoever runs a Homing can keep the inputs and answers too, which go
+// after 30 days.
 //
 // The handlers say what they know as they answer, through the call's note (holds and the rest,
 // below), and the server writes the record once the answer is sent, outside the call's transaction,
@@ -65,15 +66,21 @@ export type Refusal = (typeof refusals)[number];
 export type Outcome = 'answered' | 'refused' | 'failed' | 'unanswered';
 
 /** What an answer can hold, counted by kind. */
-export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'tasks' | 'proposals';
+export type Section = 'knowledge' | 'sources' | 'documents' | 'emails' | 'events' | 'messages' | 'files' | 'commits' | 'tasks' | 'proposals';
 
-/** How much an answer held of each kind it looked in, and whether it was cut short, saying how to go on. */
-export type Held = Partial<Record<Section, number>> & { cut?: true };
+/**
+ * How much an answer held of each kind it looked in, whether it was cut short, saying how to go on,
+ * and, for what waits in the person's places, asked live: how many places, how many of them didn't
+ * answer in time, and how long that took, in milliseconds.
+ */
+export type Held = Partial<Record<Section, number>> & { cut?: true; live?: { places: number; late: number; ms: number } };
 
 /** What a call's handlers note as they answer it, for its record. */
 interface Note {
   spaceId?: string;
   held: Held;
+  /** What's counted by its id, by section, so something an answer shows twice, such as a task due in the space asked about, counts once. */
+  counted?: Map<Section, Set<string>>;
   refusal?: Refusal;
   failed?: true;
   outcome?: Exclude<Outcome, 'unanswered'>;
@@ -88,16 +95,32 @@ const requests = new AsyncLocalStorage<Map<Id, Note>>();
 /** The note of the call whose handler is running. */
 const notes = new AsyncLocalStorage<Note>();
 
-/** Counts what an answer holds of a kind, such as the emails a search found, 0 for none, adding to what's counted already. */
-export function holds(section: Section, count: number): void {
+/**
+ * Counts what an answer holds of a kind, such as the emails a search found, 0 for none, adding to
+ * what's counted already: so many, or, by their ids, each once however often the answer shows it.
+ */
+export function holds(section: Section, count: number | string[]): void {
   const note = notes.getStore();
-  if (note) note.held[section] = (note.held[section] ?? 0) + count;
+  if (!note) return;
+  let added = typeof count === 'number' ? count : 0;
+  if (typeof count !== 'number') {
+    const seen = (note.counted ??= new Map()).get(section) ?? new Set<string>();
+    note.counted.set(section, seen);
+    for (const id of count) if (!seen.has(id)) (seen.add(id), added++);
+  }
+  note.held[section] = (note.held[section] ?? 0) + added;
 }
 
 /** The answer was cut short and says how to go on. */
 export function cutShort(): void {
   const note = notes.getStore();
   if (note) note.held.cut = true;
+}
+
+/** What waits in the person's places was asked live: of so many places, so many didn't answer in time, in so many milliseconds. */
+export function askedLive(places: number, late: number, ms: number): void {
+  const note = notes.getStore();
+  if (note) note.held.live = { places, late, ms };
 }
 
 /**
@@ -171,7 +194,7 @@ interface Described {
 const deepest = 10;
 
 /** The kinds of reference Homing gives, which are all a record keeps of one. */
-const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'slack', 'mail']);
+const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'slack', 'mail', 'service']);
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const reference = new RegExp(`^\\s*([a-z]+):${uuid}(?:[:#]\\S*)?\\s*$`, 'i');
 const bareId = new RegExp(`^\\s*${uuid}\\s*$`, 'i');

@@ -5,10 +5,11 @@
 // in memory, that keeps its side of the rules Homing relies on: a code works
 // once and only with the PKCE verifier it was issued for, tokens expire, and
 // an account's consent can be withdrawn. It counts what it's asked, and can be
-// made to refuse in each way a system does.
+// made to refuse in each way a system does. Made to, it says what waits in a
+// company: whatever a test has it answer, as late or as badly as it likes.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import type { Connector, Grant, Item, Refusal, Tokens } from '../src/connectors.ts';
+import type { Connector, Grant, Item, Refusal, Tokens, Waits } from '../src/connectors.ts';
 
 /** Someone's account in a Ledger workspace, and the companies it reaches. */
 export interface LedgerAccount {
@@ -19,13 +20,14 @@ export interface LedgerAccount {
   companies: { id: string; name: string }[];
 }
 
-/** An invoice, as Ledger keeps it: fields only. */
+/** An invoice, as Ledger keeps it: fields only, and what its connector says it leaves out, if anything, such as lines it hides. */
 export interface Invoice {
   number: string;
   customer: string;
   amount: string;
   due: Date;
   status: string;
+  withheld?: string;
 }
 
 /** Ledger refused, with what that means for Homing. */
@@ -54,9 +56,11 @@ export class Ledger {
   private readonly refreshTokens = new Map<string, LedgerAccount>();
   private readonly accessTokens = new Map<string, { account: LedgerAccount; expiresAt: number }>();
   private readonly invoices = new Map<string, Map<string, Invoice>>();
+  /** What a company says waits there, by its id, for a Ledger made to say it, which may take a while or be anything at all. */
+  readonly waits = new Map<string, () => Promise<unknown>>();
   readonly connector: Connector;
 
-  constructor({ ready = true }: { ready?: boolean } = {}) {
+  constructor({ ready = true, waiting = false }: { ready?: boolean; waiting?: boolean } = {}) {
     const token = async (access: { token(): Promise<string> }) => {
       if (this.refusing.down) throw new LedgerDown('Ledger didn’t answer.');
       const held = this.accessTokens.get(await access.token());
@@ -92,8 +96,9 @@ export class Ledger {
         },
         account: async (grant) => {
           const account = this.accountOf(grant.tokens.access);
-          return { address: account.address, name: account.name, places: [] };
+          return { address: account.address, name: account.name };
         },
+        own: () => [],
         refresh: async (kept) => {
           this.asked.refreshes++;
           if (this.refusing.down) throw new LedgerDown('Ledger didn’t answer.');
@@ -111,6 +116,12 @@ export class Ledger {
             const account = await token(access);
             return { places: account.companies.map((company) => ({ resource: company.id, name: company.name })) };
           },
+          ...(waiting && {
+            waiting: async (access) => {
+              await token(access);
+              return ((await this.waits.get(access.resource)?.()) ?? []) as Waits[];
+            },
+          }),
           read: async (access, id): Promise<Item | undefined> => {
             this.asked.reads++;
             const account = await token(access);
@@ -131,6 +142,7 @@ export class Ledger {
               text: null,
               related: [],
               moreRelated: { earlier: false, later: false },
+              ...(invoice.withheld && { withheld: invoice.withheld }),
             };
           },
         },

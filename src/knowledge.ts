@@ -111,13 +111,14 @@ export interface Source {
 export type Citation = Pick<Source, 'id' | 'reference' | 'excerpt' | 'readThrough' | 'passageOf'> & { readFrom: string | null };
 
 /**
- * The kind of place Homing read a source in, such as a mailbox: the place its reference names,
- * through the connection it read it through. Null for one Homing didn't read itself.
+ * The kind of place Homing read a source in, such as a mailbox, or with name, the name of one the
+ * person chose, such as a repository: the place its reference names, through the connection it read
+ * it through. Null for one Homing didn't read itself.
  */
-function readFrom(s: Session, table: string) {
+function readFrom(s: Session, table: string, what: 'kind' | 'name' = 'kind') {
   const t = s.tx(table);
   return s.tx`(
-    select p.kind from places p
+    select ${what === 'name' ? s.tx`p.name` : s.tx`p.kind`} from places p
     where p.connection_id = ${t}.read_through and p.id::text = lower(substring(${t}.reference from '^[a-z][a-z0-9]*:([0-9a-fA-F-]{36}):'))
   )`;
 }
@@ -570,6 +571,26 @@ export async function readPage(s: Session, pageId: string): Promise<Page | undef
 }
 
 /**
+ * Where an item on a page is now, as the viewer sees it, by its history: the item itself and every
+ * item that has since taken its place, by replacing it or having it folded into them. Nothing when
+ * the viewer sees no such item on the page.
+ */
+export async function nowOnPage(s: Session, pageId: string, itemId: string): Promise<string[]> {
+  const rows = await s.tx<{ id: string }[]>`
+    with recursive later (id) as (
+      select c.id from content c
+      where c.id = ${itemId}::uuid and c.page_id = ${pageId}::uuid and c.kind = 'text' and ${visibleContent(s, 'c')}
+      union
+      -- A removal that folded it into another names that one, which goes on from there.
+      select coalesce(r.folded_into, r.id) from content r join later on r.supersedes = later.id
+      where r.page_id = ${pageId}::uuid and ${visibleContent(s, 'r')}
+    )
+    select id from later
+  `;
+  return rows.map((row) => row.id);
+}
+
+/**
  * Moves a page that's wholly the person's own to another space they can open, by their assistant:
  * its items, with their citations and history. Its sources stay where they were kept, and the
  * collections it's in, or that it is, end, since a collection gathers pages of its own space.
@@ -580,9 +601,12 @@ export async function movePage(s: Session, pageId: string, spaceId: string): Pro
   return movedFrom;
 }
 
-/** The person's latest move of a page, if they moved it: from where, by which assistant, and when. */
-export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string; agent: string | null; at: Date } | undefined> {
-  const [move] = await s.tx<{ movedFrom: string; agent: string | null; at: Date }[]>`
+/**
+ * The person's latest move of a page, if they moved it: from where, by which assistant, and when.
+ * From nowhere when the space it was in has since been deleted.
+ */
+export async function lastMove(s: Session, pageId: string): Promise<{ movedFrom: string | null; agent: string | null; at: Date } | undefined> {
+  const [move] = await s.tx<{ movedFrom: string | null; agent: string | null; at: Date }[]>`
     select moved_from, agent, at from page_moves where page_id = ${pageId}::uuid order by at desc limit 1
   `;
   return move;
@@ -902,7 +926,7 @@ function seenGathering(s: Session, table: string) {
 }
 
 /** How many pages each of these gathers, as far as the viewer can see. */
-async function gatheredCounts(s: Session, pageIds: string[]): Promise<Map<string, number>> {
+export async function gatheredCounts(s: Session, pageIds: string[]): Promise<Map<string, number>> {
   if (pageIds.length === 0) return new Map();
   const rows = await s.tx<{ collectionId: string; count: number }[]>`
     select g.collection_id, count(distinct g.page_id)::int as count
@@ -956,16 +980,28 @@ export async function ungather(s: Session, input: { collectionId: string; pageId
   return removed.length > 0;
 }
 
+/**
+ * The collections each of these pages is in, by title, and whether it's there for everyone: gathered
+ * where the viewer sees it, into a page whose title they see. A page in none has no entry.
+ */
+export async function collectionsOf(s: Session, pageIds: string[]): Promise<Map<string, { id: string; title: string; shared: boolean }[]>> {
+  if (pageIds.length === 0) return new Map();
+  const rows = await s.tx<{ pageId: string; id: string; title: string; shared: boolean }[]>`
+    select g.page_id, g.collection_id as id, ${titleOf(s, s.tx`g.collection_id`)} as title, bool_or(g.private_to is null) as shared
+    from gathered g
+    where g.page_id in ${s.tx(pageIds)} and ${visible(s, 'g')}
+      and exists (select from content t where t.page_id = g.collection_id and t.kind = 'title' and ${visible(s, 't')})
+    group by g.page_id, g.collection_id
+    order by 3, 2
+  `;
+  const collections = new Map<string, { id: string; title: string; shared: boolean }[]>();
+  for (const { pageId, ...collection } of rows) collections.set(pageId, [...(collections.get(pageId) ?? []), collection]);
+  return collections;
+}
+
 /** A page as it sits among others: the collections it's in, and the pages that mention it. */
 export async function linksOf(s: Session, pageId: string) {
-  const collections = await s.tx<{ id: string; title: string; shared: boolean }[]>`
-    select g.collection_id as id, ${titleOf(s, s.tx`g.collection_id`)} as title, bool_or(g.private_to is null) as shared
-    from gathered g
-    where g.page_id = ${pageId}::uuid and ${visible(s, 'g')}
-      and exists (select from content t where t.page_id = g.collection_id and t.kind = 'title' and ${visible(s, 't')})
-    group by g.collection_id
-    order by 2
-  `;
+  const collections = (await collectionsOf(s, [pageId])).get(pageId) ?? [];
   // Mentions are links in what the page's space says about it, as each viewer sees it.
   const mentionedOn = await s.tx<{ id: string; title: string }[]>`
     select distinct c.page_id as id, ${titleOf(s, s.tx`c.page_id`)} as title
@@ -1198,9 +1234,11 @@ export async function sourcesIn(
  * it, by page, only those the viewer can see and that are still current.
  */
 export async function sourceView(s: Session, sourceId: string) {
-  // Which mailbox Homing read it in, for whoever's connection that is: only its owner.
+  // Where Homing read it, for whoever's connection that is, only its owner: a place they chose by its
+  // name, such as a repository, or else the account by its address, such as a mailbox's.
   const [source] = await s.tx<(Source & { writtenBy: string | null; agent: string | null; createdAt: Date; imported: Imported | null; readIn: string | null; readFrom: string | null })[]>`
-    select ${sourceColumns(s)}, written_by, agent, created_at, imported, (select c.address from connections c where c.id = sources.read_through) as read_in,
+    select ${sourceColumns(s)}, written_by, agent, created_at, imported,
+           coalesce(${readFrom(s, 'sources', 'name')}, (select c.address from connections c where c.id = sources.read_through)) as read_in,
            ${readFrom(s, 'sources')} as read_from
     from sources where id = ${sourceId}::uuid and ${visible(s, 'sources')}
   `;
@@ -1319,6 +1357,17 @@ export function wordsIn(text: string, words: string): number {
   return wanted.filter((want) => have.some((word) => (want.length >= 4 ? word.startsWith(want) : word === want))).length;
 }
 
+/** What search can be asked to find: within a space, how many, and of what. */
+export interface SearchOptions {
+  spaceId?: string;
+  limit?: number;
+  current?: boolean;
+  knowledge?: boolean;
+  only?: 'content' | 'sources';
+  active?: boolean;
+  documents?: boolean;
+}
+
 /**
  * Searches items and sources the viewer can see, optionally within a space
  * and the spaces below it, and optionally only knowledge, without guidance.
@@ -1329,13 +1378,37 @@ export function wordsIn(text: string, words: string): number {
  * What's kept from one is among them only with documents, so context, which
  * never passes it, can't draw from either.
  */
-export async function search(
-  s: Session,
-  query: string,
-  options: { spaceId?: string; limit?: number; current?: boolean; knowledge?: boolean; only?: 'content' | 'sources'; active?: boolean; documents?: boolean } = {},
-): Promise<Hit[]> {
+export async function search(s: Session, query: string, options: SearchOptions = {}): Promise<Hit[]> {
+  return (await searchCounted(s, query, options)).hits;
+}
+
+/** What search gives, and how many matches it finds in all, counted in the same query. */
+export async function searchCounted(s: Session, query: string, options: SearchOptions = {}): Promise<{ hits: Hit[]; total: number }> {
   const terms = await termsOf(s, query);
-  if (!terms) return [];
+  if (!terms) return { hits: [], total: 0 };
+  const rows = await s.tx<(Hit & { total: number })[]>`
+    select kind, id, space_id, page_id, page_type, title, text, private, superseded, archived, updates_shared, replaced_for_you, item_kind, written_by, agent, edit_agent, imported, read_by_homing, read_from, passage_of,
+           count(*) over ()::int as total from (
+    ${matching(s, terms, options)}
+    ) best
+    order by superseded, rank desc
+    limit ${options.limit ?? 20}
+  `;
+  const read = await readFromAll(s, rows.filter((hit) => hit.kind === 'item').map((hit) => hit.id));
+  const hits = rows.map(({ total: _, ...hit }): Hit => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
+  return { hits, total: rows[0]?.total ?? 0 };
+}
+
+/** How many matches search finds for a query, however many it gives. */
+export async function countMatches(s: Session, query: string, options: Omit<SearchOptions, 'limit'> = {}): Promise<number> {
+  const terms = await termsOf(s, query);
+  if (!terms) return 0;
+  const [{ count }] = await s.tx<{ count: number }[]>`select count(*)::int as count from (${matching(s, terms, options)}) best`;
+  return count;
+}
+
+/** Every match search finds for its terms, each once, ranked, as one query for search to order and cut, or to count. */
+function matching(s: Session, terms: string, options: Omit<SearchOptions, 'limit'>) {
   const within = (table: string) =>
     options.spaceId
       ? s.tx`and ${s.tx(table)}.space_id in (select space_subtree(${options.spaceId}::uuid))`
@@ -1356,8 +1429,7 @@ export async function search(
     : within('c');
 
   // A match in a skill's current files finds the skill, once.
-  const hits = await s.tx<Hit[]>`
-    select kind, id, space_id, page_id, page_type, title, text, private, superseded, archived, updates_shared, replaced_for_you, item_kind, written_by, agent, edit_agent, imported, read_by_homing, read_from, passage_of from (
+  return s.tx`
     select distinct on (kind, id) * from (
       select case when c.kind in ('title', 'file') then 'page' else 'item' end as kind,
              case when c.kind in ('title', 'file') then c.page_id else c.id end as id,
@@ -1392,12 +1464,7 @@ export async function search(
       and not (${options.active ?? false} and archived)
       and not (${options.knowledge ?? false} and coalesce(page_type, '') in ('guidance', 'skill'))
     order by kind, id, superseded, rank desc
-    ) best
-    order by superseded, rank desc
-    limit ${options.limit ?? 20}
   `;
-  const read = await readFromAll(s, hits.filter((hit) => hit.kind === 'item').map((hit) => hit.id));
-  return hits.map((hit) => (hit.kind === 'item' ? { ...hit, readFrom: read.get(hit.id) ?? null } : hit));
 }
 
 /**

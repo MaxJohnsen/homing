@@ -3,21 +3,23 @@
 // decides for itself what each conversation is about and what is worth
 // keeping. Homing gives only what an assistant can't do for itself: the next
 // stretch, one entry for each conversation, with what it already holds from
-// it; the place reached, which any session carries on from; and
-// what is never read there, which Homing withholds wherever it reads the
-// place. One token is the whole of confirming a stretch: whoever asks with
-// it moves the place reached, and a stretch nobody confirms comes again.
-// A search by days lists the same entries, newest first, between two moments,
-// and moves nothing. Nothing here looks at what an email says.
+// it and where the whole conversation stands now; the place reached, which
+// any session carries on from; and what is never read there, which Homing
+// withholds wherever it reads the place. One token is the whole of
+// confirming a stretch: whoever asks with it moves the place reached, and a
+// stretch nobody confirms comes again. A search by days lists the same
+// entries, newest first, between two moments, and moves nothing. Nothing
+// here looks at what an email says.
 
 import postgres from 'postgres';
 import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
-import { kindOf, type Broker } from './connections.ts';
-import type { Connectors, Listed } from './connectors.ts';
+import { kindOf, type Broker, type Use } from './connections.ts';
+import type { Connectors, Listed, Standing } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
-import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, type Between, type Place, type Problem } from './places.ts';
+import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, standingsIn, type Between, type Place, type Problem } from './places.ts';
+import { sendsOfDrafts } from './proposals.ts';
 import { answerZone, midnightIn, when } from './times.ts';
 
 /** How many emails a stretch has unless the assistant asks for fewer or more, and the most it may ask for. */
@@ -33,11 +35,15 @@ export const settling = 5 * 60_000;
 /** How many items held from one conversation a stretch shows. */
 const heldShown = 5;
 
-/** A conversation in a stretch: its emails, oldest first, and what Homing already holds from it. */
+/** A conversation in a stretch: its emails, oldest first, what Homing already holds from it, and where it stands now, where Homing could tell. */
 export interface Conversation {
   emails: Listed[];
   held: { items: HeldItem[]; more: number };
+  standing?: Stands;
 }
+
+/** Where a conversation stands (`Standing`), with the user's email that waits for them to send it, by its proposal, when that's their draft there. */
+export type Stands = Standing & { sends?: string };
 
 /** An item the person can see that cites an email of a conversation: where it is, its page by title and id, and its first words. */
 export interface HeldItem {
@@ -105,14 +111,14 @@ const second = (at: Date) => new Date(Math.floor(at.getTime() / 1000) * 1000);
  * on the list's side of a cut; the cut that leaves out the whole second a moment is in, and the one
  * that takes it in; and the second a list that got through only partly stopped in, by its cut.
  */
-interface Way {
+export interface Way {
   inside(at: Date, cut: Date): boolean;
   without(at: Date): Date;
   with(at: Date): Date;
   partly(cut: Date): Date;
 }
 const oldestFirst: Way = { inside: (at, cut) => at < cut, without: second, with: (at) => new Date(second(at).getTime() + 1000), partly: (cut) => new Date(cut.getTime() - 1000) };
-const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new Date(second(at).getTime() + 1000), with: second, partly: (cut) => cut };
+export const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) => new Date(second(at).getTime() + 1000), with: second, partly: (cut) => cut };
 
 /**
  * The user's place that the assistant names, of a kind read in order, such as their mailbox by its
@@ -125,7 +131,7 @@ async function placeNamed(s: Session, broker: Broker, named: string | undefined)
     return places.find((place) => place.address.toLowerCase() === wanted) ?? { refused: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' };
   }
   if (places.length === 1) return places[0];
-  if (places.length === 0) return { refused: 'The user has no mailbox connected to Homing that can be read in order. They connect one in a space’s Connections, in Homing.', refusal: 'not found' };
+  if (places.length === 0) return { refused: 'The user has no mailbox connected to Homing that can be read in order. They connect one in Connections, in Homing.', refusal: 'not found' };
   return { refused: `The user has ${places.length} mailboxes connected: ${places.map((place) => oneLine(place.address)).join(', ')}. Name one by its address.`, refusal: 'bad input' };
 }
 
@@ -140,34 +146,38 @@ function cutOf(listed: Listed[], through: Date, most: number, way = oldestFirst)
 }
 
 /**
- * What of a list fits in one answer: where it's cut, the emails shown and their entries, whether it
- * ends sooner to fit, what it can't list of a second that holds more, and, in a place's share of an
- * answer, a first second it left whole for where the place has the answer to itself, with how many
- * emails that second holds, or null when the list got through it only partly.
+ * What of a list fits in one answer: where it's cut, the emails shown, or other items with a moment,
+ * and their entries, whether it ends sooner to fit, what it can't list of a second that holds more,
+ * and, in a place's share of an answer, a first second it left whole for where the place has the
+ * answer to itself, with how many items that second holds, or null when the list got through it only
+ * partly.
  */
-export interface Fitted {
+export interface Fitted<T extends Moment = Listed> {
   cut: Date;
-  shown: Listed[];
+  shown: T[];
   text: string;
   short: boolean;
   unlisted?: Unlisted;
   later?: { at: Date; count: number | null };
 }
 
+/** Anything listed by its moment, such as an email by when it arrived or a commit by when it was committed. */
+type Moment = { at: Date | null };
+
 /**
- * What fits in one answer of the emails listed on this side of a cut: a second sooner until their
- * entries fit in so many characters, unless the list stays whole, though never before its first
- * second; and of a first second that alone holds more, as many of its first emails as fit, saying how
- * many more. In a place's share of an answer, that second is left whole instead, and the list goes on
- * from just after it, where the place has the whole answer. A list that got through only partly says
- * that of the second it stopped in.
+ * What fits in one answer of the emails listed on this side of a cut, or other items with a moment: a
+ * second sooner until their entries fit in so many characters, unless the list stays whole, though
+ * never before its first second; and of a first second that alone holds more, as many of its first
+ * items as fit, saying how many more. In a place's share of an answer, that second is left whole
+ * instead, and the list goes on from just after it, where the place has the whole answer. A list that
+ * got through only partly says that of the second it stopped in.
  */
-function fitted(
-  listed: Listed[],
+export function fitted<T extends Moment>(
+  listed: T[],
   cut: Date,
-  framed: (some: Listed[]) => string,
+  framed: (some: T[]) => string,
   { characters, most = linesAtMost, way = oldestFirst, partly = false, whole = false, share = false }: { characters: number; most?: number; way?: Way; partly?: boolean; whole?: boolean; share?: boolean },
-): Fitted {
+): Fitted<T> {
   let lines = listed.filter((line) => way.inside(line.at!, cut));
   let text = framed(lines);
   let short = false;
@@ -284,8 +294,11 @@ export async function listStretch(
   }
   const first = how === 'again' ? end : from >= end ? from : cutOf(listed, through, most);
   const lines = listed.filter((line) => line.at! < first);
-  const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? [])));
-  const framed = (some: Listed[]) => frame(place, grouped(some, held));
+  const [held, standings] = await Promise.all([
+    withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? []))),
+    standingsOf(broker, principal, place, lines, 'list'),
+  ]);
+  const framed = (some: Listed[]) => frame(place, grouped(some, held, standings));
   // Ended sooner to fit in one answer, unless it's the stretch handed out again.
   const { cut, shown, text, short, unlisted } = fitted(listed, first, framed, { characters: charactersAtMost, partly, whole: how === 'again' });
   const beginning = how === 'began' || how === 'began again';
@@ -353,8 +366,11 @@ async function lookAbout(
     .sort((a, b) => a.at!.getTime() - b.at!.getTime() || a.id.localeCompare(b.id));
   const most = Math.max(1, Math.min(Math.floor(input.lines ?? linesUsually), linesAtMost));
   let shown = matched.slice(0, most);
-  const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, shown.flatMap((line) => line.conversation ?? [])));
-  const framed = (some: Listed[]) => frame(place, grouped(some, held));
+  const [held, standings] = await Promise.all([
+    withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, shown.flatMap((line) => line.conversation ?? []))),
+    standingsOf(broker, principal, place, shown, 'search'),
+  ]);
+  const framed = (some: Listed[]) => frame(place, grouped(some, held, standings));
   let text = framed(shown);
   // Too long to read in one answer: fewer, the newest left out first.
   while (text.length > charactersAtMost && shown.length > 1) text = framed((shown = shown.slice(0, -1)));
@@ -380,26 +396,44 @@ async function lookAbout(
 
 /**
  * The emails grouped by conversation, in the order each first appears, with what Homing holds from
- * each, each conversation's emails oldest first, whichever way they were listed.
+ * each and where it stands, each conversation's emails oldest first, whichever way they were listed.
  */
-function grouped(emails: Listed[], held: Map<string, Conversation['held']>, newest = false): Conversation[] {
+function grouped(emails: Listed[], held: Map<string, Conversation['held']>, standings: Map<string, Stands>, newest = false): Conversation[] {
   const groups = new Map<string, Listed[]>();
   for (const email of emails) {
     const key = email.conversation ?? `email ${email.id}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(email);
   }
-  return [...groups.values()].map((group) => ({ emails: newest ? group.toReversed() : group, held: held.get(group[0].conversation ?? '') ?? { items: [], more: 0 } }));
+  return [...groups.values()].map((group) => {
+    const standing = standings.get(group[0].conversation ?? '');
+    return { emails: newest ? group.toReversed() : group, held: held.get(group[0].conversation ?? '') ?? { items: [], more: 0 }, ...(standing && { standing }) };
+  });
+}
+
+/**
+ * Where the conversations of these emails stand now, as far as the place tells within a few seconds
+ * (standingsIn), in the order each first appears, so those shown first are asked first, each with
+ * the user's email that waits for them to send it, when that's its newest draft.
+ */
+async function standingsOf(broker: Broker, principal: AgentPrincipal, place: Place, emails: Listed[], operation: Use['operation']): Promise<Map<string, Stands>> {
+  const standings = await standingsIn(broker, principal, place, emails.flatMap((email) => email.conversation ?? []), operation);
+  const drafts = [...standings.values()].flatMap((standing) => (standing.draft ? [standing.draft.id] : []));
+  const sends = drafts.length ? await withPrincipal(broker.sql, principal, (s) => sendsOfDrafts(s, drafts)) : new Map<string, string>();
+  return new Map([...standings].map(([conversation, standing]) => {
+    const waits = standing.draft && sends.get(standing.draft.id);
+    return [conversation, { ...standing, ...(waits && { sends: waits }) }];
+  }));
 }
 
 /**
  * A place read in order, such as a mailbox, from one moment until another, newest first, for a
- * search by days, in a stretch's entries, with what Homing already holds from each conversation: up
- * to most emails, as a stretch cuts them, never splitting a second, which takes how many characters
- * framed whole, and what of it fits in fewer, a second sooner until it does, with the cut, which is
- * where it goes on before, those characters being the place's share of an answer of several, or the
- * whole answer. What a search found, in any order, is each once, newest first, through from. It
- * moves nothing in reading in order.
+ * search by days, in a stretch's entries, with what Homing already holds from each conversation and
+ * where it stands: up to most emails, as a stretch cuts them, never splitting a second, which takes
+ * how many characters framed whole, and what of it fits in fewer, a second sooner until it does,
+ * with the cut, which is where it goes on before, those characters being the place's share of an
+ * answer of several, or the whole answer. What a search found, in any order, is each once, newest
+ * first, through from. It moves nothing in reading in order.
  */
 export async function inShare(
   broker: Broker,
@@ -414,8 +448,11 @@ export async function inShare(
     : between.listed;
   const cut = cutOf(listed, 'through' in between ? between.through : from, most, newestFirst);
   const lines = listed.filter((line) => newestFirst.inside(line.at!, cut));
-  const held = await withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? [])));
-  const framed = (some: Listed[]) => frame(place, grouped(some, held, true));
+  const [held, standings] = await Promise.all([
+    withPrincipal(broker.sql, principal, (s) => heldFrom(s, place.connection, lines.flatMap((line) => line.conversation ?? []))),
+    standingsOf(broker, principal, place, lines, 'search'),
+  ]);
+  const framed = (some: Listed[]) => frame(place, grouped(some, held, standings, true));
   return {
     whole: framed(lines).length,
     fit: (characters, share) => {

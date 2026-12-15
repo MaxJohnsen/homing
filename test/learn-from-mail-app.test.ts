@@ -17,7 +17,7 @@ import { startServer, type Homing } from '../src/server.ts';
 import { saveSkill } from '../src/skills.ts';
 import { addMember, archiveSpace, changeMember, createSpace } from '../src/spaces.ts';
 import { Assistant, assistants, testAssistants } from './assistant.ts';
-import { admin, as, db, member, share, type Member } from './helpers.ts';
+import { admin, as, db, member, share, type Member, startConnecting } from './helpers.ts';
 import { MicrosoftStandIn, type Account } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -40,7 +40,7 @@ type Session = Awaited<ReturnType<Assistant['open']>>;
 /** Someone connects their work mailbox in a space, all the way through Microsoft's page. Returns the place's id. */
 async function connect(who: Member, space: string): Promise<{ account: Account; place: string }> {
   const account: Account = { tenant: '7d2b1c9e-0000-4000-8000-0000000ac3e0', oid: crypto.randomUUID(), address: `${who.name.toLowerCase()}.${++n}@minus1.test`, name: `${who.name} Berg` };
-  const started = await who.browser.json(`/api/spaces/${space}/connections/microsoft`, {});
+  const started = await startConnecting(who, 'microsoft-365', space);
   const callback = new URL(microsoft.signIn(started.body.url as string, account));
   await who.browser.fetch(callback.pathname + callback.search);
   const [{ place }] = await admin<{ place: string }[]>`
@@ -402,7 +402,7 @@ test('Ana’s page moves to the space it belongs in, with its items, sources, ci
   assert.doesNotMatch((await claude.call('context', { request: 'Gunnar', space: `space:${minus1}` })).text, new RegExp(`page:${page}`));
   const shown = await ana.browser.json(`/api/pages/${page}`);
   assert.equal(shown.body.space.id, acme);
-  assert.deepEqual({ ...shown.body.moved, at: undefined }, { from: { id: minus1, name: 'Minus 1', personal: false }, agent: 'Claude', at: undefined });
+  assert.deepEqual({ ...shown.body.moved, at: undefined }, { from: { id: minus1, name: 'Minus 1', personal: false }, deleted: false, agent: 'Claude', at: undefined });
   // What changed lately shows what was learned, once, not the move: nothing on the page changed.
   const changes = await ana.browser.json('/api/changes');
   assert.equal(changes.body.changes.filter((change: { pageId: string }) => change.pageId === page).length, 1);

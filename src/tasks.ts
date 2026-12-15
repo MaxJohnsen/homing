@@ -156,6 +156,22 @@ export async function searchTasks(s: Session, query: string, options: { spaceId?
 }
 
 /**
+ * How many tasks searchTasks finds besides the open ones due from one day to another, which a
+ * search with those days lists instead (tasksDue).
+ */
+export async function countTasksBesides(s: Session, query: string, first: string, last: string, options: { spaceId?: string } = {}): Promise<number> {
+  const terms = await termsOf(s, query);
+  if (!terms) return 0;
+  const within = options.spaceId ? s.tx`and space_id in (select space_subtree(${options.spaceId}::uuid))` : s.tx``;
+  const [{ count }] = await s.tx<{ count: number }[]>`
+    select count(*)::int as count from tasks
+    where search @@ to_tsquery('simple', ${terms}) and ${visible(s, 'tasks')} ${within}
+      and not (done_at is null and coalesce(due between ${first}::date and ${last}::date, false))
+  `;
+  return count;
+}
+
+/**
  * The open tasks the person can see that are due from one day to another, both included, soonest
  * due first and then the oldest: their own private ones, and the shared ones in spaces they can
  * open. With words, only those whose title or description matches them. Optionally within a space
@@ -172,6 +188,30 @@ export async function tasksDue(s: Session, first: string, last: string, options:
     order by due, created_at
     limit ${options.limit ?? 100}
   `;
+}
+
+/**
+ * The open tasks waiting for the person: due on or before a day, their own private ones and the
+ * shared ones given to them, never anyone else's, soonest due first and then the oldest, leaving out
+ * those in a space they see archived, which is decided once for each space, not for each task. The
+ * first so many, and how many there are.
+ */
+export async function tasksWaiting(s: Session, day: string, most: number): Promise<{ tasks: Task[]; count: number }> {
+  const me = personOf(s.principal) ?? null;
+  const rows = await s.tx<(Task & { count: number })[]>`
+    with waiting as (
+      select ${columns(s)} from tasks
+      where done_at is null and due <= ${day}::date and ${visible(s, 'tasks')}
+        and (private_to = ${me}::uuid or (private_to is null and assignee = ${me}::uuid))
+    ), open as materialized (
+      select space_id from (select distinct space_id from waiting) spaces where not exists (select from archived_since(space_id))
+    )
+    select waiting.*, count(*) over ()::int as count from waiting
+    where space_id in (select space_id from open)
+    order by due, created_at
+    limit ${most}
+  `;
+  return { tasks: rows.map(({ count, ...task }) => task), count: rows[0]?.count ?? 0 };
 }
 
 /** Shares one of your private tasks with everyone in its space. Only a person does, directly. */

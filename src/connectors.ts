@@ -7,15 +7,20 @@
 // content, which Homing frames itself, so nothing in it passes for Homing's
 // own words. A kind may also be read in order, oldest first, by its owner's
 // assistant, or newest first between two moments for a search by days, as a
-// calendar gives its agenda then, and has actions, each with the permissions
-// it needs, which Homing checks before it asks the system anything. A kind
-// where Homing does what others would get, such as a mailbox's drafts or a
-// calendar's invitations, says how to send what its owner approved.
+// calendar gives its agenda then and a repository its commits, or in one part
+// of a place, such as a mailbox's inbox, with how the system marks each item,
+// may say what waits for its owner there, as the system has it, and has
+// actions, each with the permissions it needs, which Homing checks before it
+// asks the system anything. A kind where Homing does what others would get,
+// such as a mailbox's drafts or a calendar's invitations, says how to send what
+// its owner approved.
 
-import type { Agenda } from './calendar.ts';
+import type { Agenda, ShownEvent } from './calendar.ts';
+import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
-import { slackConnector, type SlackSettings } from './slack.ts';
+import { serviceConnector, type ServiceSettings } from './service.ts';
+import { slackConnector } from './slack.ts';
 
 /** A system Homing connects to, as a module in Homing's code. */
 export interface Connector {
@@ -48,7 +53,8 @@ export interface Connector {
   kinds: Record<string, PlaceKind>;
   /**
    * What an error from any of the above means, when it's the system's refusal or silence; undefined
-   * when it isn't. An error may also carry retryAfter, how many seconds the system asked Homing to wait.
+   * when it isn't. An error may also carry retryAfter, how many seconds the system asked Homing to
+   * wait, and one that's too large, tooMuch, what the place holds too much of.
    */
   refused(error: unknown): Refusal | undefined;
 }
@@ -59,9 +65,17 @@ export interface Connector {
  * it still works; Homing's own settings are wrong, which nobody's connection is to blame for; the
  * system didn't answer, or not in time; the account doesn't allow what was asked, such as a
  * permission its owner withdrew; the words were too long for the system's search, which fewer
- * words fix; or it simply refused.
+ * words fix; the place holds more than Homing searches by words, which reading by reference still
+ * opens; or it simply refused.
  */
-export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too long' | 'refused';
+export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too long' | 'too large' | 'refused';
+
+/**
+ * What a place holds too much of for Homing to search it by words: text; bytes as a whole, as the
+ * system gives them, such as a repository's archive; bytes Homing would have to unpack to find its
+ * text; or files.
+ */
+export type TooMuch = 'text' | 'archive' | 'unpacked' | 'files';
 
 /** OAuth 2.0's authorization code flow with PKCE, on the system's own page. */
 export interface OAuth {
@@ -69,19 +83,72 @@ export interface OAuth {
   callback: string;
   /** The permissions connecting asks for, such as reading mail. */
   scopes: string[];
-  /** The system's sign-in page, for this attempt only, asking for these permissions. */
-  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[] }): URL;
-  /** The account behind the code that came back, and its sign-in, for the permissions the attempt asked for. */
-  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[] }): Promise<Grant>;
   /**
-   * Who the account is, as the system names it, and the places connecting adds at once: the
-   * account's own, such as its mailbox, and those only some permissions reach, such as its calendar.
+   * For a system the person names by its address, such as a service's MCP server: its sign-in page is
+   * found by asking it there, the address is its connection's tenant, and since it doesn't say which
+   * account signed in, each connection to it goes by the name the person gives it, and one more to
+   * the same address is another account there. Every use of its sign-in gets the address as at.
    */
-  account(grant: Grant): Promise<{ address: string; name: string | null; places: { kind: string; resource: string }[] }>;
+  addressed?: boolean;
+  /**
+   * For a system where a person registers the app Homing signs in as, in their own workspace or
+   * organization: the system's page that makes one for this Homing, with what to fill in already
+   * filled in; what they paste back, in the system's words, and what each must look like; where they
+   * find it there; and what one is made in, such as a workspace. Every sign-in then gets the
+   * registration as client.
+   */
+  byPerson?: {
+    page(home: URL): URL;
+    id: { label: string; shape: RegExp };
+    secret: { label: string; shape: RegExp };
+    where: string;
+    tenant: { one: string; many: string };
+  };
+  /**
+   * The system's sign-in page, for this attempt only, asking for these permissions, and for one found
+   * by asking it, what redeeming the code must hold to, such as where the page is, kept with the attempt.
+   * For one the person names by its address, whether Homing may ask it once more for them, beyond
+   * finding its page, as when it registers with the system first. For one where a person registers
+   * the app, the registration's client and workspace, never its secret.
+   */
+  signIn(attempt: { redirectUri: string; state: string; challenge: string; nonce: string; loginHint?: string; scopes: string[]; at?: string; askAgain?: () => boolean; client?: Omit<Client, 'secret'> }): URL | Promise<URL | { page: URL; kept: string }>;
+  /**
+   * The account behind the code that came back, and its sign-in, for the permissions the attempt
+   * asked for. With the issuer the system's page said it came back from, where it says (RFC 9207),
+   * what signing in kept with the attempt, for a system the person names by its address, the
+   * addresses of their other connections to it, which it mustn't connect again under another, and for
+   * one where a person registers the app, the registration it signed in with.
+   */
+  redeem(answer: { code: string; verifier: string; redirectUri: string; nonce: string; scopes: string[]; at?: string; issuer?: string | null; kept?: string; taken?: string[]; client?: Client }): Promise<Grant>;
+  /**
+   * Who the account is, as the system names it, and whether it reaches none of the places a person
+   * chooses there yet, such as no repository the app was installed on, so connecting goes on to where
+   * they let Homing reach some.
+   */
+  account(grant: Grant): Promise<{ address: string; name: string | null; reachesNone?: boolean }>;
+  /**
+   * The account's own places, by what the system granted, which Homing adds wherever the connection is
+   * used: such as its mailbox, and its calendar once acting is allowed. Asks the system nothing, so
+   * using a connection in another space needs no signing in. None for a system whose places are all
+   * chosen, such as repositories.
+   */
+  own(connection: { tenant: string; account: string; scopes: string[] }): { kind: string; resource: string }[];
   /** New tokens, with the refresh token Homing kept, for exactly the permissions the system granted, since asking for more is refused. */
-  refresh(kept: string, scopes: string[]): Promise<Tokens>;
-  /** What the person is told when the system refused connecting, where it's more than that it failed, such as expired. */
+  refresh(kept: string, scopes: string[], at?: string): Promise<Tokens>;
+  /**
+   * What the person is told when the system refused connecting, by its error or, sent back from its
+   * page, its code, where it's more than that it failed, such as expired.
+   */
   notice?(error: unknown): string | undefined;
+  /** Why the system can't be connected, in plain words for the person, when it refused before its page, such as an address Homing doesn't reach. */
+  why?(error: unknown): string | undefined;
+}
+
+/** The registration a sign-in uses, opened in the server for that one step: its client, and its workspace once a sign-in showed it. */
+export interface Client {
+  id: string;
+  secret: string;
+  tenant: string | null;
 }
 
 /** What an account's sign-in holds for Homing: a token to use, and one to get new ones with. */
@@ -112,17 +179,25 @@ export interface PlaceKind {
    * The places of this kind the account reaches, in any order, for the person to choose from, which
    * the app lists by name, and whether there are more than one use lists. With a resource, only that
    * one, if the account reaches it, which a system may tell without listing them all. A kind without
-   * it is the account's own, which connecting adds.
+   * it is the account's own (`own`).
    */
   discover?(access: Access, resource?: string): Promise<{ places: { resource: string; name: string }[]; cut?: boolean }>;
-  /** For a kind whose places are chosen: where on the system's own page the person lets Homing reach more of them, such as installing its app on another repository. */
-  more?: string;
   /**
-   * Live search, newest first, where it makes sense, at most so many found, and how many more the
-   * system found without what a reference needs, which Homing leaves out rather than guess. A kind
-   * without it is still read by reference.
+   * For a kind whose places are chosen: letting Homing reach more of them on the system's own page,
+   * such as installing its app on another repository. The page, for this trip only, which sends the
+   * person back to Homing at its path with the state, as the system's app registration has it, and
+   * whether what they did there became a request for someone else to approve, such as an
+   * organization's owners. What the system sends back says nothing more to Homing: what the account
+   * reaches is asked of the system itself.
    */
-  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; leftOut?: number }>;
+  more?: { page(state: string): URL; back: string; requested(answer: URLSearchParams): boolean };
+  /**
+   * Live search, newest first, or best first for a kind found by words in long texts, such as files,
+   * saying how many more match than it gives, where it makes sense, and how many more the system
+   * found without what a reference needs, which Homing leaves out rather than guess. A kind without
+   * it is still read by reference.
+   */
+  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number; leftOut?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
   /**
@@ -139,9 +214,20 @@ export interface PlaceKind {
   withholdsAs?: string;
   /**
    * One item by its id, with what it's read with unless left out, or undefined when it isn't there
-   * any more, or withheld when it's on the place's never-read list.
+   * any more, withheld when it's on the place's never-read list, or, for an id pinned to a version or
+   * naming one, such as a commit, not kept when the system doesn't keep that version, or never did.
+   * A kind without it has nothing Homing reads by reference, as a service has none yet.
    */
-  read(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | undefined>;
+  read?(access: Access, id: string, options: { related: boolean }): Promise<Item | 'withheld' | 'not kept' | undefined>;
+  /**
+   * For a kind whose ids can pin an item to a version of it, such as a file's to a commit, or name a
+   * version itself, such as a commit, which opens nothing once the system no longer keeps that
+   * version: what an id is pinned to, such as commit, and the id of the item as it is now, for one
+   * that has it. Undefined for an id that isn't pinned. So reading a pinned one that finds nothing
+   * says whether the item or the version is gone, which `read` tells apart, and what opens the item
+   * as it is now.
+   */
+  pinned?(id: string): { to: string; now?: string } | undefined;
   /**
    * For a kind whose items have files attached, such as an email's attachments: one of an item's
    * files, by its name as `read` gives it, with its bytes once it's no larger than most, for Homing to
@@ -157,11 +243,91 @@ export interface PlaceKind {
    * kind read in order gives what's in it by days through that instead, newest first.
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
+  /**
+   * For `search` with days, in a kind whose items each have a moment, such as a repository's commits
+   * or a chat's messages: its items from one moment until another, newest first, at most so many,
+   * each with what names it, its title, or else its first words (`Found.preview`) or the words around
+   * a match (`Found.snippet`), and a few things it says (`Found.fields`), and, with words, only those
+   * that have every one of them where `Words.matches` says. Every one from the whole second it got
+   * back to, through, which is from when nothing more came after it, until until, so a list goes on
+   * before through with nothing skipped or twice. When the newest second alone holds more than most,
+   * or more than it gets through at once, it gives the first of them, through that second, partly.
+   * Unordered when the system listed them out of the order of their moments and the list didn't get
+   * to the end, so it may leave some out. Empty when the place holds nothing at all yet, such as a
+   * repository without commits.
+   */
+  between?(access: Access, window: { from: Date; until: Date; most: number }, words?: string): Promise<Dated>;
+  /**
+   * For a kind whose places can have their own guidance for assistants, such as a repository's
+   * AGENTS.md at its root: the ids of what it has, as it is now, from what the connector holds of the
+   * place after a search, or else asked. Homing asks when the place is added and after each search,
+   * one too large to search included, and keeps them on the place, so context names them without
+   * asking the system.
+   */
+  guidance?(access: Access): Promise<string[]>;
+  /**
+   * What waits for its owner in the place, as the system itself has it, never judged: each list named
+   * in the connector's own words, newest or soonest first, at most most, without what's never read,
+   * with whether there's more and how `search` lists them all. Asked live for `context`, within the
+   * time a search gives a place, so it stops asking for more after asking, in milliseconds. Now, the
+   * owner's day, as YYYY-MM-DD, and the moment it ends, as Homing tells them.
+   */
+  waiting?(access: Access, asked: { now: Date; today: string; dayEnds: Date; most: number; asking: number }): Promise<Waits[]>;
+  /**
+   * The part of the place, as `in` names it, that `waiting` lists, where it lists one, such as a
+   * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches it.
+   */
+  waitsIn?: string;
+  /**
+   * For a mailbox: the signature its owner's newest sent emails that aren't withheld share at the end
+   * of what they wrote, with the images it shows, for the app to suggest, or why there's none: they
+   * share none, or what they share is too long for a signature.
+   */
+  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'too long'>;
+  /**
+   * For a kind whose tools Homing's code doesn't know, such as a service: what the place can do, as
+   * the system itself lists it now, held for a while unless asked fresh, and how many it listed that
+   * Homing leaves out.
+   */
+  catalog?(access: Access, fresh?: boolean): Promise<Catalog>;
+  /**
+   * For a kind with a catalog: runs one of its tools once, with these arguments, as the system lists
+   * it fresh, only if runs says so of the tool as it's listed then, and gives what the system answered.
+   */
+  call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean | Promise<boolean>): Promise<Answer>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
   /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
   sends?: Sends;
 }
+
+/** A tool a place offers, in the system's own words. All of it is outside content. */
+export interface Tool {
+  /** Only A-Z, a-z, 0-9, _, . and -, 1 to 128 of them. */
+  name: string;
+  description: string | null;
+  /** Its input as the system gives it, a JSON Schema, never resolved or followed. */
+  input: unknown;
+  /** The system's own mark that it only reads: a hint, never a fact. */
+  onlyReads: boolean;
+  /** What stands for it as it is now: a digest of its name, description, input and mark. */
+  fingerprint: string;
+}
+
+/** What a place can do, as the system lists it, and how many tools it listed that Homing leaves out, by a name it doesn't take or an input too large. */
+export interface Catalog {
+  tools: Tool[];
+  leftOut: number;
+}
+
+/**
+ * What the system answered a call: its text, as Homing reads it, and whether it said the call
+ * failed; that it refused the call, in its own words, as for an input it doesn't take; or why
+ * there's no answer to show: it's larger than Homing reads, it came too late, it wasn't an answer as
+ * MCP has one, the system asked for input Homing doesn't give, or the tool isn't listed, or not as
+ * runs takes it, so it wasn't run. Whatever the system wrote is outside content.
+ */
+export type Answer = { text: string; failed: boolean } | { refused: string } | { problem: 'too large' | 'too slow' | 'not mcp' | 'input required' | 'not listed' | 'changed' };
 
 /**
  * Something Homing does in a place for its owner's assistant, besides finding and reading: the
@@ -185,8 +351,16 @@ export interface Sends<Held = never> {
   needs: string[];
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. */
-  check(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
+  /**
+   * For what waits as a draft, such as an email: whether its owner took it over in the system's own
+   * app, by looking, never changing anything: sent from there or on its way, changed there, or moved
+   * out of where drafts wait; missing when the system doesn't have it just now, as while it's being
+   * sent, or since it was deleted. Undefined while it's still a draft as Homing wrote it, where
+   * drafts wait.
+   */
+  taken?(access: Access, held: Held): Promise<Taken | 'missing' | undefined>;
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
@@ -208,10 +382,13 @@ export interface Sends<Held = never> {
 
 /**
  * What became of the draft of a send that won't go: moved where its owner can get it back, kept
- * as it is since it was changed or moved in the system's own app, sent from there, or gone, as
- * when it was deleted there.
+ * as it is since it was changed in the system's own app, sent from there or on its way, or gone,
+ * deleted or moved out of where drafts wait.
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
+
+/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it out of there. */
+export type Taken = Exclude<Unsent, 'discarded'>;
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't
@@ -224,9 +401,9 @@ export interface Sent {
 
 /**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
- * §8), or newest first, for a search by days (§10). Homing keeps where reading began, the place it
- * reached and what is never read; the connector lists, and withholds what's never read wherever it
- * reads the place.
+ * §8), or newest first, for a search by days or by where (§10). Homing keeps where reading began,
+ * the place it reached and what is never read; the connector lists, and withholds what's never read
+ * wherever it reads the place.
  */
 export interface InOrder {
   /**
@@ -235,6 +412,12 @@ export interface InOrder {
    */
   standard: Record<string, string>;
   /**
+   * For a kind listed by where: the parts every place of the kind has, by the name where takes and how
+   * Homing says it, such as a mailbox's inbox, the inbox, which a path may also start with. A kind
+   * whose places have only parts of their own, by a path, such as a chat's channels, has it with none.
+   */
+  parts?: Record<string, string>;
+  /**
    * The items that came from one moment until another, oldest first, without what's never read:
    * every one up to the whole second it says it got through, which is until when nothing more came
    * before it. It stops once it has more than most, or has asked the system as much as it may at once
@@ -242,25 +425,75 @@ export interface InOrder {
    * from: when the second it begins at alone holds more than it ever asks for at once, it gives what
    * it found of that second, through it, partly, and when time or requests ran out there, it fails,
    * so the next tries again. Newest first, the same the other way: every one from the whole second
-   * it got back to, which is from when nothing more came after it, until until.
+   * it got back to, which is from when nothing more came after it, until until. With where, a name
+   * from parts or a path, only what's in that part itself, not in the parts within it, each with its
+   * marks, and the part's own name in the system, such as a mailbox's word for its inbox; or, listing
+   * nothing, that the part is missing, or that it's on the never-read list or inside a part that is,
+   * whether or not it's there.
    */
-  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }>;
+  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string }): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere>;
   /**
    * The items the system's own search finds for some words, as a list in order gives them, in any
    * order, without what's never read, so Homing can follow one subject forward, or, from one moment
-   * until another, look for them then. Whether that's all it found: capped when its search gives so
-   * many at most and gave that many, stopped when it had asked the system as much as it may at once,
-   * or for as long as asking says. A kind without it is still read in order.
+   * until another, look for them then, or in one part, with where, as list takes it. Whether that's
+   * all it found: capped when its search gives so many at most and gave that many, stopped when it had
+   * asked the system as much as it may at once, or for as long as asking says. A kind without it is
+   * still read in order.
    */
-  search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean }>;
+  search?(access: Access, words: string, options: { asking: number; from?: Date; until?: Date; where?: string }): Promise<{ listed: Listed[]; capped?: number; stopped?: boolean; where?: string } | Nowhere>;
+  /**
+   * Where each of these conversations stands now (`Standing`), by its id, for those it could tell
+   * within the bounds of one use: a conversation it couldn't, such as one with an item it couldn't
+   * place, is left out, and so are those it didn't get to.
+   */
+  standing?(access: Access, conversations: string[]): Promise<Map<string, Standing>>;
 }
 
+/** What a list by days gives of a kind whose items each have a moment, as `between` says. */
+export interface Dated {
+  found: Found[];
+  through: Date;
+  partly?: boolean;
+  unordered?: boolean;
+  empty?: boolean;
+}
+
+/** Why a list by where lists nothing: the part isn't there, or it's on the place's never-read list. */
+export type Nowhere = { nowhere: 'missing' | 'never read' };
+
 /**
- * An item as a list in order gives it: its envelope, its first words, and where it is there, such
- * as an email's folder by name, and whether its owner sent it, as the system keeps what they sent,
- * never by who it says it's from, which anyone can write.
+ * One list of what waits for a place's owner, in one of the two shapes Homing already frames: the
+ * entries of a list in order, newest first, or a calendar's events, in the order the section shows
+ * them, such as those still to start before those already on. What it is, after how many, one and
+ * several, in the connector's own words: "email in its inbox", "event left today", "invitation the
+ * user hasn't answered". Whether there's more than it lists, which with nothing listed says Homing
+ * didn't get through it this time, and how `search` lists them all: by the part of the place
+ * they're in, as `in` names it, or from now until a moment. Each list gets its own hint.
  */
-export type Listed = Found & { where: string | null; sent?: boolean };
+export type Waits = {
+  what: { one: string; many: string };
+  more: boolean;
+  rest: { in?: string; until?: Date };
+} & ({ listed: Listed[] } | { events: ShownEvent[] });
+
+/**
+ * An item as a list in order gives it: its envelope, with what it is for its owner, its first words,
+ * and where it is there, such as an email's folder by name. Listed by where, how the system itself
+ * marks it for its owner, such as unread, flagged or replied to, which Homing shows as given and
+ * never reads anything into. A mark is one of the connector's own fixed words, never text from the
+ * system.
+ */
+export type Listed = Found & { where: string | null; marks?: string[] };
+
+/**
+ * Where a conversation stands for the place's owner now, from its newest items anywhere in the
+ * place, drafts too, without what's never read: the newest that isn't a draft, which says whether
+ * they sent it, and their newest draft in it, not sent. Either may be missing, not both.
+ */
+export interface Standing {
+  newest?: Found;
+  draft?: Found;
+}
 
 /**
  * What's never read in a place, whoever asks, until its owner takes it off: senders by an address
@@ -277,8 +510,9 @@ export interface Access {
   connection: string;
   /** A current token. Homing records the use before the first, and refreshes it when it needs to. */
   token(): Promise<string>;
-  /** Homing's time limit, which the connector stops at. */
+  /** Homing's time limit, which the connector stops at, and how many milliseconds of it are left. */
   signal: AbortSignal;
+  left(): number;
   /** What's never read in the place, for a kind that has the list, which the connector withholds wherever it reads it. */
   neverRead?: NeverRead;
   /** Records the item an action acted on there, once the system did it, and a link to it in the system's own app, if there is one. */
@@ -309,8 +543,18 @@ export interface Words {
    * item that can move has one, so only for one that has it does Homing say to search for it again.
    */
   lost?: string;
+  /** For a kind whose places may hold more than Homing searches by words, why a place isn't searched, by what it holds too much of: it holds more text than Homing searches, 8 MB. */
+  tooMuch?: Record<TooMuch, string>;
   /** What a source keeps of an item, as an assistant is told. A kind whose items Homing doesn't keep as sources leaves it out. */
   keeps?: string;
+  /** For a kind listed by days, where words match in a list with words: text or sender. Unless it's said, an item's title or author. */
+  matches?: string;
+  /**
+   * For a kind whose list by days gives another sort of item than search finds by words, such as a
+   * repository's commits beside its files: how Homing words them, where in the place they're from,
+   * such as on its default branch, and where words match in them.
+   */
+  between?: NonNullable<Envelope['words']> & Pick<Words, 'matches'> & { where?: string };
 }
 
 /** Someone in an outside system: their name, as they or the system chose it, and how the system knows them, such as an email address. */
@@ -339,6 +583,11 @@ export interface Envelope {
   audience: Audience;
   /** What it belongs with there, such as an email's conversation, by the system's id, where the kind has that. */
   conversation?: string | null;
+  /**
+   * What it is for the place's owner, where the system tells: sent by them, as the system keeps what
+   * they sent, never by who it says it's from, which anyone can write, or their draft, not sent.
+   */
+  own?: 'sent' | 'draft';
   /** How Homing words it, for a kind with more than one sort of item, such as a folder beside files. */
   words?: Pick<Words, 'item' | 'items' | 'anItem' | 'title' | 'author' | 'by' | 'keeps'>;
 }
@@ -347,9 +596,12 @@ export interface Envelope {
  * An item a search found, with its first words, as the system gives them, or a placeholder the
  * system left where one was deleted, such as a message a thread began with. For a kind whose items
  * are in several places within it, such as a chat's conversations, where it is: by its name there,
- * which is outside content, or in the kind's own words, such as a direct message.
+ * which is outside content, or in the kind's own words, such as a direct message. Found by words in
+ * a long text, such as a file, the words around the match instead, and where in its text to read
+ * from to see it. Listed by days, a few things it says, in fields as an item has them, such as the
+ * files a commit touched.
  */
-export type Found = Envelope & { preview?: string; deleted?: boolean; within?: { name: string } | { said: string } };
+export type Found = Envelope & { preview?: string; deleted?: boolean; within?: { name: string } | { said: string }; snippet?: string; from?: number; fields?: Item['fields'] };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {
@@ -361,10 +613,16 @@ export interface Item {
    */
   fields: [label: string, value: Value][];
   /**
-   * Its text, for a kind with prose, such as an email's; null for one of fields only. A place in it
-   * counts characters of this text as the connector gives it, in UTF-16 units, before line endings and
-   * hidden characters are cleaned for showing, so a connector gives the same text on every read of the
-   * same item.
+   * What's so of it only as Homing read it this time, in fields as above, such as that its commit is
+   * the newest on the default branch. Shown after its fields, and never kept by a source, where it
+   * would go stale.
+   */
+  now?: [label: string, value: Value][];
+  /**
+   * Its text, for a kind with prose, such as an email's; null for one of fields only, or one whose text
+   * Homing doesn't read, which `unread` says. A place in it counts characters of this text as the
+   * connector gives it, in UTF-16 units, before line endings and hidden characters are cleaned for
+   * showing, so a connector gives the same text on every read of the same item.
    */
   text: string | null;
   /**
@@ -377,14 +635,29 @@ export interface Item {
   files?: string[];
   /** Whether there's more of what it belongs with than Homing read, before what it read and after. Nothing goes on from those just before it. */
   moreRelated: { earlier: boolean; later: boolean };
+  /** Where what it belongs with stands now, for a kind that tells, such as an email's conversation (`Standing`). */
+  standing?: Standing;
   /**
    * What Homing says of it before anything from it, in Homing's own words: what it leaves out and why,
    * such as that it's private, so only when it is shows, or that what it says isn't its author's own.
    */
   withheld?: string;
+  /**
+   * Why Homing doesn't read its text, for an item that has text, such as a file over 1 MB, in Homing's
+   * own words. Said before anything from it, and a source keeps nothing of it.
+   */
+  unread?: string;
+  /**
+   * That it's the place's own guidance for assistants, such as a repository's AGENTS.md, which `read`
+   * frames as the place's, never Homing's. Still outside content.
+   */
+  guidance?: boolean;
   /** How many names of people and places in it Homing didn't look up this time, which reading it again may find. */
   namesNotLookedUp?: number;
-  /** What a source keeps of it, with the words given, the kind's own way. By default, its fields. */
+  /**
+   * What a source keeps of it, with the words given, the kind's own way. By default, its fields, and
+   * for an item with text, then the words given, found in it, with what's around them.
+   */
   excerpt?(words?: string): string;
 }
 
@@ -397,22 +670,36 @@ export interface Item {
  */
 export type Attached = { bytes: Uint8Array } | { larger: number } | { notFile: true } | { several: number } | { none: string[]; looked?: number };
 
-/** A field's value, by what it holds, so Homing frames each the right way. */
-export type Value = { text: string | null } | { texts: string[] } | { party: Party | null } | { parties: Party[] } | { at: Date | null };
+/**
+ * A field's value, by what it holds, so Homing frames each the right way. Of several texts, how many
+ * more there are than it gives, or, over, more than that many, where the system didn't say how many.
+ */
+export type Value = { text: string | null } | { texts: string[]; more?: number; over?: boolean } | { party: Party | null } | { parties: Party[] } | { at: Date | null };
 
 /** The connectors this Homing has, by id. */
 export type Connectors = ReadonlyMap<string, Connector>;
 
-/** Homing's own reference words, and email's before connectors had their own, which no connector's id may be. */
-const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'connection', 'place', 'mail']);
+/**
+ * Homing's own reference words, email's before connectors had their own, and add, Connections' page
+ * for adding one beside each connector's own addresses there, none of which a connector's id may be.
+ */
+const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'connection', 'place', 'mail', 'add']);
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID or SLACK_CLIENT_ID, or there but not ready without them. GitHub is there only
- * once it's set up, so nothing about it shows on a Homing that isn't. Tests add stand-ins of their own.
+ * MICROSOFT_CLIENT_ID, or there but not ready without them. GitHub is there only once it's set up, so
+ * nothing about it shows on a Homing that isn't. Slack needs nothing, since each person sets up its
+ * app, and is reached where the tests point it. Services, any system's own MCP server, are there once
+ * Homing knows its own address, which every Homing does. Tests add stand-ins of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: SlackSettings; github?: GitHubSettings }, more: Connector[] = []): Connectors {
-  const all = [microsoftConnector(settings.microsoft), slackConnector(settings.slack), ...(settings.github ? [githubConnector(settings.github)] : []), ...more];
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
+  const all = [
+    microsoftConnector(settings.microsoft),
+    slackConnector(settings.slack),
+    ...(settings.github ? [githubConnector(settings.github)] : []),
+    ...(settings.service ? [serviceConnector(settings.service)] : []),
+    ...more,
+  ];
   for (const connector of all) {
     if (reserved.has(connector.id) || !/^[a-z][a-z0-9]{1,30}$/.test(connector.id) || all.filter((other) => other.id === connector.id).length > 1) {
       throw new Error(`A connector can't be called ${connector.id}.`);

@@ -99,7 +99,7 @@ export function homingSkill(pageId: string): SkillFolder | undefined {
 const learningSkills = new Map([['mailbox', 'learn-from-a-mailbox']]);
 
 /** Homing's own skills offered to everyone, wherever they are, as a skill in their personal space is. */
-const everywhere = ['onboard-a-project'];
+const everywhere = ['onboard-a-project', 'organize-a-space'];
 
 /**
  * One of Homing's own skills, by its name, as it applies in a space: one the person has with its
@@ -113,6 +113,11 @@ async function homingSkillIn(s: Session, name: string, spaceId: string): Promise
 export async function learningSkill(s: Session, kind: string, spaceId: string): Promise<{ name: string; pageId: string } | undefined> {
   const name = learningSkills.get(kind);
   return name ? homingSkillIn(s, name, spaceId) : undefined;
+}
+
+/** The skill that says how to organize a space's pages into collections, as it applies in the space. */
+export function organizingSkill(s: Session, spaceId: string): Promise<{ name: string; pageId: string } | undefined> {
+  return homingSkillIn(s, 'organize-a-space', spaceId);
 }
 
 /**

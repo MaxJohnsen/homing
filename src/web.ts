@@ -11,13 +11,15 @@ import { AccessDenied, withPrincipal, type Principal, type Sql } from './db.ts';
 import { emails, type Mailer } from './email.ts';
 import { createInvite, findInvite, newTicket } from './invites.ts';
 import { handleAppApi } from './app-api.ts';
+import type { Catalog } from './catalog.ts';
 import type { Connectors } from './connectors.ts';
 import { addDocument, alreadySaid, documentBytes, DocumentRefused, fileText, problemSaid, type Problem, type Uploads } from './documents.ts';
 import { quoted } from './framing.ts';
 import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
 import { decide, proposalData, readProposal, Undecidable, withdraw } from './proposals.ts';
-import { approveSend, discardUnsent, settleSend } from './sending.ts';
+import { approveRun, settleRun } from './running.ts';
+import { approveSend, discardUnsent, lookAtSend, settleSend } from './sending.ts';
 import { accountFinder } from './people.ts';
 import { accessibleSpaces, SpaceRefused, type Who } from './spaces.ts';
 import type { Vault } from './vault.ts';
@@ -37,6 +39,8 @@ export interface App {
   vault: Vault;
   /** The systems people connect to, such as Microsoft 365, set up or not. */
   connectors: Connectors;
+  /** The services Homing offers by name, each reached by a connector of its own or its MCP server. */
+  catalog: Catalog;
   /** Homing's own model, for learning, if it has one. */
   model?: Model;
   /** Links to send a document's file to, once each. */
@@ -46,6 +50,10 @@ export interface App {
    * for a folder of transcripts, so an office's uploads never keep anyone from joining.
    */
   uploadLimit: (address: string) => boolean;
+  /** Whether a person may have Homing ask a service's server once more, adding it or signing in to it, which Homing limits to ten times an hour. */
+  serviceLimit: (person: string) => boolean;
+  /** How long a person waits before Homing asks one of their services once more, lists and calls, 120 an hour, or 0 for now. */
+  asks: (person: string) => number;
 }
 
 // One plain address, nothing a mail program could read as a name and another address.
@@ -216,8 +224,11 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const missing = { message: 'There’s nothing for you to decide here.' };
 
     if (req.method === 'GET') {
-      // A send is settled first, as it ended: one left unsettled by checking, never by sending, and one that won't go leaves no draft.
+      // A send is settled first, as it ended: an email the person took over in Outlook ends, one left unsettled is settled by checking,
+      // never by sending, and one that won't go leaves no draft.
+      await lookAtSend(app, person, id);
       await settleSend(app, person, id).catch((error: unknown) => console.error(error));
+      await settleRun(app, person, id).catch((error: unknown) => console.error(error));
       await discardUnsent(app, person, id).catch((error: unknown) => console.error(error));
       // Signed in, the person deciding sees whether an email has an account (spec §1, #31).
       const found = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
@@ -227,9 +238,11 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const body = await readJson(req);
     if (typeof body.approve !== 'boolean') return json(res, 400, { message: 'Approve or reject it.' });
     try {
-      // Deciding is a person acting directly, never their assistant. Sending an email is sent outside any transaction.
-      const sent = body.approve === true ? await approveSend(app, person, id, { shown: typeof body.shown === 'string' ? body.shown : undefined }) : 'not a send';
-      const decided = sent !== 'not a send' ? sent : await withPrincipal(app.sql, { person, direct: true }, (s) =>
+      // Deciding is a person acting directly, never their assistant. An email is sent, and a tool run, outside any transaction.
+      const shown = typeof body.shown === 'string' ? body.shown : undefined;
+      const sent = body.approve === true ? await approveSend(app, person, id, { shown }) : 'not a send';
+      const ran = body.approve === true && sent === 'not a send' ? await approveRun(app, person, id, { shown, always: body.always === true }) : 'not a run';
+      const decided = sent !== 'not a send' ? sent : ran !== 'not a run' ? ran : await withPrincipal(app.sql, { person, direct: true }, (s) =>
         decide(s, id, {
           approve: body.approve as boolean,
           shown: typeof body.shown === 'string' ? body.shown : undefined,
@@ -287,9 +300,13 @@ function spaceAsSet(value: unknown): { name?: string; who?: Who; in?: string | n
 
 const dist = new URL('../web/dist/app/', import.meta.url);
 
-/** The pages outside the app, and the app's own screens. Each one loads the same single-page app. */
+/**
+ * The pages outside the app, and the app's own screens. Each one loads the same single-page app.
+ * Connections has the person's own list, adding one, from Homing's list of services or by address,
+ * each connection's page, and where it's used.
+ */
 const pages = new Set(['/sign-in', '/setup', '/join', '/connect', '/recover', '/', '/waiting', '/account', '/admin']);
-const screens = /^\/(search|changes|spaces\/new|spaces\/import|spaces\/[0-9a-f-]{36}(\/(pages|collections|sources|rules|skills|tasks|members|connections|settings))?|(pages|sources|proposals|skills)\/[0-9a-f-]{36})$/i;
+const screens = /^\/(search|changes|spaces\/new|spaces\/import|spaces\/[0-9a-f-]{36}(\/(pages|collections|sources|rules|skills|tasks|members|connections|settings))?|(pages|sources|proposals|skills)\/[0-9a-f-]{36}|connections(\/add(\/[a-z0-9-]+)?|\/[0-9a-f-]{36}(\/where)?)?)$/i;
 
 const types: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
@@ -367,12 +384,12 @@ export function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
 }
 
-export async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJson(req: IncomingMessage, most = 64 * 1024): Promise<Record<string, unknown>> {
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > 64 * 1024) throw new Error('request body too large');
+    if (size > most) throw new Error('request body too large');
     chunks.push(chunk as Buffer);
   }
   try {

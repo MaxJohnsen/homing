@@ -14,7 +14,7 @@ docker compose logs homing
 
 The log shows a link for creating the first account. It works once, for an hour; restart Homing for a new one. That account looks after this Homing: it invites the people who use it, but gets no access to their spaces. Your account page then shows the address to add to your assistants as a connector.
 
-Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365 or Slack. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again.
+Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365 or Slack, and the Slack apps people set up. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again, and each Slack app to be pasted again.
 
 The log also shows what assistants ask Homing for, how long each answer took and how large it was, such as `mcp: Claude tools/call act, 420 ms, 2310 bytes`, but never what they send or get. What they read, other than Homing's own approval card, shows only as `skill` or `resource`, since an address can hold a skill's name or a file's path.
 
@@ -44,8 +44,6 @@ Put them in `.env`, next to `compose.yaml`.
 | `MICROSOFT_TENANT` | Which Microsoft accounts may connect: `common`, the default, for work and personal accounts; `organizations` for work accounts only; or one organization's directory (tenant) ID |
 | `MICROSOFT_CERTIFICATE` | The app's certificate and its private key, in one PEM file: the file's path as Homing sees it, or the PEM itself, with `\n` for line breaks |
 | `MICROSOFT_CLIENT_SECRET` | A client secret, instead of a certificate, if you can't use one |
-| `SLACK_CLIENT_ID` | Lets people connect their Slack account: the Client ID of this Homing's Slack app. See [Slack](#slack) |
-| `SLACK_CLIENT_SECRET` | The Slack app's Client Secret |
 | `GITHUB_CLIENT_ID` | Lets people add GitHub repositories to a space: the client ID of this Homing's GitHub App. See [GitHub](#github) |
 | `GITHUB_CLIENT_SECRET` | A client secret the GitHub App generated |
 | `GITHUB_APP` | The GitHub App's name, as in `github.com/apps/<name>`, for the link where people install it |
@@ -59,9 +57,15 @@ Put them in `.env`, next to `compose.yaml`.
 
 Homing keeps a record of each call an assistant makes, so you can see how assistants use it: which tool and action, how long it took and how large the answer was, how it ended, which inputs were given and how long each was, and how much the answer held, such as how many emails a search found. By default it keeps none of the words asked or answered. Each record is its person's own, and goes after 90 days. They're in the `assistant_calls` table, which the admin role reads, such as with `docker compose exec db psql -U homing`.
 
-`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
+`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call, for 30 days; the rest of the record stays its 90. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
 
-Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 90 days old. To clear them now:
+To see what a session asked and got, newest first:
+
+```sh
+docker compose exec db psql -U homing -c "select at, session, nth, tool, action, request, left(answer, 2000) as answer from assistant_calls where at > now() - interval '1 day' order by at desc"
+```
+
+Going back from `full` to `shape` or `off` leaves the requests and answers already kept until they're 30 days old. To clear them now:
 
 ```sh
 docker compose exec db psql -U homing -c "update assistant_calls set request = null, answer = null, cut_from = null where request is not null or answer is not null"
@@ -71,7 +75,7 @@ A record keeps at most 16 KB of the shape of what was asked; a larger one is kep
 
 ## Microsoft 365
 
-People connect their mailbox from a space's Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
+People connect their mailbox from Connections, signing in on Microsoft's own page. For that, your Homing needs an app registration of its own in Microsoft Entra ID. It asks only for delegated permissions: Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
 
 That approval is enforced by Homing, not by Microsoft: once someone lets Homing act, Microsoft lets Homing's app registration organize, send and delete in their mailbox and change their calendar. Whoever controls your Homing's server, its secrets or its database could therefore send mail and invitations, or delete, as them. Keep operator access as tight as the mail itself. In Claude.ai, Send on the card rests, as every decision there does, on Claude keeping the card's buttons from the model; other assistants give the person a link to Homing's own page instead. Homing sends a draft or an invitation once and never repeats a send, except once after Microsoft refused the request's token as invalid (`401 InvalidAuthenticationToken`), which it renews first; Microsoft didn't take that request, so nothing goes twice.
 
@@ -106,7 +110,7 @@ That approval is enforced by Homing, not by Microsoft: once someone lets Homing 
 
    Then `docker compose up -d`. Homing won't start with a Microsoft setting it can't use, and says which.
 
-Without these settings, a space's Connections tells whoever looks after Homing how to set it up, and everyone else that nothing can be connected yet.
+Without these settings, Microsoft 365 isn't in Homing's list of services, and whoever looks after Homing is told at its end that it shows once Homing is set up for it.
 
 ### For an organization
 
@@ -121,65 +125,38 @@ Revoking an account in Homing deletes Homing's sign-in for it. Someone who also 
 
 ## Slack
 
-People connect their Slack account from a space's Connections. For that, your Homing needs a Slack app of its own, created inside the workspace it serves. Homing uses it as the person who connected: it searches and reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events.
+Nothing to set up. People set up Slack for their own workspace when they add Slack in Connections: Homing opens Slack's page for creating an app, filled in for this Homing, and they paste back its Client ID and Client Secret, which Homing keeps sealed. An app is for one workspace, the one it was made in, since Slack limits an app outside the workspace it was made in to one request a minute. Its owner can offer it to a space, so colleagues there connect with it without making their own. `HOMING_URL` must be the address people reach Homing at: it's the app's redirect address, and the app's description names its host, so a workspace's owners see which Homing it's for.
 
-1. Open [api.slack.com/apps?new_app=1](https://api.slack.com/apps?new_app=1), choose "From a manifest", pick your workspace, and paste this with your own address:
+Homing uses the app as the person who connected: it searches and reads what they can read, when their assistant asks, and keeps only the passages they cite. The app can't post, has no bot and receives no events. Its manifest holds every permission Homing's Slack support will use, and Homing asks each person only for what it uses so far: reading and searching messages, and people's names. Someone who connected before Homing searched, or whom Slack granted less, is asked to connect Slack again, under Add a connection, signing in with the app they use for that workspace, to let Homing search, which adds what's missing.
 
-   ```yaml
-   display_information:
-     name: Homing
-     description: Lets my own assistant read Slack as me, through Homing.
-   oauth_config:
-     redirect_urls:
-       - https://homing.example.com/connections/slack/callback
-     scopes:
-       user:
-         - channels:history
-         - groups:history
-         - im:history
-         - mpim:history
-         - channels:read
-         - groups:read
-         - im:read
-         - mpim:read
-         - users:read
-         - search:read.public
-         - search:read.private
-         - search:read.im
-         - search:read.mpim
-         - todos:read
-   settings:
-     org_deploy_enabled: false
-     socket_mode_enabled: false
-     token_rotation_enabled: false
-   ```
+Whoever creates an app accepts Slack's terms for it, including its [Developer Policy](https://docs.slack.dev/developer-policy), which asks for data "stored and served using strong encryption" and deleted within 14 business days after someone removes the app. Offering an app to a space extends that to everyone who connects with it. As whoever runs Homing, keep the database on an encrypted disk.
 
-   The manifest holds every permission Homing's Slack support will use. Homing asks each person only for what it uses so far: reading and searching messages, and people's names. Someone who connected before Homing searched, or whom Slack granted less, is asked to connect Slack again in their space's Connections to let it search, which adds what's missing.
-
-2. Leave token rotation and PKCE off: neither can be turned off again, and Homing refuses a rotating token. Leave Manage Distribution as it is. An app installed outside the workspace it was created in is limited by Slack to one request a minute.
-3. Under Basic Information, App Credentials, copy the Client ID and the Client Secret into `.env` as `SLACK_CLIENT_ID` and `SLACK_CLIENT_SECRET`. Then `docker compose up -d`.
+`SLACK_CLIENT_ID` and `SLACK_CLIENT_SECRET` aren't used any more, and Homing says so when it starts. Connections made with them keep working. To sign in again, set up the same app in Connections, with its Client ID and Client Secret.
 
 ### For a workspace
 
-- **Who can connect.** Full members of the workspace the app was created in. A guest can't: Slack lets guests authorize no app. Another workspace needs its own app and its own Homing setting, which Homing doesn't take yet. Neither does it take an install for a whole Enterprise organization.
-- **Approval.** Where the workspace approves apps first, a member's first sign-in becomes a request to its owners, listing the permissions Homing asks for. Slack shows a banner that the app isn't reviewed by Slack.
-- **Stopping.** An owner removes the app, or a person removes it under their own apps in Slack, and each connection needs attention the next time Homing uses it. Homing also asks Slack once a day whether each sign-in still works. Revoking an account in Homing deletes Homing's sign-in. It doesn't remove the app in Slack.
-- **What Homing keeps.** Each person's sign-in, sealed, and the passages people cite, on their private side, with who wrote each, when and where. Slack's [Developer Policy](https://docs.slack.dev/developer-policy) asks you, as the app's creator, to store them encrypted, so keep the database on an encrypted disk, and to delete them within 14 business days after a person disconnects. Homing doesn't do that by itself yet, so it's yours to do. It remembers the names of people and conversations it read, in memory, for ten minutes. Nothing a search finds is kept: Slack's [guide to its search](https://docs.slack.dev/apis/web-api/real-time-search-api) forbids storing or copying what it returns, so on a Homing with Slack connected, leave `ASSISTANT_CALLS` at `shape` or `off`, since `full` keeps the answers that show what a search found, and don't keep the full text of answers anywhere else either.
+- **Who can set up and connect.** A full member of the workspace sets up an app there, and only they can use it until they offer it to a space. Everyone who can open that space can then connect with it, as long as Slack lets them into the workspace; anyone else sets up their own. A guest can't: Slack lets guests authorize no app. Homing doesn't take an install for a whole Enterprise organization.
+- **Approval.** Where the workspace approves apps first, a person's first sign-in becomes a request to its owners, listing the permissions Homing asks for, and the app waits under Slack in Add a connection until they approve it. Then the person signs in without pasting anything again. Slack shows a banner that the app isn't reviewed by Slack.
+- **Stopping.** An owner removes the app, or a person removes it under their own apps in Slack or deletes it, and each connection made with it needs attention the next time Homing uses it. Homing also asks Slack once a day whether each sign-in still works. Revoking an account in Homing deletes Homing's sign-in, and forgetting an app deletes the Client ID and Client Secret Homing kept. Neither removes the app in Slack, and no longer offering one leaves those who connected with it connected: to end their connections too, delete the app in Slack. A secret regenerated in Slack is refused at the next sign-in, until the person pastes it again.
+- **What Homing keeps.** Each app's Client ID and its Client Secret, sealed, each person's sign-in, sealed, and the passages people cite, on their private side, with who wrote each, when and where. Homing doesn't yet delete what was kept from Slack once someone removes the app, so that's yours to do. It remembers the names of people and conversations it read, in memory, for ten minutes. Nothing a search finds is kept: Slack's [guide to its search](https://docs.slack.dev/apis/web-api/real-time-search-api) forbids storing or copying what it returns, so on a Homing with Slack connected, leave `ASSISTANT_CALLS` at `shape` or `off`, since `full` keeps the answers that show what a search found, and don't keep the full text of answers anywhere else either.
 - **Limits.** Slack allows about 50 requests a minute for reading and 10 searches a minute for each person. Homing asks at most 40 times for one message and its thread, and once for a search, and says when Slack asks it to wait.
 
 Slack's terms count an app that connects to a paid product as commercially distributed, which belongs in its Marketplace. If you charge for your Homing, read [them](https://slack.com/terms-of-service/api) first.
 
 ## GitHub
 
-People connect a GitHub account from a space's Connections and add a repository to the space. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files.
+People connect a GitHub account from Connections and add repositories to the spaces they're for. For that, your Homing needs a GitHub App of its own. Homing uses it as the person who connected: it reaches only repositories the app was installed on, and of those only what that person can read on GitHub. It asks GitHub for files when their assistant asks. It never clones a repository, runs anything from it or keeps its files, beyond holding their text in memory for a while to search them (below).
 
 1. On GitHub, under Settings, Developer settings, GitHub Apps, choose New GitHub App.
    - **Name:** Homing, or what people know your Homing as.
-   - **Homepage URL** and **Setup URL:** your `HOMING_URL`.
-   - **Callback URL:** your `HOMING_URL` followed by `/connections/github/callback`, such as `https://homing.example.com/connections/github/callback`.
-   - Leave "Request user authorization (OAuth) during installation" off, since connecting starts in Homing. Leave "Expire user authorization tokens" on: Homing doesn't take a token that never expires. Turn the webhook off.
+   - **Homepage URL:** your `HOMING_URL`.
+   - **Callback URL:** your `HOMING_URL` followed by `/connections/github/callback`, such as `https://homing.example.com/connections/github/callback`. Leave "Expire user authorization tokens" on: Homing doesn't take a token that never expires. Leave "Request user authorization (OAuth) during installation" and "Enable Device Flow" off: connecting starts in Homing, which signs people in itself.
+   - **Setup URL:** your `HOMING_URL` followed by `/connections/github/setup`, such as `https://homing.example.com/connections/github/setup`. Turn "Redirect on update" on.
+   - **Webhook:** turn "Active" off.
    - **Repository permissions:** Contents, read-only. GitHub adds Metadata, read-only. Nothing for organizations or accounts.
    - **Where can it be installed:** "Any account" if people will add repositories of other organizations, such as a client's. Otherwise "Only on this account".
+
+   Someone who connects GitHub and whose account the app reaches nothing of yet goes on from signing in to the app's install page, and the Setup URL brings them back to the space they came from, as does letting Homing into more repositories later. The redirect on update brings back someone who only changed which repositories it reaches. An app you made before Homing had this route still has your `HOMING_URL` as its Setup URL: change it to the address above.
 2. Generate a client secret, and set the client ID, the secret and the app's name in `.env`. Then `docker compose up -d`. Homing won't start with only some of the three, and says so.
 
    ```sh
@@ -192,11 +169,24 @@ Without these settings, nothing about GitHub shows in Homing.
 
 ### For an organization
 
-- **Installing.** An organization's owner installs the app and chooses which repositories it reaches. [A repository's admin can install it](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party) for repositories they administer, since the app asks for no organization permissions, unless the owners turned that off. Anyone else who tries sends the owners a request.
+- **Installing.** An organization's owner installs the app and chooses which repositories it reaches. [A repository's admin can install it](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party) for repositories they administer, since the app asks for no organization permissions, unless the owners turned that off. Anyone else who tries [sends the owners a request](https://docs.github.com/en/apps/using-github-apps/requesting-a-github-app-from-your-organization-owner), and Homing tells them an owner has to approve it.
 - **What the owner approves.** Reading the contents and metadata of the chosen repositories. Nothing is written.
 - **Stopping.** The owner uninstalls the app or takes a repository out, and Homing can't reach it from the next use. A person withdraws their own consent under Settings, Applications, Authorized GitHub Apps; their connection then needs them to sign in again.
 
-GitHub allows each person 5,000 requests an hour, shared with their other tools. Reading a file asks twice, once for the newest commit and once for the file, and once at a commit. When GitHub says to wait, the assistant is told for how long.
+GitHub allows each person 5,000 requests an hour, shared with their other tools. Reading a file asks twice, once for the newest commit and once for the file, and once at a commit. A search asks once, which GitHub doesn't count while nothing changed, and after each push downloads the repository's archive, from `codeload.github.com`, once. Listing commits by days asks once for each 100 it looks through, up to three times, and once more for each commit it shows, at most 30. When GitHub says to wait, the assistant is told for how long.
+
+To search, Homing holds a repository's text in memory for ten minutes after its last use, once for each person who connected it, never on disk: at most 8 MB of text a repository, and 48 MB in all as it costs in memory, where a file with a character outside Latin-1 takes two bytes a character. A full memory takes about 50 MB of heap. A load also holds the repository's archive, up to 32 MB, until it's read, and four at most run at once, so loading can add up to 130 MB for a moment. Plan for about 180 MB beside the rest of Homing. A repository with more text, an archive over 32 MB, counting files Homing never reads such as images, or more than 200,000 files says which to the assistant, and its files are still read.
+
+## Other services
+
+People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from Connections: from Homing's list of services, or by the server's address. Nothing needs setting up, and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
+
+- **The list of services.** Microsoft 365 and GitHub show in it only once this Homing is set up for them, above. Slack and the others need nothing.
+- **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT. Each request Homing makes to a service's server says it comes from Homing, with `User-Agent: Homing (+https://homing.place)`, and nothing about the person or your Homing.
+- **A server that takes only apps registered with it,** and lets apps register themselves, gets one registration from your Homing, made when the first person connects to it and used by everyone after. A server that takes only apps registered in advance, such as Asana's or Slack's, can't be connected: Homing says so when someone tries.
+- **A server that forgets your Homing's registration,** and says so only on its own sign-in page, keeps sending people to an error there. Delete the rows in `registrations` whose `tenant` is its issuer, such as with `docker compose exec db psql -U homing`, and the next person who signs in there registers Homing again.
+- **A server whose organization approves clients,** such as [Atlassian's](https://support.atlassian.com/security-and-access-policies/docs/available-atlassian-rovo-mcp-server-domains/), needs its admin to add your `HOMING_URL` to the domains allowed there.
+- **Your network.** Homing asks only public HTTPS addresses on the usual port, 443, for the server itself and every address it names for signing in, never one inside your network, and follows no redirect. A server on your own network, or on another port, can't be connected. Each person can have Homing try to connect servers ten times an hour, adding services or signing in to them again, and ask their services 120 times an hour, lists and calls together.
 
 ## A model
 
@@ -237,7 +227,7 @@ git pull
 docker compose up -d --build
 ```
 
-Migrations run before the server starts. Back up the database and `.env` together, since a restored database needs the same secret. Homing's own skills, such as the one for learning from a mailbox, are in the image and apply once it starts again, with nothing to migrate.
+Migrations run before the server starts. Back up the database and `.env` together, since a restored database needs the same secret. A space someone deletes stays in your backups until they rotate out. Homing's own skills, such as the one for learning from a mailbox, are in the image and apply once it starts again, with nothing to migrate.
 
 If you ran Homing from main while it learned from mailboxes on its own, updating removes that. The migration drops the learning runs, what they processed and their maps, and the proposals to start or extend learning or to set a map, decided or not. The notes learning wrote stay, and so do the model calls it made, which all count toward this month's limit now. Nothing else changes.
 

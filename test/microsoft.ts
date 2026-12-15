@@ -9,8 +9,8 @@
 // that a search gives ordinary ids whatever it's asked for, and an email read by
 // its ordinary id gives that id back, as Graph did on a real mailbox. It
 // translates ordinary ids into immutable ones when asked. It lists
-// a mailbox's emails by when they arrived, and a conversation's, as Graph
-// documents it: in order only with a filter on the same field first, at most
+// a mailbox's emails by when they arrived, a conversation's, and one
+// folder's own, not those in the folders within it, as Graph documents it: in order only with a filter on the same field first, at most
 // 1,000 to a page, a page that may hold fewer than asked for, and a next link
 // to follow, whose $skip counts items that aren't emails too, so only the
 // link leads on. A search gives its newest 1,000 at most, in pages with a next
@@ -20,16 +20,29 @@
 // neither. An email's attachments are listed by what's selected, each saying
 // what it is, unless told to leave that out or give it without its #, in pages
 // with a next link too, never with their content, which Graph gives only for
-// one file fetched by its id, in base64. Its
-// folders go by their well-known names in any language. When it's asked too
+// one file fetched by its id, in base64, with its type, and for an image in
+// the text, the content id its HTML names it by. An email gives its own part,
+// uniqueBody, as Exchange gave it, which may be all of it, quoted message and
+// all, or none. An email says whether it's read,
+// its flag and, asked for as an extended property, what its owner last did
+// with it in Outlook, which Exchange gives only where it's set. Where Graph's
+// documentation leaves it open, it can be told to refuse that property beside
+// a list or a search, and to give the emails of the folders within a folder
+// with its own. Its folders go by their well-known names in any language, and
+// a mailbox may lack one, such as an archive, which it answers for as told.
+// When it's asked too
 // often, or is down, it says how long to wait, and it can answer badly: a
 // body cut short, one that isn't JSON, or one that isn't what Graph
 // documents. It counts every change it's asked for: translating ids and
-// searching change nothing.
+// searching change nothing. It takes a batch of up to 20 reads of a mailbox's
+// emails, each with its own headers, as Graph's JSON batching does, answers
+// them in an order of its own, and counts a batch as four requests under way
+// at once, as Graph sends a mailbox four of a batch's at a time.
 //
 // A mailbox can be written to, with Mail.ReadWrite: a draft, made as plain
-// text, or as a reply, reply to all or forward, which quotes the thread below
-// the comment above it and takes that comment as HTML, as Exchange does;
+// text or HTML, with attachments or without, which a draft also takes one by
+// one, or as a reply, reply to all or forward, which quotes the
+// thread below the comment above it and takes that comment as HTML, as Exchange does;
 // changes to an email's recipients, read state and flag; and moves. Every
 // change gives an email a new change key, as its owner's changes in Outlook
 // do. Sending a draft, with Mail.Send, moves it to Sent Items with the same
@@ -41,8 +54,9 @@
 // for a permission never allowed is refused as missing consent (AADSTS65001).
 // Each token carries the permissions it was given, and Graph refuses a call
 // a token's permissions don't cover (403 ErrorAccessDenied). Graph also keeps
-// a calendar for each account, with single events and weekly series, which
-// it lists as its calendar view does, each occurrence on its own, reads by
+// a calendar for each account, with single events and weekly and daily
+// series, some cancelled by their organizer, which it lists as its calendar
+// view does, each occurrence on its own, reads by
 // id, and searches with the Search API, only in work and school accounts. It
 // gives an all-day event from midnight to midnight in its own time zone, as
 // Graph does, and can give an event's times badly, there and in free and busy
@@ -113,6 +127,12 @@ export interface Email {
   draft?: boolean;
   /** Read already. */
   read?: boolean;
+  /** Its flag, as Outlook keeps it. */
+  flag?: 'flagged' | 'complete' | 'notFlagged';
+  /** What its owner last did with it in Outlook, which Exchange keeps as PidTagLastVerbExecuted. */
+  lastVerb?: 'replied' | 'replied all' | 'forwarded';
+  /** A meeting's invitation, sent from the calendar, such as a Teams meeting's, which Graph lists among emails as an eventMessageRequest. */
+  invitation?: boolean;
 }
 
 /** Something attached to an email. */
@@ -122,15 +142,17 @@ export interface Attachment {
   size?: number;
   kind?: 'file' | 'item' | 'reference';
   content?: string | Uint8Array;
+  /** For an image shown in the text, the content id its HTML names it by, as in src="cid:…", and its type. */
+  contentId?: string;
+  contentType?: string;
 }
 
-/** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, what changes whenever it does, and its flag. */
+/** An email in a mailbox: its immutable id, the folder it's in, by its id, which its ordinary id depends on, and what changes whenever it does. */
 export interface Kept extends Email {
   id: string;
   folder: string;
   conversation: string;
   changeKey: string;
-  flag?: 'flagged' | 'complete' | 'notFlagged';
   /** A draft made through Graph, which, as Graph may give it, says no From until Outlook saves it or it's sent. */
   noFrom?: boolean;
 }
@@ -162,7 +184,14 @@ interface Mailbox {
   others: { at: Date; folder: string; id: string }[];
   /** The most emails, or attachments, a page of a list holds, whatever was asked for. */
   pageCap?: number;
+  /** The well-known folders it lacks, each with the code Graph answers asking for one with. */
+  lacks?: Map<string, string>;
+  /** The well-known folders Graph answers a lookup of as if it had none, though it has them. */
+  misplaced?: Set<string>;
 }
+
+/** How Homing asks for the one extended property it reads, what an email's owner last did with it in Outlook. */
+const lastVerbExpand = "singleValueExtendedProperties($filter=id eq 'Integer 0x1081')";
 
 /** The folders Outlook makes in every mailbox, by their well-known names, with their names in English and Norwegian. */
 const wellKnown: [string, string, string][] = [
@@ -187,15 +216,18 @@ export interface CalendarEntry {
   organizer: { name: string; address: string };
   /** Who's invited, each with their answer, as optional, or as a room booked for it. */
   attendees?: { name: string; address: string; answer?: 'accepted' | 'tentativelyAccepted' | 'declined' | 'none'; optional?: boolean; room?: boolean }[];
-  /** The account's own answer: organizer by default when it organizes it, and otherwise not answered. */
-  answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded';
+  /** The account's own answer: organizer by default when it organizes it, and otherwise not answered, or none, as Graph may say of one made with nobody invited. */
+  answer?: 'organizer' | 'accepted' | 'tentativelyAccepted' | 'declined' | 'notResponded' | 'none';
   /** A Teams meeting, with its link. */
   teams?: boolean;
   private?: boolean;
   /** Its text as HTML. */
   html?: string;
-  /** A series, once a week this many times from its start. */
+  /** A series, once a week this many times from its start, or once a day. */
   weekly?: number;
+  daily?: number;
+  /** Its organizer cancelled it, and it's still in the calendar, as Outlook keeps one until its owner removes it. */
+  cancelled?: boolean;
   /** Graph gives its times badly: what isn't a time, or a time in another zone than asked for. */
   badTime?: 'not a time' | 'another zone';
   /** How its owner shows meanwhile. Busy by default. */
@@ -303,16 +335,24 @@ function attachmentOf(email: Kept, attachment: Attachment, index: number, types:
     id: `${email.id.replace(/=+$/, '')}AAABEgAQ${index}`,
     name: attachment.name,
     size: attachment.size ?? (attachment.content === undefined ? 2048 : Buffer.from(attachment.content).length + 140),
-    isInline: attachment.inline ?? false,
+    // As Graph is reported to say of the images Outlook embeds in a signature, named Outlook-…: not in the text, though they are.
+    isInline: /^Outlook-/.test(attachment.name ?? '') ? false : (attachment.inline ?? false),
+    contentType: attachment.contentType ?? (kind === 'file' ? 'application/octet-stream' : null),
   };
 }
 
-/** An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles, and an image in it as its content id. */
+/**
+ * An email's HTML as text, the way Microsoft gives it when asked: without tags, scripts or styles,
+ * an image in it as its content id, a link as its text with its address after it in angle
+ * brackets, and a table's cells with a tab after each.
+ */
 function textOf(html: string): string {
   return html
     .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '')
     .replace(/<img\b[^>]*\bsrc="cid:([^"]*)"[^>]*>/gi, '[cid:$1]')
-    .replace(/<br\s*\/?>|<\/p>|<\/div>/gi, '\n')
+    .replace(/<a\b[^>]*\bhref="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, '$2<$1>')
+    .replace(/<\/t[dh]>/gi, '\t')
+    .replace(/<br\s*\/?>|<\/p>|<\/div>|<\/tr>/gi, '\n')
     .replace(/<[^>]*>/g, '')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -322,6 +362,16 @@ function textOf(html: string): string {
     .trim();
 }
 
+/** A JSON object, as a request's body holds one, or undefined for anything else. */
+function objectOf(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class MicrosoftStandIn {
   readonly clientId: string = randomUUID();
   readonly pem = makeCertificate();
@@ -329,13 +379,18 @@ export class MicrosoftStandIn {
   /**
    * What it was asked: codes redeemed, refreshes, calls to Graph, and assertions it accepted, and of
    * Graph, searches, emails read, pages of a mailbox by when its emails arrived, translations of ids,
-   * lists of an email's attachments and attachments fetched with their content, and anything that
-   * would change a mailbox, which it refuses.
+   * lists of an email's attachments and attachments fetched with their content, attachments added
+   * to drafts, emails deleted, and anything that would change a mailbox, which it refuses.
    */
   readonly asked = {
-    codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0,
-    changes: 0, sends: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0,
+    codes: 0, refreshes: 0, graph: 0, assertions: 0, searches: 0, reads: 0, listed: 0, translations: 0, attachments: 0, fetched: 0, attachmentsAdded: 0,
+    changes: 0, sends: 0, deletes: 0, eventSearches: 0, eventReads: 0, calendarViews: 0, schedules: 0, eventChanges: 0, lastVerbs: 0,
   };
+  /** How many of Graph's answers to one account's mailbox were under way at once, at most, by account, as Outlook limits it. */
+  readonly atOnce = new Map<string, number>();
+  /** How many of Graph's answers to a mailbox are under way now. */
+  answering = 0;
+  private readonly underWay = new Map<string, number>();
   /** What Homing searched for last, as Graph got it. */
   lastSearch?: string;
   /** What Homing asked for in its last refresh, and when it signed in last, as Microsoft got them. */
@@ -358,8 +413,8 @@ export class MicrosoftStandIn {
   private readonly refusals = new Map<string, { error: string; number: number }>();
   /** Each account's mailbox, by the account's object id. */
   private readonly mailboxes = new Map<string, Mailbox>();
-  /** Accounts whose mailbox Graph can't serve for now, by the status it answers with, and how long it says to wait. */
-  private readonly outages = new Map<string, { status: number; retryAfter?: number }>();
+  /** Accounts whose mailbox Graph can't serve for now, by the status it answers with, how long it says to wait, to which requests, and how many more times. */
+  private readonly outages = new Map<string, { status: number; retryAfter?: number; only: RegExp; times: number }>();
   /** Accounts whose mailbox answers slowly, by how many milliseconds. */
   private readonly slowness = new Map<string, number>();
   /** Accounts whose mailbox answers badly, how, and to which requests. */
@@ -376,8 +431,14 @@ export class MicrosoftStandIn {
   private loseSendAnswer = false;
   /** Whether Graph leaves emails' text out of its answers. */
   private bodiesLeftOut = false;
+  /** Whether Graph gives emails' text as HTML even when asked for it as text. */
+  private bodiesAsHtml = false;
   /** How Graph says what each attachment is. */
   private attachmentTypes: AttachmentTypes = 'as documented';
+  /** Whether a list of emails gives each one's own part, uniqueBody, as a read of one email does. */
+  private uniqueInLists = true;
+  /** Accounts whose drafts Graph won't add an attachment to, with its code for why. */
+  private readonly attachingRefusals = new Map<string, string>();
   /** What happens the next time Homing fetches an attachment's content, before Graph answers. */
   private onFetch?: () => Promise<void>;
   /** Who waits for Homing to ask Graph something, by what. */
@@ -529,11 +590,14 @@ export class MicrosoftStandIn {
   /** Every event, each occurrence of a series on its own, with the series it's of. */
   private expanded(account: Account): (KeptEvent & { series?: string })[] {
     const week = 7 * 24 * 60 * 60 * 1000;
-    return this.calendarOf(account).flatMap((event) =>
-      event.weekly
-        ? Array.from({ length: event.weekly }, (_, n) => ({ ...event, id: `${event.id}Occ${n}`, start: new Date(event.start.getTime() + n * week), end: new Date(event.end.getTime() + n * week), weekly: undefined, series: event.id }))
-        : [event],
-    );
+    const day = 24 * 60 * 60 * 1000;
+    return this.calendarOf(account).flatMap((event) => {
+      const times = event.weekly ?? event.daily;
+      const every = event.weekly ? week : day;
+      return times
+        ? Array.from({ length: times }, (_, n) => ({ ...event, id: `${event.id}Occ${n}`, start: new Date(event.start.getTime() + n * every), end: new Date(event.end.getTime() + n * every), weekly: undefined, daily: undefined, series: event.id }))
+        : [event];
+    });
   }
 
   /** Someone sends the account an email, or it's in the account's mailbox already, such as one it sent. Returns its immutable id, as long as Graph's. */
@@ -561,6 +625,22 @@ export class MicrosoftStandIn {
   /** Graph leaves emails' text out of its answers, as an answer cut short might, or gives it again. */
   leaveOutBodies(leftOut = true) {
     this.bodiesLeftOut = leftOut;
+  }
+
+  /** A list of emails leaves out each one's own part, uniqueBody, which only a read of one email gives, or gives it again. */
+  leaveOutUniqueInLists(leftOut = true) {
+    this.uniqueInLists = !leftOut;
+  }
+
+  /** Graph refuses to add an attachment to the account's drafts, with its code for why, or adds them again without one. */
+  refuseAttaching(account: Account, code?: string) {
+    if (code) this.attachingRefusals.set(account.oid, code);
+    else this.attachingRefusals.delete(account.oid);
+  }
+
+  /** Graph gives emails' text as HTML however it's asked for, or as asked again. */
+  giveBodiesAsHtml(html = true) {
+    this.bodiesAsHtml = html;
   }
 
   /**
@@ -624,6 +704,29 @@ export class MicrosoftStandIn {
     if (email) this.sent(account, email);
   }
 
+  /**
+   * The account's owner sends a draft from Outlook, which takes a while: as Microsoft documents,
+   * Graph doesn't have it until its copy is in Sent Items, with the same immutable id. Gives what
+   * puts it there.
+   */
+  sendingFromOutlook(account: Account, id: string): () => void {
+    const mailbox = this.mailboxOf(account);
+    const email = mailbox.emails.find((kept) => kept.id === id);
+    mailbox.emails = mailbox.emails.filter((kept) => kept !== email);
+    return () => {
+      if (!email) return;
+      mailbox.emails.push(email);
+      this.sent(account, email);
+    };
+  }
+
+  /** Graph answers a lookup of the account's folder of this well-known name as if it had none, while its emails stay in it, or answers it again. */
+  misplaceFolder(account: Account, wellKnown: string, misplaced = true) {
+    const mailbox = this.mailboxOf(account);
+    if (misplaced) (mailbox.misplaced ??= new Set()).add(wellKnown);
+    else mailbox.misplaced?.delete(wellKnown);
+  }
+
   /** The answer to Homing's next send, or change to a calendar, is lost on the way back, after it was done. */
   loseAnswerAfterSending() {
     this.loseSendAnswer = true;
@@ -672,14 +775,64 @@ export class MicrosoftStandIn {
     this.mailboxOf(account).pageCap = most;
   }
 
-  /** Graph can't serve the account's mailbox for now, as in an outage, or when it's asked too often, or serves it again with 0. */
-  outage(account: Account, status = 503, retryAfter?: number) {
-    if (status) this.outages.set(account.oid, { status, retryAfter });
+  /**
+   * Graph can't serve the account's mailbox for now, as in an outage, or when it's asked too often, or
+   * serves it again with 0: for the requests that match, as "POST /v1.0/me/messages/…/move", so many
+   * times, and then serves it again.
+   */
+  outage(account: Account, status = 503, retryAfter?: number, { only = /./, times = Infinity }: { only?: RegExp; times?: number } = {}) {
+    if (status) this.outages.set(account.oid, { status, retryAfter, only, times });
     else this.outages.delete(account.oid);
   }
 
   /** What Homing asked of a mailbox by when its emails arrived, as Graph got each filter. */
   readonly listings: string[] = [];
+  /** The folders whose own emails Homing listed or searched, by well-known name or else by name. */
+  readonly foldersListed: string[] = [];
+  /** Every request to Graph, by the token it came with, as each arrived. */
+  readonly requested: { token: string; method: string; path: string }[] = [];
+  /** Every request a batch held, by its URL within version 1.0, as each arrived. */
+  readonly batched: string[] = [];
+  /** The paths of the requests to Graph made for an account, as each arrived. */
+  requestsOf(account: Account): string[] {
+    return this.requested.filter((one) => this.accessTokens.get(one.token)?.account.oid === account.oid).map((one) => `${one.method} ${one.path}`);
+  }
+
+  /** The folders Homing asked for the folders in, by well-known name or else by name. */
+  readonly childFoldersAsked: string[] = [];
+  /** What Graph refuses Outlook's last-verb mark beside, and gives the emails of the folders within a folder with its own beside. */
+  private readonly lastVerbRefused = new Set<'list' | 'search'>();
+  private readonly foldersWithin = new Set<'list' | 'search'>();
+
+  /** Graph refuses expanding what an email's owner last did with it beside a list of a folder's emails by when they arrived, or a search in one, or neither again with none. */
+  refuseLastVerb(...beside: ('list' | 'search')[]) {
+    this.lastVerbRefused.clear();
+    for (const one of beside) this.lastVerbRefused.add(one);
+  }
+
+  /** A list of a folder's emails by when they arrived, or a search in one, gives the emails of the folders within it too, or neither again with none. */
+  giveFoldersWithin(...beside: ('list' | 'search')[]) {
+    this.foldersWithin.clear();
+    for (const one of beside) this.foldersWithin.add(one);
+  }
+
+  /** The account's mailbox has no folder of this well-known name, such as an archive Outlook never made, and Graph answers asking for it with this code. */
+  lack(account: Account, wellKnown: string, code: 'ErrorFolderNotFound' | 'ErrorItemNotFound' = 'ErrorFolderNotFound') {
+    const mailbox = this.mailboxOf(account);
+    mailbox.folders = mailbox.folders.filter((folder) => folder.wellKnown !== wellKnown);
+    (mailbox.lacks ??= new Map()).set(wellKnown, code);
+  }
+
+  /** Graph's answer for a folder it doesn't have, by the code for a well-known one the mailbox lacks. */
+  private noFolder(mailbox: Mailbox, named: string): { status: number; body: unknown } {
+    return { status: 404, body: { error: { code: mailbox.lacks?.get(named) ?? 'ErrorItemNotFound' } } };
+  }
+
+  /** The account's owner answers an email in Outlook: replies, to everyone or not, or forwards it, which Exchange marks it with. */
+  answerInOutlook(account: Account, id: string, verb: NonNullable<Email['lastVerb']>) {
+    const email = this.mailboxOf(account).emails.find((kept) => kept.id === id);
+    if (email) Object.assign(email, { lastVerb: verb, changeKey: changeKey() });
+  }
 
   private mailboxOf(account: Account): Mailbox {
     let mailbox = this.mailboxes.get(account.oid);
@@ -758,17 +911,19 @@ export class MicrosoftStandIn {
       for await (const chunk of req) text += chunk;
       return this.token(url, new URLSearchParams(text));
     }
-    // Translating ids, searching and asking for free and busy times change nothing; any other post, a patch or a delete changes a mailbox or a calendar, and is counted.
+    // Translating ids, searching, asking for free and busy times and a batch of reads change nothing; any other post, a patch or a delete changes a mailbox or a calendar, and is counted.
     const translating = method === 'POST' && url.pathname === '/v1.0/me/translateExchangeIds';
     const searching = method === 'POST' && url.pathname === '/v1.0/search/query';
     const scheduling = method === 'POST' && url.pathname === '/v1.0/me/calendar/getSchedule';
-    const writing = (method === 'POST' || method === 'PATCH' || method === 'DELETE') && !translating && !searching && !scheduling;
-    if (method !== 'GET' && !translating && !searching && !scheduling && !writing && url.pathname.startsWith('/v1.0/')) {
+    const batching = method === 'POST' && url.pathname === '/v1.0/$batch';
+    const writing = (method === 'POST' || method === 'PATCH' || method === 'DELETE') && !translating && !searching && !scheduling && !batching;
+    if (method !== 'GET' && !translating && !searching && !scheduling && !batching && !writing && url.pathname.startsWith('/v1.0/')) {
       this.asked.changes++;
       return { status: 405, body: { error: { code: 'ErrorInvalidRequest' } } };
     }
-    if ((method === 'GET' || translating || searching || scheduling || writing) && url.pathname.startsWith('/v1.0/')) {
+    if ((method === 'GET' || translating || searching || scheduling || batching || writing) && url.pathname.startsWith('/v1.0/')) {
       this.asked.graph++;
+      this.requested.push({ token: String(req.headers.authorization ?? '').replace(/^Bearer /, ''), method, path: url.pathname });
       if (writing) this.asked.changes++;
       const arrived = this.arrivals.filter((one) => one.asked.test(`${method} ${url.pathname}`));
       this.arrivals = this.arrivals.filter((one) => !arrived.includes(one));
@@ -793,7 +948,8 @@ export class MicrosoftStandIn {
         return { status: 200, body: { id: held.account.oid, displayName: held.account.name, mail: held.account.address, userPrincipalName: held.account.address } };
       }
       const outage = this.outages.get(held.account.oid);
-      if (outage) {
+      if (outage?.only.test(`${method} ${url.pathname}`)) {
+        if (--outage.times <= 0) this.outages.delete(held.account.oid);
         return {
           status: outage.status,
           body: { error: { code: outage.status === 429 ? 'TooManyRequests' : 'ServiceUnavailable' } },
@@ -809,15 +965,30 @@ export class MicrosoftStandIn {
         const bad = this.badly.get(held.account.oid);
         return answer.status === 200 && bad?.only.test(decodeURIComponent(url.pathname + url.search)) ? { ...answer, badly: bad.how } : answer;
       }
-      const folders = url.pathname.startsWith('/v1.0/me/mailFolders/');
-      if (folders || translating || url.pathname.startsWith('/v1.0/me/messages')) {
+      // A folder's own emails are listed as the mailbox's are; anything else under a folder is the folder.
+      const folders = url.pathname.startsWith('/v1.0/me/mailFolders/') && !/^\/v1\.0\/me\/mailFolders\/[^/]+\/messages$/.test(url.pathname);
+      if (folders || translating || batching || url.pathname.startsWith('/v1.0/me/messages') || url.pathname.startsWith('/v1.0/me/mailFolders/')) {
         if ((folders || translating) && held.account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
-        const delay = this.slowness.get(held.account.oid) ?? 0;
-        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        const { oid } = held.account;
         let text = '';
-        if (translating || writing) for await (const chunk of req) text += chunk;
+        if (translating || batching || writing) for await (const chunk of req) text += chunk;
+        // As Graph, which sends a mailbox four of a batch's requests at once.
+        const weight = batching ? Math.min(4, Math.max(1, (objectOf(text)?.requests as unknown[] | undefined)?.length ?? 1)) : 1;
+        this.underWay.set(oid, (this.underWay.get(oid) ?? 0) + weight);
+        this.atOnce.set(oid, Math.max(this.atOnce.get(oid) ?? 0, this.underWay.get(oid)!));
+        this.answering++;
+        // Under way while it's slow; it answers at once after that.
+        const delay = this.slowness.get(oid) ?? 0;
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        this.underWay.set(oid, this.underWay.get(oid)! - weight);
+        this.answering--;
         const prefer = [req.headers.prefer ?? ''].flat().join(', ');
         if (writing) return this.write(held.account, method, url, text, prefer);
+        if (batching) {
+          const answer = this.batch(held.account, text);
+          const bad = this.badly.get(held.account.oid);
+          return answer.status === 200 && bad?.only.test(url.pathname) ? { ...answer, badly: bad.how } : answer;
+        }
         if (this.onFetch && /^\/v1\.0\/me\/messages\/[^/]+\/attachments\/[^/]+$/.test(url.pathname)) {
           const what = this.onFetch;
           this.onFetch = undefined;
@@ -842,17 +1013,19 @@ export class MicrosoftStandIn {
     if (children) {
       const parentNamed = decodeURIComponent(children[1]);
       const parent = mailbox.folders.find((one) => one.id === parentNamed || one.wellKnown === parentNamed);
-      if (!parent) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+      if (!parent) return this.noFolder(mailbox, parentNamed);
       const named = /^displayName eq '((?:[^']|'')*)'$/.exec(url.searchParams.get('$filter') ?? '')?.[1].replace(/''/g, "'");
       if (named === undefined) return { status: 400, body: { error: { code: 'BadRequest' } } };
+      this.childFoldersAsked.push(parent.wellKnown ?? parent.name);
       // As Exchange, whatever its case.
       const found = mailbox.folders.filter((one) => one.parent === parent.id && one.name.toLowerCase() === named.toLowerCase());
       return { status: 200, body: { value: found.map((one) => ({ id: one.id, displayName: one.name, parentFolderId: one.parent })) } };
     }
     const path = /^\/v1\.0\/me\/mailFolders\/([^/]+)$/.exec(url.pathname);
     const named = path && decodeURIComponent(path[1]);
+    if (named && mailbox.misplaced?.has(named)) return this.noFolder(mailbox, named);
     const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
-    if (!folder) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+    if (!folder) return this.noFolder(mailbox, named || '');
     // A folder without a name has none in Graph's answer.
     const all: Record<string, unknown> = { id: named.startsWith('AAkF') ? named : folder.id, displayName: folder.name || null, parentFolderId: folder.parent };
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
@@ -895,6 +1068,29 @@ export class MicrosoftStandIn {
     };
   }
 
+  /**
+   * A batch of requests, as Graph's JSON batching takes one: 1 to 20, each with an id of its own, a
+   * method, a URL within version 1.0 and its own headers, answered in an order of Graph's, each by its
+   * id with its status and body. Homing asks only to read its mailbox's emails this way.
+   */
+  private batch(account: Account, text: string): { status: number; body: unknown } {
+    const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
+    const requests = objectOf(text)?.requests;
+    if (!Array.isArray(requests) || requests.length < 1 || requests.length > 20) return bad;
+    const ids = new Set<string>();
+    const responses: { id: string; status: number; headers: Record<string, string>; body: unknown }[] = [];
+    for (const request of requests as ({ id?: unknown; method?: unknown; url?: unknown; headers?: Record<string, unknown> } | null)[]) {
+      if (typeof request?.id !== 'string' || ids.has(request.id) || typeof request.url !== 'string' || !request.url.startsWith('/')) return bad;
+      ids.add(request.id);
+      this.batched.push(request.url);
+      const answer = request.method === 'GET' && request.url.startsWith('/me/messages')
+        ? this.mail(account, new URL(`/v1.0${request.url}`, this.url), String(request.headers?.Prefer ?? request.headers?.prefer ?? ''))
+        : bad;
+      responses.push({ id: request.id, status: answer.status, headers: { 'content-type': 'application/json' }, body: answer.body });
+    }
+    return { status: 200, body: { responses: responses.reverse() } };
+  }
+
   /** Graph's messages, as far as Homing uses them: search, one email, its thread, its attachments' names, and the mailbox by when its emails arrived. */
   private mail(account: Account, url: URL, prefer: string): { status: number; body: unknown } {
     if (account.noMailbox) return { status: 404, body: { error: { code: 'MailboxNotEnabledForRESTAPI' } } };
@@ -905,11 +1101,13 @@ export class MicrosoftStandIn {
     const expand = url.searchParams.get('$expand');
     // Attachments by name, and for a draft Homing checks, by size too, never the files themselves.
     const expanded = ({ 'attachments($select=name,isInline)': ['name', 'isInline'], 'attachments($select=name,isInline,size)': ['name', 'isInline', 'size'] } as Record<string, string[]>)[expand ?? ''];
-    const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expanded });
+    // Or the one extended property Homing asks for, what its owner last did with it, which Exchange gives only where it's set.
+    const lastVerb = expand === lastVerbExpand;
+    const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expanded, lastVerb });
     const found = (id: string) => mailbox.emails.find((email) => email.id === id || ordinaryId(email) === id);
     const notFound = { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'The specified object was not found in the store.' } } };
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
-    if (expand !== null && !expanded) return bad;
+    if (expand !== null && !expanded && !lastVerb) return bad;
 
     const attachments = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments$/.exec(url.pathname);
     if (attachments) {
@@ -942,7 +1140,9 @@ export class MicrosoftStandIn {
       const content = one.content === undefined ? undefined : Buffer.from(one.content);
       // A file with its content in base64; an attached email or a link to a file kept elsewhere without.
       const typed = attachmentOf(email, one, index, this.attachmentTypes === 'without #' ? 'without #' : 'as documented');
-      return { status: 200, body: { ...typed, ...((one.kind ?? 'file') === 'file' && { contentBytes: (content ?? Buffer.alloc(one.size ?? 2048, 'a')).toString('base64') }) } };
+      // A file's content id and type come along, as Graph gives a file attachment.
+      const file = { contentBytes: (content ?? Buffer.alloc(one.size ?? 2048, 'a')).toString('base64'), contentType: one.contentType ?? 'application/octet-stream', contentId: one.contentId ?? null };
+      return { status: 200, body: { ...typed, ...((one.kind ?? 'file') === 'file' && file) } };
     }
     const one = /^\/v1\.0\/me\/messages\/([^/]+)$/.exec(url.pathname);
     if (one) {
@@ -955,13 +1155,21 @@ export class MicrosoftStandIn {
       // As Graph on a real mailbox: an email read by its ordinary id gives that id back, whatever it's asked for.
       return email ? { status: 200, body: { ...fields(email), ...(id !== email.id && { id }) } } : notFound;
     }
-    return this.list(account, url, fields);
+    // A list may leave out each email's own part.
+    return this.list(account, url, (email) => {
+      const { uniqueBody, ...rest } = fields(email);
+      return this.uniqueInLists ? { ...rest, ...(uniqueBody !== undefined && { uniqueBody }) } : rest;
+    });
   }
 
   /** An email as Graph gives it, with the fields selected, or all of them, its attachments' fields selected when they're expanded, and its id as asked for. */
-  private fieldsOf(account: Account, email: Kept, { immutable, prefer, select = [], attachments }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[] }): Record<string, unknown> {
+  private fieldsOf(
+    account: Account,
+    email: Kept,
+    { immutable, prefer, select = [], attachments, lastVerb = false }: { immutable: boolean; prefer: string; select?: string[]; attachments?: string[]; lastVerb?: boolean },
+  ): Record<string, unknown> {
     const mailbox = this.mailboxOf(account);
-    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
+    const content = (html: string) => (/outlook\.body-content-type="text"/.test(prefer) && !this.bodiesAsHtml ? { contentType: 'text', content: textOf(html) } : { contentType: 'html', content: html });
     const drafts = mailbox.folders.find((folder) => folder.wellKnown === 'drafts')!;
     {
       const all: Record<string, unknown> = {
@@ -989,18 +1197,38 @@ export class MicrosoftStandIn {
         webLink: `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(email.id)}&exvsurl=1&viewmodel=ReadMessageItem`,
       };
       const chosen = Object.fromEntries(Object.entries(all).filter(([name]) => select.length === 0 || name === 'id' || select.includes(name)));
+      // As Graph: a meeting's message says what it is, whatever is selected.
+      if (email.invitation) chosen['@odata.type'] = '#microsoft.graph.eventMessageRequest';
+      if (lastVerb && email.lastVerb) chosen.singleValueExtendedProperties = [{ id: 'Integer 0x1081', value: { replied: '102', 'replied all': '103', forwarded: '104' }[email.lastVerb] }];
       const attachment = (one: NonNullable<Email['attachments']>[number]): Record<string, unknown> => ({ name: one.name, isInline: one.inline ?? false, size: one.size ?? 2048 });
       return attachments ? { ...chosen, attachments: (email.attachments ?? []).map((one) => Object.fromEntries(Object.entries(attachment(one)).filter(([name]) => attachments.includes(name)))) } : chosen;
     }
   }
 
-  /** A search of the mailbox, or its emails by when they arrived, as Graph lists them. */
+  /** A search of the mailbox, or its emails by when they arrived, as Graph lists them, or of one folder, by its id or well-known name, not the folders in it. */
   private list(account: Account, url: URL, fields: (email: Kept) => Record<string, unknown>): { status: number; body: unknown } {
     const mailbox = this.mailboxOf(account);
     const bad = { status: 400, body: { error: { code: 'BadRequest' } } };
-    if (url.pathname !== '/v1.0/me/messages') return { status: 404, body: {} };
-
+    const ofFolder = /^\/v1\.0\/me\/mailFolders\/([^/]+)\/messages$/.exec(url.pathname);
+    if (url.pathname !== '/v1.0/me/messages' && !ofFolder) return { status: 404, body: {} };
+    const named = ofFolder && decodeURIComponent(ofFolder[1]);
+    const folder = named && mailbox.folders.find((one) => one.id === named || one.wellKnown === named || `AAkF${one.id}` === named);
+    if (named && !folder) return this.noFolder(mailbox, named);
     const search = url.searchParams.get('$search');
+    const beside = search === null ? 'list' : 'search';
+    // Counting each list of a folder's emails that asks for the one extended property Homing reads, and refusing it, when told to, as Graph might beside a list or a search.
+    if (folder && url.searchParams.get('$expand') === lastVerbExpand) this.asked.lastVerbs++;
+    if (folder && url.searchParams.get('$expand') === lastVerbExpand && this.lastVerbRefused.has(beside)) {
+      return { status: 400, body: { error: { code: 'ErrorInvalidRequest', message: 'Expanding extended properties is not supported on this request.' } } };
+    }
+    // A folder's own emails, or, when told to, those of the folders within it too.
+    const inside = (id: string, depth = 0): boolean => {
+      const at = mailbox.folders.find((one) => one.id === id);
+      return Boolean(at && folder && depth < 20 && (at.id === folder.id || inside(at.parent ?? '', depth + 1)));
+    };
+    const inIt = (item: { folder: string }) => !folder || item.folder === folder.id || (this.foldersWithin.has(beside) && inside(item.folder));
+    if (folder) this.foldersListed.push(folder.wellKnown ?? folder.name);
+
     const filter = url.searchParams.get('$filter');
     const order = url.searchParams.get('$orderby');
     const top = Number(url.searchParams.get('$top') ?? 10);
@@ -1020,6 +1248,7 @@ export class MicrosoftStandIn {
       if (days && (Number.isNaN(days.from) || Number.isNaN(days.until))) return bad;
       const either = (received ? received[3] : words).split(/\s+OR\s+/).map((side) => side.toLowerCase().split(/\s+/).filter(Boolean));
       const matches = mailbox.emails
+        .filter(inIt)
         .filter((email) => {
           const text = `${email.from.name} ${email.from.address} ${email.subject} ${textOf(email.html)}`.toLowerCase();
           return either.some((terms) => terms.every((term) => text.includes(term))) && (!days || (email.at.getTime() >= days.from && email.at.getTime() < days.until));
@@ -1062,8 +1291,8 @@ export class MicrosoftStandIn {
     // With the items that aren't emails among them, which $skip counts too.
     const within = (item: Listable) => clauses.every((clause) => clause.holds(item));
     const items = [
-      ...mailbox.emails.filter(within).map((email) => ({ at: email.at, id: email.id, email })),
-      ...mailbox.others.filter(within).map((other) => ({ at: other.at, id: other.id, email: undefined })),
+      ...mailbox.emails.filter((email) => inIt(email) && within(email)).map((email) => ({ at: email.at, id: email.id, email })),
+      ...mailbox.others.filter((other) => inIt(other) && within(other)).map((other) => ({ at: other.at, id: other.id, email: undefined })),
     ];
     if (order) items.sort((a, b) => (order.endsWith('desc') ? -1 : 1) * (second(a.at) - second(b.at)) || a.id.localeCompare(b.id));
     const skip = Number(url.searchParams.get('$skip') ?? 0);
@@ -1078,9 +1307,9 @@ export class MicrosoftStandIn {
 
   /**
    * Changes to a mailbox, as Graph makes them, each giving the email a new change key: a new draft as
-   * plain text, a reply, reply to all or forward, which quotes the thread below its comment and takes
+   * plain text or HTML, a reply, reply to all or forward, which quotes the thread below its comment and takes
    * that comment as HTML, as Exchange does, a change to recipients, read state or flag, a move to a
-   * folder, and sending a draft, which answers with nothing.
+   * folder, deleting an email, which goes to Deleted Items, and sending a draft, which answers with nothing.
    */
   private write(account: Account, method: string, url: URL, text: string, prefer: string): { status: number; body: unknown; lost?: boolean } {
     const mailbox = this.mailboxOf(account);
@@ -1112,12 +1341,36 @@ export class MicrosoftStandIn {
     const me = { name: account.name, address: account.address };
     const notMe = (who: { address: string }) => who.address.toLowerCase() !== account.address.toLowerCase();
 
+    // A file attachment as Graph takes one: its type, name and content in base64, and for an image in the text, its content id.
+    const attached = (value: unknown): Attachment | undefined => {
+      const one = value as { '@odata.type'?: unknown; name?: unknown; contentBytes?: unknown; contentType?: unknown; contentId?: unknown; isInline?: unknown } | null;
+      if (one?.['@odata.type'] !== '#microsoft.graph.fileAttachment' || typeof one.name !== 'string' || typeof one.contentBytes !== 'string') return undefined;
+      const content = Buffer.from(one.contentBytes, 'base64');
+      return { name: one.name, content, size: content.length + 140, inline: one.isInline === true, ...(typeof one.contentId === 'string' && { contentId: one.contentId }), ...(typeof one.contentType === 'string' && { contentType: one.contentType }) };
+    };
     if (method === 'POST' && url.pathname === '/v1.0/me/messages') {
       const body = asked.body as { contentType?: string; content?: string } | undefined;
       if (typeof asked.subject !== 'string' || typeof body?.content !== 'string') return bad;
       // A text body is kept as text, which reads back as exactly what was written.
       const html = body.contentType?.toLowerCase() === 'text' ? `<p>${escaped(body.content).replace(/\n/g, '<br>')}</p>` : body.content;
-      return message(newDraft({ from: me, to: people(asked.toRecipients), cc: people(asked.ccRecipients), bcc: people(asked.bccRecipients), subject: asked.subject, html, at: new Date() }), 201);
+      // As Graph: attachments may come with the draft that's made.
+      const attachments = asked.attachments === undefined ? undefined : Array.isArray(asked.attachments) ? asked.attachments.map(attached) : [undefined];
+      if (attachments?.some((one) => !one)) return bad;
+      this.asked.attachmentsAdded += attachments?.length ?? 0;
+      return message(newDraft({ from: me, to: people(asked.toRecipients), cc: people(asked.ccRecipients), bcc: people(asked.bccRecipients), subject: asked.subject, html, at: new Date(), attachments: attachments as Attachment[] | undefined }), 201);
+    }
+    const adding = /^\/v1\.0\/me\/messages\/([^/]+)\/attachments$/.exec(url.pathname);
+    if (method === 'POST' && adding) {
+      const draft = found(decodeURIComponent(adding[1]));
+      if (!draft) return notFound;
+      const refusal = this.attachingRefusals.get(account.oid);
+      if (refusal) return { status: 403, body: { error: { code: refusal } } };
+      const one = attached(asked);
+      if (!one || (!draft.draft && draft.folder !== this.folderOf(mailbox, 'drafts').id)) return bad;
+      this.asked.attachmentsAdded++;
+      draft.attachments = [...(draft.attachments ?? []), one];
+      draft.changeKey = changeKey();
+      return { status: 201, body: attachmentOf(draft, one, draft.attachments.length - 1) };
     }
     const acting = /^\/v1\.0\/me\/messages\/([^/]+)(?:\/(createReply|createReplyAll|createForward|move|send))?$/.exec(url.pathname);
     const email = acting && found(decodeURIComponent(acting[1]));
@@ -1137,6 +1390,12 @@ export class MicrosoftStandIn {
       }
       email.changeKey = changeKey();
       return message(email);
+    }
+    if (method === 'DELETE' && !how) {
+      // As Exchange: a deleted email goes to Deleted Items.
+      Object.assign(email, { folder: this.folderOf(mailbox, 'deleteditems').id, draft: false, changeKey: changeKey() });
+      this.asked.deletes++;
+      return { status: 204, body: undefined };
     }
     if (method !== 'POST' || !how) return bad;
     if (how === 'move') {
@@ -1223,6 +1482,7 @@ export class MicrosoftStandIn {
       originalStartTimeZone: event.zone ?? 'W. Europe Standard Time',
       location: { displayName: event.where ?? '' },
       organizer: { emailAddress: event.organizer },
+      isOrganizer: organizes,
       attendees: (event.attendees ?? []).map(({ answer, optional, room, ...emailAddress }) => ({ type: room ? 'resource' : optional ? 'optional' : 'required', status: { response: answer ?? 'none', time: '0001-01-01T00:00:00Z' }, emailAddress })),
       responseStatus: { response: event.answer ?? (organizes ? 'organizer' : 'notResponded'), time: '0001-01-01T00:00:00Z' },
       sensitivity: event.private ? 'private' : 'normal',
@@ -1232,7 +1492,8 @@ export class MicrosoftStandIn {
       onlineMeeting: event.teams ? { joinUrl: `https://teams.microsoft.com/l/meetup-join/${event.id.slice(-12)}` } : null,
       bodyPreview: textOf(event.html ?? '').slice(0, 255),
       body: content(event.html ?? ''),
-      type: event.series ? 'occurrence' : event.weekly ? 'seriesMaster' : 'singleInstance',
+      isCancelled: event.cancelled === true,
+      type: event.series ? 'occurrence' : event.weekly || event.daily ? 'seriesMaster' : 'singleInstance',
       ...(event.series && { seriesMasterId: event.series }),
       webLink: `https://outlook.office365.com/calendar/item/${encodeURIComponent(id)}`,
       ...(event.transactionId && { transactionId: event.transactionId }),

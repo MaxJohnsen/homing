@@ -19,13 +19,9 @@ export function inTestDatabase(url: string, name = testDatabase): string {
  * A new database of its own, for a test about the instance as a whole, such
  * as before anyone has set it up, or about a migration, by stopping before it.
  */
-export async function freshDatabase(name: string, options: { before?: string } = {}) {
+export function freshDatabase(name: string, options: { before?: string } = {}) {
   const database = `${testDatabase}_${name}`;
-  // One connection, holding a lock on the shared database while it migrates: migrating ends by
-  // changing the roles every database shares, which two at once can't do.
-  const sql = postgres(adminUrl, { max: 1, onnotice: () => {} });
-  try {
-    await sql`select pg_advisory_lock(hashtext('homing.fresh_database'))`;
+  return alone(async (sql) => {
     await sql.unsafe(`drop database if exists ${database} with (force)`);
     await sql.unsafe(`create database ${database}`);
     const urls = {
@@ -35,6 +31,23 @@ export async function freshDatabase(name: string, options: { before?: string } =
     };
     await migrate(urls.admin, urls.app, urls.auth, options);
     return urls;
+  });
+}
+
+/** Migrates a test's own database further, such as one freshDatabase stopped before a migration, one at a time as freshDatabase does. */
+export function migrateAlone(...args: Parameters<typeof migrate>) {
+  return alone(() => migrate(...args));
+}
+
+/**
+ * Work on one connection, holding a lock on the shared database meanwhile: migrating ends by
+ * changing the roles every database shares, which two at once can't do.
+ */
+async function alone<T>(work: (sql: postgres.Sql) => Promise<T>): Promise<T> {
+  const sql = postgres(adminUrl, { max: 1, onnotice: () => {} });
+  try {
+    await sql`select pg_advisory_lock(hashtext('homing.fresh_database'))`;
+    return await work(sql);
   } finally {
     await sql.end();
   }

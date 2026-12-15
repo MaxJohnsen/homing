@@ -1,7 +1,7 @@
 // Asks real Slack, read-only, what Homing's Slack connector and its stand-in rely on, the questions
 // of issue #192's "To confirm against Slack before merging". Its maintainer runs it once, with a
-// user token from the Slack app's Install App page, made from the manifest in docs/deployment.md,
-// which holds every scope of the manifest, so it also asks what later pull requests need:
+// user token from the Install App page of a Slack app made from the page Homing's Connections opens,
+// which holds every scope of its manifest, so it also asks what later pull requests need:
 //
 //   SLACK_LIVE_TOKEN=xoxp-… node test/slack-live.ts
 //

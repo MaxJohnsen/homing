@@ -15,7 +15,7 @@ import { developmentSecret, startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { vault } from '../src/vault.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, refused, type Member } from './helpers.ts';
+import { admin, as, db, member, refused, type Member, startConnecting, listingWith, placesOf } from './helpers.ts';
 import { Ledger, type LedgerAccount } from './ledger.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
 import { inTestDatabase } from './reset.ts';
@@ -32,7 +32,7 @@ before(async () => {
     host: '127.0.0.1',
     authDatabase: inTestDatabase(authDatabaseUrl),
     microsoft: microsoft.settings(),
-    connectors: [ledger.connector],
+    connectors: [ledger.connector], catalog: listingWith({ id: 'ledger', name: 'Ledger' }),
     ...testAssistants,
   });
 });
@@ -51,12 +51,13 @@ const broker = (connector = ledger.connector) => ({ sql: db, vault: vault(develo
 
 /** Someone connects their Ledger account in a space, all the way through Ledger's page. Returns the connection's id. */
 async function connect(who: Member, space: string, account: LedgerAccount): Promise<string> {
-  const started = await who.browser.json(`/api/spaces/${space}/connections/ledger`, {});
+  const started = await startConnecting(who, 'ledger', space);
   assert.equal(started.status, 200, JSON.stringify(started.body));
   const callback = new URL(ledger.signIn(started.body.url as string, account));
   const answer = await who.browser.fetch(callback.pathname + callback.search);
-  assert.equal(answer.headers.get('location'), `/spaces/${space}/connections?connection=connected`);
   const [{ id }] = await admin<{ id: string }[]>`select id from connections where person_id = ${who.id} and account = ${account.id} and revoked_at is null`;
+  // Its companies are what's used in a space, so it lands on its page, choosing them for this one.
+  assert.equal(answer.headers.get('location'), `/connections/${id}?connection=connected&choose=${space}`);
   return id;
 }
 
@@ -93,7 +94,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   const connection = await connect(ana, acme, account);
 
   // Connecting adds the account, and no company until she chooses one.
-  assert.deepEqual((await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places, []);
+  assert.deepEqual((await placesOf(ana, acme)), []);
   const [listed] = (await ana.browser.json('/api/connections')).body.connections;
   assert.deepEqual([listed.service, listed.address, listed.can, listed.places], ['Ledger', account.address, ['read invoices'], []]);
 
@@ -109,7 +110,7 @@ test('Ana connects her Ledger account in Acme, chooses the company it’s for, a
   const place = await choosePlace(broker(), anaInApp, acme, connection, 'company', account.companies[0].id);
   assert.ok(place);
   assert.equal(await choosePlace(broker(), anaInApp, acme, connection, 'company', account.companies[0].id), place, 'the same place again');
-  const [shown] = (await ana.browser.json(`/api/spaces/${acme}/connections`)).body.places;
+  const [shown] = (await placesOf(ana, acme));
   assert.deepEqual([shown.id, shown.kind, shown.connection.service], [place, 'company', 'Ledger']);
   const [stored] = await admin`select private_to, kind, resource, name from places where id = ${place}`;
   assert.deepEqual(stored, { privateTo: ana.id, kind: 'company', resource: account.companies[0].id, name: 'Acme AS' });
@@ -180,6 +181,23 @@ test('an invoice of fields reads the same from its start, and has no text to rea
   // Cited from its start, the source is the invoice itself.
   assert.ok(!(await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 240 000.', sources: [{ reference: `${reference}#0` }] })).failed);
   assert.deepEqual((await admin`select reference from sources where reference like ${`ledger:${place}:%`}`).map((source) => source.reference), [reference]);
+  await carasClaude.close();
+  await claude.close();
+});
+
+test('an invoice of fields that leaves something out is still kept by its fields, as `read` offers', async () => {
+  const { acme, company, place, claude, carasClaude } = await world();
+  const withheld = 'Its lines are hidden: Ledger shows them only to the accountant.';
+  const invoice = ledger.keep(company.id, { number: '2026-119', customer: 'Northwind', amount: 'NOK 80 000', due: new Date('2026-12-15T00:00:00Z'), status: 'Draft', withheld });
+  const reference = `ledger:${place}:${invoice}`;
+  const read = (await claude.call('read', { ref: reference })).text;
+  assert.ok(read.includes(withheld), read);
+  assert.ok(read.endsWith("To keep something it says, `remember` it with this invoice's reference as a source: Homing keeps its number, customer, amount, due date and status."), read);
+  const saved = await claude.call('remember', { space: `space:${acme}`, text: 'Northwind owes NOK 80 000 more.', sources: [{ reference, excerpt: 'NOK 80 000' }] });
+  assert.ok(!saved.failed, saved.text);
+  assert.deepEqual((await admin`select excerpt from sources where reference = ${reference}`).map((source) => source.excerpt), [
+    'Number: 2026-119\nCustomer: Northwind\nAmount: NOK 80 000\nDue: 2026-12-15 00:00 UTC\nStatus: Draft',
+  ]);
   await carasClaude.close();
   await claude.close();
 });
@@ -287,7 +305,7 @@ describe('each way Ledger refuses gives Ana one sentence, and needs her only whe
     const { acme, connection, place, invoice, claude, carasClaude } = await world();
     ledger.refusing = { refresh: 'sign in again' };
     ledger.dropTokens();
-    const signIn = new URL(`/spaces/${acme}/connections`, homing.url).toString();
+    const signIn = new URL(`/connections/${connection}`, homing.url).toString();
     const read = await claude.call('read', { ref: `ledger:${place}:${invoice}` });
     assert.deepEqual(read, { failed: true, text: `The user's company "Acme AS" needs them to sign in to Ledger again in Homing, at ${signIn}, before Homing can read it.` });
     assert.equal((await admin`select status from connections where id = ${connection}`)[0].status, 'needs attention');
@@ -348,7 +366,7 @@ describe('each way Ledger refuses gives Ana one sentence, and needs her only whe
 describe('connecting to Ledger connects nothing when it doesn’t finish', () => {
   test('saying no on Ledger’s page, Ledger not answering, or a code used before', async () => {
     const ana = await member(homing.url, 'Ana');
-    const start = async () => (await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/ledger`, {})).body.url as string;
+    const start = async () => (await startConnecting(ana, 'ledger', ana.personalSpaceId)).body.url as string;
     const back = async (callback: string) => {
       const url = new URL(callback);
       return (await ana.browser.fetch(url.pathname + url.search)).headers.get('location');
@@ -356,39 +374,39 @@ describe('connecting to Ledger connects nothing when it doesn’t finish', () =>
     const declined = new URL(await start());
     const callback = new URL(declined.searchParams.get('redirect_uri')!);
     callback.search = new URLSearchParams({ error: 'access_denied', state: declined.searchParams.get('state')! }).toString();
-    assert.equal(await back(callback.toString()), `/spaces/${ana.personalSpaceId}/connections?connection=declined`);
+    assert.equal(await back(callback.toString()), `/connections/add/ledger?connection=declined&space=${ana.personalSpaceId}`);
 
     ledger.refusing = { down: true };
-    assert.equal(await back(ledger.signIn(await start(), ledger.account('Ana', ['Acme AS']))), `/spaces/${ana.personalSpaceId}/connections?connection=unreachable`);
+    assert.equal(await back(ledger.signIn(await start(), ledger.account('Ana', ['Acme AS']))), `/connections/add/ledger?connection=unreachable&space=${ana.personalSpaceId}`);
     ledger.refusing = {};
 
     const account = ledger.account('Ana', ['Acme AS']);
     const first = ledger.signIn(await start(), account);
-    assert.equal(await back(first), `/spaces/${ana.personalSpaceId}/connections?connection=connected`);
+    assert.match((await back(first))!, new RegExp(`^/connections/[0-9a-f-]{36}\\?connection=connected&choose=${ana.personalSpaceId}$`));
     const fresh = new URL(ledger.signIn(await start(), account));
     fresh.searchParams.set('code', new URL(first).searchParams.get('code')!);
-    assert.equal(await back(fresh.toString()), `/spaces/${ana.personalSpaceId}/connections?connection=failed`);
+    assert.equal(await back(fresh.toString()), `/connections/add/ledger?connection=failed&space=${ana.personalSpaceId}`);
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count, 1);
   });
 
   test('an attempt for Ledger finishes at Ledger’s address only, not another system’s', async () => {
     const ana = await member(homing.url, 'Ana');
-    const started = new URL((await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/ledger`, {})).body.url as string);
+    const started = new URL((await startConnecting(ana, 'ledger', ana.personalSpaceId)).body.url as string);
     const elsewhere = new URL('/connections/microsoft/callback', homing.url);
     elsewhere.search = new URLSearchParams({ code: 'x', state: started.searchParams.get('state')! }).toString();
-    assert.equal((await ana.browser.fetch(elsewhere.pathname + elsewhere.search)).headers.get('location'), '/account?connection=expired');
+    assert.equal((await ana.browser.fetch(elsewhere.pathname + elsewhere.search)).headers.get('location'), '/connections?connection=expired');
     // And it's used up, so it doesn't work at Ledger's own address afterwards either.
     const back = new URL(ledger.signIn(started.toString(), ledger.account('Ana', ['Acme AS'])));
-    assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), '/account?connection=expired');
+    assert.equal((await ana.browser.fetch(back.pathname + back.search)).headers.get('location'), '/connections?connection=expired');
     assert.equal(microsoft.asked.codes, 0);
     assert.equal((await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count, 0);
     // A system this Homing has no connector for isn't offered at all.
-    assert.equal((await ana.browser.json(`/api/spaces/${ana.personalSpaceId}/connections/google`, {})).status, 404);
+    assert.equal((await startConnecting(ana, 'google', ana.personalSpaceId)).status, 404);
   });
 });
 
-test('a connector can’t be called what Homing’s own references start with, or what another connector is called', () => {
-  for (const id of ['page', 'item', 'space', 'source', 'proposal', 'task', 'mail', 'microsoft', 'Ledger', 'a']) {
+test('a connector can’t be called what Homing’s own references start with, Connections’ page for adding one, or what another connector is called', () => {
+  for (const id of ['page', 'item', 'space', 'source', 'proposal', 'task', 'mail', 'add', 'microsoft', 'Ledger', 'a']) {
     assert.throws(() => connectorsFor({}, [{ ...ledger.connector, id }]), new RegExp(`A connector can't be called ${id}\\.`), id);
   }
   assert.ok(connectorsFor({}, [ledger.connector]).has('ledger'));
