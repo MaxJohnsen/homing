@@ -439,9 +439,10 @@ for (const [layer, sql] of [
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
       assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, account: '', name: 'Acme’s Linear' }]);
-      // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
+      // Ana accepts a tool there, and allows several that change something at once, in Homing itself. Her assistant can't, through any function or by writing the place.
       const fingerprint = 'a'.repeat(64);
       await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
+      await as({ ...ana, direct: true }, (s) => s.tx`select accept_tools(${place}::uuid, ${['save_issue', 'archive_issue']}::text[], ${[fingerprint, fingerprint]}::text[], 'changes')`, sql);
       for (const runs of ['reads', 'changes', null]) {
         await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, ${runs})`, sql), refused);
         // Nor all at once.
@@ -461,7 +462,9 @@ for (const [layer, sql] of [
         // Nor can Cara or Ben, in Homing or through an assistant, and they learn nothing of what she accepted.
         for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
           await assert.rejects(as(principal, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, 'changes')`, sql), refused);
-          await assert.rejects(as(principal, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], 'reads')`, sql), refused);
+          for (const runs of ['reads', 'changes', null]) {
+            await assert.rejects(as(principal, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], ${runs})`, sql), refused);
+          }
         }
         // Handed her place, they get no list, held or asked, and nothing is recorded as theirs.
         assert.deepEqual(await catalogFor(broker, { person: intruder.id }, anas), { place: anas, problem: 'failed' });
@@ -527,7 +530,9 @@ for (const [layer, sql] of [
 
       // Nothing was added or changed, and they used nothing of hers.
       assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
-      assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [{ name: 'get_issue', fingerprint, runs: 'reads' }]);
+      assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [
+        { name: 'get_issue', fingerprint, runs: 'reads' }, { name: 'save_issue', fingerprint, runs: 'changes' }, { name: 'archive_issue', fingerprint, runs: 'changes' },
+      ]);
       assert.deepEqual((await admin`select distinct private_to as person from connection_uses where connection_id = ${connection}`).map((row) => row.person), [ana.id]);
     });
 
