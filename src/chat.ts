@@ -7,7 +7,7 @@
 // what's the same for every system, such as finding places and framing, is in
 // places.ts and mcp.ts.
 
-import type { Found, Item, NeverRead, Party, SendAsked, SendWords, Words } from './connectors.ts';
+import type { Found, Item, NeverRead, Party, SendAsked, SendWords, Since, Unsent, Words } from './connectors.ts';
 import { hides, inList, setApart } from './framing.ts';
 import { around } from './knowledge.ts';
 import { oneLine, quoted, SourceRefused } from './places.ts';
@@ -235,7 +235,9 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
  * where it goes, by the system's ids for the conversation and for the thread it goes in, if any, and
  * as Homing words the conversation, with how many people are in it, where the system said; the
  * message it answers, as Homing read it, if it answers one; its text, exactly as it goes; what
- * sending it checks it against; and when it was proposed.
+ * sending it checks it against; when it was proposed; and the newest message where it goes then, by
+ * the system's id, which tells what came there since, by the system's own clock. A message proposed
+ * before Homing kept that has none, and can't be checked.
  */
 export interface OutgoingMessage {
   from: string;
@@ -248,12 +250,14 @@ export interface OutgoingMessage {
   text: string;
   shown: string;
   at: string;
+  newest?: string;
 }
 
 /**
  * The message another answers, as Homing read it when it was proposed: who wrote it, when, whether
  * it was edited, whether it's a reply in a thread rather than a message that began one or is in
- * none, and its opening, on one line.
+ * none, and its opening, on one line; and, kept since Homing looks whether it changed, its id in the
+ * system and a fingerprint of what it says there, which tells whether it was changed since.
  */
 export interface Answered {
   by: Party | null;
@@ -261,10 +265,15 @@ export interface Answered {
   edited: boolean;
   reply: boolean;
   text: string;
+  id?: string;
+  fingerprint?: string;
 }
 
 /** What asking a chat for a message to send gave: the message as it would go, or why it can't, and which refusal that is. */
 export type MessageAsked = { message: Omit<OutgoingMessage, 'shown' | 'at'> } | { refused: string; refusal: 'bad input' | 'too much' | 'not found' };
+
+/** How long a message waits before it expires: a chat moves on within a day. */
+export const messageWaits = 24 * 60 * 60_000;
 
 /** The most characters a message's text may have as it's sent, the chat's own escaping included: a longer one may go as several messages. */
 export const messageLength = 4_000;
@@ -339,8 +348,20 @@ export function messageGoes(message: OutgoingMessage): string {
  * its text.
  */
 export function messageWords(message: OutgoingMessage): SendWords {
+  // Ended because the message it answers changed or went: either way, it no longer answers what it did.
+  const answered = 'The message it answers was changed or deleted, so Homing won’t send it.';
+  const answeredOver = "the message it answers was changed or deleted since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.";
   return {
-    card: () => messageCard(message),
+    card: (draft) => messageCard(message, draft),
+    // Proposed before Homing kept the newest message where it goes, there's nothing to tell what came since by.
+    unchecked: message.newest ? undefined : 'Homing can’t check this message any more, so it won’t send it. Ask your assistant to write it again.',
+    taken: { sent: 'You wrote there yourself, so Homing won’t send it.', kept: answered, gone: answered },
+    takenOver: {
+      sent: "the user wrote there themselves since it was proposed, so it ended, and Homing sent nothing. Don't write it again unless the user asks.",
+      kept: answeredOver,
+      gone: answeredOver,
+    },
+    since: (since) => `${messageSince(since)}.`,
     said: () => `Send a message as the user in their chat ${oneLine(message.from)}, ${messageGoes(message)}`,
     waiting: 'Nothing has been posted.',
     // A chat keeps no draft of it, so a later conversation learns what waits only from here.
@@ -356,17 +377,28 @@ export function messageWords(message: OutgoingMessage): SendWords {
 const placeSaid = (where: Conversation) =>
   where.sort === 'channel' ? (where.name === null ? 'without a name' : quoted(where.name)) : `with ${inList(where.people.map(nameOf)) || 'nobody else'}`;
 
-/** A message that waits to be sent as its card and page show it: where it goes, what it answers and where in that, and its text. */
-function messageCard(message: OutgoingMessage) {
+/**
+ * What others wrote where a message goes since it was proposed, for an assistant, as a look found it:
+ * "2 new messages there since, the latest from "Ben Moe" at 2026-12-04 14:32". It ends nothing.
+ */
+export function messageSince({ count, more, latest }: Since): string {
+  const many = `${more ? 'More than ' : ''}${count.toLocaleString('en-US')} new ${count === 1 && !more ? 'message' : 'messages'} there since`;
+  return `${many}, the latest from ${nameOf(latest.by)} at ${when(new Date(latest.at))}`;
+}
+
+/** A message that waits to be sent as its card and page show it: where it goes, what it answers and where in that, and its text, and once its owner took it over, how. */
+function messageCard(message: OutgoingMessage, draft: Unsent | null) {
   return {
     what: 'message' as const,
+    draft,
     from: message.from,
     personal: false,
     link: null,
     app: message.app,
     where: message.where,
     people: message.people,
-    answers: message.answers,
+    // What it's checked against stays with the proposal.
+    answers: message.answers && { by: message.answers.by, at: message.answers.at, edited: message.answers.edited, reply: message.answers.reply, text: message.answers.text },
     goes: (message.thread === null ? 'conversation' : message.answers?.reply ? 'its thread' : 'under it') as 'conversation' | 'its thread' | 'under it',
     text: message.text,
   };

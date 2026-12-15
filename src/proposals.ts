@@ -7,7 +7,7 @@ import { readSkill } from './skills.ts';
 import { emailAsked, emailSorts, emailWords, type EmailCard, type OutgoingMail } from './mail.ts';
 import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent } from './calendar.ts';
 import { messageAsked, messageSorts, messageWords, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
-import type { SendAsked, SendWords, Unsent } from './connectors.ts';
+import type { SendAsked, SendWords, Since, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
 import { placeById, runsAtOnce } from './places.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
@@ -327,9 +327,12 @@ export interface Place {
  * cancellation, or an answer, from their calendar, or a message in their chat. Never a request: only
  * they send from their own places.
  */
-export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent } | { message: OutgoingMessage })): Promise<Proposal> {
+export async function proposeSend(
+  s: Session,
+  input: { spaceId: string; placeId: string; waits?: number } & ({ mail: OutgoingMail } | { event: OutgoingEvent } | { message: OutgoingMessage }),
+): Promise<Proposal> {
   const change = 'mail' in input ? { mail: input.mail } : 'event' in input ? { event: input.event } : { message: input.message };
-  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
+  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null, waits: input.waits });
 }
 
 /** What a send proposal holds, with what approving it is checked against: an email's draft, what goes from a calendar, or a message. */
@@ -1647,8 +1650,9 @@ export interface Waiting {
    * from a calendar, or a message. The text is its subject, or a message's text.
    */
   sends: 'email' | OutgoingEvent['what'] | 'message' | null;
-  /** For a message: where it goes, as its chat words it. */
+  /** For a message: where it goes, as its chat words it, and what others wrote there since it was proposed, as the last look found it, if it found any. */
   where: Conversation | null;
+  since?: Since;
   /** For a tool to run: the service, by the person's name for it. The text is the tool's name. */
   service: string | null;
   /** For a request: whether it's sent, whether the person asked themselves, and who asked when it's someone else they know. */
@@ -1691,7 +1695,10 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     order by coalesce(p.requested_at, p.created_at)
   `;
   const names = await peopleNames(s, waiting.map((item) => item.privateTo));
-  return waiting.map(({ privateTo, ...item }) => ({ ...item, yours: privateTo === me, askedBy: privateTo === me ? null : (names.get(privateTo) ?? null) }));
+  return waiting.map(({ privateTo, ...item }) => {
+    const since = item.action === 'send' ? sinceOf({ id: item.id, action: 'send', state: 'open', outcome: null }) : undefined;
+    return { ...item, ...(since && { since }), yours: privateTo === me, askedBy: privateTo === me ? null : (names.get(privateTo) ?? null) };
+  });
 }
 
 /**
@@ -2152,6 +2159,7 @@ export function proposalData(proposal: ProposalView) {
 function sendData(proposal: Proposal) {
   const outgoing = outgoingOf(proposal.change);
   if (!outgoing) return null;
+  const since = sinceOf(proposal);
   return {
     ...outgoing.words.card(proposal.draft),
     outcome: proposal.outcome,
@@ -2159,7 +2167,26 @@ function sendData(proposal: Proposal) {
     // Why it wasn't sent, or can't be: never the reference of what it sent, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
     shown: outgoing.held.shown,
+    // What others wrote where it goes since it was proposed, for a kind that says it, while it waits.
+    ...(since && { since }),
   };
+}
+
+/** What others wrote where a send goes since it was proposed, as the last look found it, by proposal, the newest so many. */
+const seenSince = new Map<string, Since>();
+const sinceKept = 1_000;
+
+/** Keeps what a look found others wrote where a send goes since it was proposed, or forgets it once it found nothing. */
+export function keepSince(proposalId: string, since: Since | undefined): void {
+  seenSince.delete(proposalId);
+  if (!since) return;
+  if (seenSince.size >= sinceKept) seenSince.delete(seenSince.keys().next().value!);
+  seenSince.set(proposalId, since);
+}
+
+/** What others wrote where a send that still waits goes since it was proposed, as the last look found it, if it found any. */
+export function sinceOf(proposal: Pick<Proposal, 'id' | 'state' | 'outcome' | 'action'>): Since | undefined {
+  return proposal.action === 'send' && proposal.state === 'open' && proposal.outcome === null ? seenSince.get(proposal.id) : undefined;
 }
 
 /**
@@ -2204,13 +2231,15 @@ export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change' 
 
 async function insertProposal(
   s: Session,
-  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string; placeId?: string },
+  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string; placeId?: string; waits?: number },
 ): Promise<Proposal> {
+  // A send whose kind goes stale sooner expires sooner; anything else waits the 7 days the database gives it.
   const [inserted] = await s.tx<Proposal[]>`
-    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, request, reason)
+    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, request, reason, expires_at)
     values (${proposal.spaceId}::uuid, ${personOf(s.principal)!}::uuid, ${proposal.action},
             ${proposal.itemId}::uuid, ${proposal.taskId ?? null}::uuid, ${proposal.pageId ?? null}::uuid, ${proposal.includeId ?? null}::uuid, ${proposal.placeId ?? null}::uuid,
-            ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason})
+            ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason},
+            clock_timestamp() + ${proposal.waits ?? null}::integer * interval '1 millisecond')
     returning ${columns(s)}
   `;
   madeHere.getStore()?.push(inserted.id);
