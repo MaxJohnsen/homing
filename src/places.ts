@@ -7,6 +7,7 @@
 // own places lead anywhere, so for anyone else there is nothing to find, not
 // even that it's there.
 
+import { createHash } from 'node:crypto';
 import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
@@ -37,8 +38,16 @@ export interface Place {
   tenant: string;
   /** Its own guidance for assistants, such as a repository's AGENTS.md, by the ids of what it has, as Homing last read it. */
   guidance: string[];
-  /** For a service, the tools its owner accepted to run at once, each as it was then, kept with its connection, so every place of it has them. */
+  /**
+   * For a service, what runs without asking, kept with its connection, so every place of it has it: its owner's choice, null until they
+   * first choose or change anything there; whether it covers tools the server adds or changes later; the tools they allowed, each as it was
+   * then; the names of those they took back; and what Homing saw the server add or change while later tools were let in.
+   */
+  unasked: Choice | null;
+  later: boolean;
   accepted: Accepted[];
+  asksFirst: string[];
+  noticed: Noticed[];
   /**
    * For a kind read in order, as only its owner sees it: where reading began and the place reached,
    * null before it begins; the stretch handed out now, its token, end and when the hand-out lapses;
@@ -54,14 +63,21 @@ export interface Place {
 
 /** What a place is, with its connection and its reading, as Homing reads it from placesWithReadings. */
 const placeColumns = (s: Session) => s.tx`
-  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance, c.accepted,
+  p.id as place, p.space_id as space, c.id as connection, c.provider as connector, p.kind, p.resource, p.name, c.address, c.status, c.scopes, c.tenant, p.guidance,
+  c.unasked, c.later, c.accepted, c.asks_first, c.noticed,
   r.began, r.reached, r.token, r.stretch_ends, r.lapses_at, r.never_read
 `;
 
+/** What runs without asking in a service, as its owner chose: nothing, what its server marks as only reading, or everything. */
+export type Choice = 'nothing' | 'reads' | 'everything';
+
+/** The choices in order, the one that lets least run first. */
+export const choices: readonly Choice[] = ['nothing', 'reads', 'everything'];
+
 /**
- * A tool of a service its owner accepted to run at once, by its name and its fingerprint as they saw
- * it: because the server marks it as only reading, or, for one that changes something, because they
- * allowed it.
+ * A tool of a service that runs without asking because its owner allowed it, or chose what covers it,
+ * by its name and its fingerprint as they saw it, and by whether the server marked it as only reading
+ * then.
  */
 export interface Accepted {
   name: string;
@@ -69,26 +85,148 @@ export interface Accepted {
   runs: 'reads' | 'changes';
 }
 
-/** Whether a tool runs at once in a place: its owner accepted it exactly as the system lists it now. */
-export const runsAtOnce = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint);
+/** A tool Homing saw the server add or change while later tools were let in, as it was then, and when Homing first saw it. */
+export interface Noticed {
+  name: string;
+  fingerprint: string;
+  what: 'added' | 'changed';
+  at: string;
+}
 
-/** Whether its owner accepted a tool once, as it was then, which the system has changed since. */
-export const changedSince = (place: Pick<Place, 'accepted'>, tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint !== tool.fingerprint);
+/** What decides whether a tool runs without asking in a place. */
+type Deciding = Pick<Place, 'unasked' | 'later' | 'accepted' | 'asksFirst'>;
+
+/** Whether a choice covers a tool, by the mark the server gives it now. */
+export const covers = (choice: Choice | null, tool: Pick<Tool, 'onlyReads'>) => choice === 'everything' || (choice === 'reads' && tool.onlyReads);
+
+/**
+ * Whether a tool runs without asking in a place, the one rule that decides it: never one its owner took
+ * back; with later tools let in, any the choice covers, however the server lists it now; otherwise only
+ * one they allowed or chose exactly as the system lists it now, so the choice alone lets nothing run.
+ */
+export const runsAtOnce = (place: Deciding, tool: Pick<Tool, 'name' | 'fingerprint' | 'onlyReads'>) =>
+  !place.asksFirst.includes(tool.name) && ((place.later && covers(place.unasked, tool)) || place.accepted.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint));
+
+/** Why a tool that asks first does, when it isn't the choice or its owner taking it back: it changed, it lost its only-reads mark, or the server added it. */
+export type Why = 'changed' | 'unmarked' | 'added';
+
+/** How a tool stands in a place: whether it runs without asking, whether it's set apart from the choice, and why it asks first again, if it does. */
+export interface ToolStanding {
+  runs: boolean;
+  apart: boolean;
+  why: Why | null;
+}
+
+/**
+ * How a tool stands in a place under a choice, by default its owner's. Set apart: taken back where the
+ * choice covers it, or running where it doesn't. Before they first choose, a tool the choice covers
+ * that they never allowed is set apart too, asking first, rather than added since a choice they never made.
+ */
+export function standingOf(place: Deciding, tool: Pick<Tool, 'name' | 'fingerprint' | 'onlyReads'>, choice: Choice = place.unasked ?? 'nothing'): ToolStanding {
+  const runs = runsAtOnce(place, tool);
+  const covered = covers(choice, tool);
+  const back = place.asksFirst.includes(tool.name);
+  const entry = place.accepted.find((one) => one.name === tool.name);
+  const apart = (back && covered) || (runs && !covered) || (place.unasked === null && covered && !entry && !runs);
+  let why: Why | null = null;
+  if (!runs && !back && entry && entry.fingerprint !== tool.fingerprint) why = entry.runs === 'reads' && !tool.onlyReads ? 'unmarked' : 'changed';
+  else if (!runs && !back && !entry && covered && place.unasked !== null) why = 'added';
+  return { runs, apart, why };
+}
+
+/** Whether a tool asks first again because the system changed it since its owner allowed it, mark and all. */
+export const changedSince = (place: Deciding, tool: Pick<Tool, 'name' | 'fingerprint' | 'onlyReads'>) => {
+  const { why } = standingOf(place, tool);
+  return why === 'changed' || why === 'unmarked';
+};
+
+/** The choice a place stands under: its owner's, or before they first choose, the one that fits what runs now with the fewest tools set apart. */
+export function choiceOf(place: Deciding, tools: Tool[]): Choice {
+  if (place.unasked) return place.unasked;
+  const apart = (choice: Choice) => tools.filter((tool) => standingOf(place, tool, choice).apart).length;
+  return choices.reduce((best, choice) => (apart(choice) < apart(best) ? choice : best));
+}
+
+/**
+ * What Homing keeps the first time the person changes anything in a place before they chose: the
+ * choice it stands under, and the tools that covers which they never allowed, so those still ask first,
+ * set apart. Undefined once they chose.
+ */
+export function settling(place: Deciding, tools: Tool[]): { choice: Choice; asks: string[] } | undefined {
+  if (place.unasked) return undefined;
+  const choice = choiceOf(place, tools);
+  return { choice, asks: tools.filter((tool) => covers(choice, tool) && !runsAtOnce(place, tool) && !place.accepted.some((one) => one.name === tool.name)).map((tool) => tool.name) };
+}
+
+/** What stands for a list of tools as it's shown: a digest of their names and fingerprints, in order. */
+export const listedOf = (tools: Pick<Tool, 'name' | 'fingerprint'>[]) => createHash('sha256').update(JSON.stringify(tools.map((tool) => [tool.name, tool.fingerprint]))).digest('hex');
+
+/** How long Homing says what a server added or changed. */
+const noticedFor = 30 * 24 * 60 * 60_000;
+
+/** What Homing saw the server add or change in the last 30 days, of the tools as it lists them now, newest first: nothing while later tools ask first. */
+export function noticedNow(place: Pick<Place, 'later' | 'noticed'>, tools: Tool[], now = Date.now()): Noticed[] {
+  if (!place.later) return [];
+  return place.noticed
+    .filter((one) => now - new Date(one.at).getTime() < noticedFor && tools.some((tool) => tool.name === one.name && tool.fingerprint === one.fingerprint))
+    .toSorted((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+}
+
+/**
+ * The tools that have some of the words, best first, every one: those with more of them, and in their
+ * names, first, by their whole descriptions too.
+ */
+export function toolsWith(tools: Tool[], query: string): Tool[] {
+  const words = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return tools
+    .map((tool) => {
+      const name = tool.name.toLowerCase();
+      const said = (tool.description ?? '').toLowerCase();
+      return { tool, score: words.reduce((sum, word) => sum + (name.includes(word) ? 2 : 0) + (said.includes(word) ? 1 : 0), 0) };
+    })
+    .filter((one) => one.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((one) => one.tool);
+}
+
+/**
+ * Notes, for the person, what the system added or changed among a place's tools while later tools are
+ * let in: each the choice covers, not taken back, that they never allowed as it is now and Homing hasn't
+ * noted as it is now, as added when they never allowed a tool by its name, else changed. Never throws.
+ */
+async function notice(broker: Broker, person: string, place: Place, tools: Tool[]): Promise<void> {
+  if (!place.later) return;
+  const seen = (tool: Tool) => place.accepted.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint) || place.noticed.some((one) => one.name === tool.name && one.fingerprint === tool.fingerprint);
+  const fresh = tools.filter((tool) => covers(place.unasked, tool) && !place.asksFirst.includes(tool.name) && !seen(tool));
+  if (fresh.length === 0) return;
+  const whats = fresh.map((tool): Noticed['what'] => (place.accepted.some((one) => one.name === tool.name) ? 'changed' : 'added'));
+  try {
+    await withPrincipal(broker.sql, { person }, (s) => s.tx`
+      select notice_tools(${place.place}::uuid, ${s.tx.array(fresh.map((tool) => tool.name))}::text[], ${s.tx.array(fresh.map((tool) => tool.fingerprint))}::text[], ${s.tx.array(whats)}::text[])
+    `);
+  } catch (error) {
+    console.error(error);
+  }
+}
 
 /** The start of what a system says a tool does, as people see it: its first line, on one line, at most 200 characters. */
 export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join('');
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
-  const standard = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard;
-  return standard && (place.neverRead ?? Object.keys(standard).map((name) => ({ standard: name })));
+  const never = kindOf(connectors.get(place.connector), place.kind)?.neverRead;
+  return never && (place.neverRead ?? Object.keys(never.standard ?? {}).map((name) => ({ standard: name })));
 }
 
-/** An entry of what's never read in a place as people see it: a sender, a folder by its name, or one the system makes, by Homing's name for it. */
-export function entryName(connectors: Connectors, place: Pick<Place, 'connector' | 'kind'>, entry: NeverRead[number]): string {
+/**
+ * An entry of what's never read in a place as people see it: a sender, a folder by its name, one the
+ * system makes, by Homing's name for it, or a conversation by its name, on one line.
+ */
+export function entryName(connectors: Connectors, place: Pick<Place, 'connector' | 'kind'>, entry: NeverRead[number] | { conversation: string; name?: string }): string {
   if ('sender' in entry) return entry.sender;
   if ('folder' in entry) return entry.folder;
-  const standard = kindOf(connectors.get(place.connector), place.kind)?.inOrder?.standard ?? {};
+  if ('conversation' in entry) return oneLine(entry.name ?? entry.conversation);
+  const standard = kindOf(connectors.get(place.connector), place.kind)?.neverRead?.standard ?? {};
   return Object.hasOwn(standard, entry.standard) ? standard[entry.standard] : entry.standard;
 }
 
@@ -659,6 +797,35 @@ async function neverReadOf(s: Session, place: Place, kind: string): Promise<Neve
   return row?.neverRead ?? null;
 }
 
+/** What asking a place for its conversations gave: those found, by name, and whether there are more, or why it couldn't. */
+export type ConversationsFound = { conversations: { id: string; name: string }[]; cut?: boolean } | { problem: Problem };
+
+/**
+ * Conversations of one of the person's places whose never-read list takes them, such as a chat's, for
+ * them or their assistant, as its owner: those the account is in, or those whose name holds some
+ * words, for them to choose from, recorded as listing it, or one by its id or a channel's name,
+ * recorded as a read, as the system has it now. Or why the system couldn't be asked.
+ */
+export async function conversationsFor(
+  broker: Broker,
+  principal: AgentPrincipal | { person: string; agent?: undefined },
+  place: Place,
+  named?: { id: string } | { channel: string } | { matching: string },
+): Promise<ConversationsFound> {
+  const connector = broker.connectors.get(place.connector);
+  const kind = kindOf(connector, place.kind);
+  const conversations = kind?.neverRead?.conversations;
+  if (place.status === 'needs attention') return { problem: 'needs attention' };
+  if (!connector?.ready || !conversations) return { problem: 'not set up' };
+  if (!grants(place, kind?.needs)) return { problem: 'not allowed' };
+  try {
+    return await asOwner(broker, connector, principal, place, named && !('matching' in named) ? 'read' : 'list', timeLimit(discoverTimeLimit), (access) => conversations(access, named));
+  } catch (error) {
+    const problem = problemOf(connector, place, error);
+    return { problem: problem === 'gone' ? 'failed' : problem };
+  }
+}
+
 /**
  * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
  * one person in an hour, and how long, in milliseconds, until it asks again.
@@ -673,8 +840,9 @@ export type Offered = { place: Place; catalog: Catalog } | { place: Place; probl
 
 /**
  * What one of the person's places can do, as its system lists it, held for a while unless asked
- * fresh, for them or their assistant, as its owner, recorded as a read. Each counts toward how often
- * Homing asks services for the person, but one looked at again to explain what was just asked.
+ * fresh, for them or their assistant, as its owner, recorded as a read, noting for them what the
+ * system added or changed while later tools are let in. Each counts toward how often Homing asks
+ * services for the person, but one looked at again, such as to explain what was just asked.
  */
 export async function catalogFor(
   broker: Broker,
@@ -689,7 +857,9 @@ export async function catalogFor(
   const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
-    return { place, catalog: await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, fresh)) };
+    const listed = await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, fresh));
+    await notice(broker, principal.person, place, listed.tools);
+    return { place, catalog: listed };
   } catch (error) {
     const problem = problemOf(connector, place, error);
     return { place, problem: problem === 'gone' ? 'failed' : problem };
@@ -707,9 +877,10 @@ export type Asked =
 
 /**
  * Asks one of the person's places, as its owner, for their assistant, to run a tool with these
- * arguments, once: only a tool the system lists now exactly as its owner accepted it, or as runs
- * takes it, such as the person deciding to run what they were shown, which the system is asked for
- * fresh first, in the same session. The use is the assistant's, or the one given.
+ * arguments, once: only a tool that runs without asking as the system lists it now, or as runs takes
+ * it, such as the person deciding to run what they were shown, which the system is asked for fresh
+ * first, in the same session, noting it for them first if it's one later tools let in. The use is the
+ * assistant's, or the one given.
  */
 export async function askTool(
   broker: Broker,
@@ -726,7 +897,11 @@ export async function askTool(
   const wait = broker.asks?.(principal.person) ?? 0;
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
-    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, runs), agent);
+    const gate = async (tool: Tool) => {
+      await notice(broker, principal.person, place, [tool]);
+      return runs(tool);
+    };
+    const answer = await asOwner(broker, connector, principal, place, 'read', timeLimit(askTimeLimit), (access) => call(access, name, args, gate), agent);
     return 'problem' in answer ? { place, problem: answer.problem } : { place, answer };
   } catch (error) {
     const problem = problemOf(connector, place, error);
@@ -908,7 +1083,7 @@ export function problemText(
       return `${vendor} didn't let Homing ${verb} ${box}${outcome}: the permission it needs may have been withdrawn. The user can allow it again ${allow}.`;
     case 'never read':
       // A kind without a never-read list withholds by a fixed rule, such as a repository's files that may hold a secret.
-      return kind?.inOrder || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
+      return kind?.neverRead || kind?.withholdsAs ? `that ${words.item} is on the never-read list of ${box}.` : `that ${words.item} is one Homing never reads in ${box}, for anyone, since it may hold a secret.`;
     case 'removed':
       return `that ${words.item} is in ${box}, which isn't connected there any more. The user can connect it again in Homing.`;
     case 'not there':
@@ -991,7 +1166,7 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
   // As this item is worded, for a kind with more than one sort, such as a folder beside files, which isn't kept.
   const itself = { ...its, ...item.envelope.words };
   const nothing = nothingKept(item, itself);
-  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`);
+  if (nothing) throw new SourceRefused(`Nothing was saved: ${nothing}`, item.onlyNeverRead ? 'never read' : 'bad input');
   const kept: { excerpt: string; at?: number } = item.excerpt
     ? { excerpt: item.excerpt(words) }
     : item.text === null ? { excerpt: fieldsExcerpt(item, itself, words) } : passageKept(item, item.text, itself, ref.at ?? 0, words);
@@ -1008,11 +1183,13 @@ export async function keepSource(broker: Broker, principal: AgentPrincipal, refe
 
 /**
  * Why a source keeps nothing of an item, whatever words are given, or undefined when the right words
- * keep something: an item whose text Homing doesn't read, saying why, a sort of item that isn't kept,
- * such as a folder, or one whose text has too few words to quote, such as an empty file. `read`
- * offers `remember` only where this is undefined, so it never offers what `remember` refuses.
+ * keep something: an item all of whose words the never-read list withholds, an item whose text
+ * Homing doesn't read, saying why, a sort of item that isn't kept, such as a folder, or one whose
+ * text has too few words to quote, such as an empty file. `read` offers `remember` only where this
+ * is undefined, so it never offers what `remember` refuses.
  */
 export function nothingKept(item: Item, words: Words): string | undefined {
+  if (item.onlyNeverRead) return item.onlyNeverRead;
   if (item.unread) return `Homing doesn’t read that ${words.item}’s text, so it keeps nothing of it. ${item.unread}`;
   if (!words.keeps) return `Homing doesn't keep ${words.anItem} as a source. Save what the user wants kept without it.`;
   if (!item.excerpt && item.text !== null && !quotable(item.text)) return `that ${words.item} has too few words to quote, so Homing keeps nothing of it.`;

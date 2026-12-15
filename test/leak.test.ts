@@ -23,7 +23,7 @@ import { after, before, describe, test } from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import { accessToken, addressedConnections, ConnectionUnusable, connectionsOf, doneIn, placesIn, removeFrom, removePlace, renameConnection, revokeConnection, useIn } from '../src/connections.ts';
 import { connectorsFor } from '../src/connectors.ts';
-import { catalogFor, choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
+import { askTool, catalogFor, choosePlace, fileFor, keepSource, placesFor, placesToChoose, placeToAct, readFor, searchDays, searchPlaces, searchWhere, waitingIn } from '../src/places.ts';
 import { listStretch } from '../src/reading.ts';
 import { setSignature, signatureOf } from '../src/signatures.ts';
 import { AccessDenied, authDatabaseUrl, type Principal, type Session } from '../src/db.ts';
@@ -55,7 +55,7 @@ import {
   type Item,
   type Source,
 } from '../src/knowledge.ts';
-import { decide, openProposals, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, proposeMove } from '../src/proposals.ts';
+import { decide, openProposals, proposeSend, proposalData, proposeInclude, proposePageArchive, proposeRule, proposeRun, readProposal, searchProposals, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, proposeMove } from '../src/proposals.ts';
 import { approveRun, settleRun } from '../src/running.ts';
 import { offeredSkill, offeredSkills, saveSkill, skillsFor, skillsMatching } from '../src/skills.ts';
 import { addTask, readTask, searchTasks, tasksWaiting } from '../src/tasks.ts';
@@ -439,9 +439,10 @@ for (const [layer, sql] of [
       const [anas] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, acmeSpace), sql);
       assert.deepEqual([anas.place, anas.kind, anas.name], [place, 'service', 'Acme’s Linear']);
       assert.deepEqual(await as(ana, (s) => addressedConnections(s, 'service'), sql), [{ id: connection, tenant: server, account: '', name: 'Acme’s Linear' }]);
-      // Ana accepts a tool there, in Homing itself. Her assistant can't, through any function or by writing the place.
+      // Ana accepts a tool there, and allows several that change something at once, in Homing itself. Her assistant can't, through any function or by writing the place.
       const fingerprint = 'a'.repeat(64);
       await as({ ...ana, direct: true }, (s) => s.tx`select accept_tool(${place}::uuid, 'get_issue', ${fingerprint}, 'reads')`, sql);
+      await as({ ...ana, direct: true }, (s) => s.tx`select accept_tools(${place}::uuid, ${['save_issue', 'archive_issue']}::text[], ${[fingerprint, fingerprint]}::text[], 'changes')`, sql);
       for (const runs of ['reads', 'changes', null]) {
         await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, ${runs})`, sql), refused);
         // Nor all at once.
@@ -461,7 +462,9 @@ for (const [layer, sql] of [
         // Nor can Cara or Ben, in Homing or through an assistant, and they learn nothing of what she accepted.
         for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id, agent: 'Claude' }]) {
           await assert.rejects(as(principal, (s) => s.tx`select accept_tool(${place}::uuid, 'save_comment', ${fingerprint}, 'changes')`, sql), refused);
-          await assert.rejects(as(principal, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], 'reads')`, sql), refused);
+          for (const runs of ['reads', 'changes', null]) {
+            await assert.rejects(as(principal, (s) => s.tx`select accept_tools(${place}::uuid, ${['list_issues', 'save_comment']}::text[], ${[fingerprint, fingerprint]}::text[], ${runs})`, sql), refused);
+          }
         }
         // Handed her place, they get no list, held or asked, and nothing is recorded as theirs.
         assert.deepEqual(await catalogFor(broker, { person: intruder.id }, anas), { place: anas, problem: 'failed' });
@@ -527,7 +530,100 @@ for (const [layer, sql] of [
 
       // Nothing was added or changed, and they used nothing of hers.
       assert.deepEqual((await admin`select id, name from places where connection_id = ${connection}`).map((row) => [row.id, row.name]), [[place, 'Acme’s Linear']]);
-      assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [{ name: 'get_issue', fingerprint, runs: 'reads' }]);
+      assert.deepEqual((await admin`select accepted from connections where id = ${connection}`)[0].accepted, [
+        { name: 'get_issue', fingerprint, runs: 'reads' }, { name: 'save_issue', fingerprint, runs: 'changes' }, { name: 'archive_issue', fingerprint, runs: 'changes' },
+      ]);
+      assert.deepEqual((await admin`select distinct private_to as person from connection_uses where connection_id = ${connection}`).map((row) => row.person), [ana.id]);
+    });
+
+    test('nobody chooses what runs in another person’s service, lets later tools in or notes them, nor reads what she chose, and her choice reaches nothing for them', async (t) => {
+      // Ana adds her client's Linear to Acme by its address. Cara works with her in Acme, and Ben for Beta.
+      const [ana, cara, ben] = [await person('Ana'), await person('Cara'), await person('Ben')];
+      const acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+        const space = await createSpace(s, { name: 'Acme' });
+        await addMember(s, space, cara.id);
+        return space;
+      });
+      const linear = await new ServiceStandIn('leak-choice.service.test').start();
+      t.after(() => linear.close());
+      linear.tools = [
+        { name: 'get_issue', description: 'Retrieve an issue', onlyReads: true },
+        { name: 'save_comment', description: 'Comment on an issue', onlyReads: false },
+      ];
+      const server = linear.address;
+      const keys = vault('a-secret-that-is-long-enough-to-seal-with');
+      const { connection, place } = await as({ ...ana, direct: true }, async (s) => {
+        const [{ connection }] = await s.tx<{ connection: string }[]>`select connect_account('service', ${server}, '', 'leak-choice.service.test/mcp', 'Acme’s Linear', '{}') as connection`;
+        const [{ place }] = await s.tx<{ place: string }[]>`select add_place(${acmeSpace}::uuid, ${connection}::uuid, 'service', ${server}, 'Acme’s Linear') as place`;
+        const tokens = linear.issue();
+        const refresh = JSON.stringify({ issuer: linear.issuer, resource: server, token: tokens.refresh });
+        await s.tx`
+          select keep_credentials(${connection}::uuid, ${keys.seal(refresh, `connection ${connection} refresh token`)}, ${keys.seal(tokens.access, `connection ${connection} access token`)}, now() + interval '1 hour')
+        `;
+        return { connection, place };
+      });
+      const broker = { sql, vault: keys, connectors: connectorsFor({ service: { home: () => new URL('https://homing.example'), guard: guardFor(() => [linear]), sql, vault: keys } }) };
+      const anas = async () => (await as({ person: ana.id }, (s) => placesFor(s, acmeSpace), sql))[0];
+      const listed = await catalogFor(broker, { person: ana.id }, await anas(), { fresh: true });
+      const [getIssue, saveComment] = 'catalog' in listed ? listed.catalog.tools : assert.fail('no list');
+      const nowhere = crypto.randomUUID();
+      // Each new function, for a place, as a principal: what it answers, or how it refuses.
+      const calls = (at: string) => [
+        (s: Session) => s.tx`select choose_tools(${at}::uuid, 'reads', ${[getIssue.name]}::text[], ${[getIssue.fingerprint]}::text[], ${s.tx.array([true])}::boolean[])`,
+        (s: Session) => s.tx`select choose_tools(${at}::uuid, 'nothing', '{}'::text[], '{}'::text[], '{}'::boolean[])`,
+        (s: Session) => s.tx`select follow_later(${at}::uuid, true)`,
+        (s: Session) => s.tx`select settle_choice(${at}::uuid, 'everything', '{}'::text[])`,
+        (s: Session) => s.tx`select notice_tools(${at}::uuid, ${[saveComment.name]}::text[], ${[saveComment.fingerprint]}::text[], ${['added']}::text[])`,
+        (s: Session) => s.tx`select accept_tools(${at}::uuid, ${[saveComment.name]}::text[], ${[saveComment.fingerprint]}::text[], 'changes')`,
+      ];
+      const refusal = (principal: Principal, call: (s: Session) => Promise<unknown>) => as(principal, call, sql).then(() => 'done', (error: { code?: string; message?: string }) => `${error.code} ${error.message}`);
+
+      // Her assistant can't choose, let later tools in, keep a choice or note a tool, through any function or by writing the connection.
+      for (const call of calls(place)) assert.match(await refusal({ person: ana.id, agent: 'Claude' }, call), /^42501 /);
+      if (sql === db) {
+        for (const column of [sql`unasked = 'everything'`, sql`later = true`, sql`asks_first = '{}'`, sql`noticed = '[]'`]) {
+          await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update connections set ${column} where id = ${connection}::uuid`, sql), refused);
+        }
+      }
+      for (const intruder of [cara, ben]) {
+        // Nor can Cara or Ben, in Homing or through an assistant: each refuses them as for a place that doesn't exist.
+        for (const principal of [{ ...intruder, direct: true as const }, { person: intruder.id }, { person: intruder.id, agent: 'Claude' }]) {
+          const theirs = calls(place);
+          const none = calls(nowhere);
+          for (let n = 0; n < theirs.length; n++) assert.equal(await refusal(principal, theirs[n]), await refusal(principal, none[n]), `${n}`);
+        }
+        // And read nothing of what she chose, through Homing or straight against the database.
+        assert.deepEqual(await as({ person: intruder.id }, (s) => placesFor(s, acmeSpace), sql), []);
+        if (sql === db) assert.deepEqual([...await as({ person: intruder.id }, (s) => s.tx`select unasked, later, asks_first, noticed from connections where id = ${connection}::uuid`, sql)], []);
+      }
+      assert.deepEqual((await admin`select unasked, later, accepted, asks_first, noticed from connections where id = ${connection}`)[0], { unasked: null, later: false, accepted: [], asksFirst: [], noticed: [] });
+
+      // Ana chooses what only reads and lets later tools in. A note made for her, as Homing makes them, of a tool that changes something, makes nothing run.
+      await as({ ...ana, direct: true }, (s) => s.tx`select choose_tools(${place}::uuid, 'reads', ${[getIssue.name]}::text[], ${[getIssue.fingerprint]}::text[], ${s.tx.array([true])}::boolean[])`, sql);
+      await as({ ...ana, direct: true }, (s) => s.tx`select follow_later(${place}::uuid, true)`, sql);
+      await as({ person: ana.id }, calls(place)[4], sql);
+      const noted = await anas();
+      assert.deepEqual([noted.noticed.map((one) => one.name), noted.accepted.map((one) => one.name), noted.asksFirst], [['save_comment'], ['get_issue'], []]);
+      const claude = { person: ana.id, agent: 'Claude', clientId: 'claude' };
+      assert.deepEqual(await askTool(broker, claude, noted, 'save_comment', {}).then((asked) => 'problem' in asked && asked.problem), 'changed');
+      assert.deepEqual(linear.called, []);
+
+      // Then everything, still with later tools let in: whatever Linear lists runs for her assistant, and nothing reaches Linear for Cara's or Ben's.
+      await as({ ...ana, direct: true }, (s) => s.tx`select choose_tools(${place}::uuid, 'everything', ${[getIssue.name, saveComment.name]}::text[], ${[getIssue.fingerprint, saveComment.fingerprint]}::text[], ${s.tx.array([true, false])}::boolean[])`, sql);
+      assert.equal((await anas()).later, true);
+      linear.tools = [...linear.tools, { name: 'delete_issue', description: 'Delete an issue', onlyReads: false }];
+      assert.ok('answer' in (await askTool(broker, claude, await anas(), 'delete_issue', {})));
+      assert.deepEqual(linear.called, ['delete_issue']);
+      const asked = linear.asked.length;
+      for (const intruder of [cara, ben]) {
+        const theirs = { person: intruder.id, agent: 'Claude', clientId: 'claude' };
+        const handed = await anas();
+        assert.deepEqual(await catalogFor(broker, theirs, handed, { fresh: true }), { place: handed, problem: 'failed' });
+        assert.deepEqual(await askTool(broker, theirs, handed, 'delete_issue', {}), { place: handed, problem: 'failed' });
+        assert.deepEqual(await askTool(broker, { person: intruder.id }, handed, 'get_issue', {}, { runs: () => true }), { place: handed, problem: 'failed' });
+        assert.deepEqual(await as(theirs, (s) => placesFor(s), sql), []);
+      }
+      assert.deepEqual([linear.asked.length, linear.called], [asked, ['delete_issue']]);
       assert.deepEqual((await admin`select distinct private_to as person from connection_uses where connection_id = ${connection}`).map((row) => row.person), [ana.id]);
     });
 
@@ -1623,6 +1719,107 @@ describe('through the app’s endpoints', () => {
   });
 });
 
+describe('through a service’s page', () => {
+  // Ana connects her client's Linear in Acme. Cara works with her in Acme, and Ben for Beta. Each of them has an assistant.
+  let homing: Homing;
+  let linear: ServiceStandIn;
+
+  before(async () => {
+    linear = await new ServiceStandIn('leak-page.service.test').start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard: guardFor(() => [linear]), ...testAssistants });
+  });
+
+  after(async () => {
+    await homing.close();
+    await linear.close();
+  });
+
+  test('nobody looks at, searches, chooses, allows or lets in another person’s service’s tools, and with hers all let in, nothing reaches it for them', async () => {
+    linear.tools = [
+      { name: 'get_issue', description: 'Retrieve an issue', onlyReads: true },
+      { name: 'save_comment', description: 'Comment on an issue', onlyReads: false },
+    ];
+    const [ana, cara, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara'), await member(homing.url, 'Ben')];
+    const acme = await as(ana, async (s) => {
+      const space = await createSpace(s, { name: 'Acme' });
+      await addMember(s, space, cara.id);
+      return space;
+    });
+    await as(ben, (s) => createSpace(s, { name: 'Beta' }));
+    const started = await startConnecting(ana, '', acme, { address: linear.address, name: 'Acme’s Linear' });
+    const callback = new URL(await linear.signIn(started.body.url as string));
+    await ana.browser.fetch(callback.pathname + callback.search);
+    const [{ place }] = await admin<{ place: string }[]>`select p.id as place from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id}`;
+    const shown = (await ana.browser.json(`/api/places/${place}/tools`)).body;
+    const [getIssue] = shown.tools as { name: string; fingerprint: string }[];
+    const nowhere = crypto.randomUUID();
+    const assistantOf = async (who: Member) => {
+      const assistant = new Assistant(homing.url);
+      await assistant.connect(who.browser);
+      return assistant.open();
+    };
+    const [anas, caras, bens] = [await assistantOf(ana), await assistantOf(cara), await assistantOf(ben)];
+
+    // Every way the page asks, for her service, answers them as for a place that doesn't exist.
+    const tried = async (who: Member) => {
+      const seen: unknown[] = [];
+      for (const [path, body] of [
+        ['tools'], ['tools?fresh'], ['tools?q=issue'],
+        ['tools', { tool: 'get_issue', fingerprint: getIssue.fingerprint, runs: 'reads' }],
+        ['tools', { tool: 'get_issue', fingerprint: getIssue.fingerprint, runs: null }],
+        ['tools', { tools: [{ tool: 'get_issue', fingerprint: getIssue.fingerprint }], runs: 'reads' }],
+        ['tools/choice', { choice: 'everything', listed: shown.listed }],
+        ['tools/choice', { choice: 'nothing' }],
+        ['tools/later', { later: true }],
+        ['tools/later', { later: false }],
+      ] as const) {
+        const theirs = await who.browser.json(`/api/places/${place}/${path}`, body);
+        const none = await who.browser.json(`/api/places/${nowhere}/${path}`, body);
+        assert.deepEqual([theirs.status, theirs.body], [none.status, none.body], path);
+        assert.equal(theirs.status, 404, path);
+        seen.push(theirs.body);
+      }
+      return seen;
+    };
+    // And every way an assistant asks, for her service and its tools.
+    const asked = async (claude: Awaited<ReturnType<typeof assistantOf>>) => {
+      const seen: unknown[] = [];
+      for (const at of [place, nowhere]) {
+        seen.push(
+          await claude.call('read', { ref: `place:${at}` }),
+          await claude.call('read', { ref: `service:${at}:get_issue`, input: { id: 'WEB-41' } }),
+          await claude.call('read', { ref: `service:${at}:delete_issue`, input: { id: 'WEB-41' } }),
+          await claude.call('act', { action: 'service.run', input: { tool: `service:${at}:save_comment`, input: { id: 'WEB-41' } } }),
+          await claude.call('search', { place: `place:${at}`, query: 'issue' }),
+        );
+      }
+      assert.deepEqual(seen.slice(0, 5), seen.slice(5));
+      assert.ok(seen.every((one) => (one as { failed: boolean }).failed));
+      return seen;
+    };
+
+    linear.reset();
+    const before = await Promise.all([tried(cara), tried(ben), asked(caras), asked(bens)]);
+    assert.deepEqual(linear.asked, []);
+
+    // Ana chooses Everything and lets in what Linear adds or changes later, and Linear adds a tool: it runs for her assistant.
+    assert.equal((await ana.browser.json(`/api/places/${place}/tools/choice`, { choice: 'everything', listed: shown.listed })).status, 200);
+    assert.equal((await ana.browser.json(`/api/places/${place}/tools/later`, { later: true })).status, 200);
+    linear.tools = [...linear.tools, { name: 'delete_issue', description: 'Delete an issue', onlyReads: false }];
+    assert.ok((await anas.call('read', { ref: `service:${place}:delete_issue`, input: { id: 'WEB-41' } })).text.startsWith('# Answer from'));
+
+    // For Cara and Ben, nothing changed, and nothing reaches Linear.
+    linear.reset();
+    const after = await Promise.all([tried(cara), tried(ben), asked(caras), asked(bens)]);
+    assert.deepEqual(after, before);
+    assert.deepEqual(linear.asked, []);
+    assert.doesNotMatch(JSON.stringify([before, after]), new RegExp(`${place}|Acme’s Linear|get_issue|delete_issue|leak-page`));
+    const [row] = await admin`select c.unasked, c.later from connections c join places p on p.connection_id = c.id where p.id = ${place}`;
+    assert.deepEqual(row, { unasked: 'everything', later: true });
+    await Promise.all([anas.close(), caras.close(), bens.close()]);
+  });
+});
+
 describe('through an include', () => {
   let homing: Homing;
   let ana: Member, ben: Member, cara: Member;
@@ -2631,6 +2828,46 @@ describe('through a chat', () => {
     }
     assert.equal((await admin`select private_to from sources where id = ${anas.source}`)[0].privateTo, ana.id);
   });
+
+  // Last, since Cara then has a chat of her own in Acme.
+  test('what’s never read in Ana’s chat is hers alone: Cara, in the same channel with her own Slack, reads it and learns nothing of the list, with or without row-level security', async () => {
+    const [channel] = anas.message.split('/');
+    const person = slack.person(anas.person.workspace, 'Cara at Acme');
+    slack.join(channel, person);
+    const { url } = await setUpSlack(slack, cara.browser, anas.space, anas.person.workspace);
+    const callback = new URL(slack.signIn(url, person));
+    assert.equal((await cara.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${anas.space}/connections?connection=connected`);
+    const [{ place }] = await admin<{ place: string }[]>`select p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${cara.id} and c.provider = 'slack'`;
+    // Ana's assistant puts the channel on her chat's never-read list, as she said.
+    await as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`select change_never_read(${anas.place}::uuid, true, ${s.tx.json({ conversation: channel, name: '#acme-launch' })}, '[]')`);
+    const hers = { person: cara.id, agent: 'Claude', clientId: 'claude' };
+    for (const sql of [db, admin]) {
+      const anasRead = await readFor(broker(sql), { person: ana.id, agent: 'Claude', clientId: 'claude' }, { connector: 'slack', place: anas.place, id: anas.message });
+      assert.equal(anasRead && 'problem' in anasRead && anasRead.problem, 'never read');
+      const read = await readFor(broker(sql), hers, { connector: 'slack', place, id: anas.message });
+      assert.equal(read && 'item' in read && read.item.text, 'Acme launches on 1 March.');
+      await as({ person: cara.id, agent: 'Claude' }, async (s) => {
+        assert.deepEqual((await placesFor(s)).map((one) => [one.place, one.neverRead]), [[place, null]]);
+        assert.deepEqual((await connectionsOf(s)).flatMap((one) => one.places.map((where) => where.neverRead)), [null]);
+      }, sql);
+      // Nor do Cara or Ben change Ana's list, as themselves or their assistants.
+      for (const who of [cara, ben]) {
+        for (const principal of [{ person: who.id, agent: 'Claude' }, { person: who.id, direct: true as const }]) {
+          await assert.rejects(as(principal, (s) => s.tx`select change_never_read(${anas.place}::uuid, false, ${s.tx.json({ conversation: channel })}, '[]')`, sql), refused);
+          await assert.rejects(as(principal, (s) => s.tx`select change_never_read(${anas.place}::uuid, true, ${s.tx.json({ conversation: 'C0THEIRS1', name: '#theirs' })}, '[]')`, sql), refused);
+        }
+      }
+    }
+    for (const who of [cara, ben]) {
+      assert.equal((await as(who, (s) => s.tx`select never_read from readings`)).length, 0);
+      assert.equal((await who.browser.json(`/api/places/${anas.place}/never-read`)).status, 404);
+    }
+    assert.doesNotMatch(JSON.stringify((await cara.browser.json(`/api/connections/${(await admin<{ id: string }[]>`select connection_id as id from places where id = ${place}`)[0].id}`)).body), /acme-launch/);
+    const [{ neverRead }] = await admin<{ neverRead: { conversation: string; by: string }[] }[]>`
+      select r.never_read from readings r where r.private_to = ${ana.id} and r.kind = 'chat'
+    `;
+    assert.deepEqual(neverRead.map(({ conversation, by }) => [conversation, by]), [[channel, 'Claude']]);
+  });
 });
 
 describe('through a list by where', () => {
@@ -2821,5 +3058,238 @@ describe('through what waits', () => {
       assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
       await theirs.close();
     }
+  });
+});
+
+describe('a message to send through a chat', () => {
+  // Ana let Homing act for her in Slack, and her assistant writes a reply to Cara's message in
+  // acme-launch, which waits for Ana, and then she sends it. Cara, in Acme and in the same channel,
+  // with her own Slack connected in Acme, and Ben, at Beta, see nothing of it before, meanwhile or
+  // after, through their assistants, the app or the database, and nobody but Ana sends it.
+  let slack: SlackStandIn;
+  let homing: Homing;
+  let ana: Member, cara: Member, ben: Member;
+  let acme: string, beta: string;
+  let anas: { connection: string; place: string };
+  let channel: string, review: string;
+  let inSlack: { ana: SlackPerson; cara: SlackPerson };
+
+  /** Someone sets up Slack for the workspace in a space and connects their account, letting Homing act for them if told. */
+  const connectSlack = async (who: Member, space: string, person: SlackPerson, act: boolean) => {
+    const { url } = await setUpSlack(slack, who.browser, space, person.workspace);
+    const back = new URL(slack.signIn(url, person));
+    assert.equal((await who.browser.fetch(back.pathname + back.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    const [{ connection, place }] = await admin<{ connection: string; place: string }[]>`
+      select c.id as connection, p.id as place from connections c join places p on p.connection_id = c.id where c.person_id = ${who.id} and c.provider = 'slack' and c.revoked_at is null
+    `;
+    if (act) {
+      const started = await startConnecting(who, 'slack', space, { again: connection, act: true });
+      const again = new URL(slack.signIn(started.body.url as string, person));
+      assert.equal((await who.browser.fetch(again.pathname + again.search)).headers.get('location'), `/connections/${connection}?connection=connected`);
+    }
+    return { connection, place };
+  };
+
+  before(async () => {
+    slack = await new SlackStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), slackSite: slack.url, cardClients: [assistants.claude.client_id], ...testAssistants });
+    [ana, cara, ben] = [await member(homing.url, 'Ana'), await member(homing.url, 'Cara'), await member(homing.url, 'Ben')];
+    acme = await as({ ...ana, direct: true }, (s) => createSpace(s, { name: 'Acme' }));
+    await as({ ...ana, direct: true }, (s) => addMember(s, acme, cara.id));
+    beta = await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const workspace = slack.workspace('acme-send');
+    const people = { ana: slack.person(workspace, 'Ana Berg'), cara: slack.person(workspace, 'Cara Lund') };
+    inSlack = people;
+    channel = slack.channel(workspace, 'acme-launch', [people.ana, people.cara], { private: true });
+    review = slack.post(channel, { user: people.cara, text: 'Review moved to Thursday.' });
+    anas = await connectSlack(ana, acme, people.ana, true);
+    await connectSlack(cara, acme, people.cara, false);
+  });
+
+  after(async () => {
+    await homing.close();
+    await slack.close();
+  });
+
+  /**
+   * Ana reads her message by its id, and while it waits finds it by its words and among what waits,
+   * through Homing, with row-level security on and off; Cara and Ben, and their assistants, find none
+   * of it, ever.
+   */
+  const onlyAnas = async (id: string, waits: boolean) => {
+    for (const sql of [db, admin]) {
+      const hers = { person: ana.id, agent: 'Claude', clientId: 'claude' };
+      assert.equal((await as(hers, (s) => readProposal(s, id), sql))?.id, id);
+      assert.deepEqual((await as(hers, (s) => searchProposals(s, 'Thursday works'), sql)).map((one) => one.id), waits ? [id] : []);
+      assert.deepEqual((await as(hers, waitingFor, sql)).map((one) => one.id), waits ? [id] : []);
+      assert.deepEqual((await as(hers, (s) => openProposals(s, acme), sql)).map((one) => one.id), waits ? [id] : []);
+      for (const who of [cara, ben]) {
+        for (const principal of [{ person: who.id }, { person: who.id, agent: 'Claude', clientId: 'claude' }]) {
+          const said = `${who === cara ? 'Cara' : 'Ben'}${principal.agent ? '’s assistant' : ''}, ${sql === admin ? 'without' : 'with'} row-level security`;
+          assert.equal(await as(principal, (s) => readProposal(s, id), sql), undefined, said);
+          assert.deepEqual([...(await as(principal, (s) => searchProposals(s, 'Thursday works'), sql))], [], said);
+          assert.deepEqual([...(await as(principal, waitingFor, sql))], [], said);
+          assert.deepEqual([...(await as(principal, (s) => openProposals(s, who === cara ? acme : beta), sql))], [], said);
+        }
+      }
+    }
+  };
+
+  // Each person's assistant, connected once, as allowing one again ends its earlier sign-in.
+  const signedIn = new Map<string, Assistant>();
+  const open = async (who: Member) => {
+    if (!signedIn.has(who.id)) {
+      const assistant = new Assistant(homing.url, assistants.claude);
+      await assistant.connect(who.browser);
+      signedIn.set(who.id, assistant);
+    }
+    return signedIn.get(who.id)!.open();
+  };
+  type Session = Awaited<ReturnType<typeof open>>;
+
+  /** What Cara and Ben get from `context`, `search`, Home, Connections and the space. */
+  const answersOf = async (who: Member, space: string, assistant: Session) => [
+    (await assistant.call('context', { request: 'What did Ana tell Cara about Thursday?', space: `space:${space}` })).text,
+    (await assistant.call('search', { query: 'Thursday works' })).text,
+    ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
+  ];
+
+  test('Cara and Ben get the same answers before Ana’s message, while it waits and after she sends it, and nobody but Ana sends it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+
+    const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works for me.' } });
+    const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
+
+    // Neither reads, decides or withdraws it by its id, through their assistant or the app, any more than one that doesn't exist.
+    const nobody = crypto.randomUUID();
+    for (const [who, theirs] of [[cara, carasClaude], [ben, bensClaude]] as const) {
+      assert.deepEqual(await theirs.call('read', { ref: `proposal:${id}` }), await theirs.call('read', { ref: `proposal:${nobody}` }));
+      const withdrawn = await theirs.call('act', { action: 'proposal.withdraw', input: { proposal: `proposal:${id}` } });
+      assert.deepEqual(withdrawn, await theirs.call('act', { action: 'proposal.withdraw', input: { proposal: `proposal:${nobody}` } }));
+      for (const path of [`/api/proposals/${id}`, `/api/proposals/${id}/decide`]) {
+        const tried = await who.browser.json(path, path.endsWith('decide') ? { approve: true } : undefined);
+        const none = await who.browser.json(path.replace(id, nobody), path.endsWith('decide') ? { approve: true } : undefined);
+        assert.deepEqual([tried.status, tried.body], [none.status, none.body], path);
+      }
+      // homing_app, as them or their assistant, selects no row of it.
+      for (const principal of [{ person: who.id }, { person: who.id, agent: 'Claude' }]) {
+        assert.deepEqual([...(await as(principal, (s) => s.tx`select id from proposals where id = ${id}`))], []);
+      }
+    }
+    // Cara's assistant can't propose a message from Ana's chat, though it's in Acme, where Cara is.
+    const held = (await admin<{ change: { message: object } }[]>`select change from proposals where id = ${id}`)[0].change.message;
+    await assert.rejects(as({ person: cara.id, agent: 'Claude' }, (s) => proposeSend(s, { spaceId: acme, placeId: anas.place, message: held as never })), { message: "that place isn't yours in this space" });
+    // Nor does Ana's own assistant approve it, or mark it sending, past the card.
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`), refused);
+    assert.equal((await admin<{ state: string }[]>`select state from proposals where id = ${id}`)[0].state, 'open');
+    assert.equal(slack.asked['chat.postMessage'] ?? 0, 0);
+
+    // Ana sends it, on her own page, once.
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(slack.asked['chat.postMessage'], 1);
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+  });
+
+  test('Cara and Ben learn nothing of Ana’s message ending, or of what Cara wrote there since, and neither can end it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+
+    const proposed = await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, again.' } });
+    const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    // Cara writes in the thread: Ana's card says so, and Cara's and Ben's answers don't change.
+    slack.post(channel, { user: inSlack.cara, text: 'Thursday it is.', thread: review });
+    const card = (await ana.browser.json(`/api/proposals/${id}`)).body.proposal;
+    assert.equal(card.send.since.count, 1);
+    assert.deepEqual(await answers(), before);
+    // Neither ends it, through their assistant or as themselves: with row-level security no row of it is theirs to change, and
+    // without it, only Homing, for Ana, ends it.
+    for (const who of [cara, ben]) {
+      for (const principal of [{ person: who.id }, { person: who.id, agent: 'Claude' }]) {
+        const takeOver = (sql: typeof db) => as(principal, (s) => s.tx`update proposals set state = 'taken over', draft = 'sent' where id = ${id}`, sql);
+        assert.equal((await takeOver(db)).count, 0);
+        await assert.rejects(takeOver(admin), refused);
+      }
+    }
+    assert.equal((await admin<{ state: string }[]>`select state from proposals where id = ${id}`)[0].state, 'open');
+    // Ana writes there herself: her own look ends it, and Cara's and Ben's answers still don't change.
+    slack.post(channel, { user: inSlack.ana, text: 'Done it myself.', thread: review });
+    assert.equal((await ana.browser.json(`/api/proposals/${id}`)).body.proposal.state, 'taken over');
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+  });
+
+  test('Cara and Ben learn nothing of Ana’s message replaced, or of the text she changed it to, and neither can change or replace it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+
+    const first = /proposal:([0-9a-f-]{36})/.exec((await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, first.' } })).text)![1];
+    const id = /proposal:([0-9a-f-]{36})/.exec((await claude.call('act', { action: 'message.send', input: { to: `slack:${anas.place}:${channel}/${review}`, text: 'Thursday works, second.' } })).text)![1];
+    assert.equal((await admin<{ replacedBy: string }[]>`select replaced_by from proposals where id = ${first}`)[0].replacedBy, id);
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
+    // Neither changes what it says nor replaces it, through their assistant or as themselves: with row-level security no row of
+    // it is theirs, and without it, the triggers refuse them.
+    for (const who of [cara, ben]) {
+      for (const principal of [{ person: who.id }, { person: who.id, direct: true as const }, { person: who.id, agent: 'Claude' }]) {
+        const change = (sql: typeof db) => as(principal, (s) => s.tx`update proposals set revised = 'Not Thursday.' where id = ${id}`, sql);
+        const replace = (sql: typeof db) => as(principal, (s) => s.tx`update proposals set state = 'withdrawn', replaced_by = ${first} where id = ${id}`, sql);
+        assert.equal((await change(db)).count, 0);
+        assert.equal((await replace(db)).count, 0);
+        await assert.rejects(change(admin), refused);
+        await assert.rejects(replace(admin), refused);
+      }
+    }
+    // Ana changes it on her own page, and sends it once.
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown, text: 'Thursday works, as Ana wrote it.' });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.proposal.send.revised, 'Thursday works, as Ana wrote it.');
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+    for (const who of [cara, ben]) assert.equal((await who.browser.json(`/api/proposals/${id}`)).status, 404);
+  });
+
+  test('Cara and Ben get the same answers before Ana’s message to Cara by her name starts a direct message, while it waits and after she sends it', async () => {
+    const [claude, carasClaude, bensClaude] = [await open(ana), await open(cara), await open(ben)];
+    const answersOf = async (who: Member, space: string, assistant: typeof claude) => [
+      (await assistant.call('context', { request: 'What did Ana write to Cara?', space: `space:${space}` })).text,
+      (await assistant.call('search', { query: 'Thursday works' })).text,
+      ...(await Promise.all(['/api/waiting', '/api/connections', `/api/spaces/${space}/connections`, `/api/spaces/${space}`].map(async (path) => (await who.browser.fetch(path)).text()))),
+    ];
+    const answers = async () => [await answersOf(cara, acme, carasClaude), await answersOf(ben, beta, bensClaude)];
+    const before = await answers();
+    const opened = slack.asked['conversations.open'] ?? 0;
+
+    const proposed = await claude.call('act', { action: 'message.send', input: { to: 'Cara Lund', text: 'Thursday works, between us.' } });
+    const id = /proposal:([0-9a-f-]{36})/.exec(proposed.text)![1];
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, true);
+    for (const [who, theirs] of [[cara, carasClaude], [ben, bensClaude]] as const) {
+      assert.deepEqual(await theirs.call('read', { ref: `proposal:${id}` }), await theirs.call('read', { ref: `proposal:${crypto.randomUUID()}` }));
+      const tried = await who.browser.json(`/api/proposals/${id}`);
+      assert.equal(tried.status, 404);
+    }
+    assert.equal(slack.asked['conversations.open'] ?? 0, opened);
+    // Cara's assistant can't propose Ana's message to her from Ana's chat, nor Ana's own assistant approve it past the card.
+    const held = (await admin<{ change: { message: object } }[]>`select change from proposals where id = ${id}`)[0].change.message;
+    await assert.rejects(as({ person: cara.id, agent: 'Claude' }, (s) => proposeSend(s, { spaceId: acme, placeId: anas.place, message: held as never })), { message: "that place isn't yours in this space" });
+    await assert.rejects(as({ person: ana.id, agent: 'Claude' }, (s) => s.tx`update proposals set state = 'approved', outcome = 'sending' where id = ${id}`), refused);
+
+    const page = await ana.browser.json(`/api/proposals/${id}`);
+    const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(slack.asked['conversations.open'], opened + 1);
+    assert.deepEqual(await answers(), before);
+    await onlyAnas(id, false);
+    for (const one of [claude, carasClaude, bensClaude]) await one.close();
   });
 });

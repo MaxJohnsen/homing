@@ -12,8 +12,8 @@
 // may say what waits for its owner there, as the system has it, and has
 // actions, each with the permissions it needs, which Homing checks before it
 // asks the system anything. A kind where Homing does what others would get,
-// such as a mailbox's drafts or a calendar's invitations, says how to send what
-// its owner approved.
+// such as a mailbox's drafts, a calendar's invitations or a chat's messages,
+// says how to send what its owner approved.
 
 import type { Agenda, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
@@ -47,6 +47,8 @@ export interface Connector {
    * for: Homing asks for them together, on the system's own page, only when the person asks it to.
    */
   acting?: string[];
+  /** What letting Homing act for them allows, in a sentence for the person, such as that it sends only what they approve. */
+  actingSaid?: string;
   /** How a person connects an account, on the system's own page. */
   auth: OAuth;
   /** What an account there can reach, by kind of place, such as a mailbox. */
@@ -200,6 +202,8 @@ export interface PlaceKind {
   search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number; leftOut?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
+  /** For a kind with a never-read list of its own (spec §8): what goes on it, and what it starts with. */
+  neverRead?: NeverReads;
   /**
    * The permissions searching it needs besides those any use needs, such as a chat's search, which a
    * sign-in from before Homing searched there lacks. Homing checks them before it asks the system, and
@@ -297,7 +301,7 @@ export interface PlaceKind {
   call?(access: Access, name: string, args: Record<string, unknown>, runs: (tool: Tool) => boolean | Promise<boolean>): Promise<Answer>;
   /** What else Homing does there, through `act`, by the action's name after the kind's, such as free for calendar.free. */
   actions?: Record<string, Action>;
-  /** For a kind whose actions others would get, such as a mailbox's drafts or a calendar's invitations: sending what its owner approved. */
+  /** For a kind whose actions others would get, such as a mailbox's drafts, a calendar's invitations or a chat's messages: sending what its owner approved. */
   sends?: Sends;
 }
 
@@ -340,36 +344,55 @@ export interface Action<Input = never, Output = unknown> {
 }
 
 /**
- * Sending what its owner approved (spec §6): an email Homing wrote as a draft, or a change in a
- * calendar others get, such as an invitation or an answer, as its send proposal holds it. What it
- * needs, which Homing checks before it asks the system anything; whether an account is a personal
- * one; whether it can still go as it was shown; sending it, once; and, when the system didn't
- * answer, whether it went, by looking, never by sending again. Homing never learns what a draft
- * says: it reads the text only to tell whether it changed, and keeps only a fingerprint.
+ * Sending what its owner approved (spec §6): an email Homing wrote as a draft, a change in a
+ * calendar others get, such as an invitation or an answer, or a message in a chat, as its send
+ * proposal holds it. What it needs, which Homing checks before it asks the system anything; whether
+ * an account is a personal one; whether it can still go as it was shown; sending it, once; and, when
+ * the system didn't answer, whether it went, by looking, never by sending again. Homing never learns
+ * what a draft says once the person changed it in the system's own app: it reads the text only to
+ * tell whether it changed, and keeps only a fingerprint.
  */
 export interface Sends<Held = never> {
   needs: string[];
+  /** How long, in milliseconds, what's proposed waits before it expires, for a kind that goes stale sooner than the 7 days any proposal waits, such as a message. */
+  waits?: number;
   /** Whether an account of this directory is a personal one, which belongs to no organization, so everyone but the account itself is outside, and it has no colleagues' free and busy times or Teams links. */
   personal(tenant: string): boolean;
-  /** Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed meanwhile, or undefined when it can. Not for what waits as a draft, which `taken` looks at. */
+  /**
+   * Why it can't go as it was shown any more, in plain words for its owner, such as that it was changed
+   * meanwhile, or undefined when it can, asked as they approve it, after `taken` looked, just before
+   * it's marked sending. Not for what waits as a draft, which `taken` looks at.
+   */
   check?(access: Access, held: Held, assistant: string): Promise<string | undefined>;
   /**
-   * For what waits as a draft, such as an email: whether its owner took it over in the system's own
-   * app, by looking, never changing anything: sent from there or on its way, changed there, or moved
-   * out of where drafts wait; missing when the system doesn't have it just now, as while it's being
-   * sent, or since it was deleted. Undefined while it's still a draft as Homing wrote it, where
-   * drafts wait.
+   * Whether its owner took over what waits, by looking, never changing anything, in what the kind
+   * says that means. For an email's draft: sent from the system's own app or on its way, changed
+   * there, or moved out of where drafts wait; missing when the system doesn't have it just now, as
+   * while it's being sent, or since it was deleted. For a message: its owner wrote where it goes
+   * themselves since it was proposed, or the message it answers was changed or deleted. Undefined
+   * while it still waits as Homing wrote it, or, for a kind that says it, what others added where it
+   * goes since it was proposed, which ends nothing. Sending, as its owner presses Send, a kind may look
+   * further, and say why it can't go when it still couldn't see all it must, so it waits only to be
+   * declined.
    */
-  taken?(access: Access, held: Held): Promise<Taken | 'missing' | undefined>;
+  taken?(access: Access, held: Held, sending?: boolean): Promise<Taken | 'missing' | { since: Since } | { cant: string } | undefined>;
+  /**
+   * For a kind whose owner can't change what waits in the system's own app, such as a message in a
+   * chat, which has no drafts Homing can write: what waits with the text they set on Homing's card
+   * instead, or why that text can't go, in plain words for them, by the same checks the assistant's
+   * text passed. Asks the system nothing. A kind without it, such as an email, whose draft its owner
+   * changes in the system's own app, goes only as it was shown.
+   */
+  revise?<H extends Held>(held: H, text: string): H | { refused: string };
   /** Sends it as it is, once, and resolves with what it sent or changed there, by its id, and a link to it in the system's own app, if there is one. */
   send(access: Access, held: Held): Promise<Sent>;
   /**
    * Whether it went, by looking: what it sent once it shows; while it shows it didn't, why it counts as
    * not sent if it still hasn't an hour after its owner approved it, or null when even then Homing
    * can't tell, as for a draft on its way in the Outbox; or undefined when Homing can't tell now, as
-   * when it's gone.
+   * when it's gone. With when its owner approved it, which a look may start from.
    */
-  went(access: Access, held: Held): Promise<Sent | { waiting: string | null } | undefined>;
+  went(access: Access, held: Held, approved: Date): Promise<Sent | { waiting: string | null } | undefined>;
   /** Why the system refused to send it, in plain words, or undefined when it didn't refuse, as when it didn't answer. */
   refusal(error: unknown): string | undefined;
   /**
@@ -387,8 +410,22 @@ export interface Sends<Held = never> {
  */
 export type Unsent = 'discarded' | 'kept' | 'sent' | 'gone';
 
-/** How its owner took a draft over in the system's own app: sent it, changed it and kept it where drafts wait, or deleted or moved it out of there. */
+/**
+ * How its owner took over what waited, in what its kind says: for an email's draft, sent it, changed
+ * it and kept it where drafts wait, or deleted or moved it out of there; for a message, wrote where it
+ * goes themselves, or the message it answers was changed, or deleted.
+ */
 export type Taken = Exclude<Unsent, 'discarded'>;
+
+/**
+ * What others wrote where a message goes since it was proposed, as a look found it: how many, at
+ * least, whether there were more than a look reads, and the newest, by who wrote it and when.
+ */
+export interface Since {
+  count: number;
+  more: boolean;
+  latest: { by: Party | null; at: string };
+}
 
 /**
  * What Homing sent or changed in a place, by its id there, or null when the system gave one that isn't
@@ -400,17 +437,58 @@ export interface Sent {
 }
 
 /**
+ * How Homing words one thing that waits to be sent, such as an email or what goes from a calendar,
+ * made for what its send proposal holds: what it is, where it waits, why it can't go, what became of
+ * it once it ended and where to look when Homing can't tell. The code every send shares says only
+ * these, so it names no system, and each kind says its own.
+ */
+export interface SendWords {
+  /** What the card and the page show of it, besides how sending it ended, with what became of its draft, if it has one. */
+  card(draft: Unsent | null): object;
+  /** For its owner: why it can't be sent, when what it holds can't be checked any more, such as a draft proposed before Homing kept its fingerprint. */
+  unchecked?: string;
+  /** For its owner, of what waits as a draft: why it can't be sent while Homing can't find the draft in the system. Without it, Homing says so plainly. */
+  missing?: string;
+  /** For its owner: why pressing Send sends nothing once they took it over, by how, such as a draft they changed in the system's own app. Without it, Homing says so plainly. */
+  taken?: Record<Taken, string>;
+  /** For an assistant, in one line: what goes, from where, to the first so many it reaches. */
+  said(recipientsAtMost?: number): string;
+  /** For an assistant, while it waits: that nothing has been sent, and where it waits meanwhile. */
+  waiting: string;
+  /** For an assistant reading it while it waits, what it says that waits nowhere else, set apart as on its card, such as a message's text. */
+  shows?: string;
+  /** For an assistant, once it ended without going: that nothing was sent, and what became of its draft, if it has one. */
+  unsent(draft: Unsent | null): string;
+  /** For an assistant: how its owner took it over, after "Homing found on Dec 4, 2026 that", such as a draft they changed in the system's own app. Without it, Homing says so plainly. */
+  takenOver?: Record<Taken, string>;
+  /** For an assistant, while it waits: what others wrote where it goes since it was proposed, as a look found it, in a sentence. */
+  since?(since: Since): string;
+  /** For an assistant, once it went: what went, after "and", with a sentence naming it by its reference, which `named` gives for what it is. */
+  went(named: (what: string) => string): string;
+  /** For an assistant, once the system refused it: what's left of it, and what to do. */
+  refused: string;
+  /** For an assistant, when Homing can't tell whether it went: where the user looks. */
+  lookIn: string;
+  /** For an assistant, of what waits as a draft: why Homing hasn't moved the draft of one that ended, as it was too slow or by a problem in words. */
+  undiscarded?: { slow(seconds: number): string; problem(problem: string): string };
+}
+
+/**
+ * How Homing asks the person in the conversation to send something that waits, in its kind's words,
+ * from what its card shows (spec §6): the question, and what goes, as its decision page says it.
+ */
+export interface SendAsked {
+  question: string;
+  details: string[];
+}
+
+/**
  * A kind of place listed in order, oldest first, for its owner's assistant to read through (spec
  * §8), or newest first, for a search by days or by where (§10). Homing keeps where reading began,
  * the place it reached and what is never read; the connector lists, and withholds what's never read
  * wherever it reads the place.
  */
 export interface InOrder {
-  /**
-   * The folders the never-read list starts with, which the system makes itself, by the system's own
-   * name for each and how Homing names it, such as a mailbox's junkemail, Junk Email.
-   */
-  standard: Record<string, string>;
   /**
    * For a kind listed by where: the parts every place of the kind has, by the name where takes and how
    * Homing says it, such as a mailbox's inbox, the inbox, which a path may also start with. A kind
@@ -496,12 +574,36 @@ export interface Standing {
 }
 
 /**
- * What's never read in a place, whoever asks, until its owner takes it off: senders by an address
- * or a domain, which covers its subdomains, and folders, with every folder in them, by name, or, for
- * one the system makes, by the system's own name for it. Each one the person or their assistant
- * added says who did, their assistant by name or null for the person, and when.
+ * What's never read in a place, whoever asks, until its owner takes it off: in a mailbox, senders by
+ * an address or a domain, which covers its subdomains, and folders, with every folder in them, by
+ * name, or, for one the system makes, by the system's own name for it; in a chat, conversations, by
+ * the system's id, with the name Homing read when it was added. Each one the person or their
+ * assistant added says who did, their assistant by name or null for the person, and when.
  */
-export type NeverRead = (({ sender: string } | { folder: string } | { standard: string }) & { by?: string | null; at?: string })[];
+export type NeverRead = (({ sender: string } | { folder: string } | { standard: string } | { conversation: string; name: string }) & { by?: string | null; at?: string })[];
+
+/**
+ * What a kind's never-read list takes: the sorts of entry, such as a mailbox's senders and folders, or
+ * a chat's conversations, and the folders it starts with, which the system makes itself, by the
+ * system's own name for each and how Homing names it, such as a mailbox's junkemail, Junk Email.
+ */
+export interface NeverReads {
+  takes: ('sender' | 'folder' | 'conversation')[];
+  standard?: Record<string, string>;
+  /**
+   * For a list that takes conversations: the conversation an item is in, by the item's id, or
+   * undefined for an id that names none.
+   */
+  conversationOf?(item: string): string | undefined;
+  /**
+   * For a list that takes conversations: those the account is in, by name as Homing reads it, on one
+   * line, for its owner to choose from, or only those whose name holds the words given, and whether
+   * the system couldn't list them all; or, by its id, only that one, if the account reaches it; or a
+   * channel by the system's own name for it, with any other that shows as the same name, and whether
+   * the list was cut before it was looked through.
+   */
+  conversations?(access: Access, named?: { id: string } | { channel: string } | { matching: string }): Promise<{ conversations: { id: string; name: string }[]; cut?: boolean }>;
+}
 
 /** What Homing hands a connector for one use of a place. */
 export interface Access {
@@ -647,6 +749,12 @@ export interface Item {
    * own words. Said before anything from it, and a source keeps nothing of it.
    */
   unread?: string;
+  /**
+   * Why a source keeps nothing of it, as all it says is withheld by the place's never-read list, such
+   * as a message that only shares one from a conversation there, in Homing's own words. Citing it is
+   * refused as never read, and `read` doesn't offer it.
+   */
+  onlyNeverRead?: string;
   /**
    * That it's the place's own guidance for assistants, such as a repository's AGENTS.md, which `read`
    * frames as the place's, never Homing's. Still outside content.

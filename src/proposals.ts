@@ -1,17 +1,23 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import postgres from 'postgres';
 import { AccessDenied, personOf, type Session } from './db.ts';
 import { addInclude, addRule, checkInclude, editRule, includeOf, IncludeRefused, includesNotOpen, removeInclude, removeRule, rulesFor, rulesIncludedFrom, type Included, type Rule, type RuleKind } from './guidance.ts';
 import { archivePage, archivesSeen, current, itemColumns, publicationOf, publishItem, readPage, termsOf, visible, type Publication } from './knowledge.ts';
 import { readSkill } from './skills.ts';
-import { outside, type OutgoingMail } from './mail.ts';
-import type { OutgoingEvent } from './calendar.ts';
-import type { Party, Unsent } from './connectors.ts';
+import { emailAsked, emailSorts, emailWords, type EmailCard, type OutgoingMail } from './mail.ts';
+import { eventAsked, eventSorts, eventWords, type EventCard, type OutgoingEvent } from './calendar.ts';
+import { messageAsked, messageSorts, messageWords, placesOf, type Conversation, type MessageCard, type OutgoingMessage } from './chat.ts';
+import type { SendAsked, SendWords, Since, Unsent } from './connectors.ts';
 import type { FindAccount } from './people.ts';
+import { placeById, runsAtOnce } from './places.ts';
 import { changedSince as moveChanged, moveOf, moveSpace, shownOf as moveShown, type MoveEffects } from './move-space.ts';
 import { conversionOf, makeCollaborative, type RulesLeaving } from './share-space.ts';
 import { readTask, shareTask, TaskRefused, type Task } from './tasks.ts';
 import { accessibleSpaces, archiveSpace, changeMember, listSpaces, memberChangeFits, newSpace, peopleNames, placeSpace, SpaceRefused, spaceView, type MemberChange, type Space, type SpaceView, type Who } from './spaces.ts';
 import { when } from './times.ts';
+
+/** The proposals a call to Homing makes, by their ids, so the call can ask the person about one where they work. */
+export const madeHere = new AsyncLocalStorage<string[]>();
 
 export type Action = 'add rule' | 'change rule' | 'remove rule' | 'add space' | 'change members' | 'publish' | 'share task' | 'archive space' | 'share space' | 'archive page' | 'reopen page' | 'add include' | 'remove include' | 'plan' | 'send' | 'run tool' | 'move space';
 
@@ -77,13 +83,13 @@ export interface Proposal {
    * everyone and whether it's a space's rules or a skill, but never what it points to. A share
    * that ended when its page moved keeps the space the page moved to.
    */
-  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange> & Partial<MoveChange>;
-  /** For something to send, the place it goes from: the mailbox an email's draft is in, or a calendar. For a tool to run, the service. */
+  change: { kind?: RuleKind; text?: string; shared?: boolean; onlyHere?: boolean; what?: 'rules' | 'skill'; movedTo?: string; mail?: OutgoingMail; event?: OutgoingEvent; message?: OutgoingMessage; tool?: ToolRun } & Partial<SpaceChange> & Partial<MembersChange> & Partial<PlanChange> & Partial<MoveChange>;
+  /** For something to send, the place it goes from, such as the mailbox an email's draft is in. For a tool to run, the service. */
   placeId: string | null;
   /**
    * For something to send, once it's approved: whether it's sending, sent, refused, or Homing can't
    * tell, and when that was known. Its result is the reference of what it sent or changed, or why it was refused,
-   * or, while it waits, why it can't be sent any more, such as that an event was changed in Outlook.
+   * or, while it waits, why it can't be sent any more, such as that what it changes was changed meanwhile.
    * A tool to run the same way: running, ran, refused, or Homing can't tell, its result what came of
    * it, such as that its server said the call failed, or while it waits, why it can't run any more.
    */
@@ -99,14 +105,17 @@ export interface Proposal {
   /** For a tool to run, the service by the person's name for it, while they can see its place. */
   service: string | null;
   /**
-   * For an email whose send ended without going, what became of its draft: discarded to Deleted
-   * Items, kept as it is since it was changed in Outlook, sent from Outlook or on its way, or gone,
-   * deleted or moved out of Drafts, or null while it's still in Drafts as far as Homing knows. For
-   * one the person took over in Outlook, what Homing found, the same way.
+   * For what waits as a draft and ended without going, what became of its draft, as Unsent says it,
+   * or null while it's still where drafts wait as far as Homing knows. For one the person took over
+   * in the system's own app, what Homing found, the same way.
    */
   draft: Unsent | null;
-  /** For an email that waits, when Homing first found its draft missing in Outlook, until it finds it again or ends it. */
+  /** For what waits as a draft, when Homing first found its draft missing, until it finds it again or ends it. */
   missingSince: Date | null;
+  /** For a kind whose owner changes it on the card, such as a message: the text they set there as they sent it, when it's another than was proposed. */
+  revised: string | null;
+  /** For something to send that waited: the newer one for the same place that withdrew it. */
+  replacedBy: string | null;
   /** That space, by name, for someone who can open it. */
   movedTo: { name: string; personal: boolean } | null;
   /** The assistant that proposed it. */
@@ -115,7 +124,7 @@ export interface Proposal {
   request: boolean;
   /** Why the person wants it, in their words. */
   reason: string | null;
-  /** Taken over: an email the person sent, changed, deleted or moved in Outlook while it waited, which ended it. */
+  /** Taken over: a draft the person sent, changed, deleted or moved in the system's own app while it waited, which ended it. */
   state: 'open' | 'requested' | 'approved' | 'rejected' | 'withdrawn' | 'taken over' | 'expired';
   createdAt: Date;
   expiresAt: Date;
@@ -318,12 +327,63 @@ export interface Place {
 
 /**
  * Proposes sending what others would get from one of the person's places, for them to approve (spec
- * §6): an email its draft holds, in the mailbox the draft is in, or an invitation, a change or
- * cancellation, or an answer, from their calendar. Never a request: only they send from their own places.
+ * §6): an email its draft holds, in the mailbox the draft is in, an invitation, a change or
+ * cancellation, or an answer, from their calendar, or a message in their chat. Never a request: only
+ * they send from their own places. Two messages never wait for one place: a new one for the same
+ * thread, the same conversation outside threads, or the same someone, withdraws the one that waits
+ * there, which then says what replaced it, so a card drawn before sends nothing. With the ids of
+ * those it replaced.
  */
-export async function proposeSend(s: Session, input: { spaceId: string; placeId: string } & ({ mail: OutgoingMail } | { event: OutgoingEvent })): Promise<Proposal> {
-  const change = 'mail' in input ? { mail: input.mail } : { event: input.event };
-  return insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null });
+export async function proposeSend(
+  s: Session,
+  input: { spaceId: string; placeId: string; waits?: number } & ({ mail: OutgoingMail } | { event: OutgoingEvent } | { message: OutgoingMessage }),
+): Promise<Proposal & { replaced: string[] }> {
+  const change = 'mail' in input ? { mail: input.mail } : 'event' in input ? { event: input.event } : { message: input.message };
+  // One proposal for the place at a time, so two made at once can't both wait for one place.
+  if ('message' in input) await s.tx`select pg_advisory_xact_lock(hashtextextended(${`homing.replace ${input.placeId}`}, 0))`;
+  const proposal = await insertProposal(s, { spaceId: input.spaceId, placeId: input.placeId, action: 'send', itemId: null, change, request: false, reason: null, waits: input.waits });
+  return { ...proposal, replaced: 'message' in input ? await replaceWaiting(s, proposal, input.message) : [] };
+}
+
+/**
+ * Withdraws the person's messages that wait for the same place as a new one, from the same chat, as
+ * replaced by it, and gives their ids. One being sent, or decided, isn't waiting any more.
+ */
+async function replaceWaiting(s: Session, proposal: Proposal, message: OutgoingMessage): Promise<string[]> {
+  const places = new Set(placesOf(message));
+  const waiting = await s.tx<{ id: string; message: OutgoingMessage }[]>`
+    select id, change -> 'message' as message from proposals
+    where private_to = ${proposal.privateTo}::uuid and place_id = ${proposal.placeId}::uuid and action = 'send' and change ? 'message'
+      and state = 'open' and expires_at > now() and id <> ${proposal.id}::uuid
+    for update
+  `;
+  const replaced = waiting.filter((one) => placesOf(one.message).some((place) => places.has(place))).map((one) => one.id);
+  if (replaced.length) await s.tx`update proposals set state = 'withdrawn', replaced_by = ${proposal.id}::uuid where id in ${s.tx(replaced)}`;
+  return replaced;
+}
+
+/** What a send proposal holds, with what approving it is checked against: an email's draft, what goes from a calendar, or a message. */
+export type Held = OutgoingMail | OutgoingEvent | OutgoingMessage;
+
+/** What a send proposal holds, and how Homing words it, by what it holds, or undefined for any other proposal. */
+export function outgoingOf(change: Proposal['change']): { held: Held; words: SendWords } | undefined {
+  if (change.mail) return { held: change.mail, words: emailWords(change.mail) };
+  if (change.event) return { held: change.event, words: eventWords(change.event) };
+  if (change.message) return { held: change.message, words: messageWords(change.message) };
+  return undefined;
+}
+
+/**
+ * How Homing asks the person in the conversation to send what waits, in its kind's words, by what
+ * its card shows, or undefined for a send of no kind Homing knows. Times are in their time zone.
+ */
+export function sendAskedOf(send: object, assistant: string, zone: string): SendAsked | undefined {
+  const { what } = send as { what?: unknown };
+  if (typeof what !== 'string') return undefined;
+  if (Object.hasOwn(emailSorts, what)) return emailAsked(send as EmailCard, assistant);
+  if (Object.hasOwn(eventSorts, what)) return eventAsked(send as EventCard, assistant, zone);
+  if (Object.hasOwn(messageSorts, what)) return messageAsked(send as MessageCard, assistant, zone);
+  return undefined;
 }
 
 /**
@@ -1349,16 +1409,12 @@ export async function readProposal(s: Session, proposalId: string, findAccount?:
   };
 }
 
-/** For a tool to run: whether its service is still connected in the space, and whether the tool runs at once now, exactly as shown. */
+/** For a tool to run: whether its service is still connected in the space, and whether the tool runs without asking now, exactly as shown. */
 async function runNow(s: Session, proposal: Proposal): Promise<ProposalView['run']> {
   const tool = proposal.change.tool;
-  const [row] = await s.tx<{ removed: boolean; allowed: boolean }[]>`
-    select p.removed_at is not null or c.revoked_at is not null as removed,
-           exists (select from jsonb_array_elements(c.accepted) one where one->>'name' = ${tool?.name ?? ''} and one->>'fingerprint' = ${tool?.fingerprint ?? ''}) as allowed
-    from places p join connections c on c.id = p.connection_id
-    where p.id = ${proposal.placeId}::uuid and p.private_to = ${personOf(s.principal) ?? null}::uuid
-  `;
-  return row ?? { removed: true, allowed: false };
+  const place = proposal.placeId ? await placeById(s, proposal.placeId) : undefined;
+  if (!place || !tool) return { removed: true, allowed: false };
+  return { removed: place.removed, allowed: runsAtOnce(place, tool) };
 }
 
 /**
@@ -1515,7 +1571,7 @@ export async function searchProposals(s: Session, query: string, options: { spac
   // Someone has only a few waiting, so their words are matched as they are, without an index.
   const words = s.tx`to_tsvector('simple', concat_ws(' ',
     change->>'text', change->>'name', change->>'personName', change->>'email', reason, change->'mail'->>'subject', change->'mail'->>'text',
-    change->'event'->>'subject', change->'event'->>'text', change->'tool'->>'name',
+    change->'event'->>'subject', change->'event'->>'text', change->'message'->>'text', change->'message'->'where'->>'name', change->'tool'->>'name',
     (select string_agg(concat_ws(' ', person->>'name', person->>'address'), ' ') from jsonb_array_elements(coalesce(change->'mail'->'to', change->'event'->'attendees', '[]')) person),
     (select c.body from content c where c.id = proposals.item_id and ${visible(s, 'c')}),
     (select t.title from tasks t where t.id = proposals.task_id and ${visible(s, 't')}),
@@ -1616,8 +1672,14 @@ export interface Waiting {
   included: 'rules' | 'skill' | null;
   /** For a plan: how many changes it makes in its space. The text is the space it creates, if it creates one. */
   changes: number | null;
-  /** For something to send: what it is, an email, or an invitation, a change, a cancellation or an answer from a calendar. The text is its subject. */
-  sends: 'email' | OutgoingEvent['what'] | null;
+  /**
+   * For something to send: what it is, an email, an invitation, a change, a cancellation or an answer
+   * from a calendar, or a message. The text is its subject, or a message's text.
+   */
+  sends: 'email' | OutgoingEvent['what'] | 'message' | null;
+  /** For a message: where it goes, as its chat words it, and what others wrote there since it was proposed, as the last look found it, if it found any. */
+  where: Conversation | null;
+  since?: Since;
   /** For a tool to run: the service, by the person's name for it. The text is the tool's name. */
   service: string | null;
   /** For a request: whether it's sent, whether the person asked themselves, and who asked when it's someone else they know. */
@@ -1638,11 +1700,12 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     select p.id, p.space_id, s.name as space, s.private_to is not null and s.parent_id is null as personal,
            case when above.private_to is not null and above.parent_id is null then 'your personal space' else above.name end as within,
            p.action, coalesce(p.change->>'kind', rule.kind, 'preference') as kind,
-           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->'tool'->>'name', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
+           coalesce(p.change->'mail'->>'subject', p.change->'event'->>'subject', p.change->'message'->>'text', p.change->'tool'->>'name', p.change->>'text', p.change->>'name', p.change->'space'->>'name', who.name, p.change->>'email', rule.body, task.title,
                     (select t.body from content t where t.page_id = p.page_id and t.kind = 'title' and ${visible(s, 't')} order by t.private_to is null limit 1),
                     case when p.action in ('archive space', 'share space', 'move space') then s.name end, included.name) as text,
            included.kind as included, p.agent, case when p.action = 'plan' then jsonb_array_length(p.change->'steps') end as changes,
-           case when p.action = 'send' then coalesce(p.change->'event'->>'what', 'email') end as sends, service.name as service,
+           case when p.action = 'send' then coalesce(p.change->'event'->>'what', case when p.change ? 'message' then 'message' end, 'email') end as sends,
+           p.change->'message'->'where' as "where", service.name as service,
            coalesce((p.change->>'asked')::boolean, false) as asked, p.change->>'member' as member, p.request, p.state = 'requested' as sent, p.private_to,
            coalesce(p.requested_at, p.created_at) as created_at
     from proposals p
@@ -1659,7 +1722,10 @@ export async function waitingFor(s: Session): Promise<Waiting[]> {
     order by coalesce(p.requested_at, p.created_at)
   `;
   const names = await peopleNames(s, waiting.map((item) => item.privateTo));
-  return waiting.map(({ privateTo, ...item }) => ({ ...item, yours: privateTo === me, askedBy: privateTo === me ? null : (names.get(privateTo) ?? null) }));
+  return waiting.map(({ privateTo, ...item }) => {
+    const since = item.action === 'send' ? sinceOf({ id: item.id, action: 'send', state: 'open', outcome: null }) : undefined;
+    return { ...item, ...(since && { since }), yours: privateTo === me, askedBy: privateTo === me ? null : (names.get(privateTo) ?? null) };
+  });
 }
 
 /**
@@ -1786,7 +1852,7 @@ export async function decide(
     throw new Undecidable('decided', 'You sent this request, so one of the space’s admins decides it.');
   }
 
-  // An email is sent only by approving it as sending.ts does, never as part of another decision, and a tool is run only as running.ts does.
+  // What waits to be sent goes only by approving it as sending.ts does, never as part of another decision, and a tool is run only as running.ts does.
   if (proposal.action === 'send' && decision.approve) throw new Undecidable('changed', 'Send it from its own card or page.');
   if (proposal.action === 'run tool' && decision.approve) throw new Undecidable('changed', 'Run it from its own card or page.');
   const state = decision.approve ? (sending ? 'requested' : 'approved') : 'rejected';
@@ -2076,8 +2142,8 @@ export function proposalData(proposal: ProposalView) {
           why: proposal.reason,
         }
       : null,
-    // An email to send: exactly what goes, from which account, who's outside its domain, and how it ended.
-    send: proposal.action !== 'send' ? null : proposal.change.mail ? sendData(proposal, proposal.change.mail) : proposal.change.event ? eventSendData(proposal, proposal.change.event) : null,
+    // Something to send: exactly what goes, from which account, who's outside its domain, and how it ended.
+    send: proposal.action === 'send' ? sendData(proposal) : null,
     // A tool to run: exactly the call, in which service, what its server says of it, and how it ended. Never what the server answered, which is for the assistant.
     run: proposal.action === 'run tool' && proposal.change.tool ? runData(proposal, proposal.change.tool) : null,
     // Including another space's rules or a skill, or no longer: what it brings in for the reader, as it is now.
@@ -2113,35 +2179,46 @@ export function proposalData(proposal: ProposalView) {
 }
 
 /**
- * An email to send as its card and page show it: what it is, the account it goes from and whether
- * it's a personal one, every recipient by address, marked when they're outside the account's
- * organization, or for a personal account, anyone but itself, its subject and text, what it quotes
- * and takes along, where its draft opens, and once approved, how it ended. While it waits, why it
- * can't be sent any more, if it can't, and what approving checks it against.
+ * Something to send as its card and page show it: what goes, in its kind's words, and once
+ * approved, how it ended, and the text the person set, if they changed it. While it waits, why it
+ * can't be sent any more, if it can't, and what approving checks it against. One withdrawn for a
+ * newer one for the same place says which.
  */
-function sendData(proposal: Proposal, mail: OutgoingMail) {
-  const personal = mail.personal === true;
-  const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
+function sendData(proposal: Proposal) {
+  const outgoing = outgoingOf(proposal.change);
+  if (!outgoing) return null;
+  const since = sinceOf(proposal);
   return {
-    what: 'email' as const,
-    kind: mail.kind,
-    from: mail.from,
-    personal,
-    to: people(mail.to),
-    cc: people(mail.cc),
-    bcc: people(mail.bcc),
-    subject: mail.subject,
-    text: mail.text,
-    quoting: mail.quoting,
-    attachments: mail.attachments,
-    link: mail.link,
+    ...outgoing.words.card(proposal.draft),
     outcome: proposal.outcome,
     endedAt: proposal.outcomeAt,
-    // Why it wasn't sent, or can't be: never the sent email's reference, which is for the assistant.
+    // Why it wasn't sent, or can't be: never the reference of what it sent, which is for the assistant.
     problem: proposal.outcome === 'sent' ? null : (cantSend(proposal) ?? proposal.result),
-    shown: mail.shown,
-    draft: proposal.draft,
+    shown: outgoing.held.shown,
+    // What others wrote where it goes since it was proposed, for a kind that says it, while it waits.
+    ...(since && { since }),
+    // The text the person set on the card as they sent it, for a kind they change there.
+    ...(proposal.revised !== null && { revised: proposal.revised }),
+    // Withdrawn as a newer one for the same place replaced it: that one, the person's own too.
+    ...(proposal.replacedBy !== null && { replaced: proposal.replacedBy }),
   };
+}
+
+/** What others wrote where a send goes since it was proposed, as the last look found it, by proposal, the newest so many. */
+const seenSince = new Map<string, Since>();
+const sinceKept = 1_000;
+
+/** Keeps what a look found others wrote where a send goes since it was proposed, or forgets it once it found nothing. */
+export function keepSince(proposalId: string, since: Since | undefined): void {
+  seenSince.delete(proposalId);
+  if (!since) return;
+  if (seenSince.size >= sinceKept) seenSince.delete(seenSince.keys().next().value!);
+  seenSince.set(proposalId, since);
+}
+
+/** What others wrote where a send that still waits goes since it was proposed, as the last look found it, if it found any. */
+export function sinceOf(proposal: Pick<Proposal, 'id' | 'state' | 'outcome' | 'action'>): Since | undefined {
+  return proposal.action === 'send' && proposal.state === 'open' && proposal.outcome === null ? seenSince.get(proposal.id) : undefined;
 }
 
 /**
@@ -2166,81 +2243,38 @@ function runData(proposal: ProposalView, tool: ToolRun) {
   };
 }
 
-/** Why an email that waits can't be sent while Homing can't find its draft, which ends it once that lasts. */
-export const draftMissing = 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.';
+/** Why it can't be sent while Homing can't find it, for a kind that doesn't say it in its own words. */
+export const missingPlainly = 'Homing couldn’t find it just now.';
 
 /**
- * Why what a send proposal holds can't be sent, while it waits, or null: for an email proposed before
- * Homing kept its draft's fingerprint, that there's nothing to check the draft against, whatever
- * Homing found before; for one whose draft Homing couldn't find at its last look, that; otherwise
- * what it found when the person pressed Send, such as that an event changed in Outlook. An email
- * they took over in Outlook ends instead.
+ * Why what a send proposal holds can't be sent, while it waits, or null: for what can't be checked
+ * any more, such as an email proposed before Homing kept its draft's fingerprint, that, whatever
+ * Homing found before; for a draft Homing couldn't find at its last look, that; otherwise what it
+ * found when the person pressed Send, such as that an event was changed meanwhile. A draft they took
+ * over in the system's own app ends instead.
  */
 export function cantSend(proposal: Pick<Proposal, 'state' | 'result' | 'change' | 'missingSince'>): string | null {
   if (proposal.state !== 'open') return null;
-  if (proposal.change.mail && !proposal.change.mail.shown) return 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.';
-  if (proposal.missingSince) return draftMissing;
+  const words = outgoingOf(proposal.change)?.words;
+  if (words?.unchecked) return words.unchecked;
+  if (proposal.missingSince) return words?.missing ?? missingPlainly;
   return proposal.result;
-}
-
-/**
- * What goes from a calendar as its card and page show it: what it is, the account it goes from and whether it's a personal one, the
- * event as it will be, when in UTC, for the card to show in the reader's own time zone, or for all day
- * its days, where, whether it has a Teams link, everyone it reaches by address, marked when they're
- * outside the account's organization, those a change no longer invites, the rooms booked, the text that
- * goes with it, what a change changes, the answer, and once approved, how it ended. While it waits,
- * why it can't go any more, if it can't, and what approving checks it against.
- */
-function eventSendData(proposal: Proposal, event: OutgoingEvent) {
-  const person = (party: Party) => ({ name: party.name, address: party.address, outside: outside(party.address, event.from, event.personal) });
-  const change = event.change ?? {};
-  const changes = [
-    change.subject !== undefined && 'subject',
-    (change.start !== undefined || change.allDay !== undefined) && 'time',
-    change.where !== undefined && 'where',
-    change.teams !== undefined && 'teams',
-    (change.attendees !== undefined || change.optional !== undefined) && 'invited',
-    change.text !== undefined && 'text',
-  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
-  return {
-    what: event.what,
-    from: event.from,
-    personal: event.personal,
-    subject: event.subject,
-    start: event.start,
-    end: event.end,
-    allDay: event.allDay,
-    days: event.days,
-    zone: event.zone,
-    where: event.where,
-    teams: event.teams,
-    organizer: event.organizer && person(event.organizer),
-    attendees: event.attendees.map(person),
-    optional: event.optional.map(person),
-    removed: event.removed.map(person),
-    rooms: event.rooms.map(person),
-    text: event.text,
-    changes: event.what === 'update' ? changes : [],
-    answer: event.answer,
-    link: event.link,
-    outcome: proposal.outcome,
-    endedAt: proposal.outcomeAt,
-    problem: proposal.outcome === 'sent' ? null : proposal.result,
-    shown: event.shown,
-  };
 }
 
 async function insertProposal(
   s: Session,
-  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string; placeId?: string },
+  proposal: Pick<Proposal, 'spaceId' | 'action' | 'itemId' | 'change' | 'request' | 'reason'> & { taskId?: string; pageId?: string; includeId?: string; placeId?: string; waits?: number },
 ): Promise<Proposal> {
+  // A send whose kind goes stale sooner expires sooner; anything else waits the 7 days the database gives it.
   const [inserted] = await s.tx<Proposal[]>`
-    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, request, reason)
+    insert into proposals (space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, request, reason, expires_at)
     values (${proposal.spaceId}::uuid, ${personOf(s.principal)!}::uuid, ${proposal.action},
             ${proposal.itemId}::uuid, ${proposal.taskId ?? null}::uuid, ${proposal.pageId ?? null}::uuid, ${proposal.includeId ?? null}::uuid, ${proposal.placeId ?? null}::uuid,
-            ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason})
+            ${s.tx.json(proposal.change as postgres.JSONValue)}, ${proposal.request}, ${proposal.reason},
+            clock_timestamp() + ${proposal.waits ?? null}::integer * interval '1 millisecond')
     returning ${columns(s)}
   `;
+  madeHere.getStore()?.push(inserted.id);
   return inserted;
 }
 
@@ -2269,7 +2303,7 @@ function seen(s: Session) {
 
 function columns(s: Session) {
   return s.tx`
-    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since, answer,
+    id, space_id, private_to, action, item_id, task_id, page_id, include_id, place_id, change, agent, request, reason, outcome, outcome_at, result, draft, missing_since, answer, revised, replaced_by,
     -- A tool's service, by the person's name for it, while they can see its place.
     (select x.name from places x where x.id = proposals.place_id and proposals.action = 'run tool') as service,
     -- What an include points to, only for someone who can open it: a new one's beside the proposal, and one removed says it itself.

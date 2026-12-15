@@ -31,7 +31,8 @@
 // documents, or refuse one method for reasons of its own.
 //
 // A conversation's history is newest first, without replies, except one also
-// sent to the channel, and ends without response_metadata; its cursor names
+// sent to the channel, or, made to, pages forward from oldest, which Slack
+// doesn't document either way, and ends without response_metadata; its cursor names
 // where it goes on, a garbled one is refused, and one cut short answers an empty
 // success. Asked for the newest message up to a ts that isn't there, it gives
 // the nearest older one, and a bound with more than six digits after the second
@@ -59,6 +60,29 @@
 // person's id, as Slack's older search gives it, and a reply's hit carries its
 // thread. At most 20 a page, and after a few pages it stops, saying so. Its
 // limit is ten a minute for one person.
+//
+// Posting, with chat.postMessage, takes a form or JSON and a user token with
+// chat:write, and answers with the message it stored, which carries the
+// person's user and the app's bot_id and app_id, and thread_ts for a reply. On
+// the way in, whitespace stays, a bare link is wrapped in angle brackets, an
+// emoji becomes its :name:, a typed <@U…> becomes a mention and <!channel>
+// notifies, which it records. Empty text is no_text; over 4,000 characters it
+// stores several messages and answers with the first, without msg_too_long. A
+// reply sent with a reply's ts starts a thread under that reply. It refuses,
+// storing nothing, a conversation the person isn't in, an archived one, what a
+// workspace or a thread forbids, a message nobody can answer, and a missing
+// scope, and gives a 429 past one post a second in a channel. Its answer can be
+// lost after it stored the message, or before, as a dropped connection, an
+// HTML 503, fatal_error, or ok true without a ts. A second identical post makes a second message. An
+// app's manifest can gain a scope later; a token keeps what it had until its
+// person signs in again.
+//
+// Opening a direct message, with conversations.open and im:write, gives the
+// one two people have, or starts one, which both then list; it refuses someone
+// it doesn't know, can't show or who is deactivated. A test can have its next
+// answer give another conversation. The workspace's list of people holds
+// deactivated accounts, bots, apps' users and Slackbot too, as Slack's does,
+// Slackbot as USLACKBOT and not a bot; a test can lower how many a page holds.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -84,6 +108,11 @@ export interface Person {
   stranger?: boolean;
   /** Someone Slack won't show the person asking (user_not_visible). */
   hidden?: boolean;
+  /** A deactivated account, which users.list still lists. */
+  deleted?: boolean;
+  /** An app's user, as an app with a user of its own has. */
+  app?: boolean;
+  title?: string;
 }
 
 /** A conversation: a channel, public or private, perhaps shared with another organization, a direct message or a group conversation, and who's in it. */
@@ -140,17 +169,35 @@ export type Badly = 'not JSON' | 'not what Slack documents' | 'empty with a curs
 /** The method of Slack's search, the one Homing uses, by which tests count and refuse it, whichever it is. */
 export const searchMethod = 'assistant.search.context';
 
+/** How an answer to a post is lost: the connection dropped, an HTML 503, fatal_error, or ok true without a ts, after Slack stored the message or before. */
+export interface Lost {
+  how: 'dropped' | '503' | 'fatal_error' | 'without ts';
+  stored: boolean;
+}
+
+/** What a workspace or a thread forbids, as the post's refusal: restricted_action and its kinds. */
+export type Restriction = 'restricted_action' | 'restricted_action_read_only_channel' | 'restricted_action_thread_locked';
+
+/** The names Slack gives emoji it keeps by name, as far as tests use them. */
+const emojiNames: Record<string, string> = { '🎉': 'tada', '👍': '+1', '😀': 'grinning', '🚀': 'rocket' };
+
+/** A dropped connection, which the server answers by closing it. */
+const dropped = Symbol('dropped');
+
 /** Each method's scopes, and whether it takes JSON as well as a form. */
 const methods: Record<string, { json?: boolean }> = {
   'oauth.v2.access': {},
   'auth.test': { json: true },
   'users.info': {},
+  'users.list': {},
   'users.conversations': {},
   'conversations.info': {},
   'conversations.members': {},
   'conversations.history': { json: true },
   'conversations.replies': {},
   [searchMethod]: { json: true },
+  'chat.postMessage': { json: true },
+  'conversations.open': { json: true },
 };
 
 /** How many requests a minute each method takes for one workspace, as Slack's tiers have it, or, for a search, for one person. */
@@ -158,12 +205,15 @@ const tiers: Record<string, number> = {
   'oauth.v2.access': 600,
   'auth.test': 300,
   'users.info': 100,
+  'users.list': 20,
   'users.conversations': 50,
   'conversations.info': 50,
   'conversations.members': 100,
   'conversations.history': 50,
   'conversations.replies': 50,
   [searchMethod]: 10,
+  'chat.postMessage': 600,
+  'conversations.open': 50,
 };
 
 /** The methods whose limit is for each person rather than each workspace. */
@@ -218,8 +268,29 @@ export class SlackStandIn {
   private readonly outages = new Map<string, number>();
   /** Workspaces it answers badly, how, and for which methods. */
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
-  /** Methods it refuses for a workspace, by `<workspace> <method>`, with the error it gives. */
-  private readonly refusals = new Map<string, string>();
+  /** Methods it refuses for a workspace, by `<workspace> <method>`, with the error it gives, and whether only once. */
+  private readonly refusals = new Map<string, { error: string; once: boolean }>();
+  /** The direct messages conversations.open started, by id, in order. */
+  readonly opened: string[] = [];
+  /** A conversation the next conversations.open answers with, whoever it was asked for. */
+  openNextAs?: string;
+  /** What happens in Slack just before the next conversations.open answers, such as someone writing meanwhile. */
+  beforeNextOpen?: () => void;
+  /**
+   * Whether history asked from oldest, with no latest, pages forward from there, the messages just
+   * after it first, each page newest first, which Slack doesn't document either way.
+   */
+  historyForward = false;
+  /** The most a page of the workspace's list of people holds, which a test can lower. */
+  peoplePage = 999;
+  /** Posts it stored, in order, with who posted, where, and what they notified: mentions and @channel, @here or @everyone. */
+  readonly posted: { conversation: string; ts: string; text: string; notified: string[] }[] = [];
+  /** What a conversation, or a thread in one by `<conversation> <ts>`, forbids posting. */
+  private readonly restrictions = new Map<string, Restriction>();
+  /** The next post's answer, lost as it says. */
+  private lost?: Lost;
+  /** When each conversation last took a post, for one a second. */
+  private readonly lastPost = new Map<string, number>();
   /** Whether a GET with a body is refused, as it is from 17 February 2027. */
   refusesGetBodies = true;
   /** Who each search was made as, by their id, in order. */
@@ -240,6 +311,7 @@ export class SlackStandIn {
     this.server = createServer((req, res) => {
       void this.handle(req).then(
         ({ status, body, headers = {} }) => {
+          if (body === dropped) return res.socket?.destroy();
           if (typeof body === 'string') return res.writeHead(status, { 'content-type': 'text/html', ...headers }).end(body);
           res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers }).end(JSON.stringify(body));
         },
@@ -326,6 +398,11 @@ export class SlackStandIn {
     return this.keep({ id: `D${randomId()}`, workspace: a.workspace, sort: 'im', members: new Set([a.id, b.id]), messages: [] });
   }
 
+  /** The direct message two people have, by its id, if they have one. */
+  directBetween(a: Person, b: Person): string | undefined {
+    return [...this.conversations.values()].find((one) => one.sort === 'im' && one.members.has(a.id) && one.members.has(b.id))?.id;
+  }
+
   /** A group conversation of these people. Returns its id. */
   group(people: Person[]): string {
     const name = `mpdm-${people.map((one) => one.id.toLowerCase()).join('--')}-1`;
@@ -335,6 +412,33 @@ export class SlackStandIn {
   /** A channel is archived, which a list leaves out when asked to, after it pages. */
   archive(conversation: string) {
     this.conversations.get(conversation)!.archived = true;
+  }
+
+  /** Someone leaves a conversation. */
+  leave(conversation: string, person: Person) {
+    this.conversations.get(conversation)!.members.delete(person.id);
+  }
+
+  /** A workspace's setting or a channel's, or one thread's, forbids posting there, or allows it again without restriction. */
+  restrict(conversation: string, restriction?: Restriction, thread?: string) {
+    const key = thread ? `${conversation} ${thread}` : conversation;
+    if (restriction) this.restrictions.set(key, restriction);
+    else this.restrictions.delete(key);
+  }
+
+  /** The next post's answer is lost, after Slack stored the message or before. */
+  loseNextAnswer(lost: Lost) {
+    this.lost = lost;
+  }
+
+  /** The app's creator adds a scope to its manifest: sign-ins may ask for it from then on, and tokens keep what they had. */
+  addScope(app: App, scope: string) {
+    if (!app.scopes.includes(scope)) app.scopes.push(scope);
+  }
+
+  /** A conversation's messages as Slack keeps them, oldest first, for a test to look at. */
+  messagesIn(conversation: string): Raw[] {
+    return [...this.conversations.get(conversation)!.messages];
   }
 
   /** Someone is added to a conversation. */
@@ -436,11 +540,11 @@ export class SlackStandIn {
 
   /**
    * Slack refuses a workspace's requests to one method with this error, as a 200 with ok false, for
-   * whatever reason it has, such as one conversation saying another thing than the next; or answers
-   * them again without an error.
+   * whatever reason it has, such as one conversation saying another thing than the next, or only the
+   * next request, such as a token refused once; or answers them again without an error.
    */
-  refuse(workspace: Workspace, method: string, error?: string) {
-    if (error) this.refusals.set(`${workspace.id} ${method}`, error);
+  refuse(workspace: Workspace, method: string, error?: string, { once = false } = {}) {
+    if (error) this.refusals.set(`${workspace.id} ${method}`, { error, once });
     else this.refusals.delete(`${workspace.id} ${method}`);
   }
 
@@ -547,8 +651,21 @@ export class SlackStandIn {
     if (recent.length >= most) return { status: 429, body: { ok: false, error: 'ratelimited' }, headers: { ...headers, 'retry-after': String(Math.max(1, Math.ceil(((recent[0] ?? now) + 60_000 - now) / 1000))) } };
     this.recent.set(counted, [...recent, now]);
     const refused = this.refusals.get(key);
+    if (refused?.once) this.refusals.delete(key);
     // Rate limited with a 200, Slack says how long to wait as a 429 does.
-    if (refused) return { status: 200, body: { ok: false, error: refused }, headers: /^rate_?limited$/.test(refused) ? { ...headers, 'retry-after': '30' } : headers };
+    if (refused) return { status: 200, body: { ok: false, error: refused.error }, headers: /^rate_?limited$/.test(refused.error) ? { ...headers, 'retry-after': '30' } : headers };
+    if (method === 'chat.postMessage') {
+      // One post a second in a conversation.
+      const last = this.lastPost.get(args.channel ?? '');
+      if (last !== undefined && now - last < 1000) return { status: 429, body: { ok: false, error: 'ratelimited' }, headers: { ...headers, 'retry-after': '1' } };
+      // An answer lost before Slack stored anything stores nothing.
+      const lost = this.lost;
+      this.lost = undefined;
+      if (lost && !lost.stored) return this.lostAnswer(lost, headers);
+      const answer = this.answer(method, held, args);
+      if (answer.ok === true) this.lastPost.set(args.channel ?? '', now);
+      return lost ? this.lostAnswer(lost, headers, answer) : { status: 200, body: answer, headers };
+    }
     const answer = this.answer(method, held, args);
     const bad = this.badly.get(workspace.id);
     if (answer.ok === true && bad?.only.test(method)) {
@@ -557,10 +674,79 @@ export class SlackStandIn {
       if (bad.how === 'messages failed') {
         return { status: 200, body: { ...answer, results: { messages: [] }, warning: 'content_type_search_failed', failed_content_types: ['messages'], response_metadata: { next_cursor: '', warnings: ['content_type_search_failed'] } }, headers };
       }
-      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.conversations': 'channels', [searchMethod]: 'results' }[method];
+      const documented = { 'conversations.history': 'messages', 'conversations.replies': 'messages', 'conversations.info': 'channel', 'users.info': 'user', 'users.list': 'members', 'users.conversations': 'channels', [searchMethod]: 'results' }[method];
       if (documented) delete answer[documented];
     }
     return { status: 200, body: answer, headers };
+  }
+
+  /** An answer to a post, lost as it says. */
+  private lostAnswer(lost: Lost, headers: Record<string, string>, answer?: Record<string, unknown>): { status: number; body: unknown; headers?: Record<string, string> } {
+    if (lost.how === 'dropped') return { status: 200, body: dropped };
+    if (lost.how === '503') return { status: 503, body: '<html><body><h1>Service Unavailable</h1></body></html>' };
+    if (lost.how === 'without ts') return { status: 200, body: { ok: true, ...(answer?.channel !== undefined && { channel: answer.channel }) }, headers };
+    return { status: 200, body: { ok: false, error: 'fatal_error' }, headers };
+  }
+
+  /**
+   * chat.postMessage, as the token's person: into a conversation they're in, or a thread there, what
+   * Slack makes of the text on the way in, stored as several messages over 4,000 characters, with the
+   * app's bot_id and app_id, answered with the first.
+   */
+  private postMessage(me: Person, args: Record<string, string>): Record<string, unknown> {
+    // as_user false is refused with a user token, and nothing is posted.
+    if (args.as_user === 'false') return { ok: false, error: 'invalid_arguments', deprecated_argument: 'as_user' };
+    const kept = this.conversations.get(args.channel ?? '');
+    if (!kept || kept.workspace.id !== me.workspace.id || (kept.sort !== 'public' && !kept.members.has(me.id))) return { ok: false, error: 'channel_not_found' };
+    if (!kept.members.has(me.id)) return { ok: false, error: 'not_in_channel' };
+    if (kept.archived) return { ok: false, error: 'is_archived' };
+    const restricted = this.restrictions.get(kept.id) ?? (args.thread_ts ? this.restrictions.get(`${kept.id} ${args.thread_ts}`) : undefined);
+    if (restricted) return { ok: false, error: restricted };
+    if (args.thread_ts) {
+      const parent = this.messageIn(kept, args.thread_ts);
+      if (!parent || parent.subtype === 'channel_join' || parent.subtype === 'channel_leave') return { ok: false, error: 'cannot_reply_to_message' };
+    }
+    const text = args.text ?? '';
+    if (!text) return { ok: false, error: 'no_text' };
+    const notified = [...text.matchAll(/<(@[UW][A-Z0-9]+|!channel|!here|!everyone)(?:\|[^<>]*)?>/g)].map((match) => match[1]);
+    const stored = inbound(text);
+    const parts: string[] = [];
+    for (let at = 0; at < stored.length; at += 4_000) parts.push(stored.slice(at, at + 4_000));
+    const posts = parts.map((part) => {
+      const ts = this.post(kept.id, { user: me, text: part, thread: args.thread_ts, broadcast: args.reply_broadcast === 'true', more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING' } });
+      this.posted.push({ conversation: kept.id, ts, text: part, notified });
+      return ts;
+    });
+    const message = this.messageIn(kept, posts[0])!;
+    const { client_msg_id: _, ...shown } = message;
+    return { ok: true, channel: kept.id, ts: posts[0], message: shown };
+  }
+
+  /**
+   * conversations.open, for one other person: the direct message the two have, or a new one, by its id,
+   * or, with return_im, as a list gives it, saying who it's with.
+   */
+  private open(me: Person, args: Record<string, string>): Record<string, unknown> {
+    if (args.channel) return { ok: false, error: 'invalid_arguments' };
+    const users = (args.users ?? '').split(',').filter(Boolean);
+    if (!users.length) return { ok: false, error: 'users_list_not_supplied' };
+    if (users.length > 1) return { ok: false, error: 'invalid_arguments' };
+    const other = this.people.get(users[0]);
+    if (!other || other.workspace.id !== me.workspace.id) return { ok: false, error: 'user_not_found' };
+    if (other.id === me.id) return { ok: false, error: 'not_enough_users' };
+    if (other.hidden) return { ok: false, error: 'user_not_visible' };
+    if (other.deleted) return { ok: false, error: 'user_disabled' };
+    const meanwhile = this.beforeNextOpen;
+    this.beforeNextOpen = undefined;
+    meanwhile?.();
+    const instead = this.openNextAs && this.conversations.get(this.openNextAs);
+    this.openNextAs = undefined;
+    if (instead) return { ok: true, no_op: true, already_open: true, channel: { ...conversationOf(instead), user: [...instead.members].find((id) => id !== me.id) ?? me.id, is_open: true } };
+    const existing = [...this.conversations.values()].find((one) => one.sort === 'im' && one.members.has(me.id) && one.members.has(other.id));
+    const id = existing?.id ?? this.direct(me, other);
+    if (!existing) this.opened.push(id);
+    const channel = args.return_im === 'true' ? { ...conversationOf(this.conversations.get(id)!), user: other.id, is_open: true } : { id };
+    return { ok: true, ...(existing && { no_op: true, already_open: true }), channel };
   }
 
   /** oauth.v2.access: a code, used up, for the app it was issued for, with that app's client id and secret, and the address it was issued to. */
@@ -605,6 +791,12 @@ export class SlackStandIn {
         if (person.hidden) return { ok: false, error: 'user_not_visible' };
         return { ok: true, user: userOf(person) };
       }
+      case 'users.list': {
+        if (!has('users:read')) return missing('users:read');
+        const everyone: (Person | 'slackbot')[] = ['slackbot', ...[...this.people.values()].filter((one) => one.workspace.id === me.workspace.id && !one.hidden)];
+        const limit = String(Math.min(Number(args.limit) || 100, this.peoplePage));
+        return this.page('members', everyone, { ...args, limit }, (one) => (one === 'slackbot' ? slackbotIn(me.workspace) : userOf(one)));
+      }
       case 'users.conversations': {
         const types = (args.types ?? 'public_channel').split(',');
         for (const type of types) {
@@ -613,8 +805,14 @@ export class SlackStandIn {
           if (!has(readScope[sort])) return missing(readScope[sort]);
         }
         const mine = [...this.conversations.values()].filter((one) => one.workspace.id === me.workspace.id && one.members.has(me.id) && types.some((type) => typeOf[type as keyof typeof typeOf] === one.sort));
-        return this.page('channels', mine, args, conversationOf, (one) => !(args.exclude_archived === 'true' && one.archived));
+        // A direct message in a list says who it's with, as Slack's own examples show it.
+        const listed = (one: Kept) => ({ ...conversationOf(one), ...(one.sort === 'im' && { user: [...one.members].find((id) => id !== me.id) ?? me.id }) });
+        return this.page('channels', mine, args, listed, (one) => !(args.exclude_archived === 'true' && one.archived));
       }
+      case 'chat.postMessage':
+        return has('chat:write') ? this.postMessage(me, args) : missing('chat:write');
+      case 'conversations.open':
+        return has('im:write') ? this.open(me, args) : missing('im:write');
       case 'conversations.info':
       case 'conversations.members':
       case 'conversations.history':
@@ -626,7 +824,10 @@ export class SlackStandIn {
         const reading = method === 'conversations.history' || method === 'conversations.replies';
         const needed = reading ? historyScope[kept.sort] : readScope[kept.sort];
         if (!has(needed)) return missing(needed);
-        if (method === 'conversations.info') return { ok: true, channel: { ...conversationOf(kept), ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }) } };
+        if (method === 'conversations.info') {
+          const counted = args.include_num_members === 'true' && kept.sort !== 'im' ? { num_members: kept.members.size } : {};
+          return { ok: true, channel: { ...conversationOf(kept), ...counted, ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }) } };
+        }
         if (method === 'conversations.members') return this.page('members', [...kept.members], args, (id) => id);
         // A bound that isn't a time as Slack keeps one, to the millionth of a second at most.
         for (const bound of ['latest', 'oldest'] as const) if (args[bound] !== undefined && !/^\d+(\.\d{1,6})?$/.test(args[bound])) return { ok: false, error: `invalid_ts_${bound}` };
@@ -754,12 +955,14 @@ export class SlackStandIn {
 
   /**
    * A conversation's history: newest first, without replies, except one also sent to the channel,
-   * between oldest and latest, each left out unless inclusive, from where a cursor names. The last
+   * between oldest and latest, each left out unless inclusive, from where a cursor names; or, made to
+   * page forward from oldest, its pages from there on, each newest first. The last
    * page has no response_metadata; a cursor cut short gives an empty page; a garbled one is refused.
    */
   private history(kept: Kept, args: Record<string, string>, unlisted: boolean): Record<string, unknown> {
     const own = kept.messages.filter((message) => message.thread_ts === undefined || message.thread_ts === message.ts || message.subtype === 'thread_broadcast');
-    let listed = this.window(own, args).reverse();
+    const forward = this.historyForward && Boolean(args.oldest) && !args.latest;
+    let listed = forward ? this.window(own, args) : this.window(own, args).reverse();
     if (args.cursor) {
       const at = cursorAt(args.cursor);
       if (at === undefined) return { ok: false, error: 'invalid_cursor' };
@@ -768,6 +971,7 @@ export class SlackStandIn {
     }
     const limit = this.limited(args.limit, 100, 999, unlisted);
     const page = listed.slice(0, limit).map((message) => this.shown(kept, message));
+    if (forward) page.reverse();
     const next = listed[limit];
     return { ok: true, messages: page, has_more: next !== undefined, pin_count: 0, ...(args.latest && { latest: args.latest }), ...(next && { response_metadata: { next_cursor: cursorTo(next.ts) } }) };
   }
@@ -846,14 +1050,32 @@ export async function setUpSlack(slack: SlackStandIn, browser: Browser, space: s
 /** The user scopes of Homing's manifest. */
 const defaultManifest = [
   'channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read',
-  'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read',
+  'chat:write', 'im:write', 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read',
 ];
+
+/**
+ * What Slack makes of a post's text on the way in: whitespace as it is, a bare link wrapped in angle
+ * brackets, and an emoji as its :name:, the rest as sent.
+ */
+function inbound(text: string): string {
+  const linked = text.replace(/<[^<>]*>|(https?:\/\/[^\s<>]+)/g, (whole: string, link: string | undefined) => (link ? `<${link}>` : whole));
+  return linked.replace(/\p{Extended_Pictographic}(?:\ufe0f)?/gu, (emoji) => `:${emojiNames[emoji.replace('\ufe0f', '')] ?? 'emoji'}:`);
+}
+
+/** Slackbot as Slack lists it in a workspace's people: USLACKBOT, which Slack doesn't call a bot. */
+function slackbotIn(workspace: Workspace): Record<string, unknown> {
+  return { id: 'USLACKBOT', team_id: workspace.id, name: 'slackbot', deleted: false, real_name: 'Slackbot', is_bot: false, is_app_user: false, profile: { real_name: 'Slackbot', display_name: 'Slackbot' } };
+}
 
 /** Someone as users.info gives them: only what their profile has, and, for someone of another organization, little. */
 function userOf(person: Person): Record<string, unknown> {
   const profile = { ...(person.displayName !== undefined && { display_name: person.displayName }), ...(person.realName !== undefined && { real_name: person.realName }) };
-  if (person.stranger) return { id: person.id, team_id: `T${randomId()}`, name: person.id.toLowerCase(), real_name: person.realName ?? '', profile: { display_name: person.displayName ?? '' }, is_stranger: true };
-  return { id: person.id, team_id: person.workspace.id, name: person.id.toLowerCase(), ...(person.realName !== undefined && { real_name: person.realName }), ...(person.bot && { is_bot: true }), profile };
+  if (person.stranger) return { id: person.id, team_id: `T${randomId()}`, name: person.id.toLowerCase(), deleted: false, real_name: person.realName ?? '', profile: { display_name: person.displayName ?? '', ...(person.title !== undefined && { title: person.title }) }, is_stranger: true };
+  return {
+    id: person.id, team_id: person.workspace.id, name: person.id.toLowerCase(), deleted: person.deleted === true,
+    ...(person.realName !== undefined && { real_name: person.realName }), is_bot: person.bot === true, is_app_user: person.app === true,
+    profile: { ...profile, ...(person.title !== undefined && { title: person.title }) },
+  };
 }
 
 /** A conversation as Slack's lists and conversations.info give it, by its flags; a direct message has hardly any. */

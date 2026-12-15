@@ -208,6 +208,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
       'read and change your calendar': ['Calendars.ReadWrite'],
     },
     acting,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
     auth: {
       callback: callbackPath,
       scopes,
@@ -241,8 +242,8 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
         },
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
         signature: async (access) => ownSignature(await boxOf(access)),
+        neverRead: { takes: ['sender', 'folder'], standard },
         inOrder: {
-          standard,
           parts: partsSaid,
           list: async (access, window) => listMail(await boxOf(access), window),
           search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),

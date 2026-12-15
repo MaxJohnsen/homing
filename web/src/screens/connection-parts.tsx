@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from 'cn';
-import { Check, Copy, X } from 'lucide-react';
-import { readingMarked, readingTools } from '@/lib/service-tools';
+import { Check, Copy, Plus, X } from 'lucide-react';
 import { dateOf, focusRing, timeOf, wrapsLabel } from '@/components/screen';
 import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolData, ServiceToolsData, SignatureData, SuggestedSignature } from '@/lib/connections';
+import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolActions, SignatureData, SuggestedSignature, ConversationsToChoose } from '@/lib/connections';
 import type { SpaceData } from '@/lib/spaces';
 
 /**
@@ -17,16 +16,16 @@ import type { SpaceData } from '@/lib/spaces';
 export interface PartActions {
   /** Sends you to the service's page, such as Microsoft's, to sign in, or to sign in again for a connection of yours, or to let Homing act for you with it. */
   connect: (again?: string, act?: boolean, service?: string) => Promise<string | undefined>;
-  /** Adds a sender or a folder to what Homing never reads there, or takes one off. */
+  /** Adds a sender, a folder or a conversation to what Homing never reads there, or takes one off. */
   neverRead: (placeId: string, change: 'add' | 'remove', entry: NeverReadEntry) => Promise<string | undefined>;
+  /** The conversations you're in at a chat of yours, by name, or those whose name holds the words given, for its never-read list, or why Homing couldn't ask. */
+  conversations: (placeId: string, words?: string) => Promise<ConversationsToChoose>;
   /** A signature to suggest for a mailbox of yours, the one the emails you sent lately share, read now and never kept, or why there's none. */
   suggestSignature: (placeId: string) => Promise<SuggestedSignature | { none: NoSignature }>;
   /** Saves the signature Homing adds below what it writes in a mailbox of yours, or with none, takes it away. */
   signature: (placeId: string, saved: SavedSignature) => Promise<string | undefined>;
-  /** What one of your services can do, as its MCP server lists it now, or why Homing couldn't ask it. */
-  tools: (placeId: string) => Promise<ServiceToolsData>;
-  /** Lets tools that only read run at once, allows one that changes something, or takes them back, each as it was shown, or says why not. */
-  acceptTools: (placeId: string, tools: ServiceToolData[], runs: ServiceToolData['runs']) => Promise<string | undefined>;
+  /** What one of your services can do, and what runs there without asking you. */
+  tools: ServiceToolActions;
   /** The places of a kind one of your accounts reaches, such as its repositories, by name, each saying whether it's in this space already, and whether there are more than Homing lists at once, or why the service couldn't list them. */
   toChoose: (connectionId: string, kind: string) => Promise<{ places: PlaceToChooseData[]; cut?: boolean } | { problem: string }>;
   /** Adds one of them to this space, only for you. */
@@ -199,6 +198,48 @@ function CopySentence({ sentence, children }: { sentence: string; children?: Rea
   );
 }
 
+/** An entry of the never-read list as you see it: a sender, a folder, or a conversation by its name. */
+const entryNamed = (what: NeverReadData[number]) => ('sender' in what ? what.sender : 'folder' in what ? what.folder : (what.name ?? what.conversation));
+
+/** Only what names an entry, which taking it off sends. */
+const entryOnly = (what: NeverReadData[number]): NeverReadEntry => ('sender' in what ? { sender: what.sender } : 'folder' in what ? { folder: what.folder } : { conversation: what.conversation });
+
+/** Entries of the never-read list, each with who added it and when, and a button to take it off, which asks first. */
+function NeverReadChips({ label, entries, busy, take }: { label: string; entries: NeverReadData; busy: boolean; take?: (entry: NeverReadData[number]) => void }) {
+  return (
+    <ul className="flex flex-wrap gap-1.5" aria-label={label}>
+      {entries.map((one) => (
+        <li key={JSON.stringify(entryOnly(one))} className="flex items-center gap-0.5 rounded-2xl bg-muted py-0.5 pr-0.5 pl-2.5 text-sm">
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {entryNamed(one)}
+            {one.at && <span className="text-muted-foreground"> added by {one.by ?? 'you'}, {dateOf(one.at)}</span>}
+          </span>
+          {take && (
+            <Button variant="ghost" size="icon-xs" aria-label={`Take ${entryNamed(one)} off the list`} className="text-muted-foreground" disabled={busy} onClick={() => take(one)}>
+              <X />
+            </Button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Asks, in place, before an entry comes off the never-read list, saying what Homing then reads again. */
+function TakingOff({ entry, again, busy, keep, takeOff }: { entry: NeverReadData[number]; again: string; busy: boolean; keep: () => void; takeOff: () => void }) {
+  return (
+    <div role="alertdialog" aria-label={`Take ${entryNamed(entry)} off the list?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
+      <p>
+        <span className="font-semibold">Take {entryNamed(entry)} off the list?</span> {again}, when your assistant asks for it.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={keep}>Keep it</Button>
+        <Button variant="destructive" size="sm" disabled={busy} onClick={takeOff}>Take it off</Button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * What Homing never reads in a mailbox, for anyone: senders and folders, each with who added it and
  * when, beside those it starts with, and each of which you can take off, which asks first, and a
@@ -206,7 +247,7 @@ function CopySentence({ sentence, children }: { sentence: string; children?: Rea
  */
 export function NeverRead({ place, list, change }: { place: PlaceData; list: NeverReadData; change?: PartActions['neverRead'] }) {
   const [entry, setEntry] = useState('');
-  const [taking, setTaking] = useState<NeverReadEntry>();
+  const [taking, setTaking] = useState<NeverReadData[number]>();
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
   const run = async (how: 'add' | 'remove', what: NeverReadEntry) => {
@@ -220,21 +261,6 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
       if (how === 'add') setEntry('');
     }
   };
-  const named = (what: NeverReadEntry) => ('sender' in what ? what.sender : what.folder);
-  const chips = (entries: NeverReadData) =>
-    entries.map((one) => (
-      <li key={'sender' in one ? `sender ${one.sender}` : `folder ${one.folder}`} className="flex items-center gap-0.5 rounded-2xl bg-muted py-0.5 pr-0.5 pl-2.5 text-sm">
-        <span className="min-w-0 [overflow-wrap:anywhere]">
-          {named(one)}
-          {one.at && <span className="text-muted-foreground"> added by {one.by ?? 'you'}, {dateOf(one.at)}</span>}
-        </span>
-        {change && (
-          <Button variant="ghost" size="icon-xs" aria-label={`Take ${named(one)} off the list`} className="text-muted-foreground" disabled={busy} onClick={() => setTaking('sender' in one ? { sender: one.sender } : { folder: one.folder })}>
-            <X />
-          </Button>
-        )}
-      </li>
-    ));
   const folders = list.filter((one) => 'folder' in one);
   const senders = list.filter((one) => 'sender' in one);
   const id = `never-read-${place.id}`;
@@ -246,21 +272,18 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
         {([['Folders', folders], ['Senders', senders]] as const).map(([label, entries]) => (
           <div key={label} className="flex flex-col flex-wrap items-start gap-2">
             <span className="text-muted-foreground">{label}</span>
-            {entries.length ? <ul className="flex flex-wrap gap-1.5" aria-label={label}>{chips(entries)}</ul> : <span>none</span>}
+            {entries.length ? <NeverReadChips label={label} entries={entries} busy={busy} take={change && setTaking} /> : <span>none</span>}
           </div>
         ))}
       </div>
       {taking && change && (
-        <div role="alertdialog" aria-label={`Take ${named(taking)} off the list?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
-          <p>
-            <span className="font-semibold">Take {named(taking)} off the list?</span>{' '}
-            {'sender' in taking ? 'Homing then reads mail from and to it again' : 'Homing then reads mail in it again'}, when your assistant asks for it.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setTaking(undefined)}>Keep it</Button>
-            <Button variant="destructive" size="sm" disabled={busy} onClick={() => run('remove', taking)}>Take it off</Button>
-          </div>
-        </div>
+        <TakingOff
+          entry={taking}
+          again={'sender' in taking ? 'Homing then reads mail from and to it again' : 'Homing then reads mail in it again'}
+          busy={busy}
+          keep={() => setTaking(undefined)}
+          takeOff={() => run('remove', entryOnly(taking))}
+        />
       )}
       {change && (
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -276,6 +299,162 @@ export function NeverRead({ place, list, change }: { place: PlaceData; list: Nev
     </div>
   );
 }
+
+/**
+ * What Homing never reads in a chat, for anyone: conversations, each by its name with who added it
+ * and when, and each of which you can take off, which asks first. Add a conversation asks the chat
+ * for those you're in and lists them by name, those on the list already marked, with a search by name
+ * once there are many, or when Homing couldn't list them all, which asks the chat again for those
+ * whose name holds the words. Your assistant can add to it; only you take something off.
+ */
+export function NeverReadChat({ place, account, list, actions }: { place: PlaceData; account: ConnectionData; list: NeverReadData; actions?: Pick<PartActions, 'neverRead' | 'conversations'> }) {
+  type Choices = Extract<ConversationsToChoose, { conversations: unknown }>;
+  const [taking, setTaking] = useState<NeverReadData[number]>();
+  const [problem, setProblem] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [choices, setChoices] = useState<Choices>();
+  const [asking, setAsking] = useState(false);
+  const [askProblem, setAskProblem] = useState<string>();
+  const [search, setSearch] = useState('');
+  // What the chat answered for the words searched last, and whether it's still being asked.
+  const [found, setFound] = useState<Choices & { words: string }>();
+  const [searchProblem, setSearchProblem] = useState<string>();
+  const [shown, setShown] = useState(choicesShown);
+  const [added, setAdded] = useState<string>();
+  const opened = useRef<HTMLDivElement>(null);
+  const change = actions?.neverRead;
+  const problemSaid = (answer: { problem: 'sign in' | 'unreachable' }) =>
+    answer.problem === 'sign in' ? `${account.vendor} needs you to sign in again before Homing can list your conversations.` : `Homing couldn’t reach ${account.vendor} just now. Try again in a moment.`;
+  const marked = (conversation: string, listed: boolean) => {
+    const mark = <T extends Choices>(now: T | undefined) => now && { ...now, conversations: now.conversations.map((one) => (one.conversation === conversation ? { ...one, listed } : one)) };
+    setChoices(mark);
+    setFound(mark);
+  };
+  const takeOff = async (what: NeverReadData[number]) => {
+    if (!change) return;
+    setBusy(true);
+    const answer = await change(place.id, 'remove', entryOnly(what));
+    setBusy(false);
+    setProblem(answer);
+    if (answer) return;
+    setTaking(undefined);
+    if ('conversation' in what) marked(what.conversation, false);
+  };
+  const look = async () => {
+    if (!actions) return;
+    setAsking(true);
+    setAskProblem(undefined);
+    const answer = await actions.conversations(place.id);
+    setAsking(false);
+    if ('problem' in answer) return setAskProblem(problemSaid(answer));
+    setChoices(answer);
+    requestAnimationFrame(() => opened.current?.focus());
+  };
+  // A moment after you stop typing, the chat is asked for the conversations whose name holds the words.
+  const words = search.trim();
+  useEffect(() => {
+    if (!words || !actions) return;
+    let current = true;
+    const asked = setTimeout(async () => {
+      const answer = await actions.conversations(place.id, words);
+      if (!current) return;
+      if ('problem' in answer) return setSearchProblem(problemSaid(answer));
+      setSearchProblem(undefined);
+      setFound({ ...answer, words });
+    }, searchAfter);
+    return () => {
+      current = false;
+      clearTimeout(asked);
+    };
+  }, [words]);
+  const add = async (one: { conversation: string; name: string }) => {
+    if (!change) return;
+    setBusy(true);
+    const answer = await change(place.id, 'add', { conversation: one.conversation });
+    setBusy(false);
+    setProblem(answer);
+    if (answer) return;
+    marked(one.conversation, true);
+    setAdded(one.name);
+  };
+  // Until the chat answers for the words, those already listed whose name holds them.
+  const answered = words && found?.words === words ? found : undefined;
+  const lower = words.toLowerCase();
+  const matching = answered?.conversations ?? choices?.conversations.filter((one) => one.name.toLowerCase().includes(lower)) ?? [];
+  const searching = Boolean(words) && !answered && !searchProblem;
+  const cut = (answered ?? choices)?.cut;
+  const id = `never-read-${place.id}`;
+  const usable = account.status === 'connected';
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">
+        Homing doesn’t read messages in these conversations, for anyone, nor what a message elsewhere shares from them. Your assistant can add to the list; only you can take something off.
+      </p>
+      <div className="flex flex-col flex-wrap items-start gap-2 text-sm">
+        <span className="text-muted-foreground">Conversations</span>
+        {list.length ? <NeverReadChips label="Conversations" entries={list} busy={busy} take={change && setTaking} /> : <span>none</span>}
+      </div>
+      {taking && change && <TakingOff entry={taking} again="Homing then reads messages in it again" busy={busy} keep={() => setTaking(undefined)} takeOff={() => takeOff(taking)} />}
+      {problem && <FieldError>{problem}</FieldError>}
+      {usable && actions && !choices && !askProblem && (
+        <Button variant="outline" size="sm" className="self-start" disabled={asking} onClick={look}>Add a conversation</Button>
+      )}
+      {asking && <p role="status" className="text-sm text-muted-foreground">Asking {account.vendor} for the conversations you’re in…</p>}
+      {askProblem && !asking && (
+        <div className="flex flex-col items-start gap-2">
+          <FieldError>{askProblem}</FieldError>
+          <Button variant="outline" size="sm" onClick={look}>Try again</Button>
+        </div>
+      )}
+      {choices && !asking && (
+        <div ref={opened} tabIndex={-1} aria-label="The conversations you’re in" className="flex flex-col gap-2 rounded-sm outline-none">
+          <p className="text-sm text-muted-foreground">{choices.conversations.length || choices.cut ? `The conversations you’re in on ${account.vendor}:` : `You’re in no conversations on ${account.vendor} that Homing could list.`}</p>
+          {cut && (
+            <p className="text-sm text-pretty text-muted-foreground">
+              Homing couldn’t list every conversation you’re in: there are more than it lists at once, or it couldn’t name them all just now. Search by name to find yours. Your assistant can always add one by the reference of a message in it.
+            </p>
+          )}
+          {(choices.conversations.length > filterFrom || choices.cut) && (
+            <>
+              <label htmlFor={`${id}-search`} className="sr-only">Search the conversations you’re in by name</label>
+              <Input id={`${id}-search`} type="search" value={search} onChange={(event) => { setSearch(event.target.value); setShown(choicesShown); }} placeholder="Search by name" />
+            </>
+          )}
+          <p role="status" className="text-sm text-muted-foreground empty:hidden">{searching ? `Asking ${account.vendor} for those with “${words}” in their name…` : ''}</p>
+          {searchProblem && words && <FieldError>{searchProblem}</FieldError>}
+          {words && matching.length === 0 && !searching ? (
+            <p className="text-sm">None you’re in has “{words}” in its name.</p>
+          ) : (
+            <ul className="flex flex-col gap-1.5">
+              {matching.slice(0, shown).map((one) => (
+                <li key={one.conversation} className="flex min-h-8 items-center gap-3 rounded-lg bg-muted py-1 pr-1 pl-3">
+                  <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{one.name}</span>
+                  {one.listed ? (
+                    <span className="flex items-center gap-1 pr-2 text-sm text-muted-foreground">
+                      <Check aria-hidden="true" className="size-4" />On the list
+                    </span>
+                  ) : (
+                    <Button variant="outline" size="sm" aria-label={`Add ${one.name} to the list`} disabled={busy} onClick={() => add(one)}>Add</Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {matching.length > shown && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <p className="text-sm text-muted-foreground">Showing 1–{shown} of {matching.length.toLocaleString('en-US')} conversations.</p>
+              <Button variant="outline" size="sm" onClick={() => setShown(shown + choicesShown)}>Show {Math.min(choicesShown, matching.length - shown)} more</Button>
+            </div>
+          )}
+          <p role="status" className="sr-only">{added && `${added} is on the list. Homing doesn’t read it any more.`}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** How long after you stop typing a search asks the chat, in milliseconds. */
+const searchAfter = 300;
 
 /**
  * A signature as it shows in your emails: its HTML, its images shown from what Homing keeps, or its
@@ -453,169 +632,30 @@ const doneSaid: Record<string, string> = {
   'calendar.respond': 'answered an invitation',
 };
 
-/** How many tools of each kind a service shows before Show all. */
-const toolsAtFirst = 5;
-
-/** "1 runs", "3 run": how many tools do something, as the tools' parts say it. */
-const runCount = (n: number) => `${n} ${n === 1 ? 'runs' : 'run'}`;
+/** How many of what Homing did lately show before Show all. */
+const doneAtFirst = 5;
 
 /**
- * What a service can do, as its MCP server lists it now, asked when the part shows: its tools that
- * only read, as the server marks them, and those that change something, each with the start of what
- * the server says it does, quoted, and how it stands. You let one that only reads run at once, or all
- * those waiting in one go, and always allow one that changes something, one at a time, which asks
- * first, since it then runs without asking you. Any other asks you first, in the conversation. A tool
- * the server changed since waits again until you take it as it is now. The service goes by its name,
- * or as "its server" for one connected by its address.
+ * What Homing did in a place for you lately, newest first, in three columns: who it was for and what,
+ * when, and where it opens in the service's own app. What you approved sending says it was sent, and
+ * a draft that wasn't sent, that Homing moved it to Deleted Items. It shows five, then all it keeps on
+ * request. On a phone, when and the link go under the sentence.
  */
-export function ServiceTools({ place, service, actions }: { place: PlaceData; service: string | null; actions: PartActions }) {
-  const [shown, setShown] = useState<ServiceToolsData>();
-  const [allowing, setAllowing] = useState<ServiceToolData>();
-  const [all, setAll] = useState<Record<string, boolean>>({});
-  const [problem, setProblem] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const look = async () => {
-    setShown(undefined);
-    setShown(await actions.tools(place.id));
-  };
-  useEffect(() => {
-    let current = true;
-    void actions.tools(place.id).then((found) => current && setShown(found));
-    return () => {
-      current = false;
-    };
-  }, [actions, place.id]);
-  const take = async (tools: ServiceToolData[], runs: ServiceToolData['runs']) => {
-    setBusy(true);
-    const answer = await actions.acceptTools(place.id, tools, runs);
-    setProblem(answer);
-    if (!answer) {
-      setAllowing(undefined);
-      setShown(await actions.tools(place.id));
-    }
-    setBusy(false);
-  };
-  const id = `tools-${place.id}`;
-  const Named = service ?? 'Its server';
-  const named = service ?? 'its server';
-  const tools = shown && 'tools' in shown ? shown.tools : [];
-  const { reads, waiting, running } = readingTools(tools);
-  const changing = tools.filter((tool) => !tool.onlyReads);
-  const allowed = changing.filter((tool) => tool.runs !== null);
-  const row = (tool: ServiceToolData) => {
-    const runs = tool.runs !== null;
-    // Changed since you took it as it's marked now: let it run again, or allow it again. One that lost its mark since you let it run is Always allow, which asks first.
-    const again = tool.changed && tool.accepted === (tool.onlyReads ? 'reads' : 'changes');
-    const action = runs ? 'Take back' : tool.onlyReads ? `Run at once${again ? ' again' : ''}` : again ? 'Allow again' : 'Always allow';
-    return (
-      <li key={tool.name} className="flex flex-col gap-2 rounded-xl bg-card py-2.5 pr-2.5 pl-3.5">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
-          <div className="flex min-w-0 basis-full flex-col sm:basis-auto sm:flex-1">
-            <span className="text-base font-semibold [overflow-wrap:anywhere]">{tool.name}</span>
-            {tool.said && <span className="truncate text-sm text-muted-foreground" title={tool.said}>“{tool.said}”</span>}
-            {tool.changed && (
-              <span className="text-sm text-pretty text-destructive">
-                {Named} changed this tool since you {tool.accepted === 'changes' ? 'allowed it' : 'let it run at once'}, so it asks you first again.
-              </span>
-            )}
-          </div>
-          <span className={cn('text-sm whitespace-nowrap', !runs && 'text-muted-foreground')}>
-            {runs ? (tool.onlyReads ? 'Runs at once' : 'Runs without asking you') : 'Asks you first'}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            className="ml-auto shrink-0"
-            disabled={busy}
-            aria-label={`${action} ${tool.name}`}
-            onClick={() => (runs ? take([tool], null) : tool.onlyReads ? take([tool], 'reads') : setAllowing(tool))}
+export function DoneLately({ place, done, all: opened = false }: { place: PlaceData; done: DoneData[]; all?: boolean }) {
+  const [all, setAll] = useState(opened);
+  const next = useRef<HTMLLIElement>(null);
+  const shown = all ? done : done.slice(0, doneAtFirst);
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <ul className="grid w-full grid-cols-[minmax(0,1fr)_auto_auto] gap-x-5 text-base">
+        {shown.map((one, index) => (
+          <li
+            key={index}
+            ref={index === doneAtFirst ? next : undefined}
+            tabIndex={index === doneAtFirst ? -1 : undefined}
+            className="col-span-3 grid grid-cols-subgrid items-baseline py-2 outline-none max-md:flex max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-0.5"
           >
-            {action}
-          </Button>
-        </div>
-        {allowing?.name === tool.name && (
-          <div role="alertdialog" aria-label={`Let ${tool.name} run without asking you?`} className="flex flex-col gap-2 rounded-lg bg-muted p-3 text-sm">
-            <p className="text-pretty">
-              <span className="font-semibold">Let {tool.name} run without asking you?</span>{' '}
-              It changes something {service ? `in ${service}` : 'there'}. Your assistant can then run it whenever it decides to, as the server lists it now, and Homing won’t ask you first or be able to undo it.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" disabled={busy} autoFocus onClick={() => setAllowing(undefined)}>Keep asking</Button>
-              <Button variant="destructive" size="sm" disabled={busy} onClick={() => take([tool], 'changes')}>Allow it</Button>
-            </div>
-          </div>
-        )}
-      </li>
-    );
-  };
-  const group = (key: string, title: string, said: string, list: ServiceToolData[], controls?: ReactNode) => {
-    if (list.length === 0) return null;
-    const listed = all[key] ? list : list.slice(0, toolsAtFirst);
-    return (
-      <div role="group" aria-labelledby={`${id}-${key}`} className="flex flex-col gap-3 rounded-[14px] bg-muted p-3 sm:p-4">
-        <div className="flex flex-col items-start gap-2">
-          <div className="flex flex-col text-sm">
-            <span id={`${id}-${key}`} className="text-base font-semibold">{title}, {list.length}</span>
-            <span className="text-pretty text-muted-foreground">{said}</span>
-          </div>
-          {controls}
-        </div>
-        <ul className="flex flex-col gap-1.5">{listed.map(row)}</ul>
-        {listed.length < list.length && (
-          <Button variant="ghost" size="sm" className="-ml-3 self-start text-primary-ink" onClick={() => setAll({ ...all, [key]: true })}>Show all {list.length}</Button>
-        )}
-      </div>
-    );
-  };
-  return (
-    <div className="flex flex-col gap-4">
-      {!shown ? (
-        <p role="status" className="text-sm text-muted-foreground">Asking {named} what it can do…</p>
-      ) : 'problem' in shown ? (
-        <div className="flex flex-col items-start gap-2">
-          <p className="text-sm">
-            {shown.problem === 'sign in'
-              ? 'Homing needs you to sign in to it again before it can ask.'
-              : shown.problem === 'busy'
-                ? `Homing asked your services as often as it does in an hour. Try again in ${shown.minutes} ${shown.minutes === 1 ? 'minute' : 'minutes'}.`
-                : 'Homing couldn’t reach its server just now.'}
-          </p>
-          {shown.problem === 'unreachable' && <Button variant="outline" size="sm" onClick={look}>Try again</Button>}
-        </div>
-      ) : tools.length === 0 && !shown.leftOut ? (
-        <p className="text-sm">{Named} lists no tools.</p>
-      ) : (
-        <>
-          <p className="max-w-[65ch] text-base text-pretty">
-            {Named} lists {tools.length === 1 ? '1 tool' : `${tools.length} tools`}, in its own words. Your assistant runs one at once only if you let it, and only while {named} lists it as it is now. Any other reaches you in the conversation first, where you run it once, always allow it or decline.
-          </p>
-          {group('reads', 'Only read', `${Named} marks ${readingMarked(reads.length, tools.length)} as only reading, which is its word for them.${running.length ? ` ${runCount(running.length)} at once.` : ''}`, reads, (waiting.length > 1 || running.length > 1) && (
-            <div className="flex flex-wrap gap-2">
-              {waiting.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(waiting, 'reads')}>{waiting.length < reads.length ? `Let the other ${waiting.length} run at once` : waiting.length === 2 ? 'Let both run at once' : `Let all ${waiting.length} run at once`}</Button>}
-              {running.length > 1 && <Button variant="outline" size="sm" disabled={busy} onClick={() => take(running, null)}>Take back all</Button>}
-            </div>
-          ))}
-          {group('changes', 'Change something', `These change something ${service ? `in ${service}` : 'there'}, or ${named} doesn’t say they only read.${allowed.length ? ` ${runCount(allowed.length)} without asking you.` : ''}`, changing)}
-          {shown.leftOut > 0 && <p className="text-sm text-muted-foreground">It lists {shown.leftOut} more that Homing leaves out, since their names, inputs or descriptions aren’t ones Homing takes, or two tools share a name.</p>}
-        </>
-      )}
-      {problem && <FieldError>{problem}</FieldError>}
-    </div>
-  );
-}
-
-/**
- * What Homing did in a place for you lately, newest first: who it was for and what, when, and where
- * it opens in the service's own app. What you approved sending says it was sent, and a draft that
- * wasn't sent, that Homing moved it to Deleted Items.
- */
-export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[] }) {
-  return (
-    <div className="flex flex-col gap-2">
-      <ul className="flex flex-col gap-3 text-base">
-        {done.map((one, index) => (
-          <li key={index} className="flex flex-col gap-x-2 sm:flex-row sm:items-baseline sm:justify-between sm:gap-x-6">
-            <span>
+            <span className="text-pretty max-md:basis-full">
               {one.operation === 'send'
                 ? place.kind === 'calendar'
                   ? `Sent what ${one.agent ?? 'your assistant'} prepared, once you approved it`
@@ -623,16 +663,26 @@ export function DoneLately({ place, done }: { place: PlaceData; done: DoneData[]
                 : one.operation === 'discard'
                   ? `Moved a draft ${one.agent ?? 'your assistant'} wrote to Deleted Items, as it wasn’t sent`
                   : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
-              <span className="text-muted-foreground">, {dateOf(one.at)} at {timeOf(one.at)}</span>
             </span>
-            {one.link && (
-              <a href={one.link} target="_blank" rel="noreferrer" className={cn('w-fit shrink-0 rounded-sm text-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-                Open in Outlook
-              </a>
-            )}
+            <span className="text-sm whitespace-nowrap text-muted-foreground">{dateOf(one.at)} at {timeOf(one.at)}</span>
+            <span>
+              {one.link && (
+                <a href={one.link} target="_blank" rel="noreferrer" className={cn('rounded-sm text-sm font-semibold whitespace-nowrap text-primary-ink hover:underline', focusRing)}>
+                  Open in Outlook
+                </a>
+              )}
+            </span>
           </li>
         ))}
       </ul>
+      {shown.length < done.length && (
+        <button type="button" className={cn(inlineLink, 'text-sm')} onClick={() => {
+          setAll(true);
+          requestAnimationFrame(() => next.current?.focus());
+        }}>
+          Show all {done.length}
+        </button>
+      )}
     </div>
   );
 }
@@ -646,8 +696,9 @@ const filterFrom = 10;
  * the space's group on the account's page: what it reaches now, by name, on request, with those already
  * there marked, a filter when the list is long, and where on the service's own page you let Homing
  * reach more (trip). One the service stopped letting Homing into asks you to sign in again first.
+ * Whatever goes beside Add, such as Remove from the space, follows the list while it's open.
  */
-export function ChooseFrom({ space, account, kind, open, requested, trip, actions }: {
+export function ChooseFrom({ space, account, kind, open, requested, trip, actions, beside }: {
   space: Pick<SpaceData, 'id' | 'name' | 'personal'>;
   account: ConnectionData;
   kind: ConnectorData['chosen'][number];
@@ -655,6 +706,7 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
   requested: boolean;
   trip?: string;
   actions?: PartActions;
+  beside?: ReactNode;
 }) {
   const here = space.personal ? 'your personal space' : space.name;
   const [list, setList] = useState<PlaceToChooseData[]>();
@@ -714,10 +766,14 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
       {cut ? `let Homing into fewer ${kind.places} on ${account.vendor}` : list?.length ? `Let Homing into more ${kind.places} on ${account.vendor}` : `Let Homing into ${kind.places} on ${account.vendor}`}
     </a>
   );
+  const adds = usable && !list && !problem && actions;
   return (
     <div className="flex flex-col gap-3">
-      {usable && !list && !problem && actions && (
-        <Button variant="outline" size="sm" className="self-start" disabled={asking} onClick={() => look(true)}>Add {kind.places}</Button>
+      {adds && (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+          <Button variant="outline" size="sm" disabled={asking} onClick={() => look(true)}><Plus data-icon="inline-start" />Add {kind.places}</Button>
+          {beside}
+        </div>
       )}
       {!usable && (
         <div className="flex flex-col items-start gap-2">
@@ -762,9 +818,9 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
           ) : (
             <ul className="flex flex-col gap-1.5">
               {matching.slice(0, shown).map((place) => (
-                <li key={place.resource} className="flex flex-col gap-1 rounded-lg bg-card py-1 pr-1 pl-3">
+                <li key={place.resource} className="flex flex-col gap-1 rounded-xl bg-card py-1.5 pr-1.5 pl-3.5">
                   <div className="flex min-h-8 items-center gap-3">
-                    <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{place.name}</span>
+                    <span className="min-w-0 flex-1 text-base [overflow-wrap:anywhere]">{place.name}</span>
                     {place.added ? (
                       <span className="flex items-center gap-1 pr-2 text-sm text-muted-foreground">
                         <Check aria-hidden="true" className="size-4" />Added
@@ -788,6 +844,7 @@ export function ChooseFrom({ space, account, kind, open, requested, trip, action
           <p role="status" className="sr-only">{added && `${added} is added to ${here}, only for you.`}</p>
         </div>
       )}
+      {!adds && beside}
     </div>
   );
 }

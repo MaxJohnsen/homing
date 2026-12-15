@@ -208,6 +208,9 @@ describe('what others get waits for Ana', () => {
     assert.ok(!proposed.failed, proposed.text);
     assert.ok(proposed.text.includes(`: Send an invitation from ${account.address} to <${someone}>, <cara@acme.test>, for "Workshop planning", 2027-01-12 09:00 to 10:00 (its own time zone: "Europe/Oslo"). Nothing has been sent, and nothing in the calendar changed.`), proposed.text);
     const id = proposalIn(proposed.text)!;
+    // It waits the 7 days any proposal waits, not a message's day.
+    const [{ waits }] = await admin<{ waits: string }[]>`select (expires_at - created_at)::text as waits from proposals where id = ${id}`;
+    assert.match(waits, /^7 days/);
     assert.equal(microsoft.asked.eventChanges, changes, 'nothing was asked of Microsoft');
     assert.deepEqual(microsoft.events(account), []);
     assert.deepEqual(microsoft.deliveredTo(someone), []);

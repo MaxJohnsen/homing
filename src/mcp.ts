@@ -1,10 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { RESOURCE_MIME_TYPE, RESOURCE_URI_META_KEY, registerAppResource } from '@modelcontextprotocol/ext-apps/server';
-import { McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
+import { inputRequired, inputResponse, isInputRequiredResult, McpServer, type CallToolResult, type InputRequiredResult, type ServerContext } from '@modelcontextprotocol/server';
 import { SkillsExtension, skillEntry, type SkillSource } from '@modelcontextprotocol/server/ext/skills';
 import postgres from 'postgres';
 import * as z from 'zod';
 import { answering, askedLive, cutShort, fieldsOf, holds, noteSpace, refusedAs, shapeOf, wentWrong, type Refusal, type Section, type Shape } from './calls.ts';
+import { digest, formOf, questionOf, shownOf, type QuestionState } from './asking.ts';
 import { AccessDenied, personOf, withPrincipal, type Session, type Sql } from './db.ts';
 import { includesIn, IncludeRefused, rulesFor, type Rule, type RuleKind } from './guidance.ts';
 import {
@@ -56,7 +57,7 @@ import {
 import { modelProcessingOf, setModelProcessing } from './model.ts';
 import { moveOf, moveSpace, spaceMoved, type Move, type MoveEffects, type MovedRule, type MovedSkill } from './move-space.ts';
 import { afterDecision, type Notifier } from './notify.ts';
-import { cantSend, decide, NotSuggested, openProposals, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
+import { cantSend, decide, madeHere, NotSuggested, openProposals, outgoingOf, proposalData, proposeInclude, proposeMemberChange, proposePageArchive, proposePlan, proposePublish, proposeRule, proposeRun, proposeTaskShare, proposeSpaceShare, proposeMove, proposeSend, readProposal, sendsOfDrafts, withdraw, endedLately, searchProposals, sinceOf, suggestArchive, requestsIn, suggestSpace, Undecidable, waitingFor, type PlanStep, type Proposal, type ProposalView, type Waiting } from './proposals.ts';
 import { homingSkill, learningSkill, offeredSkill, offeredSkills, organizingSkill, skillsFor, skillsMatching, type SkillFolder } from './skills.ts';
 import { accountFinder, isEmail, ownTimeZone, type FindAccount } from './people.ts';
 import { addTask, changeTask, countTasksBesides, ownTask, readTask, searchTasks, TaskRefused, tasksDue, tasksIn, tasksWaiting, type Task } from './tasks.ts';
@@ -64,15 +65,19 @@ import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, plac
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { catalog, entryOf } from './catalog.ts';
-import { calendar, eventHas, reachesOthers, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
-import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, Sent, Tool, Value, Waits, Words } from './connectors.ts';
+import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
+import { recipientLine } from './framing.ts';
+import { chat, goesTo, messageGoes, messageSince, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
+import type { ToSend } from './slack.ts';
 import { argumentsMost, callTime, canonical, shownAddress } from './service.ts';
-import { endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
-import { fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Stands, type Unlisted } from './reading.ts';
+import { emailSorts, endsWithSignature, endsWithStartOf, mailbox, outside, plainAddress, quotesEarlier, signed, takesAlong, type Compose, type Composed, type Destination, type Marks, type OutgoingMail } from './mail.ts';
+import { changeNeverRead, fitted, inShare, linesAtMost, linesUsually, listStretch, neverReadFor, newestFirst, settling, type Conversation, type Fitted, type Listing, type Stands, type Unlisted } from './reading.ts';
 import {
   byDays as listsByDays,
   connectorOf,
   entryName,
+  conversationsFor,
   fileFor,
   fromTheStart,
   keepSource,
@@ -108,6 +113,7 @@ import {
   catalogFor,
   changedSince,
   runsAtOnce,
+  toolsWith,
   toolSaid,
   type Between,
   type Busy,
@@ -120,7 +126,7 @@ import {
   type WaitingIn,
 } from './places.ts';
 import { approveRun, settleRun } from './running.ts';
-import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, discardWait, lookAtSend, lookAtSends, settleSend, TextRefused } from './sending.ts';
 import { signatureOf } from './signatures.ts';
 import { answerZone, canonicalZone, isZone, midnightIn, telling, tellIn, timesSaid, wallTime, when, type Zone } from './times.ts';
 import {
@@ -379,6 +385,12 @@ const neverReadInput = z.strictObject({
   folder: text().max(200).optional().describe('A folder by its name, with the folders in it'),
 }).describe('For mailbox.never_read: adds a sender or a folder to a mailbox’s never-read list, only when the user says so');
 
+const chatNeverReadInput = z.strictObject({
+  chat: text().max(320).optional().describe("Only with channel: the chat's address, as `context` gives it. Leave it out when the user has one"),
+  message: text().max(400).optional().describe('The reference of a message in the conversation, as `read` gives it'),
+  channel: text().max(200).optional().describe("A channel's name, such as acme-hr"),
+}).describe('For chat.never_read: adds a conversation to a chat’s never-read list, by a message’s reference in it or a channel’s name, only when the user says so');
+
 /** The most days a search covers at once. */
 const daysAtMost = 62;
 
@@ -510,18 +522,30 @@ const documentKeepInput = z.strictObject({
   replaces: text().optional().describe("A document of the user's this is a newer version of, such as source:…"),
 }).describe("For document.keep: keeps a text attachment of an email in the user's mailbox whole, as a document. Homing fetches it itself; it never goes through you");
 
+const messageSendInput = z.strictObject({
+  chat: text().max(320).optional().describe("The chat's address, as `context` gives it, such as acme.slack.com. Leave it out when the user has one, or when to is a message's reference"),
+  to: text().max(500).describe(
+    "Where it goes: a message's reference, as `read` gives it, to answer that message, in its thread in a channel; a channel the user is in, by its name exactly as the chat shows it, to post there outside any thread; " +
+      'or someone, by the name the chat shows for them or their full name, in any case, to write to them in a direct message, which sending it starts if they have none. Put # before a channel or @ before a person when both have the name',
+  ),
+  // Never trimmed: what the user approves is exactly what goes.
+  text: z.string().max(50_000).describe(
+    "What it says, as plain text, exactly as it goes, at most 4,000 characters. It mentions nobody: write names as plain text. The chat's own marks, such as *bold*, show as the chat shows them",
+  ),
+}).describe("For message.send: a message as the user, in a channel, to someone or in answer to a message. Only the user sends it, on a card, never you, and they may change its text first. To change one that waits for the user, write it again for the same place, which replaces it");
+
 const serviceRunInput = z.strictObject({
   tool: text().describe('The tool, by its reference, such as service:…:<name>, as `read` of the service gives it'),
   input: z.record(z.string(), z.unknown()).describe(`The tool's arguments, as \`read\` of the tool gives its input, at most ${argumentsMost.toLocaleString('en-US')} characters as JSON`),
 }).describe(
-  "For service.run: runs a tool in the user's service, as the user. One they let run at once runs now, and its answer comes as `read` with input gives it. " +
+  "For service.run: runs a tool in the user's service, as the user. One they allowed runs now, without asking them, and its answer comes as `read` with input gives it. " +
     'Any other waits for them to run exactly that call or not, on a card',
 );
 
 /** What `act` offers. */
 const actions = [
   'guidance.propose', 'space.create', 'space.suggest', 'space.rename', 'members.change', 'knowledge.publish', 'task.share', 'space.archive', 'page.archive', 'page.move', 'space.share', 'space.move', 'space.export', 'space.model_off', 'proposal.withdraw', 'plan.propose',
-  'mailbox.list', 'mailbox.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark',
+  'mailbox.list', 'mailbox.never_read', 'chat.never_read', 'mail.send', 'mail.reply', 'mail.forward', 'mail.move', 'mail.mark', 'message.send',
   'calendar.free', 'calendar.create', 'calendar.update', 'calendar.cancel', 'calendar.respond', 'service.run', 'document.add', 'document.keep',
 ] as const;
 
@@ -545,11 +569,13 @@ const actionInputs: Record<(typeof actions)[number], z.ZodType> = {
   'plan.propose': planInput,
   'mailbox.list': mailboxListInput,
   'mailbox.never_read': neverReadInput,
+  'chat.never_read': chatNeverReadInput,
   'mail.send': mailSendInput,
   'mail.reply': mailReplyInput,
   'mail.forward': mailForwardInput,
   'mail.move': mailMoveInput,
   'mail.mark': mailMarkInput,
+  'message.send': messageSendInput,
   'calendar.free': calendarFreeInput,
   'calendar.create': calendarCreateInput,
   'calendar.update': calendarUpdateInput,
@@ -675,7 +701,7 @@ const actInput = z.object({
   // Anything else goes on to the action's own check, which says exactly what doesn't fit.
   input: z.union([
     guidanceInput, createSpaceInput, suggestSpaceInput, renameSpaceInput, membersInput, publishInput, taskShareInput, archiveInput, pageArchiveInput, pageMoveInput, shareSpaceInput, moveSpaceInput, exportInput, modelOffInput, withdrawInput, planInput,
-    mailboxListInput, neverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput,
+    mailboxListInput, neverReadInput, chatNeverReadInput, mailSendInput, mailReplyInput, mailForwardInput, mailMoveInput, mailMarkInput, messageSendInput,
     calendarFreeInput, calendarCreateInput, calendarUpdateInput, calendarCancelInput, calendarRespondInput, serviceRunInput, documentAddInput, documentKeepInput, z.record(z.string(), z.unknown()),
   ]),
 });
@@ -695,7 +721,9 @@ const decideInput = z.object({
     .object({ in: z.uuid().nullable(), closed: z.boolean(), rules: z.enum(['keep', 'share', 'drop']) })
     .optional()
     .describe('Where a space from the personal space goes, and what becomes of its rules, as the person set it on the card'),
-  always: z.boolean().optional().describe('For a tool to run: true to let it run at once from now on, as Connections does, and run it now'),
+  always: z.boolean().optional().describe('For a tool to run: true to always allow it, as Connections does, so it runs without asking from now on, and run it now'),
+  // No limit here: a text too long for a message is refused under its field, as on the page.
+  text: z.string().optional().describe('For a message to send: its text as the person set it on the card, which is what goes'),
 });
 
 /** Each tool's input. */
@@ -747,20 +775,22 @@ function inputFor<T extends z.ZodType>(action: string, schema: T, input: unknown
  * The MCP tools, for one person and their agent, at the Homing reached at
  * url. With card, the assistant is one Homing has checked keeps the model
  * from operating the approval card, so the person can decide in the
- * conversation.
+ * conversation. With ask, it's one Homing has checked puts Homing's
+ * questions before the person, which this request says it takes, so a
+ * proposal that's a plain choice is asked there, with state signed by ask.
  */
 export function mcpServer(
   sql: Sql,
   principal: AgentPrincipal,
   url: URL,
-  { card = false, notifier, broker, uploads }: { card?: boolean; notifier?: Notifier; broker: Broker; uploads?: Uploads },
+  { card = false, ask, notifier, broker, uploads }: { card?: boolean; ask?: QuestionState; notifier?: Notifier; broker: Broker; uploads?: Uploads },
 ): McpServer {
   const server = new McpServer({ name: 'homing', version: process.env.HOMING_VERSION ?? 'dev' }, { instructions });
   const answer = (fn: (s: Session) => Promise<string | Answer>) => respond(sql, principal, fn);
   // Each tool's handler runs within its own call's note, by the call's id, even in a batch, and ends it answered, refused or failed (calls.ts).
   // It's the outermost wrapper: any other goes around the handler it's given, as recorded(other(handler)).
-  const recorded = <A>(handler: (input: A, context: ServerContext) => CallToolResult | Promise<CallToolResult>) => (input: A, context: ServerContext): Promise<CallToolResult> =>
-    answering(context.mcpReq.id, () => handler(input, context));
+  const recorded = <A>(handler: (input: A, context: ServerContext) => Asking | Promise<Asking>) => (input: A, context: ServerContext): Promise<Asking> =>
+    answering<Asking>(context.mcpReq.id, () => handler(input, context));
   // Whether an email has an account is looked up only for the card, where the person decides.
   const findAccount = notifier ? accountFinder(notifier.authPool) : undefined;
   const links: Links = {
@@ -774,7 +804,7 @@ export function mcpServer(
     connectors: broker.connectors,
   };
   // Every answer tells time in the user's own time zone, named once at its top when it has times.
-  const inZone = <A extends unknown[]>(tool: (...args: A) => Promise<CallToolResult>) => (...args: A) => inTheirZone(sql, principal, () => tool(...args));
+  const inZone = <A extends unknown[], T extends Asking>(tool: (...args: A) => Promise<T>) => (...args: A) => inTheirZone(sql, principal, () => tool(...args));
 
   server.registerTool(
     'context',
@@ -862,7 +892,7 @@ export function mcpServer(
         'Reads a space, a page, an item with its history, a source, or a proposal and whether it was approved, by its reference. ' +
         'A document opens a stretch at a time, and its answer says how to go on. ' +
         "A microsoft:… reference opens an email live in the user's mailbox, with its thread, or an event in their calendar, a slack:… reference a message in their chat, with its thread, " +
-        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks if the user lets it run at once; ' +
+        'a github:… reference a file, a folder or a commit in their repository, and a service:… reference a tool in their service, which `input` asks if the user allowed it; ' +
         '`act` service.run asks them to run any other.',
       inputSchema: readInput,
       annotations: { readOnlyHint: true },
@@ -876,8 +906,8 @@ export function mcpServer(
       if (connector && Object.values(connector.kinds).some((kind) => kind.catalog)) return readTool(broker, principal, links, ref, input);
       if (input !== undefined) return refusedWith('input goes with a tool in a service, by its service:… reference, as `read` of the service gives it.', 'bad input');
       if (connector) return readConnected(broker, principal, links, ref);
-      // An email that waits is looked at first, so one the user took over in Outlook says so, and one they approved, left unsettled,
-      // is settled by checking, never by sending. Reading changes nothing in the mailbox, only how Homing records the proposal.
+      // What waits is looked at first, so a draft the user took over in the system's own app, or a message they answered themselves, says so, and one they approved, left unsettled,
+      // is settled by checking, never by sending. Reading changes nothing in the place, only how Homing records the proposal.
       const proposal = /^proposal:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(ref.trim())?.[1]?.toLowerCase();
       if (proposal) {
         await lookAtSend(broker, principal.person, proposal);
@@ -928,6 +958,66 @@ export function mcpServer(
     })),
   );
 
+  // What act does for each action, as the assistant asked it.
+  const act = async (action: z.infer<typeof actInput>['action'], input: unknown): Promise<CallToolResult> => {
+    // A client holding an old tool list is told where the agenda went.
+    if (action === 'calendar.list') return refusedWith('The agenda is now `search` with `from` and `until`, without `query`.', 'bad input');
+    // Withdrawing ends a proposal, and what it leaves in the user's places is settled after, as the user.
+    if (action === 'proposal.withdraw') return withdrawAction(broker, principal, links, input, card);
+    // The mailbox is read live, as the user, outside the assistant's transaction.
+    if (action === 'mailbox.list' || action === 'mailbox.never_read') return mailboxAction(broker, principal, links, action, input);
+    // A conversation is found in the chat itself, as the user, before it goes on the list.
+    if (action === 'chat.never_read') return chatNeverReadAction(broker, principal, links, input);
+    // And mail is written and organized in the mailbox itself, as the user.
+    if (action === 'mail.send' || action === 'mail.reply' || action === 'mail.forward') return composeAction(broker, principal, links, action, input, card);
+    if (action === 'mail.move' || action === 'mail.mark') return organizeAction(broker, principal, links, action, input);
+    // A message is written as a proposal, asking the chat only what reading asks.
+    if (action === 'message.send') return messageAction(broker, principal, links, input, card);
+    // And events are made, changed, cancelled and answered in the calendar itself.
+    if (action === 'calendar.free') return freeAction(broker, principal, links, input);
+    if (action === 'calendar.create' || action === 'calendar.update' || action === 'calendar.cancel' || action === 'calendar.respond') return eventAction(broker, principal, links, action, input, card);
+    // And a service's tool is run in the service, as the user.
+    if (action === 'service.run') return runAction(broker, principal, links, input, card);
+    // An email's attachment is fetched live too, as the user, and kept as their document.
+    if (action === 'document.keep') return keepAction(broker, principal, links, input);
+    return answer((s) => {
+      switch (action) {
+        case 'guidance.propose':
+          return proposeGuidance(s, links, inputFor(action, guidanceInput, input), card);
+        case 'space.create':
+          return createSpaceFor(s, links, inputFor(action, createSpaceInput, input), card);
+        case 'space.suggest':
+          return suggestSpaceFor(s, links, inputFor(action, suggestSpaceInput, input), card);
+        case 'space.rename':
+          return renameSpaceFor(s, links, inputFor(action, renameSpaceInput, input), card);
+        case 'members.change':
+          return proposeMembers(s, links, inputFor(action, membersInput, input), card);
+        case 'knowledge.publish':
+          return proposePublishing(s, links, inputFor(action, publishInput, input), card);
+        case 'task.share':
+          return proposeTaskSharing(s, links, inputFor(action, taskShareInput, input), card);
+        case 'space.archive':
+          return suggestArchiving(s, links, inputFor(action, archiveInput, input), card);
+        case 'page.archive':
+          return archivePageFor(s, links, inputFor(action, pageArchiveInput, input), card);
+        case 'page.move':
+          return movePageFor(s, links, inputFor(action, pageMoveInput, input), card);
+        case 'space.share':
+          return proposeSpaceSharing(s, links, inputFor(action, shareSpaceInput, input), card);
+        case 'space.move':
+          return moveSpaceFor(s, links, inputFor(action, moveSpaceInput, input), card);
+        case 'space.export':
+          return exportLink(s, links, inputFor(action, exportInput, input));
+        case 'space.model_off':
+          return modelOffFor(s, links, inputFor(action, modelOffInput, input), card);
+        case 'plan.propose':
+          return proposePlanFor(s, links, inputFor(action, planInput, input), card);
+        case 'document.add':
+          return documentLink(s, links, uploads, inputFor(action, documentAddInput, input));
+      }
+    });
+  };
+
   server.registerTool(
     'act',
     {
@@ -937,12 +1027,13 @@ export function mcpServer(
         "Does for the user what `remember` can't: acts in the places they connected to Homing, and proposes changes to rules, sharing, people and spaces. " +
         "Give `action` and its `input`; each input's description says when and how to use it. " +
         'Most of what only the user gets happens at once. ' +
-        'What others would see or get waits for the user: the answer is then a proposal, which only they approve, on a card or at the link it gives, so give them the link. ' +
-        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it rather than going by what you said before.\n' +
-        '- Mail, in a mailbox `context` names: mail.send, mail.reply and mail.forward write an email as a draft, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
+        'What others would see or get waits for the user: the answer is then a proposal, which only they approve, on a card, in the conversation or at its link, so give them the link. ' +
+        'Whether a proposal still waits, and how it ended, comes from Homing: `read` it, not what you said before.\n' +
+        '- Mail and chat, where `context` names one: mail.send, mail.reply and mail.forward write an email as a draft, and message.send a message, which only the user sends; mail.move files emails; mail.mark marks them read, unread or flagged.\n' +
         '- Calendar: calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event; calendar.free shows when people are busy.\n' +
-        '- Services, whose tools `read` of the service lists: service.run runs one with its arguments, at once if the user lets it, and otherwise once they run that exact call.\n' +
-        '- Reading a mailbox in order, to learn from it: mailbox.list gives the next stretch, or a look at one subject; mailbox.never_read adds a sender or a folder Homing never reads, only when the user says so.\n' +
+        '- Services, whose tools `read` of the service lists: service.run runs one the user allowed, and otherwise once they run that exact call.\n' +
+        '- Learning from a mailbox in order: mailbox.list gives the next stretch, or a look at one subject.\n' +
+        '- Never read, only if the user asks: mailbox.never_read adds a sender or folder, chat.never_read a conversation.\n' +
         "- Documents: document.add keeps a whole text file as evidence; document.keep keeps an email's text attachment.\n" +
         "- Rules: guidance.propose proposes adding, changing or removing a rule, or including another space's rules or a skill: " +
         'nothing changes until the user approves the exact change in Homing, and nobody can approve it for them. ' +
@@ -957,59 +1048,15 @@ export function mcpServer(
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       ...(card && { _meta: { ui: { resourceUri: approvalCard }, [RESOURCE_URI_META_KEY]: approvalCard } }),
     },
-    recorded(inZone(async ({ action, input }) => {
-      // A client holding an old tool list is told where the agenda went.
-      if (action === 'calendar.list') return refusedWith('The agenda is now `search` with `from` and `until`, without `query`.', 'bad input');
-      // Withdrawing ends a proposal, and what it leaves in the user's places is settled after, as the user.
-      if (action === 'proposal.withdraw') return withdrawAction(broker, principal, links, input, card);
-      // The mailbox is read live, as the user, outside the assistant's transaction.
-      if (action === 'mailbox.list' || action === 'mailbox.never_read') return mailboxAction(broker, principal, links, action, input);
-      // And mail is written and organized in the mailbox itself, as the user.
-      if (action === 'mail.send' || action === 'mail.reply' || action === 'mail.forward') return composeAction(broker, principal, links, action, input, card);
-      if (action === 'mail.move' || action === 'mail.mark') return organizeAction(broker, principal, links, action, input);
-      // And events are made, changed, cancelled and answered in the calendar itself.
-      if (action === 'calendar.free') return freeAction(broker, principal, links, input);
-      if (action === 'calendar.create' || action === 'calendar.update' || action === 'calendar.cancel' || action === 'calendar.respond') return eventAction(broker, principal, links, action, input, card);
-      // And a service's tool is run in the service, as the user.
-      if (action === 'service.run') return runAction(broker, principal, links, input, card);
-      // An email's attachment is fetched live too, as the user, and kept as their document.
-      if (action === 'document.keep') return keepAction(broker, principal, links, input);
-      return answer((s) => {
-        switch (action) {
-          case 'guidance.propose':
-            return proposeGuidance(s, links, inputFor(action, guidanceInput, input), card);
-          case 'space.create':
-            return createSpaceFor(s, links, inputFor(action, createSpaceInput, input), card);
-          case 'space.suggest':
-            return suggestSpaceFor(s, links, inputFor(action, suggestSpaceInput, input), card);
-          case 'space.rename':
-            return renameSpaceFor(s, links, inputFor(action, renameSpaceInput, input), card);
-          case 'members.change':
-            return proposeMembers(s, links, inputFor(action, membersInput, input), card);
-          case 'knowledge.publish':
-            return proposePublishing(s, links, inputFor(action, publishInput, input), card);
-          case 'task.share':
-            return proposeTaskSharing(s, links, inputFor(action, taskShareInput, input), card);
-          case 'space.archive':
-            return suggestArchiving(s, links, inputFor(action, archiveInput, input), card);
-          case 'page.archive':
-            return archivePageFor(s, links, inputFor(action, pageArchiveInput, input), card);
-          case 'page.move':
-            return movePageFor(s, links, inputFor(action, pageMoveInput, input), card);
-          case 'space.share':
-            return proposeSpaceSharing(s, links, inputFor(action, shareSpaceInput, input), card);
-          case 'space.move':
-            return moveSpaceFor(s, links, inputFor(action, moveSpaceInput, input), card);
-          case 'space.export':
-            return exportLink(s, links, inputFor(action, exportInput, input));
-          case 'space.model_off':
-            return modelOffFor(s, links, inputFor(action, modelOffInput, input), card);
-          case 'plan.propose':
-            return proposePlanFor(s, links, inputFor(action, planInput, input), card);
-          case 'document.add':
-            return documentLink(s, links, uploads, inputFor(action, documentAddInput, input));
-        }
-      });
+    recorded(inZone(async ({ action, input }, context) => {
+      const call = digest(canonical({ action, input }));
+      // The person's answer to what Homing asked them about the proposal this call made: decided as they chose, never by acting again.
+      const state = ask && context.mcpReq.requestState();
+      if (ask && typeof state === 'string') return answerAsked(broker, principal, links, { ask, notifier, findAccount }, { state, call, responses: context.mcpReq.inputResponses });
+      const made: string[] = [];
+      const answer = await madeHere.run(made, () => act(action, input));
+      // A proposal that's a plain choice is asked during this call, where the client puts the question before the person.
+      return (ask && !answer.isError && made.length === 1 && (await askAbout(sql, principal, { ask, findAccount }, made[0], call))) || answer;
     })),
   );
 
@@ -1028,12 +1075,12 @@ export function mcpServer(
         _meta: onlyTheCard,
       },
       recorded(async ({ proposal }) => {
-        // The person opening it: an email they took over in Outlook ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
+        // The person opening it: what they took over ends, a send left unsettled is settled by checking, and one that ended without going leaves no draft.
         await lookAtSend(broker, principal.person, proposal);
         await settleSend(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await settleRun(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
         await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
-        return cardAnswer(sql, principal, proposal, findAccount);
+        return cardAnswer(sql, principal, links, proposal, findAccount);
       }),
     );
 
@@ -1046,35 +1093,17 @@ export function mcpServer(
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         _meta: onlyTheCard,
       },
-      recorded(async ({ proposal, approve, shown, onlyHere, space, share, always }) => {
-        try {
-          // The person pressed the button, so it is their own decision, made in this assistant's card.
-          // Sending an email, or running a tool, is approved as the person too, and sent or run outside any transaction.
-          const sent = approve ? await approveSend(broker, principal.person, proposal, { shown, decidedIn: principal.agent }) : 'not a send';
-          const ran = approve && sent === 'not a send' ? await approveRun(broker, principal.person, proposal, { shown, always, decidedIn: principal.agent }) : 'not a run';
-          const decided =
-            sent !== 'not a send'
-              ? sent
-              : ran !== 'not a run'
-                ? ran
-                : await withPrincipal(sql, { person: principal.person, direct: true }, (s) =>
-                    decide(s, proposal, { approve, shown, onlyHere, space, share, findAccount, decidedIn: principal.agent }),
-                  );
-          if (decided && notifier) await afterDecision(notifier, principal.person, decided);
-          // An email the person decided not to send leaves no draft behind.
-          await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
-          // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
-          return cardAnswer(sql, principal, proposal, findAccount, decided);
-        } catch (error) {
-          const message =
-            error instanceof Undecidable || error instanceof SpaceRefused
-              ? error.message
-              : error instanceof AccessDenied || (error instanceof postgres.PostgresError && error.code === '42501')
-                ? 'You can’t make this change any more, so nothing changed.'
-                : undefined;
-          if (!message) throw error;
-          return { ...(await cardAnswer(sql, principal, proposal, findAccount)), ...refusedWith(message, error instanceof AccessDenied || error instanceof postgres.PostgresError ? 'not allowed' : refusalOf(error)) };
+      recorded(async ({ proposal, approve, shown, onlyHere, space, share, always, text }) => {
+        // The person pressed the button, so it is their own decision, made in this assistant's card.
+        const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve, shown, onlyHere, space, share, always, text });
+        if ('refused' in made) {
+          // A text the person set that can't go is said under its field.
+          const card = await cardAnswer(sql, principal, links, proposal, findAccount);
+          const field = made.field && card.structuredContent ? { structuredContent: { ...card.structuredContent, field: made.field } } : {};
+          return { ...card, ...field, ...refusedWith(made.refused, made.refusal) };
         }
+        // Someone who just left the space can't read the proposal anymore: it shows as it was decided.
+        return cardAnswer(sql, principal, links, proposal, findAccount, made.decided);
       }),
     );
 
@@ -1143,12 +1172,119 @@ function skillSource(sql: Sql, principal: AgentPrincipal): SkillSource {
   };
 }
 
-/** A proposal as the card shows it, read as the person. */
-async function cardAnswer(sql: Sql, principal: AgentPrincipal, proposalId: string, findAccount?: FindAccount, decided?: ProposalView): Promise<CallToolResult> {
+/** A tool's answer, or what Homing asks the person first. */
+type Asking = CallToolResult | InputRequiredResult;
+
+/**
+ * The person's own decision on a proposal, made in the conversation: on the card, or answering what
+ * Homing asked them there. Sending an email, or running a tool, is approved as the person, and sent
+ * or run outside any transaction; anything else is decided as the person editing directly. Each is
+ * checked against what they were shown. Then the admins, or the member, are emailed, and an email
+ * not sent leaves no draft. A decision Homing can't make says why, in words for the person.
+ */
+async function decideFor(
+  broker: Broker,
+  principal: AgentPrincipal,
+  { notifier, findAccount }: { notifier?: Notifier; findAccount?: FindAccount },
+  proposal: string,
+  decision: { approve: boolean; shown?: string; onlyHere?: boolean; space?: z.infer<typeof decideInput>['space']; share?: z.infer<typeof decideInput>['share']; always?: boolean; text?: string },
+): Promise<{ decided: ProposalView | undefined } | { refused: string; refusal: Refusal; field?: 'text' }> {
+  const { approve, shown, onlyHere, space, share, always, text } = decision;
+  try {
+    const sent = approve ? await approveSend(broker, principal.person, proposal, { shown, decidedIn: principal.agent, text }) : 'not a send';
+    const ran = approve && sent === 'not a send' ? await approveRun(broker, principal.person, proposal, { shown, always, decidedIn: principal.agent }) : 'not a run';
+    const decided =
+      sent !== 'not a send'
+        ? sent
+        : ran !== 'not a run'
+          ? ran
+          : await withPrincipal(broker.sql, { person: principal.person, direct: true }, (s) =>
+              decide(s, proposal, { approve, shown, onlyHere, space, share, findAccount, decidedIn: principal.agent }),
+            );
+    if (decided && notifier) await afterDecision(notifier, principal.person, decided);
+    // An email the person decided not to send leaves no draft behind.
+    await discardUnsent(broker, principal.person, proposal).catch((error: unknown) => console.error(error));
+    return { decided };
+  } catch (error) {
+    if (error instanceof TextRefused) return { refused: error.message, refusal: 'bad input', field: 'text' };
+    const message =
+      error instanceof Undecidable || error instanceof SpaceRefused
+        ? error.message
+        : error instanceof AccessDenied || (error instanceof postgres.PostgresError && error.code === '42501')
+          ? 'You can’t make this change any more, so nothing changed.'
+          : undefined;
+    if (!message) throw error;
+    return { refused: message, refusal: error instanceof AccessDenied || error instanceof postgres.PostgresError ? 'not allowed' : refusalOf(error) };
+  }
+}
+
+/**
+ * Asks the person, during the call that made it, to decide a proposal that's a plain choice: the
+ * question in the words of its decision page, with the card's buttons as the choices. The state the
+ * client gives back with their answer names the proposal, the person, the assistant and the call,
+ * and what the question said, signed. Undefined for a proposal that isn't asked this way.
+ */
+async function askAbout(sql: Sql, principal: AgentPrincipal, { ask, findAccount }: { ask: QuestionState; findAccount?: FindAccount }, proposal: string, call: string): Promise<InputRequiredResult | undefined> {
+  const view = await withPrincipal(sql, { person: principal.person }, (s) => readProposal(s, proposal, findAccount));
+  const question = view && questionOf(proposalData(view), answerZone().zone);
+  if (!question) return undefined;
+  return inputRequired({
+    inputRequests: { decision: inputRequired.elicit({ message: question.message, requestedSchema: formOf(question) }) },
+    requestState: ask.sign({ proposal, person: principal.person, client: principal.clientId, call, said: digest(question.message) }),
+  });
+}
+
+/**
+ * The person's answer to what Homing asked them about a proposal this call made. A choice they made
+ * decides it, as on the card, while the proposal is still asked exactly as it was; anything else,
+ * declining or cancelling the question, no answer, or an answer too late, leaves it waiting, with its
+ * link. Either way, the answer says how it stands, as `read` of the proposal does. State that isn't
+ * Homing's for this person, assistant and call decides nothing.
+ */
+async function answerAsked(
+  broker: Broker,
+  principal: AgentPrincipal,
+  links: Links,
+  { ask, notifier, findAccount }: { ask: QuestionState; notifier?: Notifier; findAccount?: FindAccount },
+  { state, call, responses }: { state: string; call: string; responses?: Record<string, unknown> },
+): Promise<CallToolResult> {
+  const asked = ask.open(state);
+  if (!asked || asked.person !== principal.person || asked.client !== principal.clientId || asked.call !== call) {
+    return refusedWith('That answer isn’t to anything Homing asked in this call, so nothing was decided.', 'bad input');
+  }
+  const { proposal } = asked;
+  const view = await withPrincipal(broker.sql, { person: principal.person }, (s) => readProposal(s, proposal, findAccount));
+  if (!view) return refusedWith('There’s nothing for the user to decide there any more.', 'not found');
+  const question = questionOf(proposalData(view), answerZone().zone);
+  const response = inputResponse(responses, 'decision');
+  const chosen = response.kind === 'elicit' && response.action === 'accept' ? response.content?.decision : undefined;
+  const choice = question?.choices.find((one) => one.const === chosen);
+  const link = `Give them this link to decide it in Homing: ${links.proposal(proposal)}`;
+  let first: string;
+  if (!question) first = '';
+  else if (asked.late) first = `The user didn't answer Homing's question in the conversation in time, so it still waits for them. ${link}`;
+  else if (!choice) first = `The user didn't decide it when Homing asked them in the conversation, so it still waits for them. ${link}`;
+  else if (digest(question.message) !== asked.said) first = `What Homing asked the user in the conversation changed before they answered, so nothing was decided, and it still waits for them. ${link}`;
+  else {
+    // Only the choice: a text in the answer is never taken as the person's, since a client may answer the form without them.
+    const made = await decideFor(broker, principal, { notifier, findAccount }, proposal, { approve: choice.const !== 'reject', always: choice.const === 'always', shown: shownOf(proposalData(view)) });
+    first = 'refused' in made
+      ? `The user chose ${choice.title} when Homing asked them in the conversation, but Homing didn't do it: ${made.refused}`
+      : `The user chose ${choice.title} when Homing asked them in the conversation.`;
+  }
+  const now = await respond(broker.sql, principal, (s) => read(s, links, ref('proposal', proposal)));
+  if ('isError' in now) return now;
+  return { content: [{ type: 'text', text: [first, now.content[0].text].filter(Boolean).join('\n\n') }] };
+}
+
+/** A proposal as the card shows it, read as the person, and for one a newer one replaced, where that one opens. */
+async function cardAnswer(sql: Sql, principal: AgentPrincipal, links: Links, proposalId: string, findAccount?: FindAccount, decided?: ProposalView): Promise<CallToolResult> {
   const view = (await withPrincipal(sql, { person: principal.person }, (s) => readProposal(s, proposalId, findAccount))) ?? decided;
   if (!view) return refusedWith('There’s nothing for you to decide here.', 'not found');
   const proposal = proposalData(view);
-  return { content: [{ type: 'text', text: `The proposal is ${proposal.state}.` }], structuredContent: { proposal } };
+  // One a newer one for the same place replaced opens that one, the person's own too.
+  const newer = view.action === 'send' && view.replacedBy ? { newer: links.proposal(view.replacedBy) } : {};
+  return { content: [{ type: 'text', text: `The proposal is ${proposal.state}.` }], structuredContent: { proposal, ...newer } };
 }
 
 let cardFile: Promise<string> | undefined;
@@ -1203,10 +1339,12 @@ async function respond(sql: Sql, principal: AgentPrincipal, fn: (s: Session) => 
  * A tool's answer, every moment in it in the user's own time zone, as the app last saw it, or UTC
  * when it hasn't, and that zone named once at its top when it tells a time (spec §10).
  */
-async function inTheirZone(sql: Sql, principal: AgentPrincipal, tool: () => Promise<CallToolResult>): Promise<CallToolResult> {
+async function inTheirZone<T extends Asking>(sql: Sql, principal: AgentPrincipal, tool: () => Promise<T>): Promise<T> {
   const stored = await withPrincipal(sql, principal, ownTimeZone);
   const { answer, zone, told } = await telling(stored ? { zone: stored, zoneFrom: 'stored' } : { zone: 'UTC', zoneFrom: 'none' }, tool);
-  const [first, ...rest] = answer.content;
+  // A question names its times' zone itself.
+  if (isInputRequiredResult(answer)) return answer;
+  const [first, ...rest] = (answer as CallToolResult).content;
   return told && first?.type === 'text' ? { ...answer, content: [{ ...first, text: `${timesSaid(zone)}\n\n${first.text}` }, ...rest] } : answer;
 }
 
@@ -1408,7 +1546,7 @@ async function contextFor(sql: Sql, broker: Broker, principal: AgentPrincipal, l
   const day = { now, today, dayEnds: midnightIn(dayAfter(today), zone) };
   const began = performance.now();
   const live = waitingIn(broker, principal, day).then((found) => ({ found, ms: Math.round(performance.now() - began) }));
-  // An email of the user's that waits, which they took over in Outlook, ends first, within the time a place has, so no part of the answer offers it.
+  // What waits for the user that they took over, such as a draft in the system's own app, ends first, within the time a place has, so no part of the answer offers it.
   await lookAtSends(broker, principal.person, searchTimeLimit);
   let opened = '';
   let nothing = false;
@@ -1886,14 +2024,8 @@ const dayBefore = (value: string) => utcDay(new Date(Date.parse(value) - dayLeng
 /** A day's weekday, from YYYY-MM-DD: "Wednesday". */
 const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 
-/** What a change waiting for the user would send, as it's said there. */
-const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = {
-  email: 'an email',
-  invitation: 'an invitation',
-  update: 'a change to an event',
-  cancellation: 'a cancellation of an event',
-  answer: 'an answer to an invitation',
-};
+/** What a change waiting for the user would send, as it's said there, in its kind's words. */
+const sendsSaid: Record<NonNullable<Waiting['sends']>, string> = { ...emailSorts, ...eventSorts, ...messageSorts };
 
 /**
  * A change waiting for the user's decision in a few words, as Homing's home says who wants what:
@@ -1923,7 +2055,7 @@ function decisionSaid(one: Waiting): string {
     'archive page': 'archive a page',
     'reopen page': 'reopen a page',
     plan: `make ${counted(one.changes ?? 0, 'change', 'changes')} as one decision${named && `, creating a space called ${named}`}`,
-    send: `send ${sendsSaid[one.sends ?? 'email']}${named && `, ${named}`}`,
+    send: `send ${sendsSaid[one.sends ?? 'email']}${one.where ? ` ${goesTo(one.where)}` : ''}${named && `, ${named}`}${one.since ? `; ${messageSince(one.since)}` : ''}`,
     'run tool': `run ${named || 'a tool'}${one.service ? ` in ${quoted(one.service, 100)}` : ''}`,
   }[one.action];
   return `${who} ${asks ? 'asks' : 'wants'} to ${one.request && one.yours ? `ask the admins to ${what}` : what}`;
@@ -1963,7 +2095,9 @@ async function read(s: Session, links: Links, value: string): Promise<string> {
     const proposal = await readProposal(s, id);
     if (!proposal) throw missing;
     holds('proposals', 1);
-    return [`${describeProposal(proposal)}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
+    // What waits nowhere else, such as a message's text, while it waits.
+    const shows = proposal.action === 'send' && proposal.state === 'open' ? sendWordsOf(proposal).shows : undefined;
+    return [`${describeProposal(proposal)}${shows ? `\n\n${shows}` : ''}\n\n${ref('proposal', proposal.id)} in ${proposal.space.name}. ${outcome(proposal, links, proposal.created)}`, ...repliedSaid(proposal)].join('\n');
   }
 
   if (kind === 'page') {
@@ -2821,8 +2955,8 @@ async function suggestArchiving(s: Session, links: Links, input: z.infer<typeof 
 
 /**
  * Withdraws a proposal or request of the user's that still waits, which decides nothing (spec §6),
- * then, outside the transaction that withdrew it, an email that waited leaves no draft behind: when
- * Homing can't move its draft now, or within a few seconds, it says so in one line.
+ * then, outside the transaction that withdrew it, a draft that waited to be sent leaves nothing
+ * behind: when Homing can't move it now, or within a few seconds, it says so in one line.
  */
 async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
   try {
@@ -2831,11 +2965,12 @@ async function withdrawAction(broker: Broker, principal: AgentPrincipal, links: 
     if (!withdrawn) throw new Refused('There is no proposal of the user\'s with that reference.', 'not found');
     const left = await discardUnsent(broker, principal.person, proposalId).catch((error: unknown) => void console.error(error));
     const now = (await withPrincipal(broker.sql, principal, (s) => readProposal(s, proposalId))) ?? withdrawn;
-    const unmoved = !left
+    const undiscarded = outgoingOf(now.change)?.words.undiscarded;
+    const unmoved = !left || !undiscarded
       ? ''
       : left.problem === 'slow'
-        ? ` Homing couldn't move its draft to Deleted Items within ${discardWait / 1000} seconds, so it's still in their Drafts for now.`
-        : ` Homing couldn't move its draft to Deleted Items now: ${problemText(links.connectors, left.place, left.problem, 'acting', links.connection(left.place.connection))}`;
+        ? ` ${undiscarded.slow(discardWait / 1000)}`
+        : ` ${undiscarded.problem(problemText(links.connectors, left.place, left.problem, 'acting', links.connection(left.place.connection)))}`;
     const text = `Withdrawn: ${describeProposal(now)} (${ref('proposal', proposalId)}). ${outcome(now, links)}${unmoved}`;
     const done = { heading: 'Withdrawn', detail: 'It ended, and nothing changed.' };
     return { content: [{ type: 'text', text }], ...(card && { structuredContent: { done, note: text } }) };
@@ -3144,22 +3279,7 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
     return `A plan of ${total} changes, decided together: ${change.space ? `create a space called ${quote(change.space.name)} here, then in it: ` : ''}${steps.join('; ')}`;
   }
   if (proposal.action === 'add space') return `Create a space called ${quote(change.name!)}, ${change.who === 'just me' ? 'just for the user' : 'with others'}${change.closed ? ', closed' : ''}`;
-  if (proposal.action === 'send' && change.mail) {
-    const { mail } = change;
-    const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
-    const everyone = [...mail.to, ...mail.cc, ...mail.bcc];
-    return `Send ${what} from ${plainLine(mail.from)} to ${peopleLine(everyone, recipientsAtMost) || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
-  }
-  if (proposal.action === 'send' && change.event) {
-    const { event } = change;
-    const who = peopleLine([...event.attendees, ...event.optional], recipientsAtMost);
-    const when = whenOf(timesOf(event));
-    if (event.what === 'answer') return `Send the user's answer, ${answerSaid[event.answer ?? 'accept']}, to ${event.organizer ? recipientLine(event.organizer) : 'its organizer'}, for ${quoted(event.subject ?? '')}, ${when}${event.text ? ', with a message' : ''}`;
-    const what = { invitation: 'an invitation', update: 'a change', cancellation: 'a cancellation' }[event.what];
-    const removed = event.removed.length ? `, and a cancellation to ${peopleLine(event.removed, recipientsAtMost)}, no longer invited` : '';
-    const rooms = event.rooms.length ? `, with the room ${peopleLine(event.rooms, recipientsAtMost)}` : '';
-    return `Send ${what} from ${plainLine(event.from)} to ${who || 'nobody'}${removed}, for ${quoted(event.subject ?? '')}, ${when}${rooms}`;
-  }
+  if (proposal.action === 'send') return sendWordsOf(proposal).said(recipientsAtMost);
   if (proposal.action === 'run tool' && change.tool) return `Run ${change.tool.name} in the user's service ${quoted(proposal.service ?? 'service')}, with ${argumentsSaid(change.tool.arguments)}`;
   if (proposal.action === 'publish') return `Share ${ref('item', proposal.itemId!)} with everyone in the space`;
   if (proposal.action === 'share task') return `Share ${ref('task', proposal.taskId!)} with everyone in the space`;
@@ -3200,7 +3320,7 @@ function describeProposal(proposal: Proposal, { recipientsAtMost = Infinity } = 
 
 /**
  * A proposal in one line, as lists of them give it: a plan by how many changes of each kind it
- * makes, and an email to send by its first few recipients, so a big one doesn't fill every answer
+ * makes, and something to send by its first few recipients, so a big one doesn't fill every answer
  * while it waits, and any other as describeProposal says it. read gives each whole.
  */
 function inShort(proposal: Proposal): string {
@@ -3280,12 +3400,14 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
     return `It waits for the user until ${when(proposal.expiresAt, 'day')}, but it can't be approved as it is: ${proposal.move.problem} ` +
       'Nothing has moved. If the user still wants it moved, withdraw it with proposal.withdraw and propose it again.';
   }
-  // What can't go or run any more, such as an event changed in Outlook, an email Homing can't check or a tool changed since, can only be declined.
+  // What can't go or run any more, such as an event changed meanwhile, a draft Homing can't check or a tool changed since, can only be declined.
   const cant = proposal.action === 'send' ? cantSend(proposal) : proposal.action === 'run tool' && proposal.state === 'open' ? proposal.result : null;
   if (cant && proposal.action === 'run tool') {
     return `It can't be run: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has run. To ask the tool as it is now, give \`act\` service.run the call again.`;
   }
-  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.`;
+  // A message's reason, recorded as the user pressed Send, is never checked again.
+  const again = proposal.change.message && cant === proposal.result ? ' If the user still wants it sent, propose it again.' : '';
+  if (cant) return `It can't be sent: ${cant} It waits for the user only to decline it, until ${when(proposal.expiresAt, 'day')}. Nothing has been sent.${again}`;
   // A plan with a change that can no longer be made can't be approved as it is.
   const blocked = 'plan' in proposal && proposal.state === 'open' ? [proposal.plan?.create, ...(proposal.plan?.steps ?? [])].find((step) => step?.problem) : undefined;
   if (blocked) {
@@ -3294,7 +3416,7 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
   switch (proposal.state) {
     case 'open':
-      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has been sent${proposal.change.mail ? '; the draft is in their Drafts' : ''}.`;
+      if (proposal.action === 'send') return `Waiting for the user to send it, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. ${sendWordsOf(proposal).waiting}${sinceSaid(proposal)}`;
       if (proposal.action === 'run tool') return `Waiting for the user to run it or not, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has run.`;
       return proposal.request
         ? `Waiting for the user to send this request to the space's admins, until ${when(proposal.expiresAt, 'day')}, at ${links.proposal(proposal.id)}. Nothing has changed yet.`
@@ -3357,17 +3479,17 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
       // A share ends when its page moves, since it's shared only in the space it was shown for.
       const moved = proposal.change.movedTo && (proposal.movedTo ? `${proposal.movedTo.personal ? "the user's personal space" : proposal.movedTo.name} (${ref('space', proposal.change.movedTo)})` : 'a space the user can no longer open');
       if (moved) return `Withdrawn on ${when(proposal.decidedAt!, 'day')}, when ${proposal.decidedIn} moved its page to ${moved}, so nothing was shared. If the user still wants it shared, propose it where it is now.`;
+      // Something to send that a newer one for the same place replaced.
+      if (proposal.replacedBy) return `Replaced on ${when(proposal.decidedAt!, 'day')} by ${ref('proposal', proposal.replacedBy)}, which ${proposal.decidedIn ?? 'an assistant'} wrote for the same place, so it ended and nothing was sent from it.`;
       // A suggestion of the assistant's own that was withdrawn counts as turned down.
       const own = (proposal.action === 'add space' || proposal.action === 'archive space' || proposal.action === 'archive page') && !proposal.change.asked;
       const unsent = proposal.action === 'send' ? unsentSaid(proposal) : '';
       return `Withdrawn by ${proposal.decidedIn ?? 'the user'} on ${when(proposal.decidedAt!, 'day')}, so it ended and nothing changed.${unsent}${own ? " Don't suggest it again unless the user asks." : ''}`;
     }
     case 'taken over': {
-      // The user took the draft over in Outlook, so it's theirs: said as Homing found it, so it's never written again behind their back.
-      const found = `Homing found on ${when(proposal.decidedAt!, 'day')} that`;
-      if (proposal.draft === 'sent') return `${found} it was sent from Outlook, not by Homing, so it ended. Don't write it again.`;
-      if (proposal.draft === 'kept') return `${found} it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.`;
-      return `${found} the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.`;
+      // The user took the draft over in the system's own app, so it's theirs: said as Homing found it.
+      const taken = proposal.draft === 'sent' || proposal.draft === 'kept' ? proposal.draft : 'gone';
+      return `Homing found on ${when(proposal.decidedAt!, 'day')} that ${sendWordsOf(proposal).takenOver?.[taken] ?? "it was taken over, so it ended, and Homing sent nothing. Don't write it again unless the user asks."}`;
     }
     case 'expired':
       return proposal.action === 'add space'
@@ -3376,38 +3498,29 @@ function outcome(proposal: Proposal | ProposalView, links: Links, created?: { id
   }
 }
 
-/**
- * That Homing sent nothing, and for an email, what became of its draft once its send ended: in
- * Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written
- * again, deleted or moved there, or still in Drafts as far as Homing knows.
- */
-function unsentSaid(proposal: Proposal): string {
-  if (!proposal.change.mail) return ' Nothing was sent.';
-  switch (proposal.draft) {
-    case 'discarded':
-      return ' Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
-    case 'kept':
-      return ' Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
-    case 'sent':
-      return " It was sent from Outlook already, though not by Homing: don't write it again.";
-    case 'gone':
-      return ' Nothing was sent, and its draft was deleted or moved in Outlook.';
-    default:
-      return ' Nothing was sent, and the draft is still in their Drafts.';
-  }
+/** How Homing words what a send proposal holds, for an agent, by what it holds, and plainly when it holds no kind Homing knows. */
+const sendWordsOf = (proposal: Proposal): SendWords => outgoingOf(proposal.change)?.words ?? unknownSend;
+
+/** A send that holds no kind Homing knows, said plainly, so it never fails what reads it. */
+const unknownSend: SendWords = {
+  card: () => ({}),
+  said: () => "Send something Homing can't show, since it holds no kind of send Homing knows",
+  waiting: 'Nothing has been sent.',
+  unsent: () => 'Nothing was sent.',
+  went: () => 'it was sent.',
+  refused: "Tell the user; don't propose it again unless they ask.",
+  lookIn: 'the place it was sent from',
+};
+
+/** What others wrote where a send that waits goes since it was proposed, as the last look found it, in its kind's words, or nothing. */
+function sinceSaid(proposal: Proposal): string {
+  const since = sinceOf(proposal);
+  const said = since && sendWordsOf(proposal).since?.(since);
+  return said ? ` ${said}` : '';
 }
 
-/** What went once it was sent, for an agent: the sent email, or the event it made, changed, cancelled or answered. */
-function wentSaid(proposal: Proposal): string {
-  const event = proposal.change.event;
-  // By its reference, unless the system gave it an id that names nothing.
-  const named = (what: string) => (proposal.result ? ` The ${what} is ${proposal.result}, which \`read\` opens.` : '');
-  if (!event) return `it was sent.${named('sent email')}`;
-  if (event.what === 'invitation') return `the event was made and the invitations sent.${named('event')}`;
-  if (event.what === 'update') return `the change was made and sent to those invited${event.removed.length ? ', and those no longer invited were told it’s cancelled for them' : ''}.${named('event')}`;
-  if (event.what === 'cancellation') return 'the meeting was cancelled, and those invited were told.';
-  return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer.${named('event')}`;
-}
+/** That Homing sent nothing, once a send ended without going, and what became of what it held, in its kind's words. */
+const unsentSaid = (proposal: Proposal) => ` ${sendWordsOf(proposal).unsent(proposal.draft)}`;
 
 /** A call's arguments on one line, as JSON with sorted keys, cut at so many characters, saying so. */
 function argumentsSaid(args: Record<string, unknown>, most = Infinity): string {
@@ -3419,7 +3532,7 @@ function argumentsSaid(args: Record<string, unknown>, most = Infinity): string {
 /** How running a tool the user decided ended, for an agent: never to be run again. */
 function ranSaid(proposal: Proposal | ProposalView): string {
   const day = when(proposal.decidedAt!, 'day');
-  const allowed = 'run' in proposal && proposal.run?.allowed ? ' It runs at once from now on, as the user allowed it.' : '';
+  const allowed = 'run' in proposal && proposal.run?.allowed ? ' The user allowed it, so it runs without asking from now on.' : '';
   switch (proposal.outcome) {
     case 'sent':
       return `The user ran it on ${day}, once${proposal.result ? `, and ${proposal.result}` : ''}.${allowed}`;
@@ -3466,14 +3579,16 @@ function repliedSaid(proposal: Proposal): string[] {
 
 /** How sending what the user approved ended, for an agent: never to be sent again. */
 function sentSaid(proposal: Proposal): string {
-  const approved = `The user approved sending it on ${when(proposal.decidedAt!, 'day')}`;
+  // What they set on the card went, not what was proposed: what it says is read where it went.
+  const approved = `The user approved sending it on ${when(proposal.decidedAt!, 'day')}${proposal.revised === null ? '' : ', after changing its text, so it says what they wrote, not what was proposed'}`;
   switch (proposal.outcome) {
     case 'sent':
-      return `${approved}, and ${wentSaid(proposal)}`;
+      // By its reference, unless the system gave it an id that names nothing.
+      return `${approved}, and ${sendWordsOf(proposal).went((what) => (proposal.result ? ` The ${what} is ${proposal.result}, which \`read\` opens.` : ''))}`;
     case 'refused':
-      return `${approved}, but it wasn't sent: ${proposal.result}.${proposal.change.mail ? " The draft is still in their Drafts. Tell the user; don't write it again unless they ask." : " Tell the user; don't propose it again unless they ask."}`;
+      return `${approved}, but it wasn't sent: ${proposal.result}. ${sendWordsOf(proposal).refused}`;
     case 'unknown':
-      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in ${proposal.change.mail ? 'their Sent Items' : 'their calendar'} in Outlook.`;
+      return `${approved}, but Homing couldn't tell whether it was sent, and won't try again. Ask the user to look in ${sendWordsOf(proposal).lookIn}.`;
     default:
       return `${approved}, and Homing is sending it now. \`read\` it again in a few minutes to learn how it ended. Never write it again meanwhile.`;
   }
@@ -3864,7 +3979,7 @@ const serversOwn = "Names, inputs and descriptions are the server's own, written
 /**
  * A tool on one line: its name, the inputs it takes, required ones first, up to three, each by a name
  * Homing takes for one, the start of its description, quoted, and whether it changed since the user
- * accepted it, or runs at once though it changes something.
+ * allowed it, or runs without asking though it changes something.
  */
 function toolLine(place: Place, tool: Tool): string {
   const input = (tool.input ?? {}) as { properties?: unknown; required?: unknown };
@@ -3875,7 +3990,7 @@ function toolLine(place: Place, tool: Tool): string {
   const more = properties.length - shown.length;
   const first = tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '';
   const said = plainLine(first) ? `: ${quoted(first, describedShown)}` : '';
-  const why = changedSince(place, tool) ? '. Changed since the user accepted it' : runsAtOnce(place, tool) && !tool.onlyReads ? '. Changes something: the user allowed it to run at once' : '';
+  const why = changedSince(place, tool) ? '. Changed since the user allowed it' : runsAtOnce(place, tool) && !tool.onlyReads ? '. Changes something, and the user allowed it' : '';
   return `- ${tool.name}(${[...shown, ...(more ? [`and ${more} more`] : [])].join(', ')})${said}${why}`;
 }
 
@@ -3887,7 +4002,7 @@ const serverSaid = (place: Place) => `its MCP server at ${plainLine(shownAddress
 
 /**
  * What one of the user's services can do, as its server lists it now, by its place:… reference, or
- * service:…, grouped by whether a tool runs at once, each on one line, or names only past about 8,000
+ * service:…, grouped by whether a tool runs without asking, each on one line, or names only past about 8,000
  * characters, saying how to find by words. Anyone else's, or a place that isn't a service, gets the
  * same answer as one that doesn't exist.
  */
@@ -3906,13 +4021,13 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
     `# What ${serviceSaid(place)} can do`,
     `${counting(tools.length)} ${tools.length === 1 ? 'tool' : 'tools'}, as ${serverSaid(place)} lists them now. ${serversOwn}`,
     ...(leftOut ? [`It lists ${counting(leftOut)} more that Homing leaves out, by a name Homing doesn't take or that two tools share, or an input or a description too large.`] : []),
-    `To ask one that runs at once, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
-    `The user accepts a tool that only reads, or allows one that changes something to run at once, in Homing, at ${links.connection(place.connection)}. ` +
+    `To ask one the user allowed, \`read\` ${tool}:<name> with its arguments as \`input\`. \`read\` ${tool}:<name> alone gives its whole description and input.`,
+    `The user allows a tool in Homing, at ${links.connection(place.connection)}, so it runs without asking. ` +
       'Until then, `act` service.run with the tool and its arguments asks them to run that one call or not.',
   ];
   const groups = (line: (tool: Tool) => string, join: string) => [
-    ...(now.length ? ['', `## Run at once: the user accepted them (${now.length})`, now.map(line).join(join)] : []),
-    ...(waits.length ? ['', `## Wait for the user (${waits.length})`, waits.map(line).join(join)] : []),
+    ...(now.length ? ['', `## Run without asking: the user allowed them (${now.length})`, now.map(line).join(join)] : []),
+    ...(waits.length ? ['', `## Ask the user first (${waits.length})`, waits.map(line).join(join)] : []),
   ];
   const lines = groups((one) => toolLine(place, one), '\n');
   if (lines.join('\n').length <= toolsShown) return { content: [{ type: 'text', text: [...head, ...lines].join('\n') }] };
@@ -3932,15 +4047,7 @@ async function readService(sql: Sql, broker: Broker, principal: AgentPrincipal, 
 async function findTools(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, query: string): Promise<CallToolResult> {
   const offered = await catalogFor(broker, principal, place);
   if ('problem' in offered) return notAsked(broker, links, offered, 'searching');
-  const words = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  const scored = offered.catalog.tools
-    .map((tool) => {
-      const name = tool.name.toLowerCase();
-      const said = (tool.description ?? '').toLowerCase();
-      return { tool, score: words.reduce((sum, word) => sum + (name.includes(word) ? 2 : 0) + (said.includes(word) ? 1 : 0), 0) };
-    })
-    .filter((one) => one.score > 0)
-    .sort((a, b) => b.score - a.score);
+  const scored = toolsWith(offered.catalog.tools, query);
   if (scored.length === 0) return { content: [{ type: 'text', text: `No tool of ${serviceSaid(place)} has those words. \`read\` place:${place.place} lists them all.` }] };
   const shown = scored.slice(0, toolsFound);
   if (scored.length > shown.length) cutShort();
@@ -3949,8 +4056,8 @@ async function findTools(broker: Broker, principal: AgentPrincipal, links: Links
       type: 'text',
       text: [
         `## Tools of ${serviceSaid(place)} with those words`,
-        `As ${serverSaid(place)} lists them now. ${serversOwn} \`read\` ${place.connector}:${place.place}:<name> gives one whole, and says whether it runs at once.`,
-        ...shown.map(({ tool }) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs at once' : '. Waits for the user')),
+        `As ${serverSaid(place)} lists them now. ${serversOwn} \`read\` ${place.connector}:${place.place}:<name> gives one whole, and says whether it runs without asking.`,
+        ...shown.map((tool) => toolLine(place, tool) + (runsAtOnce(place, tool) ? '. Runs without asking' : '. Asks the user first')),
         ...(scored.length > shown.length ? [`${counting(scored.length - shown.length)} more have some of the words: give more of them to narrow it.`] : []),
       ].join('\n'),
     }],
@@ -4008,7 +4115,7 @@ async function readTool(broker: Broker, principal: AgentPrincipal, links: Links,
   const tool = `${place.connector}:${place.place}:${name}`;
   const same = call.carried ? `and input ${plainLine(canonical(args))}` : 'and the same input';
   return askService(broker, principal, links, { place, name, args }, (listed) =>
-    refusedWith(`${whyItWaits(place, listed, links)} \`act\` service.run with tool ${tool} ${same} asks the user, who decides on a card or at the link it gives.`, 'waiting for the user'),
+    refusedWith(`${whyItWaits(place, listed, links)} \`act\` service.run with tool ${tool} ${same} asks the user, who decides on a card, in the conversation or at the link it gives.`, 'waiting for the user'),
   );
 }
 
@@ -4140,13 +4247,13 @@ async function inputOf(broker: Broker, principal: AgentPrincipal, place: Place, 
   return tool ? fenced(withoutHidden(JSON.stringify(tool.input, null, 2)), 'json') : ["Homing couldn't get it just now."];
 }
 
-/** Why a tool the server lists doesn't run at once, in a sentence: it changed since the user accepted it, they haven't accepted it, or it changes something, and where they let it. */
+/** Why a tool the server lists asks the user first, in a sentence: it changed since they allowed it, they haven't allowed it, or it changes something, and where they allow it. */
 function whyItWaits(place: Place, tool: Tool, links: Links): string {
   const at = `in Homing, at ${links.connection(place.connection)}`;
   const service = serviceSaid(place);
-  if (changedSince(place, tool)) return `${tool.name} changed in ${service} since the user accepted it, so it doesn't run at once until they accept it again ${at}.`;
-  if (tool.onlyReads) return `${tool.name} isn't one the user accepted to run at once in ${service}. They accept it ${at}.`;
-  return `${tool.name} changes something in ${service}, or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to ${at}.`;
+  if (changedSince(place, tool)) return `${tool.name} changed in ${service} since the user allowed it, so it asks them first until they allow it again ${at}.`;
+  if (tool.onlyReads) return `${tool.name} isn't one the user allowed in ${service}, so it asks them first. They allow it ${at}.`;
+  return `${tool.name} changes something in ${service}, or its server doesn't say it only reads, so it asks the user first unless they allow it ${at}.`;
 }
 
 /** Every key and every text in a call's arguments, however deep. */
@@ -4187,7 +4294,7 @@ async function proposeCall(broker: Broker, principal: AgentPrincipal, links: Lin
   }
 }
 
-/** A tool as `read` gives it alone: whether it runs at once, its whole description, fenced, and its input as the server lists it. */
+/** A tool as `read` gives it alone: whether it runs without asking, its whole description, fenced, and its input as the server lists it. */
 async function describeTool(broker: Broker, principal: AgentPrincipal, links: Links, place: Place, name: string): Promise<CallToolResult> {
   const offered = await catalogFor(broker, principal, place);
   if ('problem' in offered) return notAsked(broker, links, offered, 'reading');
@@ -4195,7 +4302,7 @@ async function describeTool(broker: Broker, principal: AgentPrincipal, links: Li
   if (!tool) return refusedWith(`${capitalize(serviceSaid(place))} doesn't offer ${name} now. \`read\` place:${place.place} lists what it offers.`, 'not found');
   const reference = `${place.connector}:${place.place}:${name}`;
   const runs = runsAtOnce(place, tool)
-    ? `It runs at once: the user ${tool.onlyReads ? 'accepted it, as its server marks it as only reading' : 'allowed it, though it changes something'}. To ask it, \`read\` ${reference} with its arguments as \`input\`, at most ${counting(argumentsMost)} characters as JSON.`
+    ? `It runs without asking: the user allowed it, ${tool.onlyReads ? 'and its server marks it as only reading' : 'though it changes something'}. To ask it, \`read\` ${reference} with its arguments as \`input\`, at most ${counting(argumentsMost)} characters as JSON.`
     : `${whyItWaits(place, tool, links)} \`act\` service.run with ${reference} and its arguments asks them to run that call or not.`;
   return {
     content: [{
@@ -4521,6 +4628,7 @@ async function describeDocumentMatches(s: Session, { found, total }: { found: Do
 
 /** What `act` does in a kind of place, as context says it after the place's name, once the system allows every action there. */
 const actionsSaid: Record<string, string> = {
+  chat: '`act` chat.never_read adds a conversation to its never-read list, only when the user says so',
   calendar:
     "`act` calendar.free shows when people in the user's organization are busy; " +
     'calendar.create, calendar.update, calendar.cancel and calendar.respond make, change, cancel and answer one event at a time, never a series: ' +
@@ -4528,6 +4636,14 @@ const actionsSaid: Record<string, string> = {
   mailbox:
     '`act` mail.move and mail.mark file and mark its emails at once, as the user would; mail.send, mail.reply and mail.forward write an email there as a draft, ' +
     'which the user sends only by approving it on a card, or leave it in their Drafts',
+};
+
+/**
+ * What `act` sends there for the user, in a kind of place whose sending is said apart from what else
+ * it does, as context says it after that, once the system allows sending there.
+ */
+const sendingSaid: Record<string, string> = {
+  chat: '`act` message.send writes a message there, in a channel by its name, to someone by their name or in answer to a message by its reference, which the user sends only by approving it on a card',
 };
 
 /** What a kind of place is reached through, as context says it after the place's name, where that's more than its connection. */
@@ -4561,8 +4677,13 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
     const words = wordsOf(connector, these[0].kind);
     const inOrder = Boolean(placeKind?.inOrder);
     const working = these.filter((place) => place.status === 'connected' && grants(place, placeKind?.needs));
-    const needs = Object.values(placeKind?.actions ?? {}).flatMap((action) => action.needs);
-    const actions = Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : [];
+    // Sending said apart needs only what sending needs, and what else the kind does, the rest.
+    const apart = Object.hasOwn(sendingSaid, these[0].kind) && placeKind?.sends;
+    const needs = Object.entries(placeKind?.actions ?? {}).flatMap(([name, action]) => (apart && name === 'send' ? [] : action.needs));
+    const actions = [
+      ...(Object.hasOwn(actionsSaid, these[0].kind) && working.length && working.every((place) => grants(place, needs)) ? [actionsSaid[these[0].kind]] : []),
+      ...(apart && working.length && working.every((place) => grants(place, apart.needs)) ? [sendingSaid[these[0].kind]] : []),
+    ];
     const one = working.length === 1;
     if (working.length && placeKind?.catalog) {
       // A kind whose tools Homing's code doesn't know, such as a service: that it's connected, through what, and how to list what it can do.
@@ -4570,7 +4691,7 @@ async function describePlaces(s: Session, places: Place[], links: Links, where: 
       for (const place of working) {
         said.push(
           `The user's ${words.place} ${placeName(place)}${connectedIn(spaces, place)}${throughSaid[place.kind]?.(place) ?? ''} is connected to Homing: ` +
-            `\`read\` place:${place.place} lists what it can do and how to ask it. What the user accepted runs at once, and anything else waits for them.`,
+            `\`read\` place:${place.place} lists what it can do and how to ask it. What the user allowed runs without asking, and anything else asks them first.`,
         );
       }
     } else if (working.length) {
@@ -4680,7 +4801,7 @@ async function mailboxAction(broker: Broker, principal: AgentPrincipal, links: L
     const name = 'sender' in entry ? entry.sender : quoted(entryName(links.connectors, place, entry));
     const connector = links.connectors.get(place.connector);
     const own = `${connector?.vendor ?? place.connector}'s own`;
-    const made = Object.values(kindOf(connector, place.kind)?.inOrder?.standard ?? {});
+    const made = Object.values(kindOf(connector, place.kind)?.neverRead?.standard ?? {});
     const what = 'sender' in entry
       ? `mail from or to ${entry.sender.includes('@') ? entry.sender : `any address at ${entry.sender} or its subdomains`}`
       : 'folder' in entry ? `every email in folders named ${name}, and in the folders within them` : `every email in ${own} ${entryName(links.connectors, place, entry)}, and in the folders within it`;
@@ -4699,6 +4820,79 @@ async function mailboxAction(broker: Broker, principal: AgentPrincipal, links: L
     console.error(error);
     return wrong();
   }
+}
+
+/**
+ * Adds a conversation to the never-read list of the user's chat, for their assistant, by the
+ * reference of a message in it or a channel's name, as the chat has it now, named as Homing reads it:
+ * withheld from then on wherever Homing reads the chat. Only the person takes it off, in Homing.
+ */
+async function chatNeverReadAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown): Promise<CallToolResult> {
+  try {
+    const asked = inputFor('chat.never_read', chatNeverReadInput, input);
+    if ((asked.message === undefined) === (asked.channel === undefined)) {
+      return refusedWith('Give the reference of a message in the conversation, as `read` gives it, or a channel’s name, one at a time. Nothing changed.', 'bad input');
+    }
+    let place: Place;
+    let named: { id: string } | { channel: string };
+    if (asked.message !== undefined) {
+      const item = await placeOfItem(broker, principal, asked.message, 'chat', chat);
+      const conversation = kindOf(broker.connectors.get(item.place.connector), item.place.kind)?.neverRead?.conversationOf?.(item.id);
+      if (!conversation) return refusedWith(noItem(chat), 'not found');
+      place = item.place;
+      named = { id: conversation };
+    } else {
+      const found = await chatNamed(broker, principal, asked.chat);
+      if ('refused' in found) return refusedWith(found.refused, found.refusal);
+      place = found;
+      named = { channel: asked.channel! };
+    }
+    const found = await conversationsFor(broker, principal, place, named);
+    if ('problem' in found) return refusedWith(capitalize(problemText(links.connectors, place, found.problem, 'reading', links.connection(place.connection))), problemRefusal(found.problem));
+    const [conversation, alike] = found.conversations;
+    if (!conversation && 'channel' in named) {
+      // Past what Homing lists at once, a channel by that name may still be there.
+      return found.cut
+        ? refusedWith(`Homing couldn't look through all the channels the user is in on their ${chat.place} ${placeName(place)}, as there are more than it lists at once, and found none named ${quoted(named.channel)} among those it did. Give the reference of a ${chat.item} in it, as \`read\` gives it, instead. Nothing changed.`, 'not found')
+        : refusedWith(`The user isn't in a channel named ${quoted(named.channel)} in their ${chat.place} ${placeName(place)}. Nothing changed.`, 'not found');
+    }
+    if (!conversation) return refusedWith(noItem(chat), 'not found');
+    if (alike) {
+      return refusedWith(
+        `More than one channel the user is in on their ${chat.place} ${placeName(place)} shows as ${quoted(conversation.name)}, so Homing can't tell which one they mean. Give the reference of a ${chat.item} in it, as \`read\` gives it, instead. Nothing changed.`,
+        'bad input',
+      );
+    }
+    const done = await withPrincipal(broker.sql, principal, (s) => changeNeverRead(s, broker.connectors, place, true, { conversation: conversation.id, name: conversation.name }));
+    if ('refused' in done) return refusedWith(`${done.refused} Nothing changed.`, done.refusal);
+    const name = quoted(entryName(broker.connectors, place, done.entry));
+    return {
+      content: [{
+        type: 'text',
+        text:
+          `${done.changed ? `Added ${name} to` : `Already there: ${name} on`} the never-read list of the user's ${chat.place} ${placeName(place)}. ` +
+          `Homing withholds every ${chat.item} in it wherever it reads the ${chat.place}, for anyone: \`read\` of one and of its ${chat.related}, those before one, and what one elsewhere shares from it. ` +
+          `Only the user takes it off the list, in Homing, at ${links.connection(place.connection)}.`,
+      }],
+    };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message, error.refusal);
+    console.error(error);
+    return wrong();
+  }
+}
+
+/** The user's own chat by its address, or their only one, or why there's none to choose. */
+async function chatNamed(broker: Broker, principal: AgentPrincipal, named: string | undefined): Promise<Place | { refused: string; refusal: Refusal }> {
+  const places = (await withPrincipal(broker.sql, principal, (s) => placesFor(s)))
+    .filter((place) => kindOf(broker.connectors.get(place.connector), place.kind)?.neverRead?.takes.includes('conversation'));
+  if (named !== undefined) {
+    const wanted = named.trim().toLowerCase();
+    return places.find((place) => place.address.toLowerCase() === wanted) ?? { refused: `There is no ${chat.place} with that address that you can see. Name it by its address, as \`context\` gives it. Nothing changed.`, refusal: 'not found' };
+  }
+  if (places.length === 1) return places[0];
+  if (places.length === 0) return { refused: `The user has no ${chat.place} connected to Homing. They connect one in Connections, in Homing. Nothing changed.`, refusal: 'not found' };
+  return { refused: `The user has ${places.length} ${chat.places} connected: ${places.map((place) => plainLine(place.address)).join(', ')}. Name one by its address. Nothing changed.`, refusal: 'bad input' };
 }
 
 /** Why Homing writes no text with characters that hide or turn text around: the user would approve what they can't see. */
@@ -4751,15 +4945,6 @@ function waitSaid(links: Links, place: Place, retryAfter?: number): string {
   const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
   return retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
 }
-
-/** People as a list of recipients says them, the first so many and how many more. */
-function peopleLine(people: Party[], atMost = Infinity): string {
-  const more = people.length - atMost;
-  return more > 0 ? `${people.slice(0, atMost).map(recipientLine).join(', ')} and ${more} more` : people.map(recipientLine).join(', ');
-}
-
-/** "Ben Ek" <ben@beta.test>, as a list of recipients says each. */
-const recipientLine = (party: Party) => (party.name && party.name !== party.address ? `${quoted(party.name)} <${plainLine(party.address ?? '')}>` : `<${plainLine(party.address ?? '')}>`);
 
 /**
  * Writes an email in the user's mailbox at once, as a draft, as the user: a new one from the mailbox
@@ -4863,6 +5048,59 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     const said =
       `${written} Nothing has been sent: it waits for the user to send it (${ref('proposal', proposal.id)}). ${where}\n\n` +
       "It's in their Drafts too. Only they can send it, so never say it was sent until `read` shows it was.";
+    return card
+      ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
+      : { content: [{ type: 'text', text: said }] };
+  } catch (error) {
+    if (error instanceof Refused) return refusedWith(error.message, error.refusal);
+    console.error(error);
+    return wrong();
+  }
+}
+
+/**
+ * Writes a message for the user's chat as a proposal they approve (spec §6), asking the chat only what
+ * reading asks, and posting nothing: in a channel they're in, by its name, to someone by their name,
+ * or in answer to a message by its reference, where an answer goes. Text Homing doesn't write is refused before the chat is
+ * asked anything, and then nothing waits.
+ */
+async function messageAction(broker: Broker, principal: AgentPrincipal, links: Links, input: unknown, card: boolean): Promise<CallToolResult> {
+  try {
+    const asked = inputFor('message.send', messageSendInput, input);
+    const text = asked.text.replace(/\r\n?/g, '\n');
+    let place: Place;
+    let to: ToSend['to'];
+    if (connectorOf(broker.connectors, asked.to)) {
+      const item = await placeOfItem(broker, principal, asked.to, 'chat', chat);
+      if (asked.chat !== undefined && item.place.address.toLowerCase() !== asked.chat.toLowerCase()) {
+        throw new Refused(`That message is in the user's chat ${placeName(item.place)}, not ${plainLine(asked.chat)}. Leave out chat: the reference names it. Nothing waits.`, 'bad input');
+      }
+      ({ place } = item);
+      to = { message: item.id };
+    } else {
+      const found = await withPrincipal(broker.sql, principal, (s) => placeToAct(s, broker.connectors, 'chat', 'send', asked.chat));
+      if ('refused' in found) return refusedWith(found.refused, found.refusal);
+      place = found;
+      to = { name: asked.to };
+    }
+    // Recorded as reading: nothing is written there before the user sends it.
+    const acted = await actIn<ToSend, MessageAsked | 'withheld'>(broker, principal, place, 'send', { to, text, from: place.address }, 'read');
+    if ('problem' in acted) return refusedWith(actingProblem(links, place, acted.problem, acted.retryAfter), problemRefusal(acted.problem));
+    if (acted.done === 'withheld') return refusedWith(`That conversation is on the never-read list of the user's chat ${placeName(place)}, so Homing sends nothing there. Nothing waits.`, 'never read');
+    if ('refused' in acted.done) return refusedWith(acted.done.refused, acted.done.refusal);
+    const message: OutgoingMessage = { ...acted.done.message, shown: crypto.randomUUID(), at: new Date().toISOString() };
+    // It waits as long as its kind says: a message goes stale within a day.
+    const waits = kindOf(broker.connectors.get(place.connector), place.kind)?.sends?.waits;
+    const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, message, waits }));
+    const where = card
+      ? `Homing shows them the exact message in a card here, to send or not. If they can't see the card, give them this link instead: ${links.proposal(proposal.id)}`
+      : `Give them this link to see it and send it or not in Homing: ${links.proposal(proposal.id)}`;
+    // Two never wait for one place: the one that waited there is withdrawn, and says what replaced it.
+    const replaced = proposal.replaced.length ? ` It replaces ${listed(proposal.replaced.map((id) => ref('proposal', id)))}, which waited for the same place and can't be sent any more.` : '';
+    const said =
+      `Wrote a message for the user's chat ${placeName(place)}, ${messageGoes(message)}. Nothing has been posted: it waits for the user to send it (${ref('proposal', proposal.id)}) until ${when(proposal.expiresAt)}.${replaced} ${where}\n\n` +
+      'Only they can send it, and they may change its text first, so never say it was sent, or what it said, until `read` shows it. To change it, write it again for the same place, which replaces it. ' +
+      'It ends by itself if they write there first.';
     return card
       ? { content: [{ type: 'text', text: said }], structuredContent: { proposal: proposal.id, link: links.proposal(proposal.id), note: said } }
       : { content: [{ type: 'text', text: said }] };
@@ -5085,15 +5323,6 @@ function marksSaid(marks: Marks): string {
     marks.flag && { flagged: 'flagged', done: 'its flag marked done', none: 'its flag cleared' }[marks.flag],
   ].filter(Boolean).join(', and ');
 }
-
-/** An answer to an invitation, as Homing says it. */
-const answerSaid: Record<NonNullable<OutgoingEvent['answer']>, string> = { accept: 'accepting', tentative: 'tentatively accepting', decline: 'declining' };
-
-/** When an event that waits or went is, as whenOf takes it: an all-day one by its days, as its own time zone has them. */
-const timesOf = (event: Pick<OutgoingEvent, 'start' | 'end' | 'allDay' | 'days' | 'zone' | 'iana'>) => {
-  const at = (value: string | null) => (value === null ? null : new Date(value));
-  return { start: at(event.start), end: at(event.end), allDay: event.allDay, days: event.days, zone: event.zone, iana: event.iana };
-};
 
 /** Where the user lets Homing act, when a place to act in isn't there yet. */
 async function calendarToAct(broker: Broker, principal: AgentPrincipal, links: Links, action: string, named: string | undefined): Promise<Place> {

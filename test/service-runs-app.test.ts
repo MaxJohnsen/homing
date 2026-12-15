@@ -1,7 +1,7 @@
-// What waits for the person in a service (spec §7): Ana connected Acme's Linear and let none of
-// its tools run at once. When her assistant asks to run one, with `act` service.run, the call waits
-// for her, as a proposal of exactly that call, and Linear is asked nothing; `read` runs only what
-// runs at once, and says so. On the card in the conversation, or in Homing, she runs it once, always
+// What waits for the person in a service (spec §7): Ana connected Acme's Linear and allowed none of
+// its tools. When her assistant asks to run one, with `act` service.run, the call waits for her, as
+// a proposal of exactly that call, and Linear is asked nothing; `read` runs only what she allowed,
+// and says so. On the card in the conversation, or in Homing, she runs it once, always
 // allows it, or declines it. Running it runs exactly what she was shown, once, only while Linear lists
 // the tool as it was, and when Homing can't tell whether it ran, it says so and never runs it again.
 // Her assistant learns how it ended, and what Linear answered, from the proposal, and that answer is
@@ -108,7 +108,7 @@ const page = (who: Member, id: string) => who.browser.json(`/api/proposals/${id}
 const decideOnPage = (who: Member, id: string, body: Record<string, unknown>) =>
   who.browser.json(`/api/proposals/${id}/decide`, body) as Promise<{ status: number; body: { proposal: Record<string, any>; message?: string; code?: string } }>;
 
-/** How Connections shows a tool of Ana's Linear: whether it runs at once, and how. */
+/** How Connections shows a tool of Ana's Linear: whether it runs without asking her, and why. */
 async function runsInConnections(who: Member, place: string, name: string) {
   const shown = await who.browser.json(`/api/places/${place}/tools`);
   return (shown.body.tools as { name: string; runs: string | null }[]).find((tool) => tool.name === name)?.runs;
@@ -121,7 +121,7 @@ test('a tool that changes something, asked before Ana allowed it, waits for her 
   const { ana, acme, place, claude } = w;
   const asked = await ask(w, 'save_issue', issue);
   assert.deepEqual([asked.failed, asked.quiet], [false, false], asked.text);
-  assert.ok(asked.text.startsWith('save_issue changes something in the user\'s service "Acme’s Linear", or its server doesn\'t say it only reads, so it doesn\'t run at once'), asked.text);
+  assert.ok(asked.text.startsWith('save_issue changes something in the user\'s service "Acme’s Linear", or its server doesn\'t say it only reads, so it asks the user first'), asked.text);
   assert.ok(asked.text.includes(`Nothing has run: the call waits for the user to run it or not (proposal:${asked.proposal}). Homing shows them exactly this call in a card here`), asked.text);
   assert.ok(asked.text.includes(`/proposals/${asked.proposal}`), asked.text);
   // Linear was asked only what it lists, never to run it.
@@ -152,7 +152,7 @@ test('a tool that changes something, asked before Ana allowed it, waits for her 
   await close(w);
 });
 
-test('read runs only what Ana lets run at once: for any other tool it proposes nothing, asks Linear nothing, and says service.run asks her', async () => {
+test('read runs only what Ana allowed: for any other tool it proposes nothing, asks Linear nothing, and says service.run asks her', async () => {
   const w = await connected();
   const { ana, acme, place, connection, claude } = w;
   const read = await claude.client.callTool({ name: 'read', arguments: { ref: `service:${place}:save_issue`, input: issue } });
@@ -160,13 +160,13 @@ test('read runs only what Ana lets run at once: for any other tool it proposes n
   assert.deepEqual([read.isError, read.structuredContent], [true, undefined]);
   assert.equal(
     text,
-    `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it doesn't run at once unless the user allows it to in Homing, at ${new URL(`/connections/${connection}`, homing.url)}. ` +
-      `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card or at the link it gives.`,
+    `save_issue changes something in the user's service "Acme’s Linear", or its server doesn't say it only reads, so it asks the user first unless they allow it in Homing, at ${new URL(`/connections/${connection}`, homing.url)}. ` +
+      `\`act\` service.run with tool service:${place}:save_issue and the same input asks the user, who decides on a card, in the conversation or at the link it gives.`,
   );
   // A reference that carries its arguments names them, for service.run to take.
   const carried = `service:${place}:save_issue:${Buffer.from('{"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"}').toString('base64url')}`;
   assert.ok(
-    (await claude.call('read', { ref: carried })).text.endsWith(`\`act\` service.run with tool service:${place}:save_issue and input {"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"} asks the user, who decides on a card or at the link it gives.`),
+    (await claude.call('read', { ref: carried })).text.endsWith(`\`act\` service.run with tool service:${place}:save_issue and input {"labels":["review","Q1"],"team":"WEB","title":"Book the review with Cara"} asks the user, who decides on a card, in the conversation or at the link it gives.`),
   );
   assert.deepEqual(linear.called, []);
   assert.deepEqual([...await admin`select id from proposals where private_to = ${ana.id}`], []);
@@ -178,7 +178,7 @@ test('read runs only what Ana lets run at once: for any other tool it proposes n
   await close(w);
 });
 
-test('service.run of a tool Ana accepted runs it at once, answers as read with input does, and proposes nothing', async () => {
+test('service.run of a tool Ana allowed runs it without asking her, answers as read with input does, and proposes nothing', async () => {
   const w = await connected();
   const { ana, place, claude } = w;
   const listed = (await ana.browser.json(`/api/places/${place}/tools`)).body.tools as { name: string; fingerprint: string }[];
@@ -249,14 +249,14 @@ test('Run once runs it exactly once, with exactly the arguments shown, and her a
   assert.equal((await decideOnPage(ana, id, { approve: true, shown: shown.run.shown })).status, 409);
   assert.equal((await decideOnPage(ana, id, { approve: true, shown: shown.run.shown, always: true })).status, 409);
   assert.deepEqual(linear.called, ['save_issue']);
-  // And running it once didn't let it run at once: the next call waits again.
+  // And running it once didn't allow it: the next call waits again.
   assert.equal(await runsInConnections(ana, place, 'save_issue'), null);
   assert.match((await ask(w, 'save_issue', { team: 'WEB', title: 'Another' })).text, /the call waits for the user/);
   assert.deepEqual(linear.called, ['save_issue']);
   await close(w);
 });
 
-test('Always allow lets the tool run at once from then on, as Connections shows it, and runs this call; for one that only reads it accepts it', async () => {
+test('Always allow allows the tool from then on, as Connections shows it, and runs this call, for one that only reads too', async () => {
   const w = await connected();
   const { ana, place } = w;
   const id = (await ask(w, 'save_issue', issue)).proposal!;
@@ -266,15 +266,15 @@ test('Always allow lets the tool run at once from then on, as Connections shows 
   assert.deepEqual([allowed.body.proposal.run.outcome, allowed.body.proposal.run.allowed], ['sent', true]);
   assert.deepEqual(linear.called, ['save_issue']);
   assert.equal(await runsInConnections(ana, place, 'save_issue'), 'changes');
-  assert.match((await w.claude.call('read', { ref: `proposal:${id}` })).text, /It runs at once from now on, as the user allowed it\./);
+  assert.match((await w.claude.call('read', { ref: `proposal:${id}` })).text, /The user allowed it, so it runs without asking from now on\./);
 
-  // From then on her assistant's call runs at once, without a proposal.
+  // From then on her assistant's call runs without asking her, without a proposal.
   const now = await ask(w, 'save_issue', { team: 'WEB', title: 'Another' });
   assert.ok(now.text.startsWith('# Answer from the user\'s service "Acme’s Linear"'), now.text);
   assert.equal(now.proposal, undefined);
   assert.deepEqual(linear.called, ['save_issue', 'save_issue']);
 
-  // Always accept, on the card, for one Linear marks as only reading, accepts it as one that only reads.
+  // Always allow, on the card, for one Linear marks as only reading, allows it as one that only reads.
   const reading = await ask(w, 'get_issue', { id: 'WEB-41' });
   const card = await shownOnCard(w, reading.proposal!);
   assert.deepEqual([card.run.tool, card.run.onlyReads], ['get_issue', true]);

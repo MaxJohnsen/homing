@@ -125,8 +125,9 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   const context = (await claude.call('context', { request: 'What happened to the review?', space: `space:${acme}` })).text;
   assert.ok(
     context.includes(
-      `The user's chat ${address} is connected to Homing: \`search\` here also searches its messages live, in channels and direct messages, ` +
-        '`read` opens a message with its thread by its slack:… reference, and `remember` keeps what one says, cited by that reference.',
+      `The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its messages live, in channels and direct messages, ` +
+        '`read` opens a message with its thread by its slack:… reference, `remember` keeps what one says, cited by that reference, ' +
+        'and `act` chat.never_read adds a conversation to its never-read list, only when the user says so.',
     ),
     context,
   );
@@ -1142,10 +1143,10 @@ describe('setting up Slack for a workspace from Homing’s list', () => {
     assert.equal(`${page.origin}${page.pathname}`, 'https://api.slack.com/apps');
     assert.ok(slackData.byPerson.setUp.page.includes('manifest_yaml=display_information%3A%0A'), slackData.byPerson.setUp.page);
     assert.deepEqual(parse(page.searchParams.get('manifest_yaml')!), {
-      display_information: { name: 'Homing', description: `Lets my own assistant read Slack as me, through Homing at ${homing.url.host}.` },
+      display_information: { name: 'Homing', description: `Lets my own assistant read Slack as me, and send what I approve, through Homing at ${homing.url.host}.` },
       oauth_config: {
         redirect_urls: [new URL('/connections/slack/callback', homing.url).toString()],
-        scopes: { user: [...readingScopes, 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'] },
+        scopes: { user: [...readingScopes, 'chat:write', 'im:write', 'search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim', 'todos:read'] },
       },
       settings: { org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false },
     });
@@ -1537,6 +1538,32 @@ describe('offering an app to a space', () => {
     await closeAll(w);
   });
 
+  test('Slack’s page says whose app it signs in with: Ana’s own, offered to Acme or only hers, the one Ana offers Cara, and none once it’s gone', async () => {
+    const w = await world();
+    const { ana, cara, acme, people } = w;
+    const [app] = await registrationsOf(ana);
+    const appOf = async (who: Member, connection: string) => {
+      const page = await who.browser.json(`/api/connections/${connection}`);
+      assert.equal(page.status, 200, JSON.stringify(page.body));
+      return page.body.app;
+    };
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: null });
+    assert.equal((await offer(ana, app, acme)).status, 200);
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: 'Acme' });
+
+    // Cara connects with the app Ana offers Acme.
+    const started = await startConnecting(cara, 'slack', acme, { registration: app });
+    assert.equal(await back(cara, slack.signIn(started.body.url, people.cara)), `/spaces/${acme}/connections?connection=connected`);
+    const carasConnection = await connectionOf(cara);
+    assert.deepEqual(await appOf(cara, carasConnection), { mine: false, by: 'Ana', offered: 'Acme' });
+
+    // Once Ana stops offering it, Cara has no app left for the workspace, and Ana's is only hers.
+    assert.equal((await offer(ana, app, null)).status, 200);
+    assert.deepEqual(await appOf(cara, carasConnection), null);
+    assert.deepEqual(await appOf(ana, w.connection), { mine: true, by: null, offered: null });
+    await closeAll(w);
+  });
+
   test('an offer holds while Ana can open the space: she sees it offered meanwhile and can stop it, it holds again once she can, and an attempt begun with it, or with an app she stopped offering or forgot, connects nothing', async () => {
     const [dana, ana, cara] = [await member(homing.url, 'Dana'), await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
     const acme = await as({ ...dana, direct: true }, async (s) => {
@@ -1847,6 +1874,47 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     await closeAll(w);
   });
 
+  test('what a search finds in a conversation on Ana’s never-read list is left out before anything shows, and isn’t counted', async () => {
+    const w = await world();
+    const { acme, cara, place, people, address, claude, carasClaude } = w;
+    const general = slack.channel(w.workspace, 'general', Object.values(people));
+    const hr = slack.channel(w.workspace, 'acme-hr', [people.ana, people.cara], { private: true });
+    const leave = slack.post(hr, { user: people.cara, text: 'Payroll closes Friday, sick leave too.' });
+    slack.post(hr, { user: people.ana, text: 'Payroll noted, and the sick leave form.', thread: leave });
+    const open = slack.post(general, { user: people.ben, text: 'Payroll questions go to Cara.' });
+    const listed = await claude.call('act', { action: 'chat.never_read', input: { channel: 'acme-hr' } });
+    assert.ok(!listed.failed, listed.text);
+
+    // One search, as before, whose answer shows only #general's, saying nothing of acme-hr and counting nothing.
+    const asked = { ...slack.asked };
+    const found = (await claude.call('search', { query: 'payroll' })).text;
+    assert.equal(
+      found,
+      ['Nothing in Homing matches.', '', `## Messages in the user's chat ${address}`, framing, `- ${at(open)}, "Ben Moe" in "general": "Payroll questions go to Cara." (slack:${place}:${general}/${open})`].join('\n'),
+    );
+    assert.deepEqual(askedSince(asked), { [searchMethod]: 1 });
+    // Words only acme-hr holds find what words nobody wrote find.
+    const none = (await claude.call('search', { query: 'zebra crossing' })).text;
+    assert.equal((await claude.call('search', { query: 'sick leave' })).text, none);
+    assert.ok(none.endsWith(`Nothing in the user's chat ${address} matches.`), none);
+    // A hit that doesn't say which conversation it's in may be from acme-hr, so while the list holds anything, it isn't counted either.
+    slack.reshapeHits = (hit) => (hit.channel_id === hr ? without(hit, 'channel_id') : hit.channel_id === general ? { ...hit, channel_id: 'c0lower/../x' } : hit);
+    try {
+      assert.equal((await claude.call('search', { query: 'sick leave' })).text, none);
+      assert.equal((await claude.call('search', { query: 'payroll' })).text, none);
+    } finally {
+      slack.reshapeHits = undefined;
+    }
+
+    // Cara, in acme-hr with her own Slack and no list, finds it; once Ana takes it off hers, she does too.
+    await connect(cara, acme, people.cara);
+    assert.ok((await carasClaude.call('search', { query: 'sick leave' })).text.includes(', the user in "acme-hr": "Payroll closes Friday, sick leave too."'));
+    assert.equal((await w.ana.browser.json(`/api/places/${place}/never-read`, { change: 'remove', conversation: hr })).status, 200);
+    const again = (await claude.call('search', { query: 'sick leave' })).text;
+    assert.ok(again.includes(`"Cara Lund" in "acme-hr": "Payroll closes Friday, sick leave too." (slack:${place}:${hr}/${leave})`), again);
+    await closeAll(w);
+  });
+
   test('a reply’s hit opens its thread, and nothing only someone else can read is ever found, whoever searches', async () => {
     const w = await world();
     const { acme, cara, place, channel, review, replies, people, address, claude, carasClaude, bensClaude } = w;
@@ -2058,7 +2126,9 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     const again =
       `Homing can't search the user's chat ${address} until the user connects Slack again in Homing, under Add a connection, at ${adding}, ` +
       "signing in with the Slack app they use for that workspace: connecting again signs in to the same account and adds what's missing.";
-    const reads = `The user's chat ${address} is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, and \`remember\` keeps what one says, cited by that reference.`;
+    const reads =
+      `The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, \`remember\` keeps what one says, cited by that reference, ` +
+      'and `act` chat.never_read adds a conversation to its never-read list, only when the user says so.';
 
     // Signed in before Homing searched, and again with one of searching's permissions withheld, as Slack might: it connects, and reads,
     // and neither the app nor context says Homing searches, nor is Slack asked.

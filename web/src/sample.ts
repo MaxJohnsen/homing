@@ -1,11 +1,11 @@
 import listingFile from '../../src/catalog.json';
 import type { CatalogData, CatalogEntry } from '@/lib/catalog';
-import type { ConnectionData, ConnectionPageData, ConnectorData, DoneData, ListedData, PlaceToChooseData, ServiceToolsData, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
+import type { ConnectionData, ConnectionPageData, ConnectorData, DoneData, ListedData, PlaceToChooseData, ServiceToolData, ServiceTools, SignatureData, SpaceConnectionsData, SuggestedSignature, YourConnectionsData, YoursData } from '@/lib/connections';
 import type { AccountData } from '@/screens/account';
 import type { ChangeData, OverviewData, PageData, PagesData, SourceData, SourcesData } from '@/lib/knowledge';
 import type { SearchData } from '@/lib/search';
 import type { AdminData } from '@/screens/admin';
-import type { EmailSendData, EventSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
+import type { EmailSendData, EventSendData, MessageSendData, ProposalData, RequestData, RunData, WaitingData } from '@/lib/proposals';
 import type { ModelProcessingData, ModelSpendingData, ModelStatement, ModelUseData } from '@/lib/model';
 import type { DeletionData, SpaceData, SpaceSummary } from '@/lib/spaces';
 import type { IncludableData, IncludeSummary, RuleData, SkillData, SkillSummary, WaitingSkill } from '@/lib/guidance';
@@ -1025,7 +1025,68 @@ const sampleEmail = sendProposal.send as EmailSendData;
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
-// Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't let run at once.
+// Claude wrote a reply to Cara's message in acme-launch for Ana to send in Slack; one in the channel itself; and how sending each ended.
+const sampleSlackSend: MessageSendData = {
+  what: 'message',
+  from: 'acme.slack.com',
+  personal: false,
+  link: null,
+  app: 'Slack',
+  where: { sort: 'channel', name: 'acme-launch', private: true, shared: true },
+  people: 38,
+  answers: { by: { name: 'Cara Lund', address: null }, at: '2026-12-04T13:02:00Z', edited: true, reply: false, text: 'Review moved to 19 December. Ben can’t make the 12th, and the test plan isn’t done, so I’ve asked QA to …' },
+  goes: 'under it',
+  person: null,
+  text: 'Thanks Cara, the 19th works for me. I’ll move the room booking, and *I’ll* tell Gunnar it’s a week later.',
+  outcome: null,
+  endedAt: null,
+  problem: null,
+  shown: 'c0ffee12',
+  draft: null,
+};
+// A day after it was proposed, which is tomorrow at 2:10 PM wherever the sample is looked at.
+const tomorrowAt = new Date();
+tomorrowAt.setDate(tomorrowAt.getDate() + 1);
+tomorrowAt.setHours(14, 10, 0, 0);
+export const messageProposal: ProposalData = { ...sendProposal, id: 'send-message', expiresAt: tomorrowAt.toISOString(), send: sampleSlackSend };
+// The same, while Ben and Cara wrote in the thread since; once it ended because Ana wrote there herself, or Cara changed her message; and once it expired.
+export const sinceMessageProposal: ProposalData = { ...messageProposal, send: { ...sampleSlackSend, since: { count: 2, more: false, latest: { by: { name: 'Ben Moe', address: null }, at: '2026-12-04T13:32:00Z' } } } };
+export const answeredMessageProposal: ProposalData = { ...messageProposal, state: 'taken over', send: { ...sampleSlackSend, draft: 'sent' } };
+export const changedMessageProposal: ProposalData = { ...messageProposal, state: 'taken over', send: { ...sampleSlackSend, draft: 'kept' } };
+export const expiredMessageProposal: ProposalData = { ...messageProposal, state: 'expired' };
+export const channelMessageProposal: ProposalData = {
+  ...messageProposal,
+  send: { ...sampleSlackSend, where: { sort: 'channel', name: 'design-reviews', private: false, shared: false }, people: 12, answers: null, goes: 'conversation', text: 'Design review for the Northwind site moves to Thursday 19 December, 10:00.\n\nSame room, same agenda.' },
+};
+// Claude wrote Ben a message, in the first conversation Ana has with him in Slack.
+export const directMessageProposal: ProposalData = {
+  ...messageProposal,
+  id: 'send-direct-message',
+  send: {
+    ...sampleSlackSend,
+    where: { sort: 'direct message', people: [{ name: 'Ben', address: null }] },
+    people: 2,
+    answers: null,
+    goes: 'conversation',
+    person: { name: 'Ben', full: 'Ben Moe', title: 'Product designer', external: false, starts: true },
+    text: 'Hi Ben, the Northwind design review moved to Thursday 19 December, 10:00. Could you bring the new checkout flow?',
+  },
+};
+export const sentMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'sent', endedAt: '2026-12-04T14:10:00+01:00' } };
+// Claude wrote a new one for the same thread, which replaced this one.
+export const replacedMessageProposal: ProposalData = { ...messageProposal, state: 'withdrawn', withdrawnBy: 'Claude', send: { ...sampleSlackSend, replaced: '7d1c9a52-3e8b-4f06-9b2a-5c4e8f1d0a63' } };
+
+/** Why a message's text Ana changed on the sample can't go, as Homing says it: hidden characters, or longer than one message. */
+export function sampleTextRefused(text: string): string | undefined {
+  if (!text.trim()) return 'There’s nothing to send: the text is empty. Nothing was sent.';
+  if (/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/.test(text)) return 'The text has characters that hide or turn text around, so it could say something other than what you see. Type it again without them. Nothing was sent.';
+  if (text.replace(/[&<>]/g, '&amp;').length > 4000) return 'The text is longer than one message: at most 4,000 characters, where &, < and > count as several. Make it shorter. Nothing was sent.';
+  return undefined;
+}
+export const refusedMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'refused', endedAt: '2026-12-04T14:10:00+01:00', problem: 'the thread is locked' } };
+export const unclearMessageProposal: ProposalData = { ...messageProposal, state: 'approved', send: { ...sampleSlackSend, outcome: 'unknown', endedAt: '2026-12-04T14:10:00+01:00' } };
+
+// Claude asks to run save_issue in Ana's Linear, which changes something there and which she hasn't allowed.
 export const runProposal: ProposalData = {
   id: 'run-1',
   assistant: 'Claude',
@@ -1065,7 +1126,7 @@ export const runProposal: ProposalData = {
 
 const sampleRun = runProposal.run as RunData;
 
-// One its server marks as only reading, which she hasn't accepted; the call once she ran it, and allowed it from then on; declined; and one whose server changed it since.
+// One its server marks as only reading, which she hasn't allowed; the call once she ran it, and allowed it from then on; declined; and one whose server changed it since.
 export const readsRunProposal: ProposalData = {
   ...runProposal,
   id: 'run-2',
@@ -1080,13 +1141,29 @@ export const forwardProposal: ProposalData = {
   send: { ...sampleEmail, kind: 'forward', to: [{ name: 'ben@beta.no', address: 'ben@beta.no', outside: true }], cc: [], subject: 'FW: Northwind budget 2027', text: 'For your review.', attachments: [{ name: 'Budget 2027.xlsx', inline: false }, { name: null, inline: true }, { name: null, inline: true }] },
 };
 
-// What Homing did with Ana's mailbox and calendar lately: Claude filed, flagged and wrote for her, and she sent one.
+// What Homing did with Ana's mailbox and calendar lately, the 20 it keeps: Claude filed, flagged and wrote for her, and she sent what she approved.
+const inOutlook = 'https://outlook.office365.com/owa/?ItemID=sample';
 const mailboxDone: DoneData[] = [
-  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-07T14:20:00+01:00', link: inOutlook },
   { operation: 'send', agent: 'Claude', at: '2026-12-07T14:02:00+01:00', link: null },
-  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
-  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: 'https://outlook.office365.com/owa/?ItemID=sample' },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-07T13:58:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-07T13:51:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:50:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-07T13:49:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude', at: '2026-12-06T16:31:00+01:00', link: null },
+  { operation: 'mail.forward', agent: 'Claude', at: '2026-12-06T16:24:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-06T11:12:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-06T09:05:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-06T09:04:00+01:00', link: inOutlook },
+  { operation: 'discard', agent: 'Claude', at: '2026-12-05T17:40:00+01:00', link: inOutlook },
+  { operation: 'mail.send', agent: 'Claude', at: '2026-12-05T15:18:00+01:00', link: inOutlook },
+  { operation: 'send', agent: 'Claude Code', at: '2026-12-05T10:47:00+01:00', link: null },
+  { operation: 'mail.reply', agent: 'Claude Code', at: '2026-12-05T10:41:00+01:00', link: inOutlook },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-04T14:22:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-04T14:21:00+01:00', link: inOutlook },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-04T08:56:00+01:00', link: inOutlook },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-03T19:30:00+01:00', link: inOutlook },
 ];
 const calendarDone: DoneData[] = [
   { operation: 'send', agent: 'Claude', at: '2026-12-07T15:10:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
@@ -1167,29 +1244,118 @@ export const cancelProposal: ProposalData = {
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
 };
 
-// What Acme's Linear can do, as its server lists it: two tools Ana accepted, one the server changed since, one that lost its only-reads mark since she accepted it, a comment tool she allowed, and one it leaves out.
-export const sampleServiceTools: ServiceToolsData = {
-  tools: [
-    { name: 'get_issue', said: 'Retrieve an issue by its identifier, with its status, assignee and due date', onlyReads: true, fingerprint: 'a', runs: 'reads', accepted: 'reads', changed: false },
-    { name: 'list_issues', said: 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words', onlyReads: true, fingerprint: 'b', runs: 'reads', accepted: 'reads', changed: false },
-    { name: 'list_comments', said: 'List comments for a specific Linear issue', onlyReads: true, fingerprint: 'c', runs: null, accepted: null, changed: false },
-    { name: 'get_release', said: 'Retrieve a release by its identifier', onlyReads: true, fingerprint: 'd', runs: null, accepted: 'reads', changed: true },
-    { name: 'save_comment', said: 'Create or update a comment on a Linear issue', onlyReads: false, fingerprint: 'e', runs: 'changes', accepted: 'changes', changed: false },
-    { name: 'list_cycles', said: 'Retrieve the cycles of a team, and mark one as current', onlyReads: false, fingerprint: 'h', runs: null, accepted: 'reads', changed: true },
-    { name: 'save_issue', said: 'Create or update a Linear issue. If `id` is given, the issue is updated; otherwise a new one is created', onlyReads: false, fingerprint: 'f', runs: null, accepted: null, changed: false },
-    { name: 'delete_attachment', said: 'Delete an attachment by its identifier', onlyReads: false, fingerprint: 'g', runs: null, accepted: null, changed: false },
-  ],
-  leftOut: 1,
-};
+/** A tool as a sample lists it: asking you first, following the choice, unless more says otherwise. */
+const tool = (name: string, onlyReads: boolean, said: string, more: Partial<ServiceToolData> = {}): ServiceToolData => ({ name, said, onlyReads, fingerprint: `${name}-1`, runs: null, apart: false, why: null, ...more });
 
-// A service with hundreds of tools, as an accounting system's server lists them: 120 it marks as only reading, 33 of which Ana accepted, and 243 that change something.
-export const manyServiceTools: ServiceToolsData = {
-  tools: [
-    ...Array.from({ length: 120 }, (_, n) => ({ name: `get_record_${n + 1}`, said: 'Retrieve a record by its identifier', onlyReads: true, fingerprint: `r${n}`, runs: n < 33 ? ('reads' as const) : null, accepted: n < 33 ? ('reads' as const) : null, changed: false })),
-    ...Array.from({ length: 243 }, (_, n) => ({ name: `update_record_${n + 1}`, said: 'Create or update a record', onlyReads: false, fingerprint: `c${n}`, runs: null, accepted: null, changed: false })),
-  ],
-  leftOut: 0,
+/** What a sample's tools stand under, and its tools. */
+const toolsOf = (choice: ServiceTools['choice'], tools: ServiceToolData[], more: Partial<ServiceTools> = {}): ServiceTools => ({ choice, chosen: true, later: false, listed: 'sample', tools, noticed: [], leftOut: 0, ...more });
+
+// What Acme's Linear can do, just connected: ten tools, five its server marks as only reading, nothing allowed, and one it leaves out.
+export const sampleServiceTools: ServiceTools = toolsOf('nothing', [
+  tool('list_issues', true, 'List issues in the user’s Linear workspace, newest first, filtered by team, assignee, state or words'),
+  tool('get_issue', true, 'Retrieve an issue by its identifier, with its status, assignee and due date'),
+  tool('list_comments', true, 'List comments for a specific Linear issue'),
+  tool('save_issue', false, 'Create or update a Linear issue. If `id` is given, the issue is updated'),
+  tool('save_comment', false, 'Create or update a comment on a Linear issue'),
+  tool('list_teams', true, 'List the teams in the workspace, with their keys'),
+  tool('list_projects', true, 'List projects, newest first, filtered by team or state'),
+  tool('save_project', false, 'Create or update a project, and notify its members'),
+  tool('delete_attachment', false, 'Delete an attachment by its identifier'),
+  tool('archive_issue', false, 'Archive an issue'),
+], { leftOut: 1 });
+
+// An accounting system's server, as Tripletex's lists its tools: 71 it marks as only reading and 102 that change something, in its own words where they show.
+const tripletexSaid: Record<string, string> = {
+  get_my_payslip: 'Get one of your own payslips, with its lines and totals',
+  search_my_payslips: 'Search your own payslips by year and month',
+  get_supplier_invoice: 'Get one supplier invoice, with its lines, attachments and approval history',
+  search_ledger_postings: 'Search postings in the ledger by account, period, voucher or amount',
+  get_reconciliation_pdf: 'Make the bank reconciliation of a period as a PDF, and file it',
+  search_outgoing_payments: 'Search outgoing payments by supplier, date, status or amount',
+  list_payment_types: 'List the payment types set up for the company',
+  get_outgoing_payment_status_log: 'Get the status log of an outgoing payment',
+  preview_payment_moves: 'Show what moving payments between invoices would change, without moving them',
+  send_invoice: 'Send an invoice to its customer by email, EHF or post',
+  execute_hour_registration: 'Log hours on a project and activity, for yourself or for an employee you manage',
+  clock_in: 'Start the time clock, on a project and activity if given',
+  clock_out: 'Stop the time clock, and log the hours',
+  register_invoice_payment: 'Register a payment on an invoice, in full or in part',
+  add_supplier_invoice_payment: 'Add a payment to a supplier invoice and send it to the bank for approval',
+  move_payments: 'Move payments from one invoice to another',
+  undo_payment_moves: 'Undo a move of payments between invoices',
+  delete_voucher: 'Delete a voucher that isn’t posted yet',
 };
+const tripletexReads = [
+  'get_my_payslip', 'search_my_payslips', 'get_supplier_invoice', 'search_ledger_postings', 'get_reconciliation_pdf', 'search_outgoing_payments', 'list_payment_types', 'get_outgoing_payment_status_log', 'preview_payment_moves',
+  'get_absence_quota', 'get_accounting_period_status', 'get_accounting_settings', 'get_activities_for_project', 'get_amelding_status', 'get_balance_reconciliation', 'get_balance_sheet', 'get_bank_balance_forecast',
+  'get_bank_reconciliation_periods', 'get_bank_statements', 'get_change_log', 'get_customer', 'get_customer_ledger', 'get_employee', 'get_employee_hourly_rates', 'get_exchange_rate', 'get_expense', 'get_holiday_balance',
+  'get_invoice', 'get_invoice_pdf_url', 'get_month_overview', 'get_offer', 'get_order', 'get_project', 'get_project_budget', 'get_reminder', 'get_salary_run', 'get_supplier', 'get_supplier_ledger', 'get_vat_return_overview',
+  'get_voucher', 'get_week_status', 'get_year_end_status', 'list_suppliers', 'list_unapproved_hours', 'list_voucher_inbox', 'list_pending_vouchers', 'list_open_timesheets', 'list_holiday_requests', 'list_company_holidays',
+  'list_direct_reports', 'search_accounts', 'search_customers', 'search_departments', 'search_employees', 'search_expenses', 'search_hour_entries', 'search_invoices', 'search_offers', 'search_open_postings', 'search_orders',
+  'search_products', 'search_projects', 'search_supplier_invoices', 'search_suppliers', 'search_vouchers', 'search_vat_types', 'fetch_report', 'summarize_ledger', 'lookup_company_in_brreg', 'get_current_clock_status', 'get_time_utilisation',
+];
+const tripletexChanges = [
+  'send_invoice', 'execute_hour_registration', 'clock_in', 'clock_out', 'register_invoice_payment', 'add_supplier_invoice_payment', 'move_payments', 'undo_payment_moves', 'delete_voucher',
+  'add_accommodation_line', 'add_expense_lines', 'add_mileage_line', 'add_per_diem_line', 'approve_expense', 'approve_incoming_invoice', 'approve_month', 'approve_week', 'close_postings', 'complete_month', 'complete_salary_run',
+  'complete_week', 'copy_expense', 'copy_invoice', 'copy_project', 'create_department', 'create_employee', 'create_expense', 'create_salary_run', 'create_travel_expense', 'create_voucher', 'credit_invoice', 'delete_customer',
+  'delete_expense', 'delete_hours', 'delete_order', 'delete_supplier', 'execute_customer', 'execute_contact', 'execute_employee', 'execute_employment', 'execute_order', 'execute_product', 'execute_project_activity',
+  'execute_project_budget', 'execute_project_participant', 'execute_supplier', 'invoice_order', 'post_supplier_invoice', 'register_absence', 'register_supplier_invoice', 'reject_expense', 'reject_incoming_invoice', 'reopen_month',
+  'reopen_week', 'reverse_voucher', 'send_invoice_reminder', 'send_amelding', 'send_chat_message', 'set_month_payout', 'submit_expense', 'transition_offer_to_order', 'unapprove_expense', 'update_customers', 'update_department',
+  'update_expense', 'update_suppliers', 'update_voucher', 'upload_expense_receipt', 'withdraw_expense', 'create_bank_match', 'delete_bank_match', 'close_bank_reconciliation_period', 'start_bank_reconciliation_period',
+  'add_reconciliation_comment', 'resolve_discrepancy', 'create_vat_return_draft', 'order_taxcards', 'add_company_holidays', 'delete_company_holidays', 'create_accounting_dimension', 'update_accounting_dimension',
+  'execute_project_order_line', 'execute_holiday_request', 'execute_offer', 'set_employee_roles', 'set_employee_access', 'manage_voucher_inbox_item', 'send_voucher_to_ledger', 'post_bank_adjustments', 'correct_vat_postings',
+  'update_result_budget', 'execute_wage_type_registration', 'delete_wage_type_registration', 'update_expense_line', 'remove_expense_line', 'update_mileage_line', 'update_per_diem_line', 'convert_expense', 'change_posting_dimensions',
+  'create_expense_voucher', 'approve_subscription_invoice', 'execute_salary_lines',
+];
+/** Tripletex's 173 tools under a choice, each as it stands: those that run without asking you, by their mark, and how some stand otherwise. */
+function tripletexTools(choice: ServiceTools['choice'], stands: Record<string, Partial<ServiceToolData>> = {}, more: Partial<ServiceTools> = {}): ServiceTools {
+  const said = (name: string) => tripletexSaid[name] ?? `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, ' ')}`;
+  const covered = (onlyReads: boolean) => choice === 'everything' || (choice === 'reads' && onlyReads);
+  return toolsOf(choice, [
+    ...tripletexReads.map((name) => tool(name, true, said(name), { runs: covered(true) ? 'reads' : null, ...stands[name] })),
+    ...tripletexChanges.map((name) => tool(name, false, said(name), { runs: covered(false) ? 'changes' : null, ...stands[name] })),
+  ], { leftOut: 2, ...more });
+}
+const takenBack = { runs: null, apart: true } as const;
+const allowedApart = { runs: 'changes', apart: true } as const;
+const changedSince = { runs: null, why: 'changed', fingerprint: 'changed' } as const;
+
+// Tripletex under What only reads, with two that only read taken back and three that change something allowed.
+export const tripletexReading = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, execute_hour_registration: allowedApart, clock_in: allowedApart, clock_out: allowedApart,
+});
+// The same under Nothing, and under Everything with two taken back.
+export const tripletexNothing = tripletexTools('nothing');
+export const tripletexEverything = tripletexTools('everything', { send_invoice: takenBack, delete_voucher: takenBack });
+// With what Tripletex adds or changes later let in: what it added and changed in the last 30 days, each as it lists it now.
+export const tripletexLaterOn = tripletexTools('reads', { get_my_payslip: takenBack, search_my_payslips: takenBack }, {
+  later: true,
+  noticed: [
+    { name: 'get_time_utilisation', what: 'added', at: '2026-12-12T14:20:00+01:00' },
+    { name: 'get_supplier_invoice', what: 'changed', at: '2026-12-12T14:20:00+01:00' },
+    { name: 'search_ledger_postings', what: 'changed', at: '2026-12-09T08:05:00+01:00' },
+    { name: 'list_open_timesheets', what: 'added', at: '2026-12-02T10:40:00+01:00' },
+    { name: 'get_invoice', what: 'changed', at: '2026-11-30T16:12:00+01:00' },
+    { name: 'get_customer', what: 'changed', at: '2026-11-27T09:30:00+01:00' },
+    { name: 'search_projects', what: 'changed', at: '2026-11-21T11:00:00+01:00' },
+  ],
+});
+// Tripletex changed four tools Ana allowed, and get_reconciliation_pdf lost its only-reads mark.
+export const tripletexChanged = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, get_supplier_invoice: changedSince, search_ledger_postings: changedSince,
+  execute_hour_registration: changedSince, clock_in: changedSince, get_reconciliation_pdf: { onlyReads: false, runs: null, why: 'unmarked', fingerprint: 'changed' },
+});
+// Tripletex added two tools What only reads covers, and changed four Ana allowed.
+export const tripletexAdded = tripletexTools('reads', {
+  get_my_payslip: takenBack, search_my_payslips: takenBack, get_time_utilisation: { runs: null, why: 'added' }, list_open_timesheets: { runs: null, why: 'added' },
+  get_supplier_invoice: changedSince, search_ledger_postings: changedSince, execute_hour_registration: changedSince, clock_in: changedSince,
+});
+// Before Ana first chose, as #221 left her: 30 tools that only read allowed one by one, so the choice that fits is Nothing, with them set apart.
+export const tripletexBeforeChoosing = tripletexTools('nothing', Object.fromEntries(tripletexReads.slice(0, 30).map((name) => [name, { runs: 'reads', apart: true } as const])), { chosen: false });
+// A server that marks none of its 14 tools as only reading.
+export const unmarkedServiceTools: ServiceTools = toolsOf('nothing', [
+  'search_pages', 'get_page', 'list_spaces', 'get_space', 'list_recent', 'get_attachment', 'list_comments', 'create_page', 'update_page', 'move_page', 'archive_page', 'add_comment', 'add_label', 'remove_label',
+].map((name) => tool(name, false, `${name[0].toUpperCase()}${name.slice(1).replace(/_/g, ' ')} in the wiki`)));
 
 // Homing's list, as a Homing set up for Microsoft 365, Slack and GitHub lists it: every service not held back.
 type ListedFile = (typeof listingFile.entries)[number] & { native?: string; heldBack?: string; mcp?: string; regions?: { mcp: string }[] };
@@ -1204,9 +1370,12 @@ const spaceOf = (id: string) => {
   const space = sampleSpaces.find((one) => one.id === id)!;
   return { id: space.id, name: space.name, personal: space.personal };
 };
-const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting'>> = {
-  microsoft: { service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true },
-  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages', 'search messages'], acting: null },
+const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting' | 'actingSaid'>> = {
+  microsoft: {
+    service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
+  },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages', 'search messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
   github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
   service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
 };
@@ -1313,7 +1482,7 @@ export const manyYours: YourConnectionsData = {
 
 /** One connection's page: one of Ana's connections, where it's used and what of it, and its parts. */
 // Slack's own choices: the app Ana set up for acme.slack.com, which she may offer to three spaces, and how to set up another, in Slack's words.
-const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, through Homing at homing.acme.no.\n';
+const slackManifest = 'display_information:\n  name: Homing\n  description: Lets my own assistant read Slack as me, and send what I approve, through Homing at homing.acme.no.\n';
 export const sampleOwnApps = {
   tenant: { one: 'workspace', many: 'workspaces' },
   registrations: [{ id: 'app-acme', address: 'acme.slack.com', waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: 'acme', name: 'Acme' }, { id: 'website', name: 'Website' }, { id: 'family', name: 'Berg family' }] }],
@@ -1366,13 +1535,43 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 // Connected, and used in no space yet.
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
-// Acme's Slack, which reads her messages in Acme and Website.
+/** Conversations sorted as Homing's server sorts them: by name, case and accents aside. */
+const byName = <T extends { name: string }>(conversations: T[]) => conversations.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+
+// The conversations she's in on Acme's Slack, for its never-read list.
+export const sampleConversations = byName([
+  { conversation: 'C07GEN', name: '#general', listed: false },
+  { conversation: 'C07HR', name: '#acme-hr', listed: true },
+  { conversation: 'C07LAUNCH', name: '#acme-launch', listed: false },
+  { conversation: 'D07BEN', name: 'Ben Moe', listed: true },
+  { conversation: 'D07CARA', name: 'Cara Lund', listed: false },
+  { conversation: 'G07TEAM', name: 'Ben Moe, Cara Lund', listed: false },
+]);
+
+// Hundreds of conversations in a large workspace, more than Homing could name at once.
+export const manyConversations = byName([
+  ...sampleConversations,
+  ...['design', 'eng', 'finance', 'growth', 'legal', 'marketing', 'ops', 'product', 'sales', 'support'].flatMap((team) =>
+    ['', '-alerts', '-standup', '-random', '-hiring', '-oncall', '-releases', '-reviews', '-ideas', '-help', '-oslo', '-bergen', '-london', '-berlin', '-ny'].map((part) => `#${team}${part}`),
+  ).map((name, at) => ({ conversation: `C08${at}`, name, listed: false })),
+  ...['Dag', 'Eva', 'Finn', 'Gro', 'Hege', 'Ivar', 'Jon', 'Kari', 'Lars', 'Mona', 'Nils', 'Ola', 'Per', 'Randi', 'Siri', 'Tor'].flatMap((first) =>
+    ['Lie', 'Berg', 'Dahl', 'Haug', 'Moen'].map((last) => `${first} ${last}`),
+  ).map((name, at) => ({ conversation: `D08${at}`, name, listed: false })),
+]);
+
+// Acme's Slack, which reads her messages in Acme and Website, signed in with the app she set up and offers to Acme's members.
 export const sampleSlackPage: ConnectionPageData = page(
   sampleYours.connections[1],
   [usedFor('acme', ['chat']), usedFor('website', ['chat'])],
-  [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: null, done: [] }],
-  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' } },
+  [{ kind: 'chat', via: 'chat-acme', allowed: true, reading: null, neverRead: [{ conversation: 'C07HR', name: '#acme-hr', by: 'Claude', at: '2026-11-18T09:12:00Z' }, { conversation: 'D07BEN', name: 'Ben Moe', by: null, at: '2026-11-20T16:40:00Z' }], done: [] }],
+  { byPerson: { tenant: sampleOwnApps.tenant, clientId: 'Client ID', clientSecret: 'Client Secret' }, app: { mine: true, by: null, offered: 'Acme' } },
 );
+
+// The same Slack, signed in with the app Cara set up for acme.slack.com and offers to Acme's members.
+export const sampleOfferedSlackPage: ConnectionPageData = { ...sampleSlackPage, app: { mine: false, by: 'Cara Lund', offered: 'Acme' } };
+
+// The same Slack, once the app it was connected with is gone.
+export const sampleNoAppSlackPage: ConnectionPageData = { ...sampleSlackPage, app: null };
 
 // Acme's Linear, through Linear's own server, in Acme and Website.
 export const sampleServicePage: ConnectionPageData = page(
@@ -1380,6 +1579,17 @@ export const sampleServicePage: ConnectionPageData = page(
   [usedFor('acme', ['service']), usedFor('website', ['service'])],
   [{ kind: 'service', via: 'service-acme', allowed: true, reading: null, neverRead: null, done: [] }],
   { server: 'mcp.linear.app/mcp' },
+);
+
+// Acme's Linear, just connected and used in Acme.
+export const sampleNewServicePage: ConnectionPageData = { ...sampleServicePage, connectedAt: '2026-12-15T10:05:00+01:00', spaces: [usedFor('acme', ['service'])] };
+
+// Acme's Tripletex, through Tripletex's own server, in Acme and Website.
+export const sampleTripletexPage: ConnectionPageData = page(
+  { ...manyYours.connections.find((one) => one.entry?.id === 'tripletex')!, address: 'mcp.tripletex.no' },
+  [usedFor('acme', ['service']), usedFor('website', ['service'])],
+  [{ kind: 'service', via: 'service-tripletex', allowed: true, reading: null, neverRead: null, done: [] }],
+  { server: 'mcp.tripletex.no' },
 );
 
 // A wiki Ana connected by the address of its MCP server, which isn't in Homing's list.

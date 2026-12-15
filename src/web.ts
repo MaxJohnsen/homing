@@ -19,7 +19,7 @@ import type { Model } from './model.ts';
 import { afterDecision } from './notify.ts';
 import { decide, proposalData, readProposal, Undecidable, withdraw } from './proposals.ts';
 import { approveRun, settleRun } from './running.ts';
-import { approveSend, discardUnsent, lookAtSend, settleSend } from './sending.ts';
+import { approveSend, discardUnsent, lookAtSend, settleSend, TextRefused } from './sending.ts';
 import { accountFinder } from './people.ts';
 import { accessibleSpaces, SpaceRefused, type Who } from './spaces.ts';
 import type { Vault } from './vault.ts';
@@ -224,7 +224,8 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     const missing = { message: 'There’s nothing for you to decide here.' };
 
     if (req.method === 'GET') {
-      // A send is settled first, as it ended: an email the person took over in Outlook ends, one left unsettled is settled by checking,
+      // A send is settled first, as it ended: what the person took over ends, such as an email changed in Outlook or a message they
+      // answered themselves, one left unsettled is settled by checking,
       // never by sending, and one that won't go leaves no draft.
       await lookAtSend(app, person, id);
       await settleSend(app, person, id).catch((error: unknown) => console.error(error));
@@ -240,7 +241,9 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
     try {
       // Deciding is a person acting directly, never their assistant. An email is sent, and a tool run, outside any transaction.
       const shown = typeof body.shown === 'string' ? body.shown : undefined;
-      const sent = body.approve === true ? await approveSend(app, person, id, { shown }) : 'not a send';
+      // For a message, the text as the person set it on the page, which is what goes.
+      const text = typeof body.text === 'string' ? body.text : undefined;
+      const sent = body.approve === true ? await approveSend(app, person, id, { shown, text }) : 'not a send';
       const ran = body.approve === true && sent === 'not a send' ? await approveRun(app, person, id, { shown, always: body.always === true }) : 'not a run';
       const decided = sent !== 'not a send' ? sent : ran !== 'not a run' ? ran : await withPrincipal(app.sql, { person, direct: true }, (s) =>
         decide(s, id, {
@@ -260,6 +263,8 @@ export async function handleApi(app: App, req: IncomingMessage, res: ServerRespo
       const now = await withPrincipal(app.sql, { person }, (s) => readProposal(s, id, accountFinder(app.authPool)));
       return json(res, 200, { person: session.user.name, proposal: proposalData(now ?? decided) });
     } catch (error) {
+      // A text the person set that can't go is said under its field.
+      if (error instanceof TextRefused) return json(res, 400, { field: 'text', message: error.message });
       if (error instanceof Undecidable) return json(res, error.reason === 'expired' ? 410 : 409, { code: error.reason.toUpperCase(), message: error.message });
       if (error instanceof SpaceRefused) return json(res, error.status, { field: error.field, message: error.message });
       if (error instanceof AccessDenied || (error instanceof postgres.PostgresError && error.code === '42501')) {

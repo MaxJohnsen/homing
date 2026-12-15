@@ -104,6 +104,11 @@ export function when(at: Date, to: 'minute' | 'second' | 'day' | 'iso' = 'minute
  */
 export const stamped = (at: Date) => `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
+/** "January 12, 2027", from a day or a moment. */
+export function longDay(at: string): string {
+  return new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(/^\d{4}-\d{2}-\d{2}$/.test(at) ? `${at}T12:00:00Z` : at));
+}
+
 /** The time zone an answer's days and times are in, said once at its top, and why it's that one. */
 export function timesSaid({ zone, zoneFrom }: Zone): string {
   if (zoneFrom === 'given') return `Days and times here are in ${zone}, as asked.`;

@@ -11,13 +11,15 @@ import './card.css';
 // through the assistant, with tools the model can't see. Outside an assistant, the dev server's
 // /card-preview shows it as built, on sample data.
 
-type Shown = { proposal?: ProposalData };
+// For one a newer one replaced, where that one opens in Homing.
+type Shown = { proposal?: ProposalData; newer?: string };
 
 const app = new Host();
 let connecting: Promise<void> | undefined;
 
 function Card() {
   const [proposal, setProposal] = useState<ProposalData>();
+  const [newer, setNewer] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [done, setDone] = useState<Done>();
   // An answer with nothing for the card, such as filing an email, shows no card at all.
@@ -38,6 +40,7 @@ function Card() {
       if (!id) return;
       const shown = await app.callServerTool({ name: 'approval', arguments: { proposal: id } }).catch(() => undefined);
       const current = (shown?.structuredContent as Shown | undefined)?.proposal;
+      setNewer((shown?.structuredContent as Shown | undefined)?.newer);
       if (current) setProposal(current);
       else setMessage('Homing couldn’t show this change. Ask for the link to it instead.');
     };
@@ -52,17 +55,21 @@ function Card() {
         key={proposal?.id}
         proposal={proposal}
         done={done}
+        newer={newer}
         onOpen={(link) => void app.openLink({ url: link }).catch(() => {})}
         message={message}
-        decide={async (approve, onlyHere, space, share, always) => {
+        decide={async (approve, onlyHere, space, share, always, text) => {
           if (!proposal) return;
           const result = await app
-            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.move?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }) } })
+            .callServerTool({ name: 'decide', arguments: { proposal: proposal.id, approve, onlyHere, shown: proposal.rule?.text ?? proposal.publication?.text ?? proposal.task?.shown ?? proposal.include?.shown ?? (proposal.archive ? String(proposal.archive.spaces) : proposal.conversion?.shown) ?? proposal.page?.shown ?? proposal.plan?.shown ?? proposal.move?.shown ?? proposal.send?.shown ?? proposal.run?.shown, ...(space && { space }), ...(share && { share }), ...(always && { always }), ...(text !== undefined && { text }) } })
             .catch(() => undefined);
           if (!result) return 'Homing couldn’t be reached. Try again.';
           const decided = (result.structuredContent as Shown | undefined)?.proposal;
           if (decided) setProposal(decided);
-          if (result.isError) return result.content.map((block) => (block.type === 'text' ? block.text : '')).join(' ');
+          setNewer((result.structuredContent as Shown | undefined)?.newer);
+          // A text you set that can't go is said under its field.
+          const field = (result.structuredContent as { field?: string } | undefined)?.field;
+          if (result.isError) return { field, message: result.content.map((block) => (block.type === 'text' ? block.text : '')).join(' ') };
           // So the assistant knows without asking. Hosts that don't take it lose nothing.
           app
             .updateModelContext({
@@ -74,7 +81,7 @@ function Card() {
                     ? `The user ${approve ? 'pressed Send on' : 'decided not to send'} proposal:${proposal.id} in Homing's card. \`read\` it to learn how it ended.`
                     : proposal.action === 'run'
                       ? approve
-                        ? `The user ran proposal:${proposal.id} in Homing's card${always ? ', and let its tool run at once from now on' : ''}. \`read\` it to learn how it ended and what the service answered.`
+                        ? `The user ran proposal:${proposal.id} in Homing's card${always ? ', and allowed its tool, so it runs without asking from now on' : ''}. \`read\` it to learn how it ended and what the service answered.`
                         : `The user decided not to run proposal:${proposal.id} in Homing's card.`
                       : `The user ${approve ? 'approved' : 'rejected'} proposal:${proposal.id} in Homing's card.`,
               }],

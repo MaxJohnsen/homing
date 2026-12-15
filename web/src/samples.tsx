@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, manyServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleServicePage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse } from '@/sample';
+import { messageProposal, replacedMessageProposal, sampleTextRefused, sinceMessageProposal, answeredMessageProposal, changedMessageProposal, expiredMessageProposal, channelMessageProposal, sentMessageProposal, refusedMessageProposal, unclearMessageProposal, samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, tripletexReading, tripletexNothing, tripletexEverything, tripletexLaterOn, tripletexChanged, tripletexAdded, tripletexBeforeChoosing, unmarkedServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleOfferedSlackPage, sampleNoAppSlackPage, sampleServicePage, sampleNewServicePage, sampleTripletexPage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse, sampleConversations, manyConversations, directMessageProposal } from '@/sample';
 import { sampleChanges, sampleDeletion, sampleDeletionRefused, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -38,8 +38,9 @@ import { Catalog, type StartedIn } from '@/screens/catalog';
 import { AddConnection, ConnectByAddress, type Asking, type Start } from '@/screens/add-connection';
 import { Where } from '@/screens/where';
 import type { CatalogEntry, OwnApp, StartStep } from '@/lib/catalog';
-import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData } from '@/lib/connections';
+import type { ConnectionNotice, ConnectionPageData, PlaceToChooseData, ServiceToolActions, ServiceToolsData, ConversationsToChoose } from '@/lib/connections';
 import type { PartActions } from '@/screens/connection-parts';
+import type { ToolsShowing } from '@/screens/service-tools';
 import { Waiting } from '@/screens/waiting';
 
 // Every screen with sample data, for `npm run dev:web`. Each state has its own address for review.
@@ -127,16 +128,44 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/mailbox/unused': { label: 'A mailbox used in no space yet', render: () => <SampleConnection data={sampleUnusedPage} /> },
   '/connections/mailbox/disconnecting': { label: 'Disconnecting a mailbox, which asks first', render: () => <SampleConnection data={sampleMailboxPage} disconnecting /> },
   '/connections/mailbox/connected': { label: 'A mailbox, just after signing in again', render: () => <SampleConnection data={sampleMailboxPage} notice="connected" /> },
+  '/connections/mailbox/done': { label: 'Done for you lately, all 20 it keeps', render: () => <SampleConnection data={sampleMailboxPage} allDone /> },
   '/connections/mailbox/signature': { label: 'A mailbox without a signature, whose field suggests the one its sent emails share', render: () => <SampleConnection data={withSignature(null)} /> },
   '/connections/mailbox/signature/web': { label: 'A suggestion with a logo from the web, and an image Homing left out', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => sampleWebSignature } }} /> },
   '/connections/mailbox/signature/too-long': { label: 'A mailbox whose sent emails end with more than a signature', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'too long' as const }) } }} /> },
   '/connections/mailbox/signature/saved': { label: 'A mailbox with its signature saved, logo and all', render: () => <SampleConnection data={withSignature(sampleSignature)} /> },
   '/connections/mailbox/signature/text': { label: 'A mailbox with a signature written as text', render: () => <SampleConnection data={withSignature(samplePlainSignature)} /> },
   '/connections/mailbox/signature/none': { label: 'A mailbox whose sent emails share no signature to suggest', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none shared' as const }) } }} /> },
-  '/connections/slack': { label: 'Your Slack', render: () => <SampleConnection data={sampleSlackPage} /> },
-  '/connections/service': { label: 'A service through its own server, and what it can do', render: () => <SampleConnection data={sampleServicePage} /> },
-  '/connections/service/many': { label: 'A service with hundreds of tools, some running at once', render: () => <SampleConnection data={sampleServicePage} actions={sampleConnectionPageActions(undefined, () => new Promise((resolve) => setTimeout(() => resolve(manyServiceTools), 400)))} /> },
+  '/connections/slack': { label: 'Your Slack, with two conversations never read, signed in with your own app, offered to Acme', render: () => <SampleConnection data={sampleSlackPage} /> },
+  '/connections/slack/never-read-many': {
+    label: 'Your Slack, in hundreds of conversations, more than Homing could name at once',
+    render: () => <SampleConnection data={sampleSlackPage} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, conversations: (_place, words) => conversationsNamed(manyConversations, true, words) } }} />,
+  },
+  '/connections/slack/never-read-empty': { label: 'Your Slack, with nothing on its never-read list', render: () => <SampleConnection data={{ ...sampleSlackPage, parts: [{ ...sampleSlackPage.parts[0], neverRead: [] }] }} /> },
+  '/connections/slack/offered': { label: 'Your Slack, signed in with an app offered to you', render: () => <SampleConnection data={sampleOfferedSlackPage} /> },
+  '/connections/slack/no-app': { label: 'Your Slack, with no app left for its workspace', render: () => <SampleConnection data={sampleNoAppSlackPage} /> },
+  '/connections/service': { label: 'A service just connected, with ten tools and nothing running without asking', render: () => <SampleConnection data={sampleNewServicePage} notice="used" actions={serviceSample('new', sampleServiceTools)} /> },
+  '/connections/service/all': { label: 'A service’s ten tools, opened with See all', render: () => <SampleConnection data={sampleNewServicePage} notice="used" actions={serviceSample('new', sampleServiceTools)} showing={{ all: true }} /> },
+  '/connections/service/many': { label: 'A service with 173 tools under What only reads, with five set apart', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} /> },
+  '/connections/service/many/nothing': { label: 'A service with 173 tools under Nothing, with none set apart', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('nothing', tripletexNothing)} /> },
+  '/connections/service/many/everything': { label: 'A service with 173 tools under Everything, with two taken back', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('everything', tripletexEverything)} /> },
+  '/connections/service/many/confirm': { label: 'Choosing Everything, which asks first', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ asking: { what: 'everything' } }} /> },
+  '/connections/service/many/later': { label: 'Letting the choice cover tools the server adds or changes later, which asks first', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ asking: { what: 'later' } }} /> },
+  '/connections/service/many/later-on': { label: 'Later tools let in, with what the server added and changed, and when', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('later-on', tripletexLaterOn)} showing={{ noticed: true }} /> },
+  '/connections/service/many/changed': { label: 'Tools the server changed since you allowed them, as one notice', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('changed', tripletexChanged)} /> },
+  '/connections/service/many/changed/open': { label: 'The notice opened, with one tool that lost its only-reads mark', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('changed', tripletexChanged)} showing={{ notice: true }} /> },
+  '/connections/service/many/added': { label: 'Tools the server added and changed, with Allow all asking first', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('added', tripletexAdded)} showing={{ asking: { what: 'again' } }} /> },
+  '/connections/service/many/search': { label: 'Setting a tool apart: searching a service’s tools', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ words: 'payment' }} /> },
+  '/connections/service/many/search-none': { label: 'A search of a service’s tools that finds nothing', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ words: 'payroll' }} /> },
+  '/connections/service/many/allow': { label: 'Always allow on a tool that changes something, which asks first', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ words: 'send', asking: { what: 'tool', at: 'found send_invoice' } }} /> },
+  '/connections/service/many/set-apart': { label: 'Before a first choice: tools allowed one by one, set apart under Nothing', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('before', tripletexBeforeChoosing)} /> },
+  '/connections/service/loading': { label: 'A service’s page asking its server what it can do', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('loading', 'never')} /> },
+  '/connections/service/unreachable': { label: 'A service Homing couldn’t reach', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('unreachable', { problem: 'unreachable' })} /> },
+  '/connections/service/busy': { label: 'A service Homing asked as often as it does in an hour', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('busy', { problem: 'busy', minutes: 12 })} /> },
+  '/connections/service/no-tools': { label: 'A service whose server lists no tools', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('none', { ...tripletexNothing, tools: [], leftOut: 0 })} /> },
+  '/connections/service/no-marks': { label: 'A server that marks none of its tools as only reading', render: () => <SampleConnection data={sampleByAddressPage} actions={serviceSample('unmarked', unmarkedServiceTools)} /> },
+  '/connections/service/stale': { label: 'A service whose tools changed while its page was open', render: () => <SampleConnection data={sampleTripletexPage} actions={serviceSample('reading', tripletexReading)} showing={{ stale: true }} /> },
   '/connections/service/by-address': { label: 'A service connected by the address of its MCP server', render: () => <SampleConnection data={sampleByAddressPage} /> },
+  '/connections/service/needs-you': { label: 'A service that needs you to sign in', render: () => <SampleConnection data={{ ...sampleServicePage, status: 'needs attention', needs: 'sign in' }} needs={1} /> },
   '/connections/github': { label: 'A GitHub account, with repositories in two spaces', render: () => <SampleConnection data={sampleGitHubPage} /> },
   '/connections/github/choosing': { label: 'Back from GitHub, choosing repositories for Acme', render: () => <SampleConnection data={sampleGitHubPage} notice="connected" choose="acme" actions={sampleConnectionPageActions({ places: sampleRepositoriesInAcme })} /> },
   '/connections/github/which': { label: 'Back from GitHub, asking which space the repositories are for', render: () => <SampleConnection data={sampleGitHubPage} notice="connected" /> },
@@ -146,6 +175,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/github/more': { label: 'Back from letting Homing into more repositories on GitHub', render: () => <SampleConnection data={sampleGitHubPage} notice="more" choose="acme" actions={sampleConnectionPageActions({ places: sampleRepositoriesInAcme })} /> },
   '/connections/github/requested': { label: 'Back from GitHub, where installing became a request to the organization’s owners', render: () => <SampleConnection data={sampleGitHubPage} notice="requested" choose="acme" actions={sampleConnectionPageActions({ places: [] })} /> },
   '/connections/github/unanswered': { label: 'GitHub not answering, with how long to wait', render: () => <SampleConnection data={sampleGitHubPage} choose="acme" actions={sampleConnectionPageActions({ problem: 'GitHub didn’t answer. Try again in 30 seconds.' })} /> },
+  '/connections/github/removing': { label: 'GitHub, Remove from Acme asking first', render: () => <SampleConnection data={sampleGitHubPage} removingFrom="acme" /> },
   '/connections/github/needs-you': { label: 'GitHub stopped letting Homing in', render: () => <SampleConnection data={{ ...sampleGitHubPage, status: 'needs attention', needs: 'sign in' }} needs={1} /> },
   '/home/connection-needs-you': { label: 'Home, with changes waiting and connections that need you', render: () => <InApp waiting={3} needs={2}><Home data={{ name: 'Ana Berg', waiting: sampleWaiting, assistants: 2, mcpUrl: sampleAccount.mcpUrl, changes: sampleChanges.slice(0, 3), moreChanges: true, connections: sampleYoursNeedingYou.connections.filter((connection) => connection.needs) }} signInAgain={sampleSignInAgain} /></InApp> },
   '/connections/add': { label: 'Add a connection: the services this Homing can connect', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} /></InApp> },
@@ -254,6 +284,17 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/run/ran': { label: 'A tool run, and allowed from then on', render: () => <SampleConfirm proposal={ranProposal} /> },
   '/confirm/run/declined': { label: 'A tool you declined to run', render: () => <SampleConfirm proposal={declinedRunProposal} /> },
   '/confirm/run/changed': { label: 'A tool its server changed since it was shown, which can only be declined', render: () => <SampleConfirm proposal={changedRunProposal} /> },
+  '/confirm/message': { label: 'Confirm sending a reply in a Slack thread Claude wrote', render: () => <SampleConfirm proposal={messageProposal} /> },
+  '/confirm/message/channel': { label: 'Confirm sending a message in a Slack channel', render: () => <SampleConfirm proposal={channelMessageProposal} /> },
+  '/confirm/message/direct': { label: 'Confirm starting a direct message in Slack with someone', render: () => <SampleConfirm proposal={directMessageProposal} /> },
+  '/confirm/message/sent': { label: 'A message sent in Slack', render: () => <SampleConfirm proposal={sentMessageProposal} /> },
+  '/confirm/message/refused': { label: 'A message Slack refused', render: () => <SampleConfirm proposal={refusedMessageProposal} /> },
+  '/confirm/message/unclear': { label: 'A message Homing can’t tell went', render: () => <SampleConfirm proposal={unclearMessageProposal} /> },
+  '/confirm/message/since': { label: 'A message waiting while others wrote in its thread', render: () => <SampleConfirm proposal={sinceMessageProposal} /> },
+  '/confirm/message/answered': { label: 'A message that ended because you wrote there yourself', render: () => <SampleConfirm proposal={answeredMessageProposal} /> },
+  '/confirm/message/changed': { label: 'A message that ended because the message it answers changed', render: () => <SampleConfirm proposal={changedMessageProposal} /> },
+  '/confirm/message/expired': { label: 'A message nobody sent within a day', render: () => <SampleConfirm proposal={expiredMessageProposal} /> },
+  '/confirm/message/replaced': { label: 'A message Claude replaced with a new one for the same place', render: () => <SampleConfirm proposal={replacedMessageProposal} /> },
   '/confirm/invitation': { label: 'Confirm sending a Teams meeting Claude prepared', render: () => <SampleConfirm proposal={invitationProposal} /> },
   '/confirm/invitation/passed': { label: 'An invitation whose start passed, which can only be declined', render: () => <SampleConfirm proposal={passedInvitationProposal} /> },
   '/confirm/invitation/sent': { label: 'An invitation sent', render: () => <SampleConfirm proposal={sentInvitationProposal} /> },
@@ -329,6 +370,17 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/refused': { label: 'The card when Homing refused a change', render: () => <CardPreview sample="refused" /> },
   '/card-preview/send': { label: 'The card for sending an email', render: () => <CardPreview sample="send" /> },
   '/card-preview/send-changed': { label: 'The card for an email changed in Outlook, found as you press Send', render: () => <CardPreview sample="send-changed" /> },
+  '/card-preview/message': { label: 'The card for sending a reply in a Slack thread', render: () => <CardPreview sample="message" /> },
+  '/card-preview/message-channel': { label: 'The card for sending a message in a Slack channel', render: () => <CardPreview sample="message-channel" /> },
+  '/card-preview/message-direct': { label: 'The card for starting a direct message in Slack', render: () => <CardPreview sample="message-direct" /> },
+  '/card-preview/message-sent': { label: 'The card for a message sent in Slack', render: () => <CardPreview sample="message-sent" /> },
+  '/card-preview/message-refused': { label: 'The card for a message Slack refused', render: () => <CardPreview sample="message-refused" /> },
+  '/card-preview/message-unclear': { label: 'The card for a message Homing can’t tell went', render: () => <CardPreview sample="message-unclear" /> },
+  '/card-preview/message-since': { label: 'The card for a message while others wrote in its thread', render: () => <CardPreview sample="message-since" /> },
+  '/card-preview/message-answered': { label: 'The card for a message that ended because you wrote there yourself', render: () => <CardPreview sample="message-answered" /> },
+  '/card-preview/message-changed': { label: 'The card for a message that ended because the message it answers changed', render: () => <CardPreview sample="message-changed" /> },
+  '/card-preview/message-expired': { label: 'The card for a message nobody sent within a day', render: () => <CardPreview sample="message-expired" /> },
+  '/card-preview/message-replaced': { label: 'The card for a message Claude replaced with a new one for the same place', render: () => <CardPreview sample="message-replaced" /> },
   '/card-preview/invitation': { label: 'The card for sending an invitation', render: () => <CardPreview sample="invitation" /> },
   '/card-preview/update': { label: 'The card for sending a change to a meeting', render: () => <CardPreview sample="update" /> },
   '/card-preview/decline': { label: 'The card for declining an invitation', render: () => <CardPreview sample="decline" /> },
@@ -350,7 +402,10 @@ function SampleConfirm({ proposal, message, allowing }: { proposal: ProposalData
         message={message}
         allowing={allowing}
         withdraw={async () => void setShown({ ...shown, state: 'withdrawn' })}
-        decide={async (approve, onlyHere, _space, _share, always) => {
+        decide={async (approve, onlyHere, _space, _share, always, text) => {
+          // A text changed so it can't go is refused under its field, as Homing does.
+          const refused = approve && text !== undefined ? sampleTextRefused(text) : undefined;
+          if (refused) return { field: 'text', message: refused };
           if (approve && shown.request && !shown.request.sent) setShown({ ...shown, state: 'requested', request: { ...shown.request, sent: true } });
           else if (shown.run) setShown({ ...shown, state: approve ? 'approved' : 'rejected', run: { ...shown.run, outcome: approve ? 'sent' : null, allowed: Boolean(always) } });
           else setShown({ ...shown, onlyHere, state: approve ? 'approved' : 'rejected', rule: shown.rule && { ...shown.rule, current: shown.action !== 'remove' } });
@@ -391,13 +446,43 @@ const sampleMemberActions: MemberActions = {
 /** Samples show the form, and say so when asked to create something. */
 const notCreated: CreateSpace = async () => ({ problem: 'Samples don’t create spaces.' });
 
+/**
+ * A service's tools in samples: listed a moment later, as its server would, or never, found by words
+ * as Homing finds them, best first, and nothing saved.
+ */
+function toolsSample(answer: ServiceToolsData | 'never'): ServiceToolActions {
+  const refused = async () => ({ problem: 'Samples don’t save anything.' });
+  return {
+    tools: () => new Promise((resolve) => void (answer !== 'never' && setTimeout(() => resolve(answer), 400))),
+    find: async (_place, words) => {
+      if (answer === 'never' || !('tools' in answer)) return [];
+      const asked = words.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      return answer.tools
+        .map((tool) => ({ name: tool.name, score: asked.reduce((sum, word) => sum + (tool.name.toLowerCase().includes(word) ? 2 : 0) + (tool.said.toLowerCase().includes(word) ? 1 : 0), 0) }))
+        .filter((one) => one.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((one) => one.name);
+    },
+    choose: refused,
+    later: refused,
+    allow: refused,
+  };
+}
+
+/** A service's page in samples, by what its tools show, the same for as long as it shows, so its tools are asked once. */
+const servicePages = new Map<string, ConnectionPageActions>();
+const serviceSample = (key: string, answer: ServiceToolsData | 'never') => {
+  if (!servicePages.has(key)) servicePages.set(key, sampleConnectionPageActions(undefined, toolsSample(answer)));
+  return servicePages.get(key)!;
+};
+
 const sampleConnectionActions: PartActions = {
   connect: async () => 'Samples don’t connect anything.',
   neverRead: async () => 'Samples don’t save anything.',
+  conversations: (_place, words) => conversationsNamed(sampleConversations, false, words),
   suggestSignature: () => new Promise((resolve) => setTimeout(() => resolve(sampleSignature), 600)),
   signature: async () => 'Samples don’t save anything.',
-  tools: () => new Promise((resolve) => setTimeout(() => resolve(sampleServiceTools), 400)),
-  acceptTools: async () => 'Samples don’t save anything.',
+  tools: toolsSample(sampleServiceTools),
   toChoose: async () => ({ places: sampleRepositories }),
   choose: async () => 'Samples don’t save anything.',
 };
@@ -423,6 +508,10 @@ const sampleConnectionPageActions = (answer: Parameters<typeof choosingFrom>[0] 
   disconnect: async () => 'Samples don’t save anything.',
   signInAgain: () => sampleSignInAgain('linear'),
 });
+
+/** The conversations Ana is in, or those whose name holds the words, as Slack answers a moment later, and whether Homing couldn't list them all. */
+const conversationsNamed = (conversations: typeof sampleConversations, cut: boolean, words?: string) =>
+  new Promise<ConversationsToChoose>((resolve) => setTimeout(() => resolve({ conversations: conversations.filter((one) => one.name.toLowerCase().includes(words?.toLowerCase() ?? '')), cut }), 400));
 
 /** The repositories Ana's account reaches, with those already in Acme marked. */
 const sampleRepositoriesInAcme = sampleRepositories.map((place) => ({ ...place, added: ['acme/handbook', 'acme/infrastructure'].includes(place.name) }));
@@ -492,10 +581,21 @@ function slackWith(registrations: OwnApp[], yours = true): CatalogEntry {
 }
 
 /** One connection's page in the app, with Connections current in the sidebar. */
-function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, needs = 0 }: { data: ConnectionPageData; notice?: ConnectionNotice; choose?: string; part?: string; actions?: ConnectionPageActions; disconnecting?: boolean; needs?: number }) {
+function SampleConnection({ data, notice, choose, part, actions = sampleConnectionPageActions(), disconnecting, showing, allDone, removingFrom, needs = 0 }: {
+  data: ConnectionPageData;
+  notice?: ConnectionNotice;
+  choose?: string;
+  part?: string;
+  actions?: ConnectionPageActions;
+  disconnecting?: boolean;
+  showing?: ToolsShowing;
+  allDone?: boolean;
+  removingFrom?: string;
+  needs?: number;
+}) {
   return (
     <InApp route={{ name: 'connection', id: data.id }} needs={needs}>
-      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} />
+      <Connection data={data} spaces={sampleSpaces} notice={notice} choose={choose} part={part} actions={actions} disconnecting={disconnecting} showing={showing} allDone={allDone} removingFrom={removingFrom} />
     </InApp>
   );
 }

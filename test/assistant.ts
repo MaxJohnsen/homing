@@ -97,9 +97,9 @@ export class Assistant {
     await new StreamableHTTPClientTransport(this.mcpUrl, { authProvider: this.provider }).finishAuth(callback.searchParams);
   }
 
-  /** A new MCP session, like a new conversation, with what the assistant supports, such as skills. */
-  async open(options?: ClientOptions) {
-    const client = new Client({ name: this.metadata.client_name, version: '1.0.0' }, options);
+  /** A new MCP session, like a new conversation, with what the assistant supports, such as skills, and the name it gives, its own unless said. */
+  async open(options?: ClientOptions, name = this.metadata.client_name) {
+    const client = new Client({ name, version: '1.0.0' }, options);
     await client.connect(new StreamableHTTPClientTransport(this.mcpUrl, { authProvider: this.provider }));
     // An answer as Homing wrote it, and as tests mostly read it: after the line that names the time
     // zone of its days and times, when it has any.

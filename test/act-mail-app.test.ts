@@ -370,6 +370,9 @@ describe('writing and sending', () => {
     assert.match(proposed.text, /Nothing has been sent: it waits for the user to send it \(proposal:[0-9a-f-]{36}\)\. Homing shows them the exact email in a card here, to send or not\./);
     assert.match(proposed.text, /It's in their Drafts too\. Only they can send it/);
     const id = proposalIn(proposed.text)!;
+    // It waits the 7 days any proposal waits, not a message's day.
+    const [{ waits }] = await admin<{ waits: string }[]>`select (expires_at - created_at)::text as waits from proposals where id = ${id}`;
+    assert.match(waits, /^7 days/);
 
     const shown = (await claude.card('approval', { proposal: id })).proposal!;
     assert.equal(shown.action, 'send');

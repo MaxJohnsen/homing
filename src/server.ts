@@ -1,9 +1,11 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { BlockList, isIP, type AddressInfo } from 'node:net';
 import { hostHeaderValidation, toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, localhostAllowedHostnames, type AuthInfo } from '@modelcontextprotocol/server';
+import { getUiCapability, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
+import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, createMcpHandler, localhostAllowedHostnames, type AuthInfo, type ClientCapabilities } from '@modelcontextprotocol/server';
 import { toNodeHandler as authHandler } from 'better-auth/node';
 import { Pool } from 'pg';
+import { questionState } from './asking.ts';
 import { tokenVerifier, type AgentPrincipal } from './assistants.ts';
 import { authEndpoints, clientAddressHeader, createAuth, type Auth, type AuthSettings } from './auth.ts';
 import { callRecorder, callRecordsFromEnvironment, type CallRecords } from './calls.ts';
@@ -41,8 +43,10 @@ export interface ServerOptions {
   fetchClientMetadata?: AuthSettings['fetchClientMetadata'];
   /** The sites whose assistants may connect. By default HOMING_ASSISTANT_SITES, or Claude's and ChatGPT's. */
   assistantSites?: string[];
-  /** The assistants, by client id, that get the approval card. By default those checked to keep the model from pressing it. */
+  /** The assistants, by client id, that get the approval card when they say they show MCP Apps. By default those checked to keep the model from pressing it. */
   cardClients?: string[];
+  /** The assistants, by client id and the name they give, that Homing asks in the conversation when they say they take its questions. By default those checked to put them before the person. */
+  askClients?: Asker[];
   /** Sends email. By default from SMTP_URL, if it's set. */
   mailer?: Mailer;
   /** Whether people may sign in with a password. On unless HOMING_PASSWORDS is off. */
@@ -171,6 +175,15 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   verifyToken = tokenVerifier(homingAuth, pool, url);
 
   const cards = new Set(options.cardClients ?? cardClients);
+  const askers = options.askClients ?? askClients;
+  // The card, for an assistant checked to keep the model from pressing it, unless this request says it doesn't show MCP Apps.
+  const cardFor = (principal: AgentPrincipal, declared: Declared | undefined) =>
+    cards.has(principal.clientId) && (!declared || getUiCapability(declared.capabilities)?.mimeTypes?.includes(RESOURCE_MIME_TYPE) === true);
+  // Asking in the conversation, on the protocol that carries a question within a call, for an assistant checked to put it before
+  // the person, which this request says takes questions as forms, and which doesn't show the card.
+  const questions = questionState(secret);
+  const askFor = (principal: AgentPrincipal, declared: Declared | undefined, era: 'legacy' | 'modern') =>
+    era === 'modern' && !cardFor(principal, declared) && takesForms(declared) && askers.some((asker) => asker.client === principal.clientId && asker.name === declared?.name) ? questions : undefined;
   const calls = records === 'off' ? undefined : callRecorder({ sql: options.recordsTo ?? sql, mode: records, shape: options.shapeCalls ?? ((name, input) => askedOf(name, input, connectors)) });
   if (records === 'full') {
     console.log('ASSISTANT_CALLS is full: Homing keeps what assistants ask and what it answers, such as email text and document passages, with each call for 30 days.');
@@ -182,18 +195,21 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const broker = { sql, vault: sealing, connectors, asks };
   // Links to send a document's file to, kept in sign-in's own store.
   const links = uploads({ authPool: pool, url });
-  const handler = createMcpHandler(({ authInfo }) => {
+  const handler = createMcpHandler(({ authInfo, era }) => {
     const principal = authInfo?.extra?.principal as AgentPrincipal;
-    return mcpServer(sql, principal, url, { card: cards.has(principal.clientId), notifier: { sql, authPool: pool, url, mailer }, broker, uploads: links });
+    const declared = authInfo?.extra?.declared as Declared | undefined;
+    return mcpServer(sql, principal, url, { card: cardFor(principal, declared), ask: askFor(principal, declared, era), notifier: { sql, authPool: pool, url, mailer }, broker, uploads: links });
   });
   mcp = toNodeHandler({
-    fetch: async (request, context) => {
-      if (!logging && !calls) return handler.fetch(request, context);
-      const principal = context?.authInfo?.extra?.principal as AgentPrincipal;
+    fetch: async (request, given) => {
+      const principal = given?.authInfo?.extra?.principal as AgentPrincipal;
       const sent = parsed(await request.clone().text());
+      const declared = declaredIn(sent);
+      const context = { ...given, authInfo: { ...given!.authInfo!, extra: { ...given!.authInfo!.extra, declared } } };
+      if (!logging && !calls) return handler.fetch(request, context);
       const asked = logging ? askedFor(sent, principal.agent) : undefined;
       // A tool call is answered within its record, which is kept once the answer is sent, never in its way.
-      const call = calls && recording(() => calls.begin(principal, sent, cards.has(principal.clientId)));
+      const call = calls && recording(() => calls.begin(principal, sent, cardFor(principal, declared)));
       if (!asked && !call) return handler.fetch(request, context);
       const began = performance.now();
       const response = call ? await call.run(() => handler.fetch(request, context)) : await handler.fetch(request, context);
@@ -238,9 +254,58 @@ const assistantSites = (process.env.HOMING_ASSISTANT_SITES || 'claude.ai,chatgpt
 /**
  * The assistants that show the approval card, and that were checked to keep
  * the model from seeing the card's tools, so only the person can press its
- * buttons. Every other assistant gives the person a link instead.
+ * buttons. Every other assistant gives the person a link instead, or asks
+ * them in the conversation.
  */
 const cardClients = ['https://claude.ai/oauth/mcp-oauth-client-metadata'];
+
+/** An assistant by its client id and the name it gives in what it declares. */
+interface Asker {
+  client: string;
+  name: string;
+}
+
+/**
+ * The assistants that put Homing's questions before the person, so only the
+ * person answers them. Claude Code shows each one with the server's name, and
+ * the person answers or declines it; its model can't answer one, though a
+ * person's own Elicitation hook can
+ * (https://code.claude.com/docs/en/mcp#respond-to-mcp-elicitation-requests).
+ * It reaches Homing through a connector added in claude.ai, so it signs in as
+ * claude.ai's client and tells itself apart by name.
+ */
+const askClients: Asker[] = [{ client: 'https://claude.ai/oauth/mcp-oauth-client-metadata', name: 'claude-code' }];
+
+/** What a client declares with a request: its name and capabilities. */
+interface Declared {
+  name?: string;
+  capabilities?: ClientCapabilities;
+}
+
+/**
+ * What a request declares of its client: on the 2026-07-28 protocol, in each
+ * request's `_meta`, and before it, only in `initialize`, so another request
+ * on an earlier protocol declares nothing.
+ */
+function declaredIn(sent: unknown): Declared | undefined {
+  const message = sent as { method?: unknown; params?: { _meta?: Record<string, unknown>; capabilities?: unknown; clientInfo?: unknown } } | null | undefined;
+  const meta = message?.params?._meta;
+  const [info, capabilities] =
+    meta && (meta[CLIENT_INFO_META_KEY] !== undefined || meta[CLIENT_CAPABILITIES_META_KEY] !== undefined)
+      ? [meta[CLIENT_INFO_META_KEY], meta[CLIENT_CAPABILITIES_META_KEY]]
+      : message?.method === 'initialize'
+        ? [message.params?.clientInfo, message.params?.capabilities]
+        : [undefined, undefined];
+  if (info === undefined && capabilities === undefined) return undefined;
+  const name = (info as { name?: unknown } | null | undefined)?.name;
+  return { name: typeof name === 'string' ? name : undefined, capabilities: typeof capabilities === 'object' && capabilities !== null ? (capabilities as ClientCapabilities) : undefined };
+}
+
+/** Whether a client says it takes questions as forms: elicitation with form, or with no mode, which means form. */
+function takesForms(declared: Declared | undefined): boolean {
+  const elicitation = declared?.capabilities?.elicitation as { form?: unknown; url?: unknown } | undefined;
+  return typeof elicitation === 'object' && elicitation !== null && (elicitation.form !== undefined || elicitation.url === undefined);
+}
 
 /** A request's body as JSON, or undefined when it isn't. */
 function parsed(body: string): unknown {

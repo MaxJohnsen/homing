@@ -5,10 +5,14 @@
 @source "./approval-card.tsx";
 @source "./card.tsx";
 @source "./components/already-applies.tsx";
+@source "./components/email-send.tsx";
+@source "./components/event-send.tsx";
+@source "./components/message-send.tsx";
 @source "./components/only-you.tsx";
 @source "./components/proposal.tsx";
 @source "./components/proposed-change.tsx";
 @source "./components/radio-cards.tsx";
+@source "./components/recipient-line.tsx";
 @source "./components/rule-reach.tsx";
 @source "./components/screen.tsx";
 @source "./components/share-space-fields.tsx";
@@ -19,10 +23,14 @@
 @source "./components/ui/input.tsx";
 @source "./components/ui/label.tsx";
 @source "./components/ui/separator.tsx";
+@source "./components/ui/textarea.tsx";
 @source "./components/wordmark.tsx";
 @source "./host.ts";
+@source "./lib/calendar.ts";
+@source "./lib/chat.ts";
 @source "./lib/knowledge.ts";
 @source "./lib/load.ts";
+@source "./lib/mail.ts";
 @source "./lib/proposals.ts";
 
 /* The card lives inside Claude or ChatGPT, so it takes the host's colors, font and corners

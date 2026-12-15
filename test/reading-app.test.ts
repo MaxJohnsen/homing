@@ -678,6 +678,9 @@ describe('never read', () => {
       assert.ok((await session.call('act', { action: 'mailbox.never_read', input: { folder } })).failed, folder);
     }
     assert.ok((await session.call('act', { action: 'mailbox.never_read', input: { sender: 'news@weekly-digest.test', folder: 'Nyhetsbrev' } })).failed);
+    // A mailbox's list takes no conversation, and says what it takes.
+    const conversation = await ana.browser.json(`/api/places/${place}/never-read`, { change: 'add', conversation: 'C0ACMEHR1' });
+    assert.deepEqual([conversation.status, conversation.body.message], [400, 'Give a sender or a folder, one at a time.']);
     assert.match((await session.call('act', { action: 'mailbox.never_read', input: { sender: '  News@Weekly-Digest.TEST ' } })).text, /^Added news@weekly-digest\.test/);
     assert.deepEqual((await readingOf(place)).neverRead!.flatMap((entry) => entry.sender ?? []), ['news@weekly-digest.test']);
     // Nor does the database keep one, whoever writes it.

@@ -8,7 +8,9 @@
 // or with the token in ~/.config/homing/slack-live.token. Run it again after removing the app in
 // Slack, with the same token, to see which error a revoked token gets. It prints method names,
 // counts, Slack's error codes and field names, and yes or no: never what a message says, a name,
-// an id or the token. It only reads: it calls no method that writes, marks something read or joins.
+// an id or the token. It only reads: it calls no method that writes, marks something read or joins,
+// unless SLACK_LIVE_POST_CHANNEL names a channel with only its maintainer in it, where it also posts
+// what sending a message relies on (postToSlack).
 // Whether a local install may use http://localhost isn't something the API says: try it on the
 // app's OAuth & Permissions page.
 
@@ -22,6 +24,8 @@ type Raw = Record<string, unknown> & { ts: string };
 /** The user scopes connecting asks for, reading's and searching's, as src/slack.ts has them; the manifest holds more, for later pull requests. */
 export const reading = ['channels:history', 'groups:history', 'im:history', 'mpim:history', 'channels:read', 'groups:read', 'im:read', 'mpim:read', 'users:read'];
 export const searching = ['search:read.public', 'search:read.private', 'search:read.im', 'search:read.mpim'];
+/** What letting Homing act asks for, as src/slack.ts has them. */
+const acting = ['chat:write', 'im:write'];
 
 /** Which of two ts comes first. */
 const order = (a: string, b: string) => {
@@ -81,7 +85,8 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   const todos = who.scopes.includes('todos:read');
   say(
     `the token holds the search scopes: ${yes(searches)}${lacking.length && lacking.length < searching.length ? ` (missing ${lacking.join(', ')})` : ''}; ` +
-      `todos:read: ${yes(todos)}; anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, 'todos:read'].includes(scope)))}`,
+      `todos:read: ${yes(todos)}; what acting asks for: ${yes(acting.every((scope) => who.scopes.includes(scope)))}; ` +
+      `anything else: ${yes(who.scopes.some((scope) => ![...reading, ...searching, ...acting, 'todos:read'].includes(scope)))}`,
   );
 
   // The conversations the person is in, a page of 200 at a time, following the cursor, ten pages at most.
@@ -219,6 +224,11 @@ export async function askSlack(site: string, token: string, say: (line: string) 
       say(`conversations.replies narrowed to one reply: ${got.length} messages; the one that began it among them: ${yes(got.some((one) => one.ts === parent.ts))}; the reply: ${yes(got.some((one) => one.ts === second.ts))}`);
       const from = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, inclusive: 'true', limit: '100' })).body);
       say(`conversations.replies from one reply on: the one that began it first: ${yes(from[0]?.ts === parent.ts)}; that reply first after it: ${yes(from.find((one) => one.ts !== parent.ts)?.ts === second.ts)}`);
+      // PR 3: a look at what came in a thread since a message was proposed asks from the newest there then, without it, and
+      // takes anything but the thread's first message first as no answer, so a no here means every such look says Slack didn't answer.
+      const without = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: second.ts, limit: '100' })).body);
+      const past = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: parent.ts, oldest: replies.at(-1)!.ts, limit: '100' })).body);
+      say(`PR 3: conversations.replies with oldest, without it: the one that began it first: ${yes(without[0]?.ts === parent.ts)}; from its newest reply, with nothing newer: the one that began it first: ${yes(past[0]?.ts === parent.ts)}, and only it: ${yes(past.length === 1)}`);
       const byReply = messagesOf((await ask('conversations.replies', { channel: threadIn.id, ts: second.ts, limit: '1000' })).body);
       say(`conversations.replies asked by a reply's ts: the whole thread: ${yes(byReply.length === thread.length)}; the one that began it first: ${yes(byReply[0]?.ts === parent.ts)}`);
       const known = new Set([...thread, ...threadIn.messages].map((one) => one.ts));
@@ -352,7 +362,77 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     say(`todos.list: ${saved.body.ok === true ? `ok, fields of the answer ${keysOf(saved.body)}` : failed(saved)}`);
   } else say('todos.list: not granted');
 
+  say('# PR 6: a direct message with someone by their name');
+  const listed = await ask('users.list', { limit: '200' });
+  if (listed.body.ok === true) {
+    const members = Array.isArray(listed.body.members) ? (listed.body.members as Record<string, unknown>[]) : [];
+    const count = (test: (member: Record<string, unknown>) => boolean) => members.filter(test).length;
+    const mine = members.find((member) => member.id === who.body.user_id);
+    const profileOf = (member: Record<string, unknown>) => (typeof member.profile === 'object' && member.profile !== null ? member.profile : {}) as Record<string, unknown>;
+    say(`users.list: ${members.length} on its first page of 200; next_cursor set: ${yes(cursorOf(listed.body) !== undefined)}; you among them: ${yes(Boolean(mine))}`);
+    say(`users.list: deleted given: ${count((member) => typeof member.deleted === 'boolean')}, true: ${count((member) => member.deleted === true)}; is_bot given: ${count((member) => typeof member.is_bot === 'boolean')}, true: ${count((member) => member.is_bot === true)}; is_app_user true: ${count((member) => member.is_app_user === true)}; Slackbot listed: ${yes(members.some((member) => member.id === 'USLACKBOT'))}`);
+    say(`users.list: is_stranger true: ${count((member) => member.is_stranger === true)}; another team_id than yours: ${count((member) => typeof member.team_id === 'string' && member.team_id !== mine?.team_id)}; enterprise_user given: ${count((member) => typeof member.enterprise_user === 'object')}; profile.title given: ${count((member) => typeof profileOf(member).title === 'string')}, not empty: ${count((member) => typeof profileOf(member).title === 'string' && profileOf(member).title !== '')}`);
+  } else say(`users.list: ${failed(listed)}`);
+  const ims = conversations.filter((one) => one.is_im === true);
+  say(`users.conversations with direct messages: each says is_im: ${yes(ims.every((one) => one.is_im === true))}; each says who it's with: ${ims.filter((one) => typeof one.user === 'string').length} of ${ims.length}`);
+
   say(`# Asked: ${Object.entries(asked).map(([method, count]) => `${method} ${count}`).join(', ')}`);
+}
+
+/**
+ * Posts, as the token's user, in a channel with nobody else in it, what sending a message the person
+ * approved relies on (issue #192, piece two, PR 2), and says each answer with say: the fields of what
+ * a post comes back as, whether &amp; is stored once, how a bare link and an emoji are stored, whether
+ * a typed @channel stays plain text, whether 4,000 characters as sent is one message, and whether a
+ * reply sent with the first message's ts lands in its thread. It posts five messages there, a second
+ * apart, and prints only field names and yes or no, never what it posted or an id.
+ */
+export async function postToSlack(site: string, token: string, channel: string, say: (line: string) => void): Promise<void> {
+  const ask = async (method: string, args: Record<string, string>): Promise<Record<string, unknown>> => {
+    const response = await fetch(new URL(`/api/${method}`, site), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(args),
+      signal: AbortSignal.timeout(15_000),
+    });
+    try {
+      return JSON.parse(await response.text()) as Record<string, unknown>;
+    } catch {
+      return { ok: false, error: `http_${response.status}_not_json` };
+    }
+  };
+  const members = await ask('conversations.members', { channel, limit: '10' });
+  if (!Array.isArray(members.members) || members.members.length !== 1) {
+    say(`the channel has only you in it: no (${code(members.error ?? 'more_members')}), so nothing was posted`);
+    return;
+  }
+  // Escaped as Homing escapes it, a second apart, as Slack takes one post a second in a channel.
+  const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const post = async (text: string, thread?: string) => {
+    const answer = await ask('chat.postMessage', { channel, text: escaped(text), ...(thread && { thread_ts: thread }) });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    return answer;
+  };
+  const stored = (answer: Record<string, unknown>) => String((answer.message as { text?: unknown } | undefined)?.text ?? '');
+  const first = await post('Q&A <@U00000000> and <!channel> @channel');
+  say(`chat.postMessage: ${first.ok === true ? `ok, fields of the answer ${keysOf(first)}; of its message ${keysOf(first.message)}` : code(first.error)}`);
+  const message = (first.message ?? {}) as Record<string, unknown>;
+  say(`the message has user: ${yes(typeof message.user === 'string')}; bot_id: ${yes(typeof message.bot_id === 'string')}; app_id: ${yes(typeof message.app_id === 'string')}; a subtype: ${yes('subtype' in message)}`);
+  say(`&amp; stored once: ${yes(stored(first).startsWith('Q&amp;A '))}; a typed mention and <!channel> stay escaped: ${yes(stored(first).includes('&lt;@U00000000&gt;') && stored(first).includes('&lt;!channel&gt;'))}; a typed @channel stays plain: ${yes(stored(first).endsWith(' @channel'))}`);
+  const link = await post('see https://example.com/a?b=1&c=2');
+  const wrapped = 'see <https://example.com/a?b=1&amp;c=2>';
+  const labeled = 'see <https://example.com/a?b=1&amp;c=2|https://example.com/a?b=1&amp;c=2>';
+  say(`a bare link is stored as <link>: ${yes(stored(link) === wrapped)}; as <link|link>: ${yes(stored(link) === labeled)}; otherwise: ${yes(stored(link) !== wrapped && stored(link) !== labeled)}`);
+  const emoji = await post('Shipped 🎉');
+  say(`an emoji is stored as a :name:: ${yes(/^Shipped :[a-z0-9_+'-]+:$/.test(stored(emoji)))}; as it was sent: ${yes(stored(emoji) === 'Shipped 🎉')}`);
+  const long = await post('x'.repeat(4_000));
+  const latest = await ask('conversations.history', { channel, limit: '3' });
+  const since = Array.isArray(latest.messages) && typeof long.ts === 'string' ? (latest.messages as Raw[]).filter((one) => order(one.ts, long.ts as string) >= 0).length : 0;
+  say(`4,000 characters as sent is one message: ${yes(long.ok === true && since === 1 && stored(long).length === 4_000)}`);
+  if (typeof first.ts === 'string') {
+    const reply = await post('A reply', first.ts);
+    say(`a reply sent with the first message's ts lands in its thread: ${yes((reply.message as { thread_ts?: unknown } | undefined)?.thread_ts === first.ts)}`);
+  }
 }
 
 if (import.meta.main) {
@@ -362,4 +442,7 @@ if (import.meta.main) {
     process.exit(1);
   }
   await askSlack('https://slack.com', token, (line) => console.log(line));
+  // Posting, by hand, only in a channel with nobody else in it, by its id.
+  const channel = process.env.SLACK_LIVE_POST_CHANNEL?.trim();
+  if (channel) await postToSlack('https://slack.com', token, channel, (line) => console.log(line));
 }
