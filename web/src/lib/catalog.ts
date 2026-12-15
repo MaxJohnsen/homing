@@ -14,8 +14,9 @@ export interface ListedYours {
 /**
  * An app you may sign in with at a service, by the workspace a sign-in showed it's for, such as
  * acme.slack.com: one you set up, or waiting for its first sign-in, with the space it's offered to,
- * if any, and those you may offer it to; or one offered to you, with who offered it and the space.
- * Never its Client ID or secret.
+ * if any, or while the offer doesn't hold, that it's offered (`dormant`), without the space, and
+ * those you may offer it to; or one offered to you, with who offered it and the space. Never its
+ * Client ID or secret.
  */
 export interface OwnApp {
   id: string;
@@ -24,6 +25,7 @@ export interface OwnApp {
   mine: boolean;
   by: string | null;
   offered: { id: string; name: string } | null;
+  dormant: boolean;
   offerTo: { id: string; name: string }[];
 }
 

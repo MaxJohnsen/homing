@@ -1567,8 +1567,9 @@ function pastedRefused(value: string, { label, shape }: { label: string; shape: 
 
 /**
  * An app registration the person may sign in with, as their own choices list it: theirs, with the
- * space it's offered to and those they may offer it to, or one offered to them, with who offered it,
- * on one line, and the space. Never the client or the secret, nor who signed in with one.
+ * space it's offered to while the offer holds, or while it doesn't, only that it's offered, and the
+ * spaces they may offer it to; or one offered to them, with who offered it, on one line, and the
+ * space. Never the client or the secret, nor who signed in with one.
  */
 type Usable = {
   id: string;
@@ -1577,6 +1578,7 @@ type Usable = {
   mine: boolean;
   by: string | null;
   offered: { id: string; name: string } | null;
+  dormant: boolean;
   offerTo: { id: string; name: string }[];
 };
 
@@ -1586,8 +1588,8 @@ async function registrationsOf(s: Session, connectors: Connectors): Promise<Map<
   if (where.length === 0) return new Map();
   const spaces = (await s.tx<{ id: string; name: string }[]>`select id, name from spaces_to_offer_in()`).map((space) => ({ id: space.id, name: oneLine(space.name) }));
   const usable = async (connector: Connector): Promise<Usable[]> => {
-    const rows = await s.tx<{ id: string; address: string | null; waiting: boolean; mine: boolean; offeredBy: string | null; offeredIn: string | null; spaceName: string | null }[]>`
-      select id, address, waiting, mine, offered_by, offered_in, space_name from registrations_usable(${connector.id})
+    const rows = await s.tx<{ id: string; address: string | null; waiting: boolean; mine: boolean; offeredBy: string | null; offeredIn: string | null; spaceName: string | null; dormant: boolean }[]>`
+      select id, address, waiting, mine, offered_by, offered_in, space_name, dormant from registrations_usable(${connector.id})
     `;
     return rows.map((row) => ({
       id: row.id,
@@ -1596,6 +1598,7 @@ async function registrationsOf(s: Session, connectors: Connectors): Promise<Map<
       mine: row.mine,
       by: row.offeredBy === null ? null : oneLine(row.offeredBy),
       offered: row.offeredIn === null ? null : { id: row.offeredIn, name: oneLine(row.spaceName ?? '') },
+      dormant: row.dormant,
       // An app is offered once its first sign-in showed its workspace, to one space at a time.
       offerTo: row.mine && !row.waiting ? spaces.filter((space) => space.id !== row.offeredIn) : [],
     }));

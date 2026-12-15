@@ -3,19 +3,21 @@ import { cn } from 'cn';
 import { focusRing } from '@/components/screen';
 
 /**
- * A choice between a few options, each a card with what choosing it means. It behaves like radio
- * buttons: one Tab stop, and the arrow keys move the choice. An option that keeps something to
- * yourself takes the private tint.
+ * A choice between a few options, each a card with what choosing it means, if anything needs
+ * saying. It behaves like radio buttons: one Tab stop, and the arrow keys move the choice. An option
+ * that keeps something to yourself takes the private tint.
  */
-export function RadioCards<T extends string>({ label, labelledBy, value, options, onChange, disabled, surface = 'card' }: {
+export function RadioCards<T extends string>({ label, labelledBy, value, options, onChange, disabled, surface = 'card', stacked = false }: {
   label?: string;
   labelledBy?: string;
   value?: T;
-  options: { value: T; label: ReactNode; detail: ReactNode; private?: boolean }[];
+  options: { value: T; label: ReactNode; detail?: ReactNode; private?: boolean }[];
   onChange: (value: T) => void;
   disabled?: boolean;
   /** What the cards sit on: white cards on a tinted panel, or tinted cards on a white one. */
   surface?: 'card' | 'muted';
+  /** One under another at every width, for a list such as spaces, rather than side by side on a wider screen. */
+  stacked?: boolean;
 }) {
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const chosen = options.findIndex((option) => option.value === value);
@@ -29,7 +31,7 @@ export function RadioCards<T extends string>({ label, labelledBy, value, options
   };
 
   return (
-    <div role="radiogroup" aria-label={label} aria-labelledby={labelledBy} className="flex flex-col gap-2 sm:flex-row">
+    <div role="radiogroup" aria-label={label} aria-labelledby={labelledBy} className={cn('flex flex-col gap-2', !stacked && 'sm:flex-row')}>
       {options.map((option, index) => {
         const checked = index === chosen;
         return (
@@ -56,7 +58,7 @@ export function RadioCards<T extends string>({ label, labelledBy, value, options
               <span aria-hidden="true" className={cn('size-4 shrink-0 rounded-full border-2 border-input', checked && 'border-[5px] border-primary')} />
               {option.label}
             </span>
-            <span className="pl-6 text-sm text-muted-foreground">{option.detail}</span>
+            {option.detail && <span className="pl-6 text-sm text-muted-foreground">{option.detail}</span>}
           </button>
         );
       })}

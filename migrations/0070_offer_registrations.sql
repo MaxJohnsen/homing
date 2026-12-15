@@ -1,13 +1,14 @@
 -- Offering an app a person set up to a space (spec §7). Its owner offers it
 -- to one space at a time, one others can open with them, never in their
--- personal tree. Everyone who can open that space then may sign in with it,
--- while its owner still can and the space isn't archived, once its first
--- sign-in showed its workspace; someone's own app for that workspace comes
--- first, so the offered one isn't theirs to choose. "Can open" is the access
--- table, so an offer follows the access rule, spaces above included. Using
--- an app only ever means signing in with it. Nothing links a connection to
--- the app it signed in with, so an offer that ends leaves connections made
--- with it as they are, and no function says who signed in with an app.
+-- personal tree. Once its first sign-in showed its workspace, everyone who
+-- can open that space may sign in with it while its owner still can and the
+-- space isn't archived, and again once both are true again; someone's own
+-- app for that workspace comes first, and the offered one after it. "Can
+-- open" is the access table, so an offer follows the access rule, spaces
+-- above included. Using an app only ever means signing in with it. Nothing
+-- links a connection to the app it signed in with, so an offer that ends
+-- leaves connections made with it as they are, and no function says who
+-- signed in with an app.
 
 -- The space a person's app is offered to. A space deleted ends the offer.
 alter table registrations
@@ -19,20 +20,31 @@ create index registrations_offered on registrations (offered_in) where offered_i
 -- Whether a person may offer an app to a space, and while they may, whether
 -- the offer holds: they can open it, someone else can open it too, which no
 -- space in a personal tree lets anyone, and neither it nor a space above it
--- is archived. For the functions below only.
+-- that they can open is archived, as they see it: a space above that only
+-- others can open never shows through to those it's offered to. For the
+-- functions below only.
 create function offer_holds(space uuid, person uuid)
 returns boolean
 language sql stable set search_path = public, pg_temp
 as $$
   select exists (select from space_access a where a.space_id = offer_holds.space and a.person_id = offer_holds.person)
     and exists (select from space_access a where a.space_id = offer_holds.space and a.person_id <> offer_holds.person)
-    and not exists (select from archived_since(offer_holds.space))
+    and not exists (
+      with recursive up (id, parent_id, archived_at, depth) as (
+        select s.id, s.parent_id, s.archived_at, 0 from spaces s where s.id = offer_holds.space
+        union all
+        select s.id, s.parent_id, s.archived_at, up.depth + 1 from spaces s join up on s.id = up.parent_id
+        where up.archived_at is null and up.depth < 100
+          and exists (select from space_access a where a.space_id = s.id and a.person_id = offer_holds.person)
+      )
+      select from up where up.archived_at is not null
+    )
 $$;
 
 -- Whether a person may sign in with a registration: their own, or one
 -- offered to a space they can open while the offer holds, once it has a
--- workspace, and unless they have their own for that workspace. For the
--- functions below only.
+-- workspace, whether or not they have their own for it. For the functions
+-- below only.
 create function registration_usable_by(r registrations, person uuid)
 returns boolean
 language sql stable set search_path = public, pg_temp
@@ -43,10 +55,6 @@ as $$
       r.tenant is not null and r.offered_in is not null
       and exists (select from space_access a where a.space_id = r.offered_in and a.person_id = registration_usable_by.person)
       and offer_holds(r.offered_in, r.person_id)
-      and not exists (
-        select from registrations o
-        where o.origin = 'person' and o.person_id = registration_usable_by.person and o.provider = r.provider and o.tenant = r.tenant
-      )
     )
   )
 $$;
@@ -55,13 +63,13 @@ revoke execute on function offer_holds, registration_usable_by from public;
 
 -- The apps a person may sign in with at a system: their own first, each
 -- with the workspace a sign-in showed and how it shows, or waiting for its
--- first, and the space it's offered to while the offer holds; then those
--- offered to them, each with who offered it, on one line as Homing shows
--- it, and the space. Never the client or its secret, and never who signed
--- in with one.
+-- first, and the space it's offered to while the offer holds, or while it
+-- doesn't, only that it's offered, without the space; then those offered to
+-- them, each with who offered it, and the space. Never the client or its
+-- secret, and never who signed in with one.
 drop function registrations_usable(text);
 create function registrations_usable(provider text)
-returns table (id uuid, tenant text, address text, waiting boolean, mine boolean, offered_by text, offered_in uuid, space_name text)
+returns table (id uuid, tenant text, address text, waiting boolean, mine boolean, offered_by text, offered_in uuid, space_name text, dormant boolean)
 language plpgsql stable security definer set search_path = public, pg_temp
 as $$
 declare
@@ -73,7 +81,7 @@ begin
   return query
   select r.id, r.tenant, r.address, r.tenant is null, r.person_id = me,
     case when r.person_id = me then null else o.name end,
-    s.id, s.name
+    s.id, s.name, r.offered_in is not null and s.id is null
   from registrations r
   join people o on o.id = r.person_id
   left join spaces s on s.id = r.offered_in and offer_holds(r.offered_in, r.person_id)

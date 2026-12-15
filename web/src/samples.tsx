@@ -164,11 +164,12 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/add/slack': { label: 'Connect Slack, with no app of yours yet', render: () => <SampleAdd entry={slackWith([], false)} /> },
   '/connections/add/slack/set-up': { label: 'Connect Slack: setting it up for a workspace, in three steps', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: '', clientSecret: '' }} /> },
   '/connections/add/slack/wrong-paste': { label: 'Connect Slack: a Client ID that isn’t one', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: 'A07HOMING', clientSecret: 'f3b1c9d2e8a74f5b9c0d1e2f3a4b5c6d' }} initial={{ problem: { field: 'clientId', message: 'That isn’t a Client ID from Slack. Copy it from Basic Information, App Credentials.' } }} /> },
-  '/connections/add/slack/waiting': { label: 'Connect Slack: an app waiting for its first sign-in', render: () => <SampleAdd entry={slackWith([{ id: 'app-new', address: null, waiting: true, mine: true, by: null, offered: null, offerTo: [] }], false)} /> },
+  '/connections/add/slack/waiting': { label: 'Connect Slack: an app waiting for its first sign-in', render: () => <SampleAdd entry={slackWith([{ id: 'app-new', address: null, waiting: true, mine: true, by: null, offered: null, dormant: false, offerTo: [] }], false)} /> },
   '/connections/add/slack/yours': { label: 'Connect Slack: your app for acme.slack.com, ready to sign in', render: () => <SampleAdd entry={listedEntry('slack')} /> },
   '/connections/add/slack/offered': { label: 'Connect Slack: your app, and one offered to you', render: () => <SampleAdd entry={slackWith([anasSlackApp(), carasSlackApp])} /> },
   '/connections/add/slack/offer': { label: 'Connect Slack: offering your app, asked first', render: () => <SampleAdd entry={slackWith([anasSlackApp(), carasSlackApp])} asking={{ app: 'app-acme', asking: 'offer' }} /> },
   '/connections/add/slack/offered-yours': { label: 'Connect Slack: your app, offered to Acme’s members', render: () => <SampleAdd entry={slackWith([anasSlackApp({ id: 'acme', name: 'Acme' })])} /> },
+  '/connections/add/slack/offered-not-now': { label: 'Connect Slack: your app, offered to a space you can’t open now', render: () => <SampleAdd entry={slackWith([anasSlackApp(null, true)])} /> },
   '/connections/add/slack/stop-offering': { label: 'Connect Slack: no longer offering your app, asked first', render: () => <SampleAdd entry={slackWith([anasSlackApp({ id: 'acme', name: 'Acme' })])} asking={{ app: 'app-acme', asking: 'stop' }} /> },
   '/connections/add/slack/another-workspace': { label: 'Back from Slack, signed in to another workspace than the app’s', render: () => <SampleAdd entry={listedEntry('slack')} notice="another-workspace" at="acme.slack.com" /> },
   '/connections/add/slack/app': { label: 'Back from Slack, which didn’t accept the app', render: () => <SampleAdd entry={listedEntry('slack')} notice="app" /> },
@@ -478,11 +479,11 @@ function SampleAdd({ entry, space, notice, at, initial, settingUp, asking }: {
   );
 }
 
-/** Ana's app for acme.slack.com, offered to a space or not. */
-const anasSlackApp = (offered: OwnApp['offered'] = null): OwnApp => ({ ...sampleOwnApps.registrations[0], offered, offerTo: sampleOwnApps.registrations[0].offerTo.filter((space) => space.id !== offered?.id) });
+/** Ana's app for acme.slack.com, offered to a space or not, or offered to one where the offer doesn't hold now. */
+const anasSlackApp = (offered: OwnApp['offered'] = null, dormant = false): OwnApp => ({ ...sampleOwnApps.registrations[0], offered, dormant, offerTo: sampleOwnApps.registrations[0].offerTo.filter((space) => space.id !== offered?.id) });
 
 /** Cara's app for northwind-ops.slack.com, which she offered to Northwind's members. */
-const carasSlackApp: OwnApp = { id: 'app-northwind', address: 'northwind-ops.slack.com', waiting: false, mine: false, by: 'Cara Lund', offered: { id: 'northwind', name: 'Northwind' }, offerTo: [] };
+const carasSlackApp: OwnApp = { id: 'app-northwind', address: 'northwind-ops.slack.com', waiting: false, mine: false, by: 'Cara Lund', offered: { id: 'northwind', name: 'Northwind' }, dormant: false, offerTo: [] };
 
 /** Slack in Homing's list, with these apps you may use, and your connection there or none. */
 function slackWith(registrations: OwnApp[], yours = true): CatalogEntry {

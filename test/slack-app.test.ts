@@ -1098,6 +1098,7 @@ async function usable(who: Member, space?: string) {
     mine: boolean;
     by: string | null;
     offered: { id: string; name: string } | null;
+    dormant: boolean;
     offerTo: { id: string; name: string }[];
   }[];
 }
@@ -1463,12 +1464,12 @@ describe('offering an app to a space', () => {
     const clientId = await clientIdOf(app);
     // Before, Cara has no app to choose, and Ana may offer hers to Acme, which Cara opens with her.
     assert.deepEqual(await usable(cara, acme), []);
-    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: null, offerTo: [{ id: acme, name: 'Acme' }] }]);
+    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: acme, name: 'Acme' }] }]);
     assert.equal((await offer(ana, app, acme)).status, 200);
-    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: { id: acme, name: 'Acme' }, offerTo: [] }]);
+    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: { id: acme, name: 'Acme' }, dormant: false, offerTo: [] }]);
 
     // Cara sees it by its workspace, offered to Acme's members by Ana, wherever she starts, and never its Client ID.
-    const offered = { id: app, address, waiting: false, mine: false, by: 'Ana', offered: { id: acme, name: 'Acme' }, offerTo: [] };
+    const offered = { id: app, address, waiting: false, mine: false, by: 'Ana', offered: { id: acme, name: 'Acme' }, dormant: false, offerTo: [] };
     assert.deepEqual(await usable(cara), [offered]);
     assert.deepEqual(await usable(cara, cara.personalSpaceId), [offered]);
     for (const path of ['/api/catalog', `/api/catalog?space=${acme}`, '/api/connections', '/api/waiting']) assert.ok(!(await (await cara.browser.fetch(path)).text()).includes(clientId), path);
@@ -1502,7 +1503,7 @@ describe('offering an app to a space', () => {
 
     // Ana stops offering it: Cara still reads, and the choice is gone, as for an app that doesn't exist.
     assert.equal((await offer(ana, app, null)).status, 200);
-    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: null, offerTo: [{ id: acme, name: 'Acme' }] }]);
+    assert.deepEqual(await usable(ana), [{ id: app, address, waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: acme, name: 'Acme' }] }]);
     assert.deepEqual(await usable(cara, acme), []);
     assert.ok(!(await carasClaude.call('read', { ref: `slack:${place}:${direct}/${ts}` })).failed);
     const noApp = await startConnecting(cara, 'slack', acme, { registration: crypto.randomUUID() });
@@ -1514,7 +1515,7 @@ describe('offering an app to a space', () => {
     await closeAll(w);
   });
 
-  test('an offer ends while Ana can’t open the space, and an attempt begun with it, or with an app she stopped offering or forgot, connects nothing', async () => {
+  test('an offer holds while Ana can open the space: she sees it offered meanwhile and can stop it, it holds again once she can, and an attempt begun with it, or with an app she stopped offering or forgot, connects nothing', async () => {
     const [dana, ana, cara] = [await member(homing.url, 'Dana'), await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
     const acme = await as({ ...dana, direct: true }, async (s) => {
       const acme = await createSpace(s, { name: 'Acme' });
@@ -1529,12 +1530,25 @@ describe('offering an app to a space', () => {
     assert.equal((await offer(ana, app, acme)).status, 200);
     assert.equal((await usable(cara)).length, 1);
 
-    // Dana removes Ana from Acme: Cara has no app to choose, and Ana's own is offered nowhere.
-    await as({ ...dana, direct: true }, (s) => removeMember(s, acme, ana.id));
-    assert.deepEqual(await usable(cara), []);
-    assert.deepEqual((await usable(ana)).map(({ offered, offerTo }) => ({ offered, offerTo })), [{ offered: null, offerTo: [] }]);
-    assert.deepEqual([...await as(cara, (s) => s.tx`select * from registration_for_sign_in(${app}::uuid)`)], []);
+    // Dana removes Ana from Acme: Cara has no app to choose, and Ana sees her app is offered, not now, without the space.
+    const removed = async () => {
+      await as({ ...dana, direct: true }, (s) => removeMember(s, acme, ana.id));
+      assert.deepEqual(await usable(cara), []);
+      assert.deepEqual((await usable(ana)).map(({ offered, dormant, offerTo }) => ({ offered, dormant, offerTo })), [{ offered: null, dormant: true, offerTo: [] }]);
+      assert.deepEqual([...await as(cara, (s) => s.tx`select * from registration_for_sign_in(${app}::uuid)`)], []);
+    };
+    await removed();
+    // Added back without her stopping it, the offer holds again, and Cara sees the app again.
     await as({ ...dana, direct: true }, (s) => addMember(s, acme, ana.id));
+    assert.deepEqual((await usable(cara)).map(({ id, offered }) => ({ id, offered })), [{ id: app, offered: { id: acme, name: 'Acme' } }]);
+    assert.deepEqual((await usable(ana)).map(({ offered, dormant }) => ({ offered, dormant })), [{ offered: { id: acme, name: 'Acme' }, dormant: false }]);
+    // Removed again, she stops offering it meanwhile, and once she's back, it isn't offered.
+    await removed();
+    assert.equal((await offer(ana, app, null)).status, 200);
+    assert.deepEqual((await usable(ana)).map(({ offered, dormant }) => ({ offered, dormant })), [{ offered: null, dormant: false }]);
+    await as({ ...dana, direct: true }, (s) => addMember(s, acme, ana.id));
+    assert.deepEqual(await usable(cara), []);
+    assert.deepEqual((await usable(ana)).map(({ offered, dormant, offerTo }) => ({ offered, dormant, offerTo })), [{ offered: null, dormant: false, offerTo: [{ id: acme, name: 'Acme' }] }]);
 
     // An attempt Cara began while it was offered connects nothing once it isn't, however it ended.
     for (const end of [() => offer(ana, app, null), async () => as({ ...dana, direct: true }, (s) => removeMember(s, acme, ana.id))]) {
@@ -1645,7 +1659,7 @@ describe('offering an app to a space', () => {
     assert.equal((await offer(ana, app, acme)).status, 200);
     await as({ ...ana, direct: true }, (s) => archiveSpace(s, acme, true));
     assert.deepEqual(await usable(cara), []);
-    assert.deepEqual((await usable(ana)).map(({ offered, offerTo }) => ({ offered, offerTo })), [{ offered: null, offerTo: [] }]);
+    assert.deepEqual((await usable(ana)).map(({ offered, dormant, offerTo }) => ({ offered, dormant, offerTo })), [{ offered: null, dormant: true, offerTo: [] }]);
     assert.deepEqual(await offer(ana, app, acme), { status: 404, body: { message: 'There’s no space here that you can offer it to.' } });
     // Deleted once nobody else can open it, the offer goes with it.
     await as({ ...ana, direct: true }, async (s) => {
@@ -1653,10 +1667,30 @@ describe('offering an app to a space', () => {
       await deleteSpace(s, acme);
     });
     assert.deepEqual([...await admin`select offered_in from registrations where id = ${app}`], [{ offeredIn: null }]);
+    assert.deepEqual((await usable(ana)).map(({ offered, dormant }) => ({ offered, dormant })), [{ offered: null, dormant: false }]);
     await closeAll(w);
   });
 
-  test('Cara’s own app for the workspace comes before one offered to her, in Homing’s list and when she signs in again', async () => {
+  test('a space archived above a closed space, which Ana and Cara can’t open, never shows through to them: their answers are the same before and after', async () => {
+    const [dana, ana, cara] = [await member(homing.url, 'Dana'), await member(homing.url, 'Ana'), await member(homing.url, 'Cara')];
+    const { holding, acme } = await as({ ...dana, direct: true }, async (s) => {
+      const holding = await createSpace(s, { name: 'Holding' });
+      const acme = await createSpace(s, { name: 'Acme', parentId: holding, closed: true });
+      for (const who of [ana, cara]) await addMember(s, acme, who.id);
+      return { holding, acme };
+    });
+    const workspace = slack.workspace(`holding${crypto.randomUUID().slice(0, 8)}`);
+    const { url } = await setUpSlack(slack, ana.browser, undefined, workspace);
+    await back(ana, slack.signIn(url, slack.person(workspace, 'Ana Berg')));
+    const [app] = await registrationsOf(ana);
+    assert.equal((await offer(ana, app, acme)).status, 200);
+    assert.equal((await usable(cara)).length, 1);
+    const before = [await answersOf(ana, acme, app), await answersOf(cara, acme, app)];
+    await as({ ...dana, direct: true }, (s) => archiveSpace(s, holding, true));
+    assert.deepEqual([await answersOf(ana, acme, app), await answersOf(cara, acme, app)], before);
+  });
+
+  test('Cara’s own app for the workspace comes before one offered to her, which stays after it: in Homing’s list, when she signs in again, and by its id', async () => {
     const w = await world();
     const { ana, cara, acme, people, address } = w;
     const [anas] = await registrationsOf(ana);
@@ -1671,11 +1705,20 @@ describe('offering an app to a space', () => {
     assert.deepEqual((await usable(cara)).map(({ id, mine, waiting }) => ({ id, mine, waiting })), [{ id: hers, mine: true, waiting: true }, { id: anas, mine: false, waiting: false }]);
     assert.equal(await back(cara, slack.signIn(own.url, people.cara)), `/spaces/${acme}/connections?connection=connected`);
 
-    // Once it shows the workspace, hers is the only one listed, and the one she signs in again with.
-    assert.deepEqual(await usable(cara), [{ id: hers, address, waiting: false, mine: true, by: null, offered: null, offerTo: [{ id: acme, name: 'Acme' }] }]);
+    // Once it shows the workspace, hers comes first, and is the one she signs in again with; Ana's is still listed after it.
+    assert.deepEqual(await usable(cara), [
+      { id: hers, address, waiting: false, mine: true, by: null, offered: null, dormant: false, offerTo: [{ id: acme, name: 'Acme' }] },
+      { id: anas, address, waiting: false, mine: false, by: 'Ana', offered: { id: acme, name: 'Acme' }, dormant: false, offerTo: [] },
+    ]);
     const again = await startConnecting(cara, 'slack', acme, { again: connection });
     assert.equal(new URL(again.body.url).searchParams.get('client_id'), own.app.clientId);
-    assert.deepEqual(await startConnecting(cara, 'slack', acme, { registration: anas }), await startConnecting(cara, 'slack', acme, { registration: crypto.randomUUID() }));
+    // Should hers stop working in Slack, she signs in with Ana's by its id, without forgetting hers, and her app stays as it was.
+    const kept = [...await admin`select * from registrations where person_id = ${cara.id}`];
+    const withAnas = await startConnecting(cara, 'slack', acme, { registration: anas });
+    assert.equal(withAnas.status, 200, JSON.stringify(withAnas.body));
+    assert.equal(new URL(withAnas.body.url).searchParams.get('client_id'), await clientIdOf(anas));
+    assert.equal(await back(cara, slack.signIn(withAnas.body.url, people.cara)), `/spaces/${acme}/connections?connection=connected`);
+    assert.deepEqual([...await admin`select * from registrations where person_id = ${cara.id}`], kept);
     await closeAll(w);
   });
 
@@ -1688,11 +1731,11 @@ describe('offering an app to a space', () => {
     assert.equal(await back(ana, slack.signIn(second.url, people.ana)), `/spaces/${acme}/connections?connection=connected`);
     const [newer] = await registrationsOf(ana);
     assert.notEqual(newer, first);
-    assert.deepEqual(await usable(cara), [{ id: newer, address, waiting: false, mine: false, by: 'Ana', offered: { id: acme, name: 'Acme' }, offerTo: [] }]);
+    assert.deepEqual(await usable(cara), [{ id: newer, address, waiting: false, mine: false, by: 'Ana', offered: { id: acme, name: 'Acme' }, dormant: false, offerTo: [] }]);
     await closeAll(w);
   });
 
-  test('who offered an app, and the space it’s offered to, show on one line without characters that hide or turn text around', async () => {
+  test('who offered an app, the space it’s offered to and the spaces Ana may offer it to show on one line without characters that hide or turn text around', async () => {
     const w = await world();
     const { ana, cara, acme } = w;
     const [app] = await registrationsOf(ana);
@@ -1701,6 +1744,8 @@ describe('offering an app to a space', () => {
     await admin`update spaces set name = ${'Acme⁦ Corp‏'} where id = ${acme}`;
     assert.deepEqual((await usable(cara)).map(({ by, offered }) => ({ by, offered })), [{ by: 'Ana Berg', offered: { id: acme, name: 'Acme Corp' } }]);
     assert.deepEqual((await usable(ana)).map(({ offered }) => offered), [{ id: acme, name: 'Acme Corp' }]);
+    assert.equal((await offer(ana, app, null)).status, 200);
+    assert.deepEqual((await usable(ana)).map(({ offerTo }) => offerTo), [[{ id: acme, name: 'Acme Corp' }]]);
     await closeAll(w);
   });
 });

@@ -4,7 +4,6 @@ import { cn } from 'cn';
 import { RadioCards } from '@/components/radio-cards';
 import { focusRing, wrapsLabel } from '@/components/screen';
 import { ServiceMark } from '@/components/service-mark';
-import { SpacePicker } from '@/components/space-picker';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Field, FieldError, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -292,9 +291,10 @@ function OwnAppChoices({ entry, own, busy, signIn, forget, offer, you, spaces, a
 
 /**
  * An app you may use, by the workspace it's for. Yours, or waiting for its first sign-in, has Forget,
- * and once signed in, is offered to a space or may be; offering it, no longer offering it and
- * forgetting it each ask first, in place. One offered to you says who offered it and what they may
- * see in the service. Each has Sign in.
+ * and once signed in, is offered to a space or may be. Offered while you can't open the space, or
+ * it's archived, it says so without naming the space, and you may still stop offering it. Offering
+ * it, no longer offering it and forgetting it each ask first, in place. One offered to you says who
+ * offered it and what they may see in the service. Each has Sign in.
  */
 function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, spaces, initial }: {
   entry: CatalogEntry;
@@ -331,7 +331,8 @@ function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, space
     : app.mine
       ? `Set up by you. If you delete the app in ${entry.vendor}, forget it here too.`
       : `Offered to ${app.offered?.name}’s members by ${app.by}. ${entry.vendor} lets in only people in this ${tenant}, and ${app.by} may see there that you signed in with this app.`;
-  const offering = app.mine && !app.waiting && offer && (app.offered || app.offerTo.length > 0);
+  const offered = app.offered !== null || app.dormant;
+  const offering = app.mine && !app.waiting && offer && (offered || app.offerTo.length > 0);
   return (
     <li className="flex flex-col gap-3 rounded-xl bg-muted px-4 py-3">
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
@@ -348,9 +349,13 @@ function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, space
       </div>
       {offering && !asking && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          {app.offered && <span className="min-w-0 flex-1 basis-40 text-sm text-pretty [overflow-wrap:anywhere]">Offered to {app.offered.name}’s members.</span>}
-          <Button ref={offerOpener} variant="outline" size="sm" disabled={busy || working} onClick={() => setAsking(app.offered ? 'stop' : 'offer')}>
-            {app.offered ? 'Stop offering' : 'Offer to a space…'}
+          {offered && (
+            <span className="min-w-0 flex-1 basis-40 text-sm text-pretty [overflow-wrap:anywhere]">
+              {app.offered ? `Offered to ${app.offered.name}’s members.` : 'Offered to a space, but not now: you can’t open it, it’s archived, or nobody else can open it.'}
+            </span>
+          )}
+          <Button ref={offerOpener} variant="outline" size="sm" disabled={busy || working} onClick={() => setAsking(offered ? 'stop' : 'offer')}>
+            {offered ? 'Stop offering' : 'Offer to a space…'}
           </Button>
         </div>
       )}
@@ -366,10 +371,10 @@ function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, space
           offer={(space) => act(offer(app.id, space), offerOpener)}
         />
       )}
-      {asking === 'stop' && offer && app.offered && (
-        <div role="group" aria-label={`Stop offering ${address} to ${app.offered.name}’s members`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
+      {asking === 'stop' && offer && offered && (
+        <div role="group" aria-label={app.offered ? `Stop offering ${address} to ${app.offered.name}’s members` : `Stop offering ${address}`} className="flex flex-col gap-3 rounded-lg bg-card p-3">
           <p className="text-sm text-pretty [overflow-wrap:anywhere]">
-            Homing stops offering it to {app.offered.name}’s members. People who connected with it keep their connection. To end theirs, delete the app in {entry.vendor}, which ends yours too.
+            Homing stops offering it{app.offered && ` to ${app.offered.name}’s members`}. People who connected with it keep their connection. To end theirs, delete the app in {entry.vendor}, which ends yours too.
           </p>
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={working} autoFocus onClick={() => stop(offerOpener)}>Keep offering</Button>
@@ -396,8 +401,8 @@ function OwnAppRow({ entry, tenant, app, busy, signIn, forget, offer, you, space
 }
 
 /**
- * Offering an app you set up, asked first, in place: which space, when you may offer it to more
- * than one, then what its members see and may do with it, and what they don't.
+ * Offering an app you set up, asked first, in place: which one space, when you may offer it to more
+ * than one, each with where it sits, then what its members see and may do with it, and what they don't.
  */
 function OfferAsked({ entry, address, you, spaces, offerTo, working, cancel, offer }: {
   entry: CatalogEntry;
@@ -409,22 +414,26 @@ function OfferAsked({ entry, address, you, spaces, offerTo, working, cancel, off
   cancel: () => void;
   offer: (space: string) => void;
 }) {
-  const [chosen, setChosen] = useState<string[]>(offerTo.length === 1 ? [offerTo[0].id] : []);
-  const space = offerTo.find((one) => one.id === chosen[0]);
-  // Your spaces as the sidebar has them, where it knows them, each where it sits; otherwise by name alone.
-  const known = offerTo.every((one) => spaces.some((summary) => summary.id === one.id));
-  const choices = known ? spaces : offerTo.map((one) => ({ id: one.id, name: one.name, parentId: null, closed: false, personal: false, private: false, admin: false }));
+  const [chosen, setChosen] = useState<string | undefined>(offerTo.length === 1 ? offerTo[0].id : undefined);
+  const space = offerTo.find((one) => one.id === chosen);
+  // Where each sits, as the sidebar has it, when it's in a space you can open.
+  const above = (id: string) => {
+    const parent = spaces.find((summary) => summary.id === spaces.find((summary) => summary.id === id)?.parentId);
+    return parent && `In ${parent.personal ? 'your personal space' : parent.name}`;
+  };
   const question = space ? `Offer ${address} to ${space.name}’s members?` : `Offer ${address} to a space’s members?`;
   return (
     <div role="group" aria-label={question} className="flex flex-col gap-3 rounded-lg bg-card p-3">
       <p className="text-sm font-semibold [overflow-wrap:anywhere]">{question}</p>
       {offerTo.length > 1 && (
-        <SpacePicker
-          spaces={choices}
-          leaveOut={choices.filter((one) => !offerTo.some((to) => to.id === one.id)).map((one) => one.id)}
-          chosen={chosen}
-          onChange={(next) => setChosen(next.slice(-1))}
+        <RadioCards
           label="The space to offer it to"
+          surface="muted"
+          stacked
+          value={chosen}
+          onChange={setChosen}
+          disabled={working}
+          options={offerTo.map((one) => ({ value: one.id, label: <span className="min-w-0 [overflow-wrap:anywhere]">{one.name}</span>, detail: above(one.id) }))}
         />
       )}
       <p className="text-sm text-pretty [overflow-wrap:anywhere]">

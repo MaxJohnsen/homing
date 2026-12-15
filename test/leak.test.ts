@@ -2544,8 +2544,12 @@ describe('through a chat', () => {
         for (const sql of [db, admin]) assert.equal((await as({ ...who, direct: true }, (s) => s.tx`select offer_registration(${registration}::uuid, ${space}::uuid) as offered`, sql))[0].offered, false);
       }
     }
-    // Signing in with it changes nothing of it: Cleo's sign-in from another workspace is refused, and Bo has none.
+    // Signing in with it changes nothing of it: Cleo's sign-in from another workspace is refused, hers from its own, shown under another address now, leaves Dana's app as it was, and Bo has none.
+    const danas = async () => JSON.stringify(await admin`select * from registrations where person_id = ${dana.id} order by id`);
+    const kept = await danas();
     assert.equal((await as({ ...cleo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${'T-elsewhere'}, 'elsewhere.slack.com') as signed_in`))[0].signedIn, false);
+    assert.equal((await as({ ...cleo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${workspace.id}, 'renamed.slack.com') as signed_in`))[0].signedIn, true);
+    assert.equal(await danas(), kept);
     for (const tenant of [workspace.id, 'T-elsewhere']) {
       await assert.rejects(as({ ...bo, direct: true }, (s) => s.tx`select registration_signed_in(${registration}::uuid, ${tenant}, 'acme-offered.slack.com')`), refused);
     }
