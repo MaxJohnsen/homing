@@ -6079,10 +6079,14 @@ async function listWhere(
   // The kinds asked, as people call them: those of the places asked, or, with none, every kind that would list this part, one listed only
   // a part at a time only for a part of its own.
   const listsHere = (kind: PlaceKind) => Boolean(kind.inOrder?.parts && (!kind.inOrder.partsOnly || Object.keys(kind.inOrder.parts).some((one) => one.toLowerCase() === where.toLowerCase())));
-  const kinds = [...links.connectors.values()].flatMap((connector) => Object.entries(connector.kinds).filter(([, kind]) => listsHere(kind)).map(([kind]) => ({ connector: connector.id, kind })));
-  const owner = kinds.find((kind) => partNamed(links.connectors, kind, where));
-  const known = owner && partNamed(links.connectors, owner, where);
-  const ownOrder = owner && kindOf(links.connectors.get(owner.connector), owner.kind)?.inOrder?.partsOnly;
+  const kinds = places.length
+    ? [...new Map(places.map((place) => [`${place.connector} ${place.kind}`, { connector: place.connector, kind: place.kind }])).values()]
+    : [...links.connectors.values()].flatMap((connector) => Object.entries(connector.kinds).filter(([, kind]) => listsHere(kind)).map(([kind]) => ({ connector: connector.id, kind })));
+  // A part of a kind listed only a part at a time, such as a chat's, is in its own order, which its section says, when every kind asked is such
+  // a kind; and the part as the kinds of that order say it, or, for one of the user's own, its path as given.
+  const own = (kind: { connector: string; kind: string }) => kindOf(links.connectors.get(kind.connector), kind.kind)?.inOrder?.partsOnly === true;
+  const ownOrder = kinds.length > 0 && kinds.every(own);
+  const known = kinds.filter((kind) => own(kind) === ownOrder).map((kind) => partNamed(links.connectors, kind, where)).find(Boolean);
   const named = kinds.map(({ connector, kind }) => wordsOf(links.connectors.get(connector), kind));
   const box = only ? wordsOf(links.connectors.get(only.connector), only.kind) : named[0];
   const what = query === undefined ? 'Everything' : `What ${places.length > 1 ? 'each' : 'the'} ${box.place}'s own search finds for ${quoted(query)}`;
