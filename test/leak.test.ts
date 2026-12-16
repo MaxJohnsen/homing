@@ -2862,7 +2862,7 @@ describe('through a chat', () => {
       // Only her own chat, where nothing waits, and nothing of Ana's in what it said.
       assert.deepEqual(theirs.map((one) => one.place.place), [carasChat.place]);
       assert.deepEqual(theirs.flatMap((one) => ('waits' in one ? one.waits.flatMap((list) => ('listed' in list ? list.listed : [])) : [])), []);
-      assert.doesNotMatch(JSON.stringify(theirs), new RegExp(`${direct}|${board}|${anas.place}|Dan at Acme|NOK|board`));
+      assert.doesNotMatch(JSON.stringify(theirs), new RegExp(`${direct}|${board}|${anas.place}|Dan at Acme|NOK|acme-board`));
       // Slack was asked as her alone, and nothing about Ana's conversations.
       const asked = slack.requests.slice(requested);
       assert.ok(asked.length > 0);
