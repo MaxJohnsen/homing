@@ -485,10 +485,10 @@ test('what waits leaves most of Slack’s limit to reading and sending: after th
   const carasClaude = await assistantOf(cara);
   const theirs = await carasClaude.call('read', { ref: `slack:${carasChat.place}:${channel}/${review}` });
   assert.ok(!theirs.failed && theirs.text.includes('Review moved to 19 December.'), theirs.text);
-  // A direct message what waits asked about opens without Slack being asked about the conversation again.
+  // A direct message what waits asked about, already read and so not shown, opens without Slack being asked about the conversation again.
   const requested = slack.requests.length;
-  const first = await claude.call('read', { ref: w.ref(`${directs[0].direct}/${directs[0].ts}`) });
-  assert.ok(!first.failed && first.text.includes('Hello 1'), first.text);
+  const sixth = await claude.call('read', { ref: w.ref(`${directs[5].direct}/${directs[5].ts}`) });
+  assert.ok(!sixth.failed && sixth.text.includes('Hello 6'), sixth.text);
   assert.deepEqual(slack.requests.slice(requested).filter((one) => one.method === 'conversations.info'), []);
   // And Ana's reply to Cara still goes, once.
   const id = await proposed(w, { to: w.ref(`${channel}/${review}`), text: 'See you on the 19th.' });
