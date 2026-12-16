@@ -1153,7 +1153,7 @@ async function directsOf(use: Using, me: string, never: NeverRead | undefined): 
       const channel = one as Record<string, unknown>;
       const { id, is_im: direct, is_mpim: group, user } = channel;
       if (typeof id !== 'string' || !conversationShape.test(id) || (direct !== true && group !== true)) continue;
-      if (false && (neverReadConversation(id, never) || (direct === true && user === me))) continue;
+      // Broken once: the never-read list and the conversation with only themselves are no longer left out.
       listed.push({ id, group: group === true, ...(direct === true && typeof user === 'string' && { with: user }), listed: channel });
     }
     cursor = cursorIn(body);
