@@ -1276,7 +1276,6 @@ async function unreadAmong(use: Using, directs: Direct[], { me, stops, rationed 
         if (typeof channel !== 'object' || channel === null) throw new SlackUnreachable('conversations.info');
         const said = channel as Record<string, unknown>;
         // Remembered as asking for the conversation would, which a direct message's answer does without asking; only remembered.
-        if (said.is_im === true && typeof said.user === 'string') await use.conversation(direct.id, said).catch(() => undefined);
         return { direct, channel: said };
       } catch (error) {
         if (error instanceof SlackRefused && notThere.has(error.code)) return { direct };
