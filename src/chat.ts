@@ -26,6 +26,28 @@ export const chat: Words = {
 };
 
 /**
+ * The parts of a chat `search` with `in` lists, by the name `in` takes and how Homing says each: the
+ * direct messages and group conversations the chat marks something unread in, and the messages its
+ * owner saved for later. A chat has no order across its conversations, so it's listed only by these.
+ */
+export const chatParts: Record<string, string> = { unread: 'the direct messages with something unread', saved: 'the messages saved for later' };
+
+/** What waits in a chat, as each of its lists is said after how many, one and several. */
+export const chatWaits = {
+  unread: { one: 'direct message with something unread', many: 'direct messages with something unread' },
+  saved: { one: 'message saved for later', many: 'messages saved for later' },
+};
+
+/** How a list of what waits says a conversation with people rather than a channel, before who it's with. */
+export const amongSaid = { 'direct message': 'a direct message with', 'group conversation': 'a group conversation with' } as const;
+
+/** How Homing words the conversations it asks a chat about one at a time, each for what's unread in it, when it couldn't ask about them all. */
+export const directsSaid = 'direct messages';
+
+/** How a list of what waits marks a saved message whose time to act on it has passed. */
+export const overdue = 'overdue';
+
+/**
  * Whether a conversation is on a chat's never-read list, by the system's id. Its connector withholds
  * it wherever it reads the chat: a message there, its thread and those before it, what a message
  * elsewhere shares from it, and what a search finds there.

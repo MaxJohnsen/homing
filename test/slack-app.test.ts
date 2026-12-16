@@ -119,7 +119,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
 
   // Context says what Homing reaches there, and only that: reading by reference.
   const context = (await claude.call('context', { request: 'What happened to the review?', space: `space:${acme}` })).text;
-  assert.ok(context.includes(`The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, \`remember\` keeps what one says, cited by that reference, and \`act\` chat.never_read adds a conversation to its never-read list, only when the user says so.`), context);
+  assert.ok(context.includes(`The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`search\` with \`in\` set to unread or saved lists the direct messages with something unread or the messages saved for later, with first words and ids, \`read\` opens a message with its thread by its slack:… reference, \`remember\` keeps what one says, cited by that reference, and \`act\` chat.never_read adds a conversation to its never-read list, only when the user says so.`), context);
 
   const reference = `slack:${place}:${channel}/${review}`;
   const read = await claude.call('read', { ref: reference });
@@ -166,9 +166,9 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   }
   assert.deepEqual((await placesOf(cara, acme)), []);
 
-  // Each read was recorded, as reading, for Ana's assistant; nothing Slack or Homing holds of the sign-in went anywhere.
-  const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection}`;
-  assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.privateTo]), [['read', 'Claude', ana.id], ['read', 'Claude', ana.id]]);
+  // Each read was recorded, as reading, for Ana's assistant, and what waits there, which context asked, as a search; nothing Slack or Homing holds of the sign-in went anywhere.
+  const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection} order by operation`;
+  assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.privateTo]), [['read', 'Claude', ana.id], ['read', 'Claude', ana.id], ['search', 'Claude', ana.id]]);
   for (const secret of slack.issued) for (const text of [context, read.text, reply.text, ...logged]) assert.ok(!text.includes(secret));
   await closeAll(w);
 });
@@ -1030,10 +1030,10 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     };
     const count = async () => (await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count;
 
-    // Slack's page asks for user scopes only, those reading a message needs, with the app she set up, no bot, and takes no PKCE.
+    // Slack's page asks for user scopes only, those reading a message needs and seeing what she saved for later, with the app she set up, no bot, and takes no PKCE.
     const address = new URL(url);
     assert.deepEqual([...address.searchParams.keys()].sort(), ['client_id', 'redirect_uri', 'state', 'user_scope']);
-    assert.equal(address.searchParams.get('user_scope'), 'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read');
+    assert.equal(address.searchParams.get('user_scope'), 'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read,todos:read');
     assert.equal(address.searchParams.get('redirect_uri'), new URL('/connections/slack/callback', homing.url).toString());
 
     assert.equal(await back(ana, slack.decline(url)), `/connections/add/slack?connection=declined&space=${space}`);
@@ -1054,7 +1054,7 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     assert.doesNotMatch(logged.join('\n'), /refused this Homing itself/);
     assert.equal(await count(), 1);
 
-    // Slack granting less than Homing asked for connects nothing it couldn't use.
+    // Slack granting less than Homing asked for connects nothing it couldn't use; saved items, which not every workspace has, it can go without.
     assert.equal(await back(ana, slack.signIn(await start(), person, { without: ['users:read'] })), `/connections/add/slack?connection=failed&space=${space}`);
     assert.match(logged.join('\n'), /connections: connecting a Slack account failed \(Slack refused oauth\.v2\.access: scopes_not_granted\)/);
     assert.equal(await count(), 1);

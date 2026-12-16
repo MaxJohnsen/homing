@@ -256,7 +256,7 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           if ('nowhere' in inbox) return [];
           return [{ what: { one: 'email in its inbox', many: 'emails in its inbox' }, listed: inbox.listed.slice(0, most), more: inbox.through > from || inbox.listed.length > most, rest: { in: 'inbox' } }];
         },
-        waitsIn: 'inbox',
+        waitsIn: ['inbox'],
         // Writing drafts and organizing mail, at once, and sending what its owner approves.
         actions: {
           send: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,

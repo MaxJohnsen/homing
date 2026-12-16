@@ -12,7 +12,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import type { Refusal } from './calls.ts';
 import type { Agenda } from './calendar.ts';
 import { ConnectionUnusable, kindOf, messageOf, placesWithReadings, timeLimit, Unanswered, using, type Broker, type TimeLimit, type Use } from './connections.ts';
-import type { Access, Answer, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Standing, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
+import type { Access, Answer, AskedAbout, Attached, Audience, Catalog, Connector, Connectors, Dated, Found, InOrder, Item, Listed, NeverRead, Nowhere, PlaceKind, Standing, TooMuch, Tool, Value, Waits, Words } from './connectors.ts';
 import { personOf, withPrincipal, type Principal, type Session } from './db.ts';
 import { passageIn, quotable } from './documents.ts';
 import { hides, oneLine, quoted, withoutHidden } from './framing.ts';
@@ -475,7 +475,7 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
  * it got back to, through, until the end, or, partly, of the second it got back to, or with words,
  * what the system's own search found then, in any order, and whether that's all it found.
  */
-export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { listed: Listed[]; words: string; capped?: number; stopped?: boolean };
+export type Between = { listed: Listed[]; through: Date; partly?: boolean; asked?: AskedAbout } | { listed: Listed[]; words: string; capped?: number; stopped?: boolean };
 
 /**
  * What a place gave a search with days: a calendar's agenda, what was in a place read in order, such
@@ -484,8 +484,11 @@ export type Between = { listed: Listed[]; through: Date; partly?: boolean } | { 
  */
 export type FoundBetween = { place: Place; agenda: Agenda } | { place: Place; between: Between } | { place: Place; dated: Dated } | { place: Place; problem: Problem; retryAfter?: number };
 
+/** Whether a kind is read in order, such as a mailbox, rather than only a part at a time, as a chat is listed by where. */
+export const readInOrder = (kind: PlaceKind | undefined) => Boolean(kind?.inOrder && !kind.inOrder.partsOnly);
+
 /** Whether a kind gives what's in it by days: a calendar's agenda, a kind read in order, or one whose items each have a moment. */
-export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || kind?.inOrder || kind?.between);
+export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || readInOrder(kind) || kind?.between);
 
 /**
  * Lists the person's places from one moment until another, those whose kind gives what's in it by
@@ -498,7 +501,9 @@ export const byDays = (kind: PlaceKind | undefined) => Boolean(kind?.agenda || k
 export async function searchDays(broker: Broker, principal: AgentPrincipal, places: Place[], window: { from: Date; until: Date }, { words, most }: { words?: string; most: number }): Promise<FoundBetween[]> {
   const found = await Promise.all(
     places.map(async (place): Promise<FoundBetween | undefined> => {
-      const { agenda, inOrder, between } = kindOf(broker.connectors.get(place.connector), place.kind) ?? {};
+      const kind = kindOf(broker.connectors.get(place.connector), place.kind);
+      const { agenda, between } = kind ?? {};
+      const inOrder = readInOrder(kind) ? kind!.inOrder : undefined;
       if (agenda) {
         const listed = await inTime(broker, principal, place, (access) => agenda(access, window), readTimeLimit);
         return listed && ('problem' in listed ? { place, problem: listed.problem } : { place, agenda: listed.done });
@@ -574,8 +579,12 @@ export async function searchWhere(broker: Broker, principal: AgentPrincipal, pla
 /** What a place said waits there for its owner, or why it couldn't. */
 export type WaitingIn = { place: Place; waits: Waits[] } | { place: Place; problem: Problem };
 
-/** How many of each list a place gives of what waits there, and how long it asks for more, within the time a search gives it. */
+/**
+ * How many of each list a place gives of what waits there, how many `context` shows, and how long it
+ * asks for more, within the time a search gives it.
+ */
 export const waitingMost = 25;
+export const waitingShown = 3;
 const waitingAsking = 1_500;
 
 /**
@@ -590,7 +599,7 @@ export async function waitingIn(broker: Broker, principal: AgentPrincipal, asked
     places.map(async (place): Promise<WaitingIn | undefined> => {
       const waiting = kindOf(broker.connectors.get(place.connector), place.kind)?.waiting;
       if (!waiting) return undefined;
-      const got = await inTime(broker, principal, place, (access) => waiting(access, { ...asked, most: waitingMost, asking: waitingAsking }));
+      const got = await inTime(broker, principal, place, (access) => waiting(access, { ...asked, most: waitingMost, shown: waitingShown, asking: waitingAsking }));
       return got && ('problem' in got ? { place, problem: got.problem } : { place, waits: got.done });
     }),
   );
@@ -935,7 +944,7 @@ async function inOrder<T>(
   use: (kind: InOrder) => ((access: Access) => Promise<T>) | undefined,
 ): Promise<T | { problem: Problem; retryAfter?: number }> {
   const connector = broker.connectors.get(place.connector);
-  const kind = kindOf(connector, place.kind)?.inOrder;
+  const kind = readInOrder(kindOf(connector, place.kind)) ? kindOf(connector, place.kind)!.inOrder : undefined;
   const fn = kind && use(kind);
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector?.ready || !fn) return { problem: 'not set up' };

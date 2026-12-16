@@ -32,12 +32,16 @@ test('the live check answers each question, and prints no name, id, word of a me
   slack.post(slack.direct(ana, cara), { user: cara, text: 'Private note' });
   const group = slack.group([ana, cara, ben]);
   slack.post(group, { user: ben, text: 'Group note' });
+  // Ana saved a reply for later, with a time, and a message without one, and wrote a to-do of her own.
+  slack.saveForLater(ana, channel, replies[0], { due: new Date(Date.now() + 86_400_000), title: 'Answer the reply' });
+  slack.saveForLater(ana, channel, posted[0], { title: 'Plan the kickoff' });
+  slack.writeToDo(ana, 'Book the room');
   const token = slack.tokenFor(ana);
 
   const lines: string[] = [];
   await askSlack(slack.url, token, (line) => lines.push(line));
   const said = lines.join('\n');
-  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', ...posted, ...replies]) {
+  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', 'Answer the reply', 'Plan the kickoff', 'Book the room', ...posted, ...replies]) {
     assert.ok(!said.includes(secret), `it printed ${secret}`);
   }
   for (const answer of [
@@ -63,7 +67,12 @@ test('the live check answers each question, and prints no name, id, word of a me
     'PR 5: history leaves the thread\'s replies out: yes; replies also sent to the channel in history: 1 of 1',
     'PR 5: a thread shows in history by when it began, not by its latest reply: yes',
     'assistant.search.context: unknown_method',
-    'todos.list: unknown_method',
+    'users.conversations gives read state for direct messages: 0 of 1',
+    'conversations.info for 1 direct messages: 1 answered; unread_count_display 1, unread_count 1, last_read 1, latest 1, with a ts 1; something unread in 1',
+    'conversations.info for 1 group conversations: 1 answered; unread_count_display 0, unread_count 0, last_read 0, latest 0, with a ts 0; something unread in 0',
+    'reading a direct message, and asking its read state, leaves its read mark where it was: yes',
+    'todos.list: ok, fields of the answer ok,response_metadata,todos; 3 pending to-dos; by source_type: message 2, manual 1; statuses pending; next_cursor set: no',
+    'todos.list: fields of a saved message channel_id,date_created,date_due,id,message_ts,permalink,source_type,status,title; date_due given: 1 of 2; a link naming its thread: 1',
     'users.list: 4 on its first page of 200; next_cursor set: no; you among them: yes',
     'users.list: deleted given: 4, true: 0; is_bot given: 4, true: 0; is_app_user true: 0; Slackbot listed: yes',
     'users.list: is_stranger true: 0; another team_id than yours: 0; enterprise_user given: 0; profile.title given: 0, not empty: 0',

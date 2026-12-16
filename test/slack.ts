@@ -73,6 +73,22 @@
 // answer give another conversation. The workspace's list of people holds
 // deactivated accounts, bots, apps' users and Slackbot too, as Slack's does,
 // Slackbot as USLACKBOT and not a bot; a test can lower how many a page holds.
+//
+// Each person has a read mark in each conversation, which moves when they post
+// there, or mark it read in Slack, or with conversations.mark, and nothing else:
+// reading never moves it. conversations.info gives a direct message's read state
+// as Slack's example has it, last_read, latest, unread_count, and
+// unread_count_display, which leaves out lines Slack wrote itself; no list of
+// conversations gives it. Slack documents the counts for direct messages only,
+// so a group conversation gives none, unless a test has it give its read mark
+// and newest message, or its counts too; a test can also have latest left out,
+// as Slack's field description allows for an app. What someone saved for later
+// comes from todos.list, with todos:read, their pending to-dos by default,
+// soonest due first, those without a time last, in pages of up to 50, each
+// message's with its conversation, ts and link, a reply's link naming its
+// thread, and only while the person can still reach the message; a manual
+// to-do has none of those. A cursor works only with the status and order it
+// came with. A workspace without to-dos answers feature_not_enabled.
 
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -183,6 +199,8 @@ const methods: Record<string, { json?: boolean }> = {
   'conversations.replies': {},
   'chat.postMessage': { json: true },
   'conversations.open': { json: true },
+  'conversations.mark': {},
+  'todos.list': { json: true },
 };
 
 /** How many requests a minute each method takes for one workspace, as Slack's tiers have it. */
@@ -198,11 +216,31 @@ const tiers: Record<string, number> = {
   'conversations.replies': 50,
   'chat.postMessage': 600,
   'conversations.open': 50,
+  'conversations.mark': 50,
+  'todos.list': 50,
 };
 
 /** The scope each sort of conversation takes to read, and to look up. */
 const historyScope = { public: 'channels:history', private: 'groups:history', im: 'im:history', mpim: 'mpim:history' } as const;
 const readScope = { public: 'channels:read', private: 'groups:read', im: 'im:read', mpim: 'mpim:read' } as const;
+const writeScope = { public: 'channels:write', private: 'groups:write', im: 'im:write', mpim: 'mpim:write' } as const;
+
+/** Where a read mark starts, before anyone read anything. */
+const unreadFromTheStart = '0000000000.000000';
+
+/** Subtypes of a message that matter to someone, which unread_count_display counts; any other is a line Slack wrote itself. */
+const mattering = new Set(['thread_broadcast', 'me_message', 'file_share', 'bot_message']);
+
+/** Something someone saved for later, or wrote themselves as a to-do, as todos.list keeps it. */
+interface ToDo {
+  id: string;
+  person: string;
+  title: string;
+  status: 'pending' | 'completed' | 'snoozed';
+  created: number;
+  due?: number;
+  message?: { conversation: string; ts: string; thread?: string; domain: string };
+}
 const typeOf = { public_channel: 'public', private_channel: 'private', im: 'im', mpim: 'mpim' } as const;
 
 /** Which of two ts comes first, as Slack orders them. */
@@ -264,6 +302,18 @@ export class SlackStandIn {
   private lost?: Lost;
   /** When each conversation last took a post, for one a second. */
   private readonly lastPost = new Map<string, number>();
+  /** Each person's read mark in each conversation, by `<conversation> <person>`. */
+  private readonly marks = new Map<string, string>();
+  /** Whether conversations.info gives a direct message's newest message, as latest. */
+  latestGiven = true;
+  /** What conversations.info gives of a group conversation's read state: nothing, as Slack documents it, its read mark and newest message, or its counts too. */
+  groupReadState: 'none' | 'mark' | 'counts' = 'none';
+  /** What people saved for later, or wrote as to-dos, in the order they did. */
+  private readonly toDos: ToDo[] = [];
+  /** Workspaces without to-dos, which answer feature_not_enabled. */
+  private readonly withoutToDos = new Set<string>();
+  /** Every request with a token, in order: the method, the conversation it names, if any, and whose token it was. */
+  readonly requests: { method: string; channel?: string; person: string }[] = [];
   /** Whether a GET with a body is refused, as it is from 17 February 2027. */
   refusesGetBodies = true;
   /** How long each answer takes, in milliseconds, so requests at the same time overlap. */
@@ -436,7 +486,56 @@ export class SlackStandIn {
     };
     kept.messages.push(message);
     kept.messages.sort((a, b) => order(a.ts, b.ts));
+    // Writing in a conversation, outside a thread, reads it up to there.
+    if (post.user && (!post.thread || post.broadcast)) this.marks.set(`${conversation} ${post.user.id}`, ts);
     return ts;
+  }
+
+  /** Someone reads a conversation in Slack up to a message, by default its newest: their read mark moves there. */
+  markRead(conversation: string, person: Person, ts?: string) {
+    this.marks.set(`${conversation} ${person.id}`, ts ?? this.conversations.get(conversation)!.messages.at(-1)?.ts ?? unreadFromTheStart);
+  }
+
+  /** Someone's read state in a conversation, as Slack keeps it: their read mark, and how many messages after it, as conversations.info counts them. */
+  readState(conversation: string, person: Person): { lastRead: string; count: number; display: number } {
+    const { lastRead, after, display } = this.stateIn(this.conversations.get(conversation)!, person.id);
+    return { lastRead, count: after.length, display: display.length };
+  }
+
+  private stateIn(kept: Kept, person: string): { lastRead: string; after: Raw[]; display: Raw[]; newest?: Raw } {
+    const lastRead = this.marks.get(`${kept.id} ${person}`) ?? unreadFromTheStart;
+    const own = kept.messages.filter((message) => message.thread_ts === undefined || message.thread_ts === message.ts || message.subtype === 'thread_broadcast');
+    const after = own.filter((message) => order(message.ts, lastRead) > 0 && message.user !== person);
+    const display = after.filter((message) => message.subtype === undefined || mattering.has(String(message.subtype)));
+    return { lastRead, after, display, newest: own.at(-1) };
+  }
+
+  /** Someone saves a message for later in Slack, perhaps with a time to act on it. Returns the to-do's id. */
+  saveForLater(person: Person, conversation: string, ts: string, { due, title = 'Saved message' }: { due?: Date; title?: string } = {}): string {
+    const message = this.messageIn(this.conversations.get(conversation)!, ts)!;
+    const thread = typeof message.thread_ts === 'string' && message.thread_ts !== ts ? message.thread_ts : undefined;
+    return this.toDo(person, title, due, { conversation, ts, ...(thread && { thread }), domain: person.workspace.domain });
+  }
+
+  /** Someone writes a to-do of their own in Slack, perhaps with a time. Returns its id. */
+  writeToDo(person: Person, title: string, { due }: { due?: Date } = {}): string {
+    return this.toDo(person, title, due);
+  }
+
+  /** Someone marks a to-do done. */
+  completeToDo(id: string) {
+    this.toDos.find((todo) => todo.id === id)!.status = 'completed';
+  }
+
+  /** A workspace doesn't have to-dos, so todos.list answers feature_not_enabled there. */
+  noToDos(workspace: Workspace) {
+    this.withoutToDos.add(workspace.id);
+  }
+
+  private toDo(person: Person, title: string, due: Date | undefined, message?: ToDo['message']): string {
+    const id = `Td${randomBytes(12).toString('hex')}`;
+    this.toDos.push({ id, person: person.id, title, status: 'pending', created: Math.floor(Date.now() / 1000), ...(due && { due: Math.floor(due.getTime() / 1000) }), ...(message && { message }) });
+    return id;
   }
 
   /** The author edits a message: the same ts, the new text, and no trace of the old one but that it was edited. */
@@ -607,6 +706,7 @@ export class SlackStandIn {
     if (!bearer) return { status: 200, body: { ok: false, error: 'not_authed' } };
     if (!held) return { status: 200, body: { ok: false, error: 'invalid_auth' } };
     if (held.revoked) return { status: 200, body: { ok: false, error: 'token_revoked' } };
+    this.requests.push({ method, ...(args.channel !== undefined && { channel: args.channel }), person: held.person.id });
     const workspace = held.person.workspace;
     const headers = { 'x-oauth-scopes': held.scopes.join(',') };
     const outage = this.outages.get(workspace.id);
@@ -777,6 +877,9 @@ export class SlackStandIn {
         return has('chat:write') ? this.postMessage(me, args) : missing('chat:write');
       case 'conversations.open':
         return has('im:write') ? this.open(me, args) : missing('im:write');
+      case 'todos.list':
+        return has('todos:read') ? this.listToDos(me, args) : missing('todos:read');
+      case 'conversations.mark':
       case 'conversations.info':
       case 'conversations.members':
       case 'conversations.history':
@@ -786,11 +889,16 @@ export class SlackStandIn {
         // A private one the person isn't in, as one that doesn't exist; a public one is open to them.
         if (!kept || kept.workspace.id !== me.workspace.id || (kept.sort !== 'public' && !kept.members.has(me.id))) return { ok: false, error: 'channel_not_found' };
         const reading = method === 'conversations.history' || method === 'conversations.replies';
-        const needed = reading ? historyScope[kept.sort] : readScope[kept.sort];
+        const needed = reading ? historyScope[kept.sort] : method === 'conversations.mark' ? writeScope[kept.sort] : readScope[kept.sort];
         if (!has(needed)) return missing(needed);
+        if (method === 'conversations.mark') {
+          if (!args.ts || !this.messageIn(kept, args.ts)) return { ok: false, error: 'invalid_timestamp' };
+          this.marks.set(`${kept.id} ${me.id}`, args.ts);
+          return { ok: true };
+        }
         if (method === 'conversations.info') {
           const counted = args.include_num_members === 'true' && kept.sort !== 'im' ? { num_members: kept.members.size } : {};
-          return { ok: true, channel: { ...conversationOf(kept), ...counted, ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }) } };
+          return { ok: true, channel: { ...conversationOf(kept), ...counted, ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }), ...this.readStateOf(kept, me) } };
         }
         if (method === 'conversations.members') return this.page('members', [...kept.members], args, (id) => id);
         // A bound that isn't a time as Slack keeps one, to the millionth of a second at most.
@@ -799,6 +907,69 @@ export class SlackStandIn {
       }
     }
     return { ok: false, error: 'unknown_method' };
+  }
+
+  /**
+   * A direct message's read state, as conversations.info gives it for the token's person, and a group
+   * conversation's as a test has it, with is_open and priority as Slack's example shows them.
+   */
+  private readStateOf(kept: Kept, me: Person): Record<string, unknown> {
+    if (kept.sort !== 'im' && (kept.sort !== 'mpim' || this.groupReadState === 'none')) return {};
+    const { lastRead, after, display, newest } = this.stateIn(kept, me.id);
+    const counts = kept.sort === 'im' || this.groupReadState === 'counts';
+    return {
+      is_open: true,
+      priority: 0,
+      last_read: lastRead,
+      ...(this.latestGiven && { latest: newest ? this.shown(kept, newest) : null }),
+      ...(counts && { unread_count: after.length, unread_count_display: display.length }),
+    };
+  }
+
+  /**
+   * todos.list for the token's person: their to-dos of a status, pending by default, soonest due first
+   * by default, those without a time last, or by when they were made, in pages of 1 to 50, 20 by
+   * default, a message's only while they can still reach it, each field there only where it applies.
+   */
+  private listToDos(me: Person, args: Record<string, string>): Record<string, unknown> {
+    if (this.withoutToDos.has(me.workspace.id)) return { ok: false, error: 'feature_not_enabled' };
+    const [status, by, direction] = [args.status ?? 'pending', args.sort_by ?? 'date_due', args.sort_direction ?? 'asc'];
+    const limit = args.limit === undefined ? 20 : Number(args.limit);
+    if (!['pending', 'completed', 'snoozed', 'all'].includes(status) || !['date_due', 'date_created'].includes(by) || !['asc', 'desc'].includes(direction) || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+      return { ok: false, error: 'invalid_arguments' };
+    }
+    const asked = `${status} ${by} ${direction}`;
+    let from = 0;
+    if (args.cursor) {
+      const [, kept, offset] = /^(.+) offset:(\d+)$/.exec(Buffer.from(args.cursor, 'base64').toString('latin1')) ?? [];
+      if (kept !== asked) return { ok: false, error: 'invalid_cursor' };
+      from = Number(offset);
+    }
+    const reachable = (todo: ToDo) => {
+      if (!todo.message) return true;
+      const kept = this.conversations.get(todo.message.conversation);
+      return Boolean(kept && kept.workspace.id === me.workspace.id && (kept.sort === 'public' || kept.members.has(me.id)) && this.messageIn(kept, todo.message.ts));
+    };
+    const key = (todo: ToDo) => (by === 'date_due' ? todo.due : todo.created);
+    const mine = this.toDos.filter((todo) => todo.person === me.id && (status === 'all' || todo.status === status) && reachable(todo))
+      .map((todo, at) => ({ todo, at }))
+      .sort((a, b) => {
+        const [x, y] = [key(a.todo), key(b.todo)];
+        if (x === undefined || y === undefined) return x === y ? a.at - b.at : x === undefined ? 1 : -1;
+        return (direction === 'asc' ? x - y : y - x) || a.at - b.at;
+      })
+      .map(({ todo }) => todo);
+    const next = from + limit < mine.length ? Buffer.from(`${asked} offset:${from + limit}`).toString('base64') : '';
+    const todos = mine.slice(from, from + limit).map(({ id, title, status: state, created, due, message }) => ({
+      id, title, status: state, date_created: created, ...(due !== undefined && { date_due: due }),
+      source_type: message ? 'message' : 'manual',
+      ...(message && {
+        channel_id: message.conversation,
+        message_ts: message.ts,
+        permalink: `https://${message.domain}.slack.com/archives/${message.conversation}/p${message.ts.replace('.', '')}${message.thread ? `?thread_ts=${message.thread}&cid=${message.conversation}` : ''}`,
+      }),
+    }));
+    return { ok: true, todos, response_metadata: { next_cursor: next } };
   }
 
   /**

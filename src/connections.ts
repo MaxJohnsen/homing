@@ -570,7 +570,7 @@ export async function using<T>(
   broker: Broker,
   connector: Connector,
   person: string,
-  place: { connection: string; resource: string; neverRead?: NeverRead },
+  place: { connection: string; resource: string; neverRead?: NeverRead; scopes?: string[] },
   use: Use | undefined,
   { signal, ends }: TimeLimit,
   fn: (access: Access) => Promise<T>,
@@ -584,6 +584,7 @@ export async function using<T>(
       signal,
       left: () => Math.max(0, ends - Date.now()),
       neverRead: place.neverRead,
+      scopes: place.scopes,
       // The renewal is part of the same use, which is already recorded.
       token: () => (token ??= accessToken(broker, person, place.connection, renew ? undefined : recorded, { renew, signal })),
       acted: async (item, link = null) => {
