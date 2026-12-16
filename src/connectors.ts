@@ -539,11 +539,12 @@ export interface Dated {
 }
 
 /**
- * Why a list by where lists nothing: the part isn't there, it's on the place's never-read list, or
- * the system doesn't let Homing see it with what the account granted, which signing in again asks
- * for, such as a chat's saved messages on a connection made before Homing asked for them.
+ * Why a list by where lists nothing: the part isn't there, it's on the place's never-read list, the
+ * system doesn't let Homing see it with what the account granted, which signing in again asks for,
+ * such as a chat's saved messages on a connection made before Homing asked for them, or the system
+ * doesn't give it to Homing at all, such as to that sort of token or in that workspace.
  */
-export type Nowhere = { nowhere: 'missing' | 'never read' | 'not allowed' };
+export type Nowhere = { nowhere: 'missing' | 'never read' | 'not allowed' | 'not given' };
 
 /**
  * One list of what waits for a place's owner, in one of the two shapes Homing already frames: the
@@ -560,14 +561,15 @@ export type Waits = {
   what: { one: string; many: string };
   more: boolean;
   rest: { in?: string; until?: Date };
-  byDue?: boolean;
   asked?: AskedAbout;
 } & ({ listed: Listed[] } | { events: ShownEvent[] });
 
 /**
  * Of a list the system is asked for one at a time, such as a chat's direct messages, each for its
- * own read state: how many Homing asked about, of how many there are, in the connector's own words,
- * where it couldn't ask about them all in time or within the requests one use may make.
+ * own read state: how many the system told Homing about, of how many there are, in the connector's
+ * own words, where it couldn't tell them all, as when Homing couldn't ask about them all in time, or
+ * within what it may ask, or the system answered without saying. None means the system was asked and
+ * said nothing of any, so Homing can't tell.
  */
 export interface AskedAbout {
   some: number;
@@ -584,14 +586,17 @@ export interface AskedAbout {
  * group conversation, the connector's own fixed words for that and who it's with besides its owner.
  * For an entry that stands for a conversation, such as a chat's direct message with something
  * unread, how many of its messages the system marks unread, or null where it marks some without
- * saying how many; and for what its owner set a time to act on, such as a message saved for later,
- * when it's due, or null for no time.
+ * saying how many, and, listed with words, who wrote its newest message; and for what its owner set a
+ * time to act on, such as a message saved for later, when it's due, or null for no time. Where it is
+ * with nobody but its owner, such as a chat's conversation with themselves, `among` has the fixed
+ * words for that and nobody in it.
  */
 export type Listed = Found & {
   where: string | null;
   marks?: string[];
   among?: { said: string; people: Party[] };
   unread?: number | null;
+  newestFrom?: Party | null;
   due?: Date | null;
 };
 
@@ -642,6 +647,11 @@ export interface Access {
   /** The place's resource, such as the account's id, and the connection it's used through, for what a connector remembers of the system for a while. */
   resource: string;
   connection: string;
+  /**
+   * The account's tenant, such as a Slack workspace, for what a connector keeps across everyone's
+   * accounts there, such as how much of a limit the system sets for all of them it has used.
+   */
+  tenant?: string;
   /** A current token. Homing records the use before the first, and refreshes it when it needs to. */
   token(): Promise<string>;
   /** Homing's time limit, which the connector stops at, and how many milliseconds of it are left. */

@@ -1912,8 +1912,10 @@ const firstOf = (count: number, all: string[], which: 'first' | 'newest') =>
  * lists that list, or, for lists by parts of the place, all of them at once, after the last. With
  * counts, a list longer than one page, or one Homing stopped reading before it had a page, only how
  * many and the marks; one it stopped reading before it found any, that it didn't get through it this
- * time. A list the system was asked for one at a time says when Homing couldn't ask about them all,
- * found or not. A place that's late says how `search` reaches it with more time. Nothing for a place
+ * time. A list the system was asked for one at a time says when the system didn't tell Homing of them
+ * all, found or not, and when it told of none it was asked about, that Homing couldn't tell. A list
+ * of what its owner set a time to act on, such as saved messages, comes soonest due first, any other
+ * newest first. A place that's late says how `search` reaches it with more time. Nothing for a place
  * where nothing waits. How many entries it shows, and whether any waits.
  */
 function placeWaiting(links: Links, one: WaitingIn, space: string, today: string, counts: boolean): { line: string; shown: number; waits: boolean } | undefined {
@@ -1945,7 +1947,7 @@ function placeWaiting(links: Links, one: WaitingIn, space: string, today: string
     const count = entries.length;
     const until = list.rest.until && lastDayOf(list.rest.until);
     const by = until && until > today ? `, of those starting by ${until}` : '';
-    const which = 'listed' in list && !list.byDue ? 'newest' : 'first';
+    const which = 'listed' in list && !list.listed.some((item) => item.due !== undefined) ? 'newest' : 'first';
     let sentence = `Homing didn't get through the ${list.what.many} this time.`;
     if (count) {
       waits = true;
@@ -1959,9 +1961,11 @@ function placeWaiting(links: Links, one: WaitingIn, space: string, today: string
       }
     }
     if (list.asked) {
+      const vendor = connector?.vendor ?? 'the system';
       const asked = `${list.asked.some} of the user's ${list.asked.of} ${plainLine(list.asked.items)}`;
-      sentence = count ? `${sentence} Homing asked ${connector?.vendor ?? 'the system'} about ${asked}, so there may be more.`
-        : list.more ? sentence : `Homing found no ${list.what.many}, though it asked ${connector?.vendor ?? 'the system'} about only ${asked}.`;
+      if (count) sentence = `${sentence} Homing asked ${vendor} about ${asked}, so there may be more.`;
+      else if (!list.asked.some) sentence = `Homing couldn't tell whether there are ${list.what.many}: ${vendor} didn't say for any of the user's ${list.asked.of} ${plainLine(list.asked.items)} it asked about.`;
+      else if (!list.more) sentence = `Homing found no ${list.what.many}, though it asked ${vendor} about only ${asked}.`;
     }
     if (parts) {
       said.push(sentence);
@@ -1995,6 +1999,12 @@ function tallied(items: Listed[]): string[] {
 /** What names an entry that waits, quoted, or that it has nothing by that name, never empty quotes: "Invoice 1042", without a subject. */
 const titleOf = (title: string | null, word: string) => (title && oneLine(title) ? quoted(title, 100) : `without a ${word}`);
 
+/** Where an entry is with people rather than in a place with a name, in the connector's words, then who besides the user, by name, where there's anyone. */
+const amongOf = (among: NonNullable<Listed['among']>) => {
+  const people = listed(among.people.map((one) => party(bounded(one))));
+  return `in ${plainLine(among.said)}${people ? ` ${people}` : ''}`;
+};
+
 /**
  * An entry of a list that waits, never its first words or id: such as an email in the inbox, when,
  * who, its subject, quoted, and its marks; a conversation with something unread, when its newest
@@ -2003,13 +2013,12 @@ const titleOf = (title: string | null, word: string) => (title && oneLine(title)
  * quoted or who it's with.
  */
 function listedWaiting(item: Listed, words: Words, today: string): string {
-  const people = (among: NonNullable<Listed['among']>) => `in ${plainLine(among.said)} ${listed(among.people.map((one) => party(bounded(one)))) || 'nobody else'}`;
   const marks = item.marks?.length ? `, ${item.marks.map(plainLine).join(', ')}` : '';
   if (item.due !== undefined) {
-    const where = item.where && plainLine(item.where) ? ` in ${quoted(item.where, 100)}` : item.among ? ` ${people(item.among)}` : '';
+    const where = item.where && plainLine(item.where) ? ` in ${quoted(item.where, 100)}` : item.among ? ` ${amongOf(item.among)}` : '';
     return `${item.due ? `due ${dayAndTime(item.due, today)}` : 'no due date'}, from ${party(bounded(item.author))}${where}${marks}`;
   }
-  const who = item.among ? people(item.among) : `${(words.by ?? 'From').toLowerCase()} ${party(bounded(item.author))}`;
+  const who = item.among ? amongOf(item.among) : `${(words.by ?? 'From').toLowerCase()} ${party(bounded(item.author))}`;
   return (
     `${dayAndTime(item.at, today)} ${who}` +
     (words.title ? `, ${titleOf(item.title, words.title)}` : '') +
@@ -6067,19 +6076,22 @@ async function listWhere(
   }
   const places = found.places.filter((place) => withParts(place) && (only || !partsOnly(place) || partNamed(links.connectors, place, where)));
   const listedIn = await searchWhere(broker, principal, places, where, reach.days ? { from: reach.from, until: reach.until } : { until: reach.until }, { words: query, most: mailShown });
-  // The kinds that list by where, as people call them, those listed only a part at a time only for a part of theirs, and the part as they say it,
-  // or, for one of the user's own, its path as given.
+  // The kinds asked, as people call them: those of the places asked, or, with none, every kind that would list this part, one listed only
+  // a part at a time only for a part of its own.
   const listsHere = (kind: PlaceKind) => Boolean(kind.inOrder?.parts && (!kind.inOrder.partsOnly || Object.keys(kind.inOrder.parts).some((one) => one.toLowerCase() === where.toLowerCase())));
-  const kinds = [...links.connectors.values()].flatMap((connector) => Object.entries(connector.kinds).filter(([, kind]) => listsHere(kind)).map(([kind]) => ({ connector: connector.id, kind })));
-  const owner = kinds.find((kind) => partNamed(links.connectors, kind, where));
-  const known = owner && partNamed(links.connectors, owner, where);
+  const kinds = places.length
+    ? [...new Map(places.map((place) => [`${place.connector} ${place.kind}`, { connector: place.connector, kind: place.kind }])).values()]
+    : [...links.connectors.values()].flatMap((connector) => Object.entries(connector.kinds).filter(([, kind]) => listsHere(kind)).map(([kind]) => ({ connector: connector.id, kind })));
+  // A part of a kind listed only a part at a time, such as a chat's, is in its own order, which its section says, when every kind asked is such
+  // a kind; and the part as the kinds of that order say it, or, for one of the user's own, its path as given.
+  const own = (kind: { connector: string; kind: string }) => kindOf(links.connectors.get(kind.connector), kind.kind)?.inOrder?.partsOnly === true;
+  const ownOrder = kinds.length > 0 && kinds.every(own);
+  const known = kinds.filter((kind) => own(kind) === ownOrder).map((kind) => partNamed(links.connectors, kind, where)).find(Boolean);
   const named = kinds.map(({ connector, kind }) => wordsOf(links.connectors.get(connector), kind));
   const box = only ? wordsOf(links.connectors.get(only.connector), only.kind) : named[0];
   const what = query === undefined ? 'Everything' : `What ${places.length > 1 ? 'each' : 'the'} ${box.place}'s own search finds for ${quoted(query)}`;
-  // A part of a kind listed only a part at a time, such as a chat's, is in its own order, which its section says.
-  const ownOrder = owner && kindOf(links.connectors.get(owner.connector), owner.kind)?.inOrder?.partsOnly;
   const first =
-    (ownOrder ? `${capitalize(known!.said)}${reach.days || reach.given ? `, ${reachSaid(reach)}` : ''}.` : `${what} in ${known?.said ?? quoted(where)}, newest first, ${reachSaid(reach)}.`) +
+    (ownOrder && known ? `${capitalize(known.said)}${reach.days || reach.given ? `, ${reachSaid(reach)}` : ''}.` : `${what} in ${known?.said ?? quoted(where)}, newest first, ${reachSaid(reach)}.`) +
     (reach.days && reach.zoneFrom === 'none' ? " To list the user's own days, give their time zone as timeZone, such as Europe/Oslo." : '') +
     (only ? ` Only the user's ${box.place} ${placeName(only)}, as asked: nothing else was searched.` : ` Only the user's ${listed([...new Set(named.map((words) => words.places))])} were asked: nothing else was searched.`);
   const parts = await Promise.all(
@@ -6103,15 +6115,20 @@ async function listWhere(
   return { content: [{ type: 'text', text: [first, ...sections, ...none].join('\n\n') }] };
 }
 
-/** Why a list by where lists nothing in a place: the part isn't there, saying what `in` takes, or it's on the place's never-read list. */
+/**
+ * Why a list by where lists nothing in a place: the part isn't there, saying what `in` takes, it's on
+ * the place's never-read list, or the system doesn't let Homing see it, saying whether signing in
+ * again asks for it.
+ */
 function nowhereSaid(links: Links, place: Place, where: string, nowhere: Nowhere['nowhere']): string {
   const part = partNamed(links.connectors, place, where);
   const box = `the user's ${wordsOf(links.connectors.get(place.connector), place.kind).place} ${placeName(place)}`;
   if (nowhere === 'never read') return `${capitalize(part?.said ?? quoted(where))} is on the never-read list of ${box}, so Homing lists nothing there.`;
+  const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
   if (nowhere === 'not allowed') {
-    const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
     return `${vendor} doesn't let Homing see ${part?.said ?? quoted(where)} of ${box} with what the user allowed when they connected it, so Homing lists nothing there. Signing in to ${vendor} again in Homing, at ${links.connection(place.connection)}, asks for it.`;
   }
+  if (nowhere === 'not given') return `${vendor} doesn't give Homing ${part?.said ?? quoted(where)} of ${box}, whatever the user allows, so Homing lists nothing there.`;
   const inOrder = kindOf(links.connectors.get(place.connector), place.kind)?.inOrder;
   const takes = either(Object.keys(inOrder?.parts ?? {}));
   // A kind listed only a part at a time takes no paths.
@@ -6124,8 +6141,9 @@ function nowhereSaid(links: Links, place: Place, where: string, nowhere: Nowhere
  * something unread or the messages saved for later, as its assistant reads it: Homing's own words
  * first, with where the place is connected, how many it lists, in what order, that it leaves out
  * what's never read, and, where the system was asked about them one at a time, how many of them it
- * asked about, then one line for each, with what the system marks and its first words and id, as
- * many as fit in its share of the answer, saying how many more there are.
+ * told Homing about, or that Homing couldn't tell when it told of none, then one line for each, with
+ * what the system marks and its first words and id, as many as fit in its share of the answer,
+ * saying how many more there are.
  */
 function partWhere(links: Links, place: Place, spaces: Space[], reach: Reach, where: string, between: Between): Part {
   const connector = links.connectors.get(place.connector);
@@ -6137,7 +6155,9 @@ function partWhere(links: Links, place: Place, spaces: Space[], reach: Reach, wh
   const more = 'partly' in between && between.partly;
   const byDue = entries.some((item) => item.due !== undefined);
   const then = reach.days || reach.given ? ` ${reachSaid(reach)}` : '';
-  const others = asked ? ` Homing asked ${connector?.vendor ?? 'the system'} about ${asked.some} of the user's ${asked.of} ${plainLine(asked.items)}, so there may be more.` : '';
+  const vendor = connector?.vendor ?? 'the system';
+  const untold = asked && !asked.some;
+  const others = asked && !untold ? ` Homing asked ${vendor} about ${asked.some} of the user's ${asked.of} ${plainLine(asked.items)}, so there may be more.` : '';
   const lines = entries.map((item) => partLine(item));
   const part$: Part = {
     whole: lines.join('\n').length,
@@ -6150,8 +6170,9 @@ function partWhere(links: Links, place: Place, spaces: Space[], reach: Reach, wh
       const left = lines.length - fit.length;
       part$.held = { section: sectionOf(place) ?? 'messages', shown: fit.length, cut: false };
       const lists = entries.length
-        ? `It lists ${entries.length}${more ? ' or more' : ''}${then}, ${byDue ? 'soonest due first' : 'newest first'}, as ${connector?.vendor ?? 'the system'} marks them now, leaving out what's on its never-read list.`
-        : `There's nothing in it${then}, as ${connector?.vendor ?? 'the system'} marks it now, leaving out what's on its never-read list.`;
+        ? `It lists ${entries.length}${more ? ' or more' : ''}${then}, ${byDue ? 'soonest due first' : 'newest first'}, as ${vendor} marks them now, leaving out what's on its never-read list.`
+        : untold ? `Homing couldn't tell what's in it: ${vendor} didn't say for any of the user's ${asked.of} ${plainLine(asked.items)} it asked about.`
+          : `There's nothing in it${then}, as ${vendor} marks it now, leaving out what's on its never-read list.`;
       const notShown = left ? ` ${left} more don't fit in this answer: \`search\` with \`in\` set to ${part?.name ?? plainLine(where)} and \`place\` set to ${placeRef(place)} lists only this, with more room.` : '';
       return [
         `# ${capitalize(part?.said ?? quoted(where))} in ${box}`,
@@ -6173,18 +6194,16 @@ function partWhere(links: Links, place: Place, spaces: Space[], reach: Reach, wh
  * is quoted, and times are in the answer's time zone.
  */
 function partLine(item: Listed): string {
-  const people = (among: NonNullable<Listed['among']>) => `in ${plainLine(among.said)} ${listed(among.people.map((one) => party(bounded(one)))) || 'nobody else'}`;
   const begins = item.preview !== undefined ? firstWords(item.preview) : '';
   const words = begins ? `: ${quoted(begins, beginsShown)}` : '';
   const id = item.at ? `, id ${item.id}` : '';
   const marks = item.marks?.length ? `, ${item.marks.map(plainLine).join(', ')}` : '';
   if (item.due !== undefined) {
-    const where = item.where && plainLine(item.where) ? ` in ${quoted(item.where, 100)}` : item.among ? ` ${people(item.among)}` : '';
+    const where = item.where && plainLine(item.where) ? ` in ${quoted(item.where, 100)}` : item.among ? ` ${amongOf(item.among)}` : '';
     return `- ${item.due ? `due ${when(item.due)}` : 'no due date'}${marks}: from ${party(bounded(item.author))}${where}, written ${item.at ? when(item.at) : 'undated'}${words}${id}`;
   }
-  const who = item.among ? people(item.among) : `from ${party(bounded(item.author))}`;
-  const newest = item.fields?.find(([label]) => label === 'Newest from')?.[1];
-  const by = newest && 'party' in newest ? `. Its newest is from ${party(bounded(newest.party))}${words}` : words;
+  const who = item.among ? amongOf(item.among) : `from ${party(bounded(item.author))}`;
+  const by = item.newestFrom !== undefined ? `. Its newest is from ${party(bounded(item.newestFrom))}${words}` : words;
   return `- ${item.at ? when(item.at) : 'undated'}, ${who}${item.unread !== undefined ? `, ${item.unread === null ? 'some' : item.unread} unread` : ''}${marks}${by}${id}`;
 }
 

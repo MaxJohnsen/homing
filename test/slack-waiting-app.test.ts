@@ -5,7 +5,9 @@
 // first words and the id `read` opens it by. Reading never moves Slack's read mark. A workspace
 // without saved items, or a token without todos:read, says nothing of them; a conversation on her
 // never-read list is never asked about or counted; a slow Slack costs one line; a list too long
-// gives only how many; and who a conversation is with is never Ana herself. Slack and Microsoft
+// gives only how many; who a conversation is with is never Ana herself, and her own newest message
+// is never unread for her; what Slack doesn't say isn't counted as asked; and what waits asks Slack
+// only within a share of the minute, and nothing it asked Homing to wait for. Slack and Microsoft
 // are stand-ins that keep their side of the rules.
 
 import assert from 'node:assert/strict';
@@ -269,7 +271,7 @@ test('a slow Slack costs context one line, and the inbox comes whole', async () 
   await claude.close();
 });
 
-test('more saved messages than one page give only how many and how many are overdue, and more direct messages than Homing asks about say how many it asked about', async () => {
+test('more saved messages than one page give only how many and how many are overdue, and more direct messages than Homing asks about say how many it asked about, within a share of the minute', async () => {
   const ana = await member(homing.url, 'Ana');
   const acme = await as(ana, (s) => createSpace(s, { name: 'Acme' }));
   const workspace = slack.workspace(`busy${crypto.randomUUID().slice(0, 8)}`);
@@ -285,49 +287,105 @@ test('more saved messages than one page give only how many and how many are over
   const { place } = await connectSlack(ana, acme, me);
   const claude = await assistantOf(ana);
   const address = `${workspace.domain}.slack.com`;
-  const chat = chatLine(waitingIn((await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` })).text), address)!;
-  // Of the direct messages, Homing asked about twenty, and says so; the saved messages are a count and a tally, none of them shown.
-  assert.match(chat, new RegExp(`^- Chat ${escaped(address)} in Acme: 20 direct messages with something unread\\. The newest 3: .+ from "Person \\d+", 1 unread; .+; .+\\. Homing asked Slack about 20 of the user's 22 direct messages, so there may be more\\. `));
+  const context = async () => chatLine(waitingIn((await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` })).text), address)!;
+  const chat = await context();
+  // Of the direct messages, Homing asked about fifteen, and says so; the saved messages are a count and a tally, none of them shown.
+  assert.match(chat, new RegExp(`^- Chat ${escaped(address)} in Acme: 15 direct messages with something unread\\. The newest 3: .+ from "Person \\d+", 1 unread; .+; .+\\. Homing asked Slack about 15 of the user's 22 direct messages, so there may be more\\. `));
   assert.ok(chat.includes(' 25 or more messages saved for later; the first 25 have 4 overdue. `search` with `in` set to unread or saved '), chat);
   assert.doesNotMatch(chat, /Note \d|Hello \d|due /);
-  // Listing them says the same of the direct messages.
+  // Listing them, which she asks for, says the same of the direct messages.
   const unread = (await claude.call('search', { in: 'unread', place: `place:${place}` })).text;
-  assert.ok(unread.includes("It lists 20, newest first, as Slack marks them now, leaving out what's on its never-read list. Homing asked Slack about 20 of the user's 22 direct messages, so there may be more."), unread);
+  assert.ok(unread.includes("It lists 15, newest first, as Slack marks them now, leaving out what's on its never-read list. Homing asked Slack about 15 of the user's 22 direct messages, so there may be more."), unread);
+  // Within the minute, what waits in context has used its share of conversations.info for the workspace, which reading and sending
+  // need too, so it asks Slack no more of it and says it didn't get through; the saved messages still come.
+  const asked = slack.asked['conversations.info'] ?? 0;
+  const again = await context();
+  assert.ok(again.startsWith(`- Chat ${address} in Acme: Homing didn't get through the direct messages with something unread this time. 25 or more messages saved for later; `), again);
+  assert.equal(slack.asked['conversations.info'] ?? 0, asked);
   await claude.close();
 });
 
-test('who a conversation is with is never the user: one with only herself is left out, and a group conversation names the others, as Slack marks it', async () => {
+test('who a conversation is with is never the user: one with only herself, or someone deactivated, isn’t asked about, nor a group conversation, and a message saved in her own says so', async () => {
   const w = await world();
-  const { people, place, address, claude } = w;
-  // An app wrote in her conversation with herself, and Cara in a group conversation with her and Dan.
+  const { people, workspace, channel, place, address, claude } = w;
+  // An app wrote in her conversation with herself, where she also saved a note of her own, overdue; Cara wrote in a group conversation
+  // with her and Dan; and Eve, whose account is now deactivated, in a direct message.
   const self = slack.direct(people.ana, people.ana);
   slack.post(self, { user: people.dan, text: 'Reminder: expenses', more: { bot_id: 'B0REMINDER' } });
+  const note = slack.post(self, { user: people.ana, text: 'Renew the passport' });
+  slack.saveForLater(people.ana, self, note, { due: new Date(Date.now() - 60 * 60_000) });
   const group = slack.group([people.ana, people.cara, people.dan]);
-  const lunch = slack.post(group, { user: people.cara, text: 'Lunch on Friday?' });
-  const line = async () => chatLine(waitingIn((await ask(w)).text), address)!;
-  // Slack documents read state for direct messages only, so by default a group conversation says nothing, and nor does her own.
-  assert.match(await line(), /: 1 direct message with something unread: .+ from "Ben Moe", 2 unread\. /);
-  // Where Slack gives a group conversation's counts, it shows by who's in it besides her.
-  slack.groupReadState = 'counts';
+  slack.post(group, { user: people.cara, text: 'Lunch on Friday?' });
+  const eve = slack.person(workspace, 'Eve Gone', { deleted: true });
+  const gone = slack.direct(people.ana, eve);
+  slack.post(gone, { user: eve, text: 'Bye for now' });
+  // Dan wrote her, and her own answer is the newest there, posted through an app, which left her read mark at his message.
+  const dans = slack.direct(people.ana, people.dan);
+  const hi = slack.post(dans, { user: people.dan, text: 'Hi Ana' });
+  slack.post(dans, { user: people.ana, text: 'Hi Dan', more: { bot_id: 'B0HOMING01' } });
+  slack.markRead(dans, people.ana, hi);
+  // And Fay opened a direct message with her, where nothing is written yet.
+  slack.direct(people.ana, slack.person(workspace, 'Fay Ny'));
+  const requested = slack.requests.length;
+  const line = chatLine(waitingIn((await ask(w)).text), address)!;
+  // Only Ben's direct message is unread. Her own note says where it is without naming her as who it's with.
+  const day = '(?:today|yesterday|\\d{4}-\\d\\d-\\d\\d) \\d\\d:\\d\\d';
+  assert.match(
+    line,
+    new RegExp(
+      `: 1 direct message with something unread: ${day} from "Ben Moe", 2 unread\\. ` +
+        `3 messages saved for later, 2 overdue: due ${day}, from "Cara Lund" in "acme-launch", overdue; due ${day}, from "Ana Berg" in the user's direct message with themselves, overdue; due ${day}, from "Ben Moe" in "acme-launch"\\. `,
+    ),
+  );
+  // Slack documents read state for direct messages only, so the group conversation isn't asked about, and nor is the one with Eve.
+  assert.deepEqual(slack.requests.slice(requested).filter((one) => one.channel === group || one.channel === gone), []);
+  assert.deepEqual(slack.requests.slice(requested).filter((one) => one.method === 'conversations.info' && one.channel === self), [{ method: 'conversations.info', channel: self, person: people.ana.id }]);
+  const saved = (await claude.call('search', { in: 'saved', place: `place:${place}` })).text;
+  assert.ok(saved.includes(`: from "Ana Berg" in the user's direct message with themselves, written ${at(note)}: "Renew the passport", id ${self}/${note}`), saved);
+  const listed = () => claude.call('search', { in: 'unread', place: `place:${place}` }).then((answer) => answer.text);
   try {
-    const counted = await line();
-    assert.match(counted, new RegExp(`: 2 direct messages with something unread: ${'(?:today|yesterday|\\d{4}-\\d\\d-\\d\\d)'} ${at(lunch).slice(11)} in a group conversation with "Cara Lund" and "Dan Ek", 1 unread; .+ from "Ben Moe", 2 unread\\. `));
-    // Where it gives only its read mark and newest message, something is unread, without how many.
-    slack.groupReadState = 'mark';
-    assert.match(await line(), / in a group conversation with "Cara Lund" and "Dan Ek", some unread; /);
-    // Where conversations.info gives no newest message, Homing reads it from the history, and without counts or a newest message, it can't tell.
+    // Where Slack gives only a read mark and the newest message, something is unread where the newest is someone else's and after
+    // her mark, without how many, never where it's her own; and one it says neither of, as with nothing written yet, isn't told.
+    slack.directReadState = 'mark';
+    const marked = await listed();
+    assert.ok(marked.includes("It lists 1, newest first, as Slack marks them now, leaving out what's on its never-read list. Homing asked Slack about 3 of the user's 4 direct messages, so there may be more."), marked);
+    assert.ok(marked.includes(`, from "Ben Moe", some unread. Its newest is from "Ben Moe": "And the test plan.", id ${w.direct}/${w.asks[1]}`), marked);
+    // Without a newest message, Slack says nothing Homing can tell by, and context says so.
     slack.latestGiven = false;
-    assert.match(await line(), /: 1 direct message with something unread: .+ from "Ben Moe", 2 unread\. /);
-    slack.groupReadState = 'counts';
-    const history = slack.asked['conversations.history'] ?? 0;
-    assert.match(await line(), new RegExp(` ${at(lunch).slice(11)} in a group conversation with "Cara Lund" and "Dan Ek", 1 unread; `));
-    assert.ok((slack.asked['conversations.history'] ?? 0) - history >= 2);
-    const listed = (await claude.call('search', { in: 'unread', place: `place:${place}` })).text;
-    assert.ok(listed.includes(`- ${at(lunch)}, in a group conversation with "Cara Lund" and "Dan Ek", 1 unread. Its newest is from "Cara Lund": "Lunch on Friday?", id ${group}/${lunch}`), listed);
-    for (const text of [counted, listed]) assert.doesNotMatch(text, /Reminder|the user,|"Ana Berg", \d+ unread|with "Ana Berg"/);
+    assert.ok(chatLine(waitingIn((await ask(w)).text), address)!.startsWith(`- Chat ${address} in Acme: Homing couldn't tell whether there are direct messages with something unread: Slack didn't say for any of the user's 4 direct messages it asked about. 3 messages saved for later, `));
+    slack.directReadState = 'none';
+    assert.ok((await listed()).includes(`# The direct messages with something unread in the user's chat ${address} in Acme (space:${w.acme})\nHoming couldn't tell what's in it: Slack didn't say for any of the user's 4 direct messages it asked about.`));
+    // With the count, a missing newest message is read from the history, only for the direct message the count says is unread.
+    slack.directReadState = 'counts';
+    const history = slack.requests.length;
+    assert.ok((await listed()).includes(`- ${at(w.asks[1])}, from "Ben Moe", 2 unread. Its newest is from "Ben Moe": "And the test plan.", id ${w.direct}/${w.asks[1]}`));
+    assert.deepEqual(slack.requests.slice(history).filter((one) => one.method === 'conversations.history' && one.channel !== w.direct), []);
+    assert.ok(slack.requests.slice(history).some((one) => one.method === 'conversations.history' && one.channel === w.direct));
   } finally {
-    slack.groupReadState = 'none';
+    slack.directReadState = 'counts';
     slack.latestGiven = true;
   }
+  for (const text of [line, saved]) assert.doesNotMatch(text, /Reminder|Lunch|Bye for now|Eve Gone|Fay Ny|the user,|"Ana Berg", \d+ unread|with "Ana Berg"|"Dan Ek", some unread/);
+  assert.ok(!line.includes(channel) && !line.includes(self));
+  await claude.close();
+});
+
+test('once Slack asks Homing to wait before asking a method again, what waits asks nothing of it until then, whoever asked, and says it didn’t get through', async () => {
+  const w = await world();
+  const { asks, direct, place, address, claude } = w;
+  slack.limits['conversations.info'] = 0;
+  try {
+    assert.ok(chatLine(waitingIn((await ask(w)).text), address)!.startsWith(`- Chat ${address} in Acme: Homing didn't get through the direct messages with something unread this time. 2 messages saved for later, 1 overdue: `));
+  } finally {
+    delete slack.limits['conversations.info'];
+  }
+  // Slack would answer again, but asked Homing to wait a minute: what waits asks it nothing until then, in context or in a list.
+  const asked = slack.asked['conversations.info'] ?? 0;
+  assert.ok(chatLine(waitingIn((await ask(w)).text), address)!.startsWith(`- Chat ${address} in Acme: Homing didn't get through the direct messages with something unread this time. `));
+  assert.ok((await claude.call('search', { in: 'unread', place: `place:${place}` })).text.includes(`Slack didn't answer for the user's chat ${address}`));
+  assert.equal(slack.asked['conversations.info'] ?? 0, asked);
+  // Reading, which she asked for, still asks.
+  const read = await claude.call('read', { ref: `slack:${place}:${direct}/${asks[1]}` });
+  assert.ok(!read.failed && read.text.includes('And the test plan.'), read.text);
   await claude.close();
 });

@@ -21,10 +21,11 @@
 // message it answers changed, which a look tells on Slack's own clock,
 // counting what others wrote there meanwhile. What waits for the person there
 // is what Slack itself marks, in the two lists it documents for a user token:
-// the direct messages and group conversations it marks something unread in,
-// each asked for its read state, since no list of them gives it, and never
-// marked read, and the messages they saved for later, soonest due first. What's
-// about messaging in general is in chat.ts.
+// the direct messages it marks something unread in, each asked for its read
+// state, since no list of them gives it, within a share of Slack's limit that
+// leaves most of it to reading and sending, and never marked read; and the
+// messages they saved for later, soonest due first. What's about messaging in
+// general is in chat.ts.
 
 import { createHash } from 'node:crypto';
 import { stringify } from 'yaml';
@@ -157,8 +158,9 @@ const forADay = (token: string): Tokens => ({ access: token, refresh: token, exp
  * workspace share it.
  */
 export function slackConnector(site = 'https://slack.com'): Connector {
-  // The names of people and conversations Homing remembers, for each connection.
+  // The names of people and conversations Homing remembers, for each connection, and what it keeps of Slack's limits, for each workspace.
   const memory = new Map<string, Known>();
+  const workspaces = new Map<string, Limits>();
   // For a message to someone by their name, by what sending it checks it against: the direct message Send's look read, or
   // null for none, which each such look sets afresh before the post; and the direct message Slack opened for it, which a look
   // after no answer looks in.
@@ -206,25 +208,25 @@ export function slackConnector(site = 'https://slack.com'): Connector {
       chat: {
         words: chat,
         needs: scopes,
-        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory), item, { related, never: access.neverRead }).catch(withheldWhenAsked),
+        read: async (access, item, { related }) => readMessage(await usingSlack(site, access, memory, workspaces), item, { related, never: access.neverRead }).catch(withheldWhenAsked),
         // Listed only a part at a time, since a chat has no order across its conversations: what Slack marks unread, and what's saved for later.
         inOrder: {
           parts: chatParts,
           partsOnly: true,
-          list: async (access, window) => chatListed(await usingSlack(site, access, memory), access, window),
+          list: async (access, window) => chatListed(await usingSlack(site, access, memory, workspaces, { waits: true }), access, window),
         },
         // What waits for the person there, as Slack marks it, never judged.
-        waiting: async (access, asked) => chatWaiting(await usingSlack(site, access, memory), access, asked),
+        waiting: async (access, asked) => chatWaiting(await usingSlack(site, access, memory, workspaces, { waits: true }), access, asked),
         waitsIn: Object.keys(chatParts),
         // What the person never wants read there: conversations, by Slack's id, nothing to start with.
         neverRead: {
           takes: ['conversation'],
           conversationOf: (item) => idParts.exec(item)?.[1],
-          conversations: async (access, named) => conversationsOf(await usingSlack(site, access, memory), named),
+          conversations: async (access, named) => conversationsOf(await usingSlack(site, access, memory, workspaces), named),
         },
         actions: {
           // What a message would be, as the person approves it: Slack is asked only what reading asks, and nothing is posted.
-          send: { needs: ['chat:write'], run: async (access, asked) => toSend(site, access, memory, asked) } satisfies Action<ToSend, MessageAsked | 'withheld'>,
+          send: { needs: ['chat:write'], run: async (access, asked) => toSend(site, access, memory, workspaces, asked) } satisfies Action<ToSend, MessageAsked | 'withheld'>,
         },
         // Posting what the person approved, once, after looking where it goes as they approve it, and looking for it when Slack
         // didn't answer. A message waits a day, and ends sooner once its owner wrote there or the message it answers changed.
@@ -232,15 +234,15 @@ export function slackConnector(site = 'https://slack.com'): Connector {
           needs: ['chat:write'],
           waits: messageWaits,
           personal: () => false,
-          taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory), access.resource, held, sending, looked),
-          check: async (access, held) => stillThere(await usingSlack(site, access, memory), held),
+          taken: async (access, held, sending) => takenWhere(await usingSlack(site, access, memory, workspaces), access.resource, held, sending, looked),
+          check: async (access, held) => stillThere(await usingSlack(site, access, memory, workspaces), held),
           // Slack has no drafts Homing can write, so the person changes the text on the card, and it's checked as the assistant's was.
           revise: (held, text) => {
             const refused = messageRevised(text, escaped(text));
             return refused ? { refused } : { ...held, text };
           },
-          send: async (access, held) => post(site, access, memory, held, looked, opened),
-          went: async (access, held) => wentWhere(await usingSlack(site, access, memory), access.resource, held, opened),
+          send: async (access, held) => post(site, access, memory, workspaces, held, looked, opened),
+          went: async (access, held) => wentWhere(await usingSlack(site, access, memory, workspaces), access.resource, held, opened),
           refusal: postRefusal,
         } satisfies Sends<OutgoingMessage>,
       },
@@ -416,9 +418,42 @@ function knownOf(memory: Map<string, Known>, connection: string): Known {
 const mentionsLookedUp = 10;
 
 /**
+ * What Homing keeps of Slack's limits for a workspace, which Slack counts for each method, app and
+ * workspace, so everyone there who signs in with the same app shares them: until when Slack asked
+ * Homing to wait before asking each method again, by its Retry-After, and when what waits asked
+ * conversations.info for a direct message's read state in the last minute. Of a hundred workspaces
+ * at most, the oldest forgotten first.
+ */
+interface Limits {
+  waits: Map<string, number>;
+  asked: number[];
+}
+const workspacesKept = 100;
+
+/** What Homing keeps of Slack's limits for a workspace, or for a connection whose workspace it isn't told. */
+function limitsOf(workspaces: Map<string, Limits>, workspace: string): Limits {
+  let limits = workspaces.get(workspace);
+  if (!limits) {
+    if (workspaces.size >= workspacesKept) workspaces.delete(workspaces.keys().next().value!);
+    limits = { waits: new Map(), asked: [] };
+    workspaces.set(workspace, limits);
+  }
+  return limits;
+}
+
+/**
+ * How many direct messages Homing asks Slack about at most, each for its read state with
+ * conversations.info, which reading and sending need too: in one use, and for what waits in
+ * `context`, in a minute, for everyone in the workspace, so most of what Slack allows that method
+ * there is left to them.
+ */
+const directsAsked = 15;
+
+/**
  * One use of the account's chat: Slack as its owner, at most so many requests, and who's who there.
  * A conversation may come with what a list of them said of it, which Homing then needn't ask for, and
- * many people's names may be asked for at once.
+ * many people's names may be asked for at once. What waits in `context` takes its requests for a
+ * direct message's read state from the workspace's share for the minute, one at a time (`spare`).
  */
 interface Using {
   call(method: string, args: Record<string, string>, options?: { reads?: boolean }): Promise<Record<string, unknown>>;
@@ -428,27 +463,40 @@ interface Using {
   counted(id: string): Promise<Remembered | null>;
   mention(id: string): Promise<Remembered | null>;
   everyone(): Promise<Directory>;
+  spare(): boolean;
 }
 
 /** How many are in a channel, as conversations.info with include_num_members says, or null where it doesn't. */
 const membersIn = (channel: Record<string, unknown>) =>
   typeof channel.num_members === 'number' && Number.isInteger(channel.num_members) && channel.num_members >= 0 ? channel.num_members : null;
 
-export async function usingSlack(site: string, access: Access, memory: Map<string, Known>): Promise<Using> {
+/**
+ * Slack for one use of the account's chat, with what Homing remembers of the connection and keeps of
+ * Slack's limits for each workspace: a use for what waits, in `context` or listed with `in`, asks
+ * nothing Slack asked Homing to wait for there, whoever's use it asked in, until that passes, since
+ * Slack would only refuse it.
+ */
+export async function usingSlack(site: string, access: Access, memory: Map<string, Known>, workspaces = new Map<string, Limits>(), { waits = false } = {}): Promise<Using> {
   const token = await access.token();
+  const limits = limitsOf(workspaces, access.tenant ?? access.connection);
   // Every request of the use goes through here: never for the messages of a conversation on the never-read list, whatever
   // asks, or anything else that reads them, such as its newest message and read state, at most so many, and so many at once,
-  // each waiting for its turn.
+  // each waiting for its turn. Slack asking Homing to wait before asking a method again holds for the whole workspace.
   let asked = 0;
   let running = 0;
   const waiting: (() => void)[] = [];
   const ask = async (method: string, args: Record<string, string>, { reads = false }: { reads?: boolean } = {}) => {
     if ((reads || readsMessages.has(method)) && neverReadConversation(args.channel ?? '', access.neverRead)) throw new SlackWithheld(method);
+    const until = limits.waits.get(method) ?? 0;
+    if (waits && until > Date.now()) throw new SlackUnreachable(method, Math.ceil((until - Date.now()) / 1000), true);
     if (++asked > mostRequests) throw new AskedEnough();
     if (running < atOnce) running++;
     else await new Promise<void>((resolve) => waiting.push(resolve));
     try {
       return await call(site, method, args, { token, signal: access.signal });
+    } catch (error) {
+      if (error instanceof SlackUnreachable && error.limited) limits.waits.set(method, Math.max(limits.waits.get(method) ?? 0, Date.now() + (error.retryAfter ?? 60) * 1000));
+      throw error;
     } finally {
       // The turn goes to whoever waits longest, or is free again.
       const next = waiting.shift();
@@ -580,7 +628,15 @@ export async function usingSlack(site: string, access: Access, memory: Map<strin
     })();
     return listing;
   };
-  return { call: ask, person, people, conversation, counted, mention, everyone };
+  // One of what waits' requests for a direct message's read state this minute, for everyone in the workspace, if any is left.
+  const spare = () => {
+    const now = Date.now();
+    limits.asked = limits.asked.filter((at) => at > now - 60_000);
+    if (limits.asked.length >= directsAsked) return false;
+    limits.asked.push(now);
+    return true;
+  };
+  return { call: ask, person, people, conversation, counted, mention, everyone, spare };
 }
 
 /**
@@ -1117,65 +1173,62 @@ export function readable(text: string, names: Names): string {
   return read + decoded(text.slice(last));
 }
 
-/** How many of the person's direct messages and group conversations Homing asks Slack about at most in one use, each for its read state. */
-const directsAsked = 20;
-
 /** What a use that may name, or read, only so much gave up on: the use had asked as much as it may, or Slack didn't answer, or asked Homing to wait. */
 const unanswered = (error: unknown) => error instanceof AskedEnough || error instanceof SlackUnreachable;
 
 /** Someone Homing didn't name this time. */
 const unnamed: Party = { name: null, address: null, notLookedUp: true };
 
-/** A direct message or group conversation as the list of them gives it: its id, whether it's a group conversation, who a direct message is with, and what the list said of it. */
+/** A direct message as the list of them gives it: its id, who it's with, where the list says, and what the list said of it. */
 interface Direct {
   id: string;
-  group: boolean;
   with?: string;
   listed: Record<string, unknown>;
 }
 
 /**
- * The person's direct messages and group conversations, as the list of them gives them, five pages
- * of 200 at most: without those on the never-read list, which are never asked about or counted, and
- * without one with only themselves, where nobody else writes. Open ones first where the list says
- * which are, then those Slack gives a higher priority, where it gives one, which it doesn't document,
- * and otherwise in Slack's order, so the first are those Slack ranks first.
+ * The person's direct messages, as the list of them gives them, five pages of 200 at most, in
+ * Slack's order: without those on the never-read list, which are never asked about or counted, one
+ * with only themselves, where nobody else writes, and one with someone whose account Slack says is
+ * deleted. Group conversations aren't among them until Slack shows it gives their read state, which
+ * it documents for direct messages only.
  */
 async function directsOf(use: Using, me: string, never: NeverRead | undefined): Promise<Direct[]> {
   const method = 'users.conversations';
   const listed: Direct[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < pagesListed; page++) {
-    const body = await use.call(method, { types: 'im,mpim', exclude_archived: 'true', limit: String(pageLength), ...(cursor && { cursor }) });
+    const body = await use.call(method, { types: 'im', exclude_archived: 'true', limit: String(pageLength), ...(cursor && { cursor }) });
     if (!Array.isArray(body.channels)) throw new SlackUnreachable(method);
     for (const one of body.channels as unknown[]) {
       if (typeof one !== 'object' || one === null) continue;
       const channel = one as Record<string, unknown>;
-      const { id, is_im: direct, is_mpim: group, user } = channel;
-      if (typeof id !== 'string' || !conversationShape.test(id) || (direct !== true && group !== true)) continue;
-      if (neverReadConversation(id, never) || (direct === true && user === me)) continue;
-      listed.push({ id, group: group === true, ...(direct === true && typeof user === 'string' && { with: user }), listed: channel });
+      const { id, is_im: direct, user } = channel;
+      if (typeof id !== 'string' || !conversationShape.test(id) || direct !== true) continue;
+      if (neverReadConversation(id, never) || user === me || channel.is_user_deleted === true) continue;
+      listed.push({ id, ...(typeof user === 'string' && { with: user }), listed: channel });
     }
     cursor = cursorIn(body);
     if (!cursor) break;
   }
-  const closed = (one: Direct) => (one.listed.is_open === false ? 1 : 0);
-  const priority = (one: Direct) => (typeof one.listed.priority === 'number' && Number.isFinite(one.listed.priority) ? one.listed.priority : 0);
-  return listed.map((one, at) => ({ one, at })).sort((a, b) => closed(a.one) - closed(b.one) || priority(b.one) - priority(a.one) || a.at - b.at).map(({ one }) => one);
+  return listed;
 }
 
 /**
- * Whether Slack marks something unread in a direct message or group conversation, by what
- * conversations.info gives it: how many messages that matter to the person they haven't read, as
- * unread_count_display, or, where it gives no count, that its newest message is after their read
- * mark, without how many. Undefined for nothing unread, or nothing Slack says.
+ * What Slack says of a direct message's read state, by what conversations.info gives it: how many
+ * messages that matter to the person they haven't read, as unread_count_display, or, where it gives
+ * no count, that its newest message is after their read mark and someone else's, without how many;
+ * none, for nothing unread; or undefined where Slack doesn't say, as without a count, a read mark or
+ * a newest message.
  */
-function unreadOf(channel: Record<string, unknown>): { count: number | null } | undefined {
+function unreadOf(channel: Record<string, unknown>, me: string): { count: number | null } | 'none' | undefined {
   const count = channel.unread_count_display;
-  if (typeof count === 'number' && Number.isInteger(count) && count >= 0) return count > 0 ? { count } : undefined;
+  if (typeof count === 'number' && Number.isInteger(count) && count >= 0) return count > 0 ? { count } : 'none';
   const mark = channel.last_read;
-  const newest = newestOf(channel)?.ts;
-  return typeof mark === 'string' && tsShape.test(mark) && newest !== undefined && order(newest, mark) > 0 ? { count: null } : undefined;
+  const newest = newestOf(channel);
+  if (typeof mark !== 'string' || !tsShape.test(mark) || !newest) return undefined;
+  // The person's own message is never unread for them, wherever their read mark is.
+  return order(newest.ts, mark) > 0 && newest.user !== me ? { count: null } : 'none';
 }
 
 /** The newest message conversations.info gives of a conversation, if it gives one as Slack documents a message. */
@@ -1184,7 +1237,7 @@ function newestOf(channel: Record<string, unknown>): Raw | undefined {
   return typeof latest === 'object' && latest !== null && typeof (latest as Raw).ts === 'string' && tsShape.test((latest as Raw).ts) ? (latest as Raw) : undefined;
 }
 
-/** A direct message or group conversation Slack marks something unread in: what conversations.info said of it, how many unread, or null, and its newest message. */
+/** A direct message Slack marks something unread in: what conversations.info said of it, how many unread, or null, and its newest message. */
 interface Unread {
   direct: Direct;
   channel: Record<string, unknown>;
@@ -1193,24 +1246,38 @@ interface Unread {
 }
 
 /**
- * Of the person's direct messages and group conversations, those Slack marks something unread in,
- * from each one's read state, which conversations.info gives and no list of them does: the first
- * directsAsked as directsOf ranks them, four at a time, while asking lasts, and how many it asked
- * about. One Slack no longer finds was asked about, and has nothing unread. Once the use has asked as
- * much as it may, or Slack doesn't answer or asks Homing to wait, it asks no more, unless it got no
- * answer at all, which is Slack not answering. It moves no read mark.
+ * Of the person's direct messages, those Slack marks something unread in, from each one's read
+ * state, which conversations.info gives and no list of them does: the first directsAsked as Slack
+ * lists them, four at a time, while asking lasts, and, rationed, as for what waits in `context`, only
+ * while the workspace's share for the minute lasts. How many Slack answered for, and of those, how
+ * many it told the read state of: one Slack no longer finds has nothing unread, and one it gives no
+ * read state for isn't told. What conversations.info said of each is remembered, so reading it later
+ * needn't ask. Once the use has asked as much as it may, or Slack doesn't answer or asks Homing to
+ * wait, it asks no more; and it answers nothing when it got no answer at all. It moves no read mark.
  */
-async function unreadAmong(use: Using, directs: Direct[], stops: number): Promise<{ unread: Unread[]; asked: number }> {
+async function unreadAmong(use: Using, directs: Direct[], { me, stops, rationed }: { me: string; stops: number; rationed: boolean }): Promise<{ unread: Unread[]; told: number }> {
   const unread: Unread[] = [];
   const most = Math.min(directs.length, directsAsked);
-  let asked = 0;
+  let answered = 0;
+  let told = 0;
   let stopped: unknown;
-  for (let at = 0; at < most && stopped === undefined && Date.now() < stops; at += atOnce) {
-    const round = await Promise.all(directs.slice(at, Math.min(at + atOnce, most)).map(async (direct) => {
+  let next = 0;
+  while (next < most && stopped === undefined && Date.now() < stops) {
+    const round: Direct[] = [];
+    while (round.length < atOnce && next < most && (!rationed || use.spare())) round.push(directs[next++]);
+    // The workspace's share for the minute is used up.
+    if (!round.length) {
+      stopped = new AskedEnough();
+      break;
+    }
+    const answers = await Promise.all(round.map(async (direct) => {
       try {
         const channel = (await use.call('conversations.info', { channel: direct.id }, { reads: true })).channel;
         if (typeof channel !== 'object' || channel === null) throw new SlackUnreachable('conversations.info');
-        return { direct, channel: channel as Record<string, unknown> };
+        const said = channel as Record<string, unknown>;
+        // Remembered as asking for the conversation would, which a direct message's answer does without asking; only remembered.
+        if (said.is_im === true && typeof said.user === 'string') await use.conversation(direct.id, said).catch(() => undefined);
+        return { direct, channel: said };
       } catch (error) {
         if (error instanceof SlackRefused && notThere.has(error.code)) return { direct };
         if (!unanswered(error)) throw error;
@@ -1218,18 +1285,20 @@ async function unreadAmong(use: Using, directs: Direct[], stops: number): Promis
         return undefined;
       }
     }));
-    for (const answer of round) {
+    for (const answer of answers) {
       if (!answer) continue;
-      asked++;
-      const state = answer.channel && unreadOf(answer.channel);
-      if (state) unread.push({ direct: answer.direct, channel: answer.channel!, count: state.count, newest: newestOf(answer.channel!) });
+      answered++;
+      const state = answer.channel ? unreadOf(answer.channel, me) : 'none';
+      if (state === undefined) continue;
+      told++;
+      if (state !== 'none') unread.push({ direct: answer.direct, channel: answer.channel!, count: state.count, newest: newestOf(answer.channel!) });
     }
   }
-  if (!asked && stopped !== undefined) throw stopped;
-  return { unread, asked };
+  if (!answered && most) throw stopped ?? new SlackUnreachable('conversations.info');
+  return { unread, told };
 }
 
-/** A conversation's newest message, as its history gives it, which Homing asks for only where conversations.info gave none. */
+/** A conversation's newest message, as its history gives it, which Homing asks for only where the count said something is unread and conversations.info gave no newest message. */
 async function newestIn(use: Using, conversation: string): Promise<Raw | undefined> {
   const method = 'conversations.history';
   return messagesIn(method, await use.call(method, { channel: conversation, limit: '1' })).messages[0];
@@ -1256,19 +1325,24 @@ async function partyOf(use: Using, id: string): Promise<Party> {
 
 /**
  * Who a direct message or group conversation is with besides the person, by name, from what the list
- * or conversations.info said of it, and for a group conversation, its members. Never the person.
+ * or conversations.info said of it, and for a group conversation, its members; or that it's the
+ * person's direct message with themselves, with nobody else; or the channel it is. Never the person.
+ * Where Homing didn't get to ask within what a use may, someone it didn't name, for one said to be a
+ * direct message or group conversation, and nobody, as for one that isn't there, for anything else.
  */
-async function withWhom(use: Using, conversation: string, said?: Record<string, unknown>): Promise<{ group: boolean; people: Party[] } | { channel: string | null }> {
+async function withWhom(use: Using, me: string, conversation: string, said?: Record<string, unknown>): Promise<{ group: boolean; people: Party[] } | { own: true } | { channel: string | null }> {
   let where: Remembered | null;
   try {
     where = await use.conversation(conversation, said);
   } catch (error) {
-    if (unanswered(error)) return { group: said?.is_mpim === true, people: [unnamed] };
+    if (unanswered(error)) return said?.is_im === true || said?.is_mpim === true ? { group: said.is_mpim === true, people: [unnamed] } : { group: false, people: [] };
     throw error;
   }
   if (!where) return { group: false, people: [] };
   if (where.sort === 'channel') return { channel: where.name };
-  return { group: where.sort === 'group conversation', people: await Promise.all(where.people.map((id) => partyOf(use, id))) };
+  const others = where.people.filter((id) => id !== me);
+  if (where.sort === 'direct message' && !others.length) return { own: true };
+  return { group: where.sort === 'group conversation', people: await Promise.all(others.map((id) => partyOf(use, id))) };
 }
 
 /**
@@ -1303,16 +1377,17 @@ async function messageShown(use: Using, conversation: string, raw: Raw, never: N
 }
 
 /**
- * The person's direct messages and group conversations Slack marks something unread in, newest
- * first, at most most, each by its newest message's id and time, with who it's with and how many
- * unread; and, for the first shown, who those are by name, and with words, its newest message, by
- * who wrote it and its words. Whether there were more than most, and how many it asked about of how
- * many there are, where it couldn't ask about them all.
+ * The person's direct messages Slack marks something unread in, newest first, at most most, each by
+ * its newest message's id and time, with how many unread; and, for the first shown, who it's with,
+ * by name, and with words, its newest message, by who wrote it and its words. Whether there were more
+ * than most, and how many Slack told the read state of, of how many there are, where it didn't tell
+ * them all. Rationed, as for what waits in `context`, it asks only within the workspace's share for
+ * the minute.
  */
-async function unreadIn(use: Using, access: Access, { most, shown, stops, words }: { most: number; shown: number; stops: number; words: boolean }): Promise<{ listed: Entry[]; more: boolean; asked?: AskedAbout }> {
+async function unreadIn(use: Using, access: Access, { most, shown, stops, words, rationed }: { most: number; shown: number; stops: number; words: boolean; rationed: boolean }): Promise<{ listed: Entry[]; more: boolean; asked?: AskedAbout }> {
   const directs = await directsOf(use, access.resource, access.neverRead);
-  const { unread, asked } = await unreadAmong(use, directs, stops);
-  // The newest message, where conversations.info gave none, which only the history then tells.
+  const { unread, told } = await unreadAmong(use, directs, { me: access.resource, stops, rationed });
+  // The newest message, where the count said something is unread and conversations.info gave none, which only the history then tells.
   await Promise.all(unread.filter((one) => !one.newest).map(async (one) => {
     one.newest = await newestIn(use, one.direct.id).catch((error: unknown) => (unanswered(error) ? undefined : Promise.reject(error)));
   }));
@@ -1323,23 +1398,20 @@ async function unreadIn(use: Using, access: Access, { most, shown, stops, words 
   await use.people(named.flatMap((one) => (one.direct.with ? [one.direct.with] : []))).catch((error: unknown) => (unanswered(error) ? undefined : Promise.reject(error)));
   const listed = await Promise.all(kept.map(async (one, at): Promise<Entry> => {
     const id = one.newest ? idOf(one.direct.id, one.newest) : one.direct.id;
-    const whom = at < shown ? await withWhom(use, one.direct.id, one.channel) : { group: one.direct.group, people: [unnamed] };
-    const people = 'people' in whom ? whom.people : [];
-    const group = 'group' in whom ? whom.group : one.direct.group;
+    const whom = at < shown ? await withWhom(use, access.resource, one.direct.id, one.channel) : { group: false, people: [unnamed] };
     const newest = words && one.newest ? await messageShown(use, one.direct.id, one.newest, access.neverRead, true).catch((error: unknown) => (unanswered(error) ? undefined : Promise.reject(error))) : undefined;
     return {
       id,
       title: null,
       at: one.newest ? timeOf(one.newest.ts) : null,
-      author: group ? null : (people[0] ?? null),
+      author: 'people' in whom ? (whom.people[0] ?? null) : null,
       audience: 'unknown',
       where: null,
-      ...(group && { among: { said: amongSaid['group conversation'], people } }),
       unread: one.count,
-      ...(newest && { fields: [['Newest from', { party: newest.by }]], ...(newest.words !== undefined && { preview: newest.words }) }),
+      ...(newest && { newestFrom: newest.by, ...(newest.words !== undefined && { preview: newest.words }) }),
     };
   }));
-  return { listed, more: unread.length > most, ...(asked < directs.length && { asked: { some: asked, of: directs.length, items: directsSaid } }) };
+  return { listed, more: unread.length > most, ...(told < directs.length && { asked: { some: told, of: directs.length, items: directsSaid } }) };
 }
 
 /** A message the person saved for later, as todos.list gives it: where, its ts, its thread's for a reply, as its link says, and when it's due, or null for no time. */
@@ -1354,8 +1426,13 @@ interface Saved {
 const savedPage = 50;
 const savedPages = 4;
 
-/** Slack saying the person's saved items aren't there to give, which says nothing of them: the workspace doesn't have them, or the token isn't allowed them. */
-const savedOff = new Set(['feature_not_enabled', 'missing_scope', 'not_allowed_token_type', 'enterprise_is_restricted']);
+/**
+ * Slack saying the person's saved items aren't there for Homing to give, each of which says nothing
+ * of them in `context`: the workspace doesn't keep them; the token lacks the permission, which
+ * signing in again asks for; or Slack doesn't give them to that sort of token, or in that workspace,
+ * whatever the person allows.
+ */
+const savedOff = { feature_not_enabled: undefined, missing_scope: 'not allowed', not_allowed_token_type: 'not given', enterprise_is_restricted: 'not given' } as const;
 
 /**
  * A saved message as todos.list gives one: only one saved from a message, still pending, with its
@@ -1382,10 +1459,10 @@ function savedOf(todo: unknown): Saved | undefined {
  * list, which is never asked about or counted: each by its id, when it's due and whether that has
  * passed; and, for the first shown, who wrote it and where, and with words, its words. Whether there
  * were more than most, or more pages than Homing asked for. Undefined in a workspace that doesn't
- * keep them, and not allowed without the permission, which then asks Slack nothing, or when Slack
- * says the token isn't allowed them.
+ * keep them; not allowed without the permission, which then asks Slack nothing, or when Slack says
+ * the token lacks it; and not given where Slack doesn't give them to Homing at all.
  */
-async function savedIn(use: Using, access: Access, { now, most, shown, stops, words }: { now: Date; most: number; shown: number; stops: number; words: boolean }): Promise<{ listed: Entry[]; more: boolean } | 'not allowed' | undefined> {
+async function savedIn(use: Using, access: Access, { now, most, shown, stops, words }: { now: Date; most: number; shown: number; stops: number; words: boolean }): Promise<{ listed: Entry[]; more: boolean } | 'not allowed' | 'not given' | undefined> {
   const method = 'todos.list';
   if (!access.scopes?.includes(savedScope)) return 'not allowed';
   const saved: Saved[] = [];
@@ -1396,7 +1473,7 @@ async function savedIn(use: Using, access: Access, { now, most, shown, stops, wo
     try {
       body = await use.call(method, { status: 'pending', sort_by: 'date_due', sort_direction: 'asc', limit: String(Math.min(savedPage, most + 1)), ...(cursor && { cursor }) });
     } catch (error) {
-      if (page === 0 && error instanceof SlackRefused && savedOff.has(error.code)) return error.code === 'feature_not_enabled' ? undefined : 'not allowed';
+      if (page === 0 && error instanceof SlackRefused && Object.hasOwn(savedOff, error.code)) return savedOff[error.code as keyof typeof savedOff];
       throw error;
     }
     if (!Array.isArray(body.todos)) throw new SlackUnreachable(method);
@@ -1421,12 +1498,13 @@ async function savedIn(use: Using, access: Access, { now, most, shown, stops, wo
     const marks = one.due && one.due.getTime() <= now.getTime() ? [overdue] : [];
     const entry: Entry = { id, title: null, at: timeOf(one.ts), author: unnamed, audience: 'unknown', where: null, due: one.due, marks };
     if (at >= shown) return entry;
-    const [message, whom] = await Promise.all([savedMessage(use, one, access.neverRead, words), withWhom(use, one.conversation)]);
+    const [message, whom] = await Promise.all([savedMessage(use, one, access.neverRead, words), withWhom(use, access.resource, one.conversation)]);
     const preview = message?.words;
+    const among = 'own' in whom ? { said: amongSaid.own, people: [] } : 'people' in whom && whom.people.length ? { said: amongSaid[whom.group ? 'group conversation' : 'direct message'], people: whom.people } : undefined;
     return {
       ...entry,
       author: message ? message.by : unnamed,
-      ...('channel' in whom ? { where: whom.channel } : whom.people.length ? { among: { said: amongSaid[whom.group ? 'group conversation' : 'direct message'], people: whom.people } } : {}),
+      ...('channel' in whom ? { where: whom.channel } : among && { among }),
       ...(preview !== undefined && { preview }),
     };
   }));
@@ -1450,17 +1528,17 @@ async function savedMessage(use: Using, saved: Saved, never: NeverRead | undefin
 
 /**
  * What waits for the person in their chat (spec §7), as Slack marks it, never judged: their direct
- * messages and group conversations with something unread, and the messages they saved for later,
- * each list as a part `in` names, asked for at once, within the time a search gives a place, asking
- * for no more after asking. A list Slack doesn't answer for, or that asked as much as a use may, says
- * Homing didn't get through it this time, and the other comes whole; both not answering is Slack not
- * answering. Saved messages say nothing where Slack has nothing to say of them, or doesn't let Homing
- * see them.
+ * messages with something unread, asked within the workspace's share for the minute, and the
+ * messages they saved for later, each list as a part `in` names, asked for at once, within the time
+ * a search gives a place, asking for no more after asking. A list Slack doesn't answer for, or asks
+ * Homing to wait for, or that asked as much as it may, says Homing didn't get through it this time,
+ * and the other comes whole; both not answering is Slack not answering. Saved messages say nothing
+ * where Slack has nothing to say of them, or doesn't let Homing see them.
  */
 async function chatWaiting(use: Using, access: Access, { now, most, shown, asking }: { now: Date; most: number; shown: number; asking: number }): Promise<Waits[]> {
   const stops = Date.now() + asking;
   const [unread, saved] = await Promise.allSettled([
-    unreadIn(use, access, { most, shown, stops, words: false }),
+    unreadIn(use, access, { most, shown, stops, words: false, rationed: true }),
     savedIn(use, access, { now, most, shown, stops, words: false }),
   ]);
   // A list that failed on its own, as for a refusal of that list alone; a token Slack refused, or anything else, is the place's.
@@ -1472,18 +1550,17 @@ async function chatWaiting(use: Using, access: Access, { now, most, shown, askin
   const notThrough = { listed: [], more: true };
   return [
     { what: chatWaits.unread, rest: { in: 'unread' }, ...(unread.status === 'fulfilled' ? unread.value : notThrough) },
-    ...(saved.status === 'rejected' ? [{ what: chatWaits.saved, rest: { in: 'saved' }, byDue: true, ...notThrough }]
-      : typeof saved.value === 'object' ? [{ what: chatWaits.saved, rest: { in: 'saved' }, byDue: true, ...saved.value }] : []),
+    ...(saved.status === 'rejected' ? [{ what: chatWaits.saved, rest: { in: 'saved' }, ...notThrough }]
+      : typeof saved.value === 'object' ? [{ what: chatWaits.saved, rest: { in: 'saved' }, ...saved.value }] : []),
   ];
 }
 
 /**
- * One part of the person's chat, as `search` with `in` lists it: their direct messages and group
- * conversations with something unread, newest first, or the messages they saved for later, soonest
- * due first, each with its words, by when each came, from one moment until another, within the
- * requests one use may make, as long as asking says; with how many it asked about, of how many there
- * are, where it couldn't ask about them all. Any other part isn't there. A chat is never listed but a
- * part at a time.
+ * One part of the person's chat, as `search` with `in` lists it: their direct messages with something
+ * unread, newest first, or the messages they saved for later, soonest due first, each with its
+ * words, by when each came, from one moment until another, within the requests one use may make, as
+ * long as asking says; with how many Slack told the read state of, of how many there are, where it
+ * didn't tell them all. Any other part isn't there. A chat is never listed but a part at a time.
  */
 async function chatListed(use: Using, access: Access, window: { from: Date; until: Date; most: number; asking: number; where?: string }): Promise<{ listed: Entry[]; through: Date; where: string; asked?: AskedAbout; partly?: boolean } | Nowhere> {
   const where = window.where?.trim().toLowerCase();
@@ -1492,11 +1569,11 @@ async function chatListed(use: Using, access: Access, window: { from: Date; unti
   const stops = Date.now() + window.asking;
   const then = (entry: Entry) => entry.at === null || (entry.at >= window.from && entry.at < window.until);
   if (where === 'unread') {
-    const { listed, more, asked } = await unreadIn(use, access, { most: window.most, shown: window.most, stops, words: true });
+    const { listed, more, asked } = await unreadIn(use, access, { most: window.most, shown: window.most, stops, words: true, rationed: false });
     return { listed: listed.filter(then), through: window.from, where, ...(asked && { asked }), ...(more && { partly: true }) };
   }
   const saved = await savedIn(use, access, { now: new Date(), most: window.most, shown: window.most, stops, words: true });
-  if (saved === 'not allowed') return { nowhere: 'not allowed' };
+  if (typeof saved === 'string') return { nowhere: saved };
   return { listed: (saved?.listed ?? []).filter(then), through: window.from, where, ...(saved?.more && { partly: true }) };
 }
 
@@ -1519,10 +1596,10 @@ const channelPage = 999;
  * conversation and who it names, as `read` asks. A text Homing doesn't write is refused before Slack
  * is asked anything, and a conversation on the person's never-read list is withheld, as reading it is.
  */
-async function toSend(site: string, access: Access, memory: Map<string, Known>, asked: ToSend): Promise<MessageAsked | 'withheld'> {
+async function toSend(site: string, access: Access, memory: Map<string, Known>, workspaces: Map<string, Limits>, asked: ToSend): Promise<MessageAsked | 'withheld'> {
   const refused = messageRefused(asked.text, escaped(asked.text));
   if (refused) return refused;
-  const use = await usingSlack(site, access, memory);
+  const use = await usingSlack(site, access, memory, workspaces);
   let conversation: string;
   let thread: string | null = null;
   let answers: OutgoingMessage['answers'] = null;
@@ -1867,14 +1944,14 @@ async function personGone(use: Using, person: Addressee): Promise<string | undef
  * Slack answers, what it stored is compared with what was sent, and a difference is logged, without
  * either.
  */
-async function post(site: string, access: Access, memory: Map<string, Known>, held: OutgoingMessage, looked: Map<string, string | null>, opened: Map<string, string>): Promise<Sent> {
+async function post(site: string, access: Access, memory: Map<string, Known>, workspaces: Map<string, Limits>, held: OutgoingMessage, looked: Map<string, string | null>, opened: Map<string, string>): Promise<Sent> {
   // Nothing was posted yet: any trouble but a token Slack refused, or a conversation on the never-read list, means it wasn't.
   const before = <T>(work: () => Promise<T>) =>
     work().catch((error: unknown) => {
       if (error instanceof SlackUnreachable || error instanceof AskedEnough || (error instanceof SlackRefused && !tokenRefused.has(error.code))) throw new NotPosted();
       throw error;
     });
-  const use = await before(() => usingSlack(site, access, memory));
+  const use = await before(() => usingSlack(site, access, memory, workspaces));
   let conversation = held.conversation;
   if (held.person) {
     // What Send's look just read: none means it didn't look, so nothing is posted.

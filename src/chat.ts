@@ -27,8 +27,8 @@ export const chat: Words = {
 
 /**
  * The parts of a chat `search` with `in` lists, by the name `in` takes and how Homing says each: the
- * direct messages and group conversations the chat marks something unread in, and the messages its
- * owner saved for later. A chat has no order across its conversations, so it's listed only by these.
+ * direct messages the chat marks something unread in, and the messages its owner saved for later. A
+ * chat has no order across its conversations, so it's listed only by these.
  */
 export const chatParts: Record<string, string> = { unread: 'the direct messages with something unread', saved: 'the messages saved for later' };
 
@@ -38,8 +38,11 @@ export const chatWaits = {
   saved: { one: 'message saved for later', many: 'messages saved for later' },
 };
 
-/** How a list of what waits says a conversation with people rather than a channel, before who it's with. */
-export const amongSaid = { 'direct message': 'a direct message with', 'group conversation': 'a group conversation with' } as const;
+/**
+ * How a list of what waits says a conversation with people rather than a channel, before who it's
+ * with, and one with nobody but its owner, which names nobody: never the owner as who it's with.
+ */
+export const amongSaid = { 'direct message': 'a direct message with', 'group conversation': 'a group conversation with', own: "the user's direct message with themselves" } as const;
 
 /** How Homing words the conversations it asks a chat about one at a time, each for what's unread in it, when it couldn't ask about them all. */
 export const directsSaid = 'direct messages';

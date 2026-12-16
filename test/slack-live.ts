@@ -278,7 +278,7 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   const given = (all: Record<string, unknown>[], field: string) => all.filter((one) => field in one).length;
   say(`users.conversations gives read state for direct messages: ${directs.filter((one) => 'last_read' in one || 'unread_count' in one).length} of ${directs.length}`);
   const priorities = new Set(directs.map((one) => one.priority).filter((value) => typeof value === 'number'));
-  say(`users.conversations for direct messages: is_open given: ${given(directs, 'is_open')}; priority given: ${given(directs, 'priority')}, in ${priorities.size} different values; latest given: ${given(directs, 'latest')}; updated given: ${given(directs, 'updated')}`);
+  say(`users.conversations for direct messages: is_open given: ${given(directs, 'is_open')}; priority given: ${given(directs, 'priority')}, in ${priorities.size} different values; latest given: ${given(directs, 'latest')}; updated given: ${given(directs, 'updated')}; is_user_deleted true: ${directs.filter((one) => one.is_user_deleted === true).length}`);
   const everyDirect = await ask('conversations.list', { types: 'im,mpim', exclude_archived: 'true', limit: '200' });
   if (everyDirect.body.ok === true) {
     const all = Array.isArray(everyDirect.body.channels) ? (everyDirect.body.channels as Record<string, unknown>[]) : [];
@@ -311,6 +311,23 @@ export async function askSlack(site: string, token: string, say: (line: string) 
     const after = await markOf();
     say(`reading a direct message, and asking its read state, leaves its read mark where it was: ${yes(before === after)}`);
   }
+  // Whether a message the person posts moves their read mark, as the stand-in has it, so their own newest message never shows as
+  // unread where Slack gives no count: of up to 20 direct messages, those whose newest message is their own, how many have the read
+  // mark at it, and of those posted through an app, as Homing posts with a user token, the same.
+  const own = { newest: 0, marked: 0, app: 0, appMarked: 0 };
+  for (const one of directs.slice(0, 20)) {
+    const info = await ask('conversations.info', { channel: String(one.id) });
+    const channel = (info.body.channel ?? {}) as Record<string, unknown>;
+    const latest = channel.latest as Record<string, unknown> | null | undefined;
+    if (info.body.ok !== true || typeof latest?.ts !== 'string' || latest.user !== who.body.user_id || typeof channel.last_read !== 'string') continue;
+    const marked = order(channel.last_read, latest.ts) >= 0;
+    const app = typeof latest.app_id === 'string' || typeof latest.bot_id === 'string';
+    own.newest++;
+    own.marked += marked ? 1 : 0;
+    own.app += app ? 1 : 0;
+    own.appMarked += app && marked ? 1 : 0;
+  }
+  say(`direct messages whose newest message is yours: ${own.newest}, with your read mark at it: ${own.marked}; of those posted through an app: ${own.app}, with your read mark at it: ${own.appMarked}`);
   if (todos) {
     const saved = await ask('todos.list', { status: 'pending', sort_by: 'date_due', sort_direction: 'asc', limit: '50' });
     if (saved.body.ok === true) {

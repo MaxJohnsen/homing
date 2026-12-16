@@ -78,11 +78,13 @@
 // there, or mark it read in Slack, or with conversations.mark, and nothing else:
 // reading never moves it. conversations.info gives a direct message's read state
 // as Slack's example has it, last_read, latest, unread_count, and
-// unread_count_display, which leaves out lines Slack wrote itself; no list of
-// conversations gives it. Slack documents the counts for direct messages only,
-// so a group conversation gives none, unless a test has it give its read mark
-// and newest message, or its counts too; a test can also have latest left out,
-// as Slack's field description allows for an app. What someone saved for later
+// unread_count_display, which leaves out lines Slack wrote itself, and the
+// person's own messages; no list of conversations gives it. Slack documents it
+// for direct messages only, so a group conversation gives none. Until real
+// Slack shows what it gives an app, a test can have a direct message give only
+// its read mark and newest message, or nothing, and leave latest out, as
+// Slack's field description allows for an app. A direct message with someone
+// deactivated says is_user_deleted, as Slack's example has it. What someone saved for later
 // comes from todos.list, with todos:read, their pending to-dos by default,
 // soonest due first, those without a time last, in pages of up to 50, each
 // message's with its conversation, ts and link, a reply's link naming its
@@ -306,8 +308,8 @@ export class SlackStandIn {
   private readonly marks = new Map<string, string>();
   /** Whether conversations.info gives a direct message's newest message, as latest. */
   latestGiven = true;
-  /** What conversations.info gives of a group conversation's read state: nothing, as Slack documents it, its read mark and newest message, or its counts too. */
-  groupReadState: 'none' | 'mark' | 'counts' = 'none';
+  /** What conversations.info gives of a direct message's read state: its counts too, as Slack documents it, only its read mark and newest message, or nothing. */
+  directReadState: 'counts' | 'mark' | 'none' = 'counts';
   /** What people saved for later, or wrote as to-dos, in the order they did. */
   private readonly toDos: ToDo[] = [];
   /** Workspaces without to-dos, which answer feature_not_enabled. */
@@ -869,8 +871,8 @@ export class SlackStandIn {
           if (!has(readScope[sort])) return missing(readScope[sort]);
         }
         const mine = [...this.conversations.values()].filter((one) => one.workspace.id === me.workspace.id && one.members.has(me.id) && types.some((type) => typeOf[type as keyof typeof typeOf] === one.sort));
-        // A direct message in a list says who it's with, as Slack's own examples show it.
-        const listed = (one: Kept) => ({ ...conversationOf(one), ...(one.sort === 'im' && { user: [...one.members].find((id) => id !== me.id) ?? me.id }) });
+        // A direct message in a list says who it's with, and whether their account is deleted, as Slack's own examples show it.
+        const listed = (one: Kept) => ({ ...conversationOf(one), ...this.withWhom(one, me) });
         return this.page('channels', mine, args, listed, (one) => !(args.exclude_archived === 'true' && one.archived));
       }
       case 'chat.postMessage':
@@ -898,7 +900,7 @@ export class SlackStandIn {
         }
         if (method === 'conversations.info') {
           const counted = args.include_num_members === 'true' && kept.sort !== 'im' ? { num_members: kept.members.size } : {};
-          return { ok: true, channel: { ...conversationOf(kept), ...counted, ...(kept.sort === 'im' && { user: [...kept.members].find((id) => id !== me.id) ?? me.id }), ...this.readStateOf(kept, me) } };
+          return { ok: true, channel: { ...conversationOf(kept), ...counted, ...this.withWhom(kept, me), ...this.readStateOf(kept, me) } };
         }
         if (method === 'conversations.members') return this.page('members', [...kept.members], args, (id) => id);
         // A bound that isn't a time as Slack keeps one, to the millionth of a second at most.
@@ -909,14 +911,21 @@ export class SlackStandIn {
     return { ok: false, error: 'unknown_method' };
   }
 
+  /** Who a direct message is with besides the token's person, or the person alone, and whether that someone's account is deleted. */
+  private withWhom(kept: Kept, me: Person): Record<string, unknown> {
+    if (kept.sort !== 'im') return {};
+    const other = [...kept.members].find((id) => id !== me.id) ?? me.id;
+    return { user: other, is_user_deleted: this.people.get(other)?.deleted === true };
+  }
+
   /**
-   * A direct message's read state, as conversations.info gives it for the token's person, and a group
-   * conversation's as a test has it, with is_open and priority as Slack's example shows them.
+   * A direct message's read state, as conversations.info gives it for the token's person, or as much
+   * of it as a test has it give, with is_open and priority as Slack's example shows them.
    */
   private readStateOf(kept: Kept, me: Person): Record<string, unknown> {
-    if (kept.sort !== 'im' && (kept.sort !== 'mpim' || this.groupReadState === 'none')) return {};
+    if (kept.sort !== 'im' || this.directReadState === 'none') return {};
     const { lastRead, after, display, newest } = this.stateIn(kept, me.id);
-    const counts = kept.sort === 'im' || this.groupReadState === 'counts';
+    const counts = this.directReadState === 'counts';
     return {
       is_open: true,
       priority: 0,

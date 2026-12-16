@@ -570,7 +570,7 @@ export async function using<T>(
   broker: Broker,
   connector: Connector,
   person: string,
-  place: { connection: string; resource: string; neverRead?: NeverRead; scopes?: string[] },
+  place: { connection: string; resource: string; tenant?: string; neverRead?: NeverRead; scopes?: string[] },
   use: Use | undefined,
   { signal, ends }: TimeLimit,
   fn: (access: Access) => Promise<T>,
@@ -581,6 +581,7 @@ export async function using<T>(
     return {
       resource: place.resource,
       connection: place.connection,
+      tenant: place.tenant,
       signal,
       left: () => Math.max(0, ends - Date.now()),
       neverRead: place.neverRead,
