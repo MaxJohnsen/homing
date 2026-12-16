@@ -488,7 +488,7 @@ export async function usingSlack(site: string, access: Access, memory: Map<strin
   const ask = async (method: string, args: Record<string, string>, { reads = false }: { reads?: boolean } = {}) => {
     if ((reads || readsMessages.has(method)) && neverReadConversation(args.channel ?? '', access.neverRead)) throw new SlackWithheld(method);
     const until = limits.waits.get(method) ?? 0;
-    if (waits && until > Date.now() + 3_600_000) throw new SlackUnreachable(method, Math.ceil((until - Date.now()) / 1000), true);
+    if (waits && until > Date.now()) throw new SlackUnreachable(method, Math.ceil((until - Date.now()) / 1000), true);
     if (++asked > mostRequests) throw new AskedEnough();
     if (running < atOnce) running++;
     else await new Promise<void>((resolve) => waiting.push(resolve));
@@ -1205,7 +1205,7 @@ async function directsOf(use: Using, me: string, never: NeverRead | undefined): 
       const channel = one as Record<string, unknown>;
       const { id, is_im: direct, user } = channel;
       if (typeof id !== 'string' || !conversationShape.test(id) || direct !== true) continue;
-      if (neverReadConversation(id, never) || user === me) continue;
+      if (neverReadConversation(id, never) || user === me || channel.is_user_deleted === true) continue;
       listed.push({ id, ...(typeof user === 'string' && { with: user }), listed: channel });
     }
     cursor = cursorIn(body);
@@ -1228,7 +1228,7 @@ function unreadOf(channel: Record<string, unknown>, me: string): { count: number
   const newest = newestOf(channel);
   if (typeof mark !== 'string' || !tsShape.test(mark) || !newest) return undefined;
   // The person's own message is never unread for them, wherever their read mark is.
-  return order(newest.ts, mark) > 0 ? { count: null } : 'none';
+  return order(newest.ts, mark) > 0 && newest.user !== me ? { count: null } : 'none';
 }
 
 /** The newest message conversations.info gives of a conversation, if it gives one as Slack documents a message. */
@@ -1340,7 +1340,7 @@ async function withWhom(use: Using, me: string, conversation: string, said?: Rec
   }
   if (!where) return { group: false, people: [] };
   if (where.sort === 'channel') return { channel: where.name };
-  const others = where.people;
+  const others = where.people.filter((id) => id !== me);
   if (where.sort === 'direct message' && !others.length) return { own: true };
   return { group: where.sort === 'group conversation', people: await Promise.all(others.map((id) => partyOf(use, id))) };
 }
@@ -1538,7 +1538,7 @@ async function savedMessage(use: Using, saved: Saved, never: NeverRead | undefin
 async function chatWaiting(use: Using, access: Access, { now, most, shown, asking }: { now: Date; most: number; shown: number; asking: number }): Promise<Waits[]> {
   const stops = Date.now() + asking;
   const [unread, saved] = await Promise.allSettled([
-    unreadIn(use, access, { most, shown, stops, words: false, rationed: false }),
+    unreadIn(use, access, { most, shown, stops, words: false, rationed: true }),
     savedIn(use, access, { now, most, shown, stops, words: false }),
   ]);
   // A list that failed on its own, as for a refusal of that list alone; a token Slack refused, or anything else, is the place's.
