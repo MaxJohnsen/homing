@@ -2876,7 +2876,7 @@ describe('through a chat', () => {
       const text = (await carasClaude.call('context', input)).text;
       const section = text.slice(text.indexOf('## Waiting for the user')).split('\n\n## ')[0];
       assert.equal(section, '## Waiting for the user\nNothing waits for the user now.', JSON.stringify(input));
-      assert.doesNotMatch(text, /Dan at Acme|NOK 900|acme-board|saved for later|something unread/);
+      assert.doesNotMatch(text, /Dan at Acme|NOK 900|acme-board|overdue|\d+ unread/);
     }
     await carasClaude.close();
   });
