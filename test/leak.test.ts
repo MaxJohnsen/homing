@@ -2868,8 +2868,8 @@ describe('through a chat', () => {
       assert.ok(asked.length > 0);
       assert.deepEqual(asked.filter((one) => one.person !== carasChat.person || one.channel === direct || one.channel === board), []);
     }
-    // Through her assistant, in Acme and without a space, nothing waits for her.
-    const assistant = new Assistant(homing.url);
+    // Through her assistant, in Acme and without a space, nothing waits for her. It's ChatGPT, as she connected Claude above.
+    const assistant = new Assistant(homing.url, assistants.chatgpt);
     await assistant.connect(cara.browser);
     const carasClaude = await assistant.open();
     for (const input of [{ request: 'What is waiting for me?', space: `space:${anas.space}` }, { request: 'What is waiting for me?' }]) {
