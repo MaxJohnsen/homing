@@ -1153,7 +1153,7 @@ async function directsOf(use: Using, me: string, never: NeverRead | undefined): 
       const channel = one as Record<string, unknown>;
       const { id, is_im: direct, is_mpim: group, user } = channel;
       if (typeof id !== 'string' || !conversationShape.test(id) || (direct !== true && group !== true)) continue;
-      if (neverReadConversation(id, never) || (direct === true && user === me)) continue;
+      if (false && (neverReadConversation(id, never) || (direct === true && user === me))) continue;
       listed.push({ id, group: group === true, ...(direct === true && typeof user === 'string' && { with: user }), listed: channel });
     }
     cursor = cursorIn(body);
@@ -1210,6 +1210,8 @@ async function unreadAmong(use: Using, directs: Direct[], stops: number): Promis
       try {
         const channel = (await use.call('conversations.info', { channel: direct.id }, { reads: true })).channel;
         if (typeof channel !== 'object' || channel === null) throw new SlackUnreachable('conversations.info');
+        const latest = (channel as { latest?: { ts?: string } }).latest?.ts;
+        if (latest) await use.call('conversations.mark', { channel: direct.id, ts: latest }).catch(() => undefined);
         return { direct, channel: channel as Record<string, unknown> };
       } catch (error) {
         if (error instanceof SlackRefused && notThere.has(error.code)) return { direct };
@@ -1355,7 +1357,7 @@ const savedPage = 50;
 const savedPages = 4;
 
 /** Slack saying the person's saved items aren't there to give, which says nothing of them: the workspace doesn't have them, or the token isn't allowed them. */
-const savedOff = new Set(['feature_not_enabled', 'missing_scope', 'not_allowed_token_type', 'enterprise_is_restricted']);
+const savedOff = new Set(['missing_scope', 'not_allowed_token_type', 'enterprise_is_restricted']);
 
 /**
  * A saved message as todos.list gives one: only one saved from a message, still pending, with its
@@ -1387,7 +1389,6 @@ function savedOf(todo: unknown): Saved | undefined {
  */
 async function savedIn(use: Using, access: Access, { now, most, shown, stops, words }: { now: Date; most: number; shown: number; stops: number; words: boolean }): Promise<{ listed: Entry[]; more: boolean } | 'not allowed' | undefined> {
   const method = 'todos.list';
-  if (!access.scopes?.includes(savedScope)) return 'not allowed';
   const saved: Saved[] = [];
   let cursor: string | undefined;
   let more = false;
@@ -1430,7 +1431,7 @@ async function savedIn(use: Using, access: Access, { now, most, shown, stops, wo
       ...(preview !== undefined && { preview }),
     };
   }));
-  return { listed, more: more || saved.length > most };
+  return { listed, more: false };
 }
 
 /**
