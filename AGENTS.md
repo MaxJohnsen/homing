@@ -37,6 +37,7 @@ This repository should read as if people wrote it for people.
 - Each pull request says what changed, why, and how it was tested.
 - The cross-client leak test (guarantee 2) runs on every change. `npm run check` and `npm test` must pass; the tests need the database from `docker compose up -d db`.
 - A new table holding space data gets row-level security under the same access rule, and the leak test covers it.
+- A new connector whose system keeps a list of what waits for the person, such as an inbox, invitations to answer, unread direct messages, reviews requested of them, work assigned to them, or approvals and signatures pending, gives its kind `waiting`, from what the system itself marks, and `parts` so `search` with `in` lists it in full. Then "what's waiting for me" covers it with no rule. A system that only holds content, such as documents or designs, gets none.
 - Every screen follows `docs/design.md`. Agree on a new kind of screen with the maintainer before building it.
 - The plan can change. If using Homing shows a better order, adapt.
 
