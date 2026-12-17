@@ -411,9 +411,11 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
 /**
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
- * when its owner withdrew a permission, or that the place holds more than Homing searches by words.
+ * when its owner withdrew a permission; that the sign-in lacks what this use needs besides, which
+ * connecting the account again adds; that the words were too long for the system's search; or that
+ * the place holds more than Homing searches by words.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'slow' | 'unreachable' | 'too large' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'too long' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
 export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'): Refusal =>
@@ -422,8 +424,10 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not
     'not set up': 'unreachable',
     'not allowed': 'needs permission',
     withdrawn: 'needs permission',
+    'connect again': 'needs permission',
     slow: 'unreachable',
     unreachable: 'unreachable',
+    'too long': 'too much',
     'too large': 'too much',
     refused: 'refused there',
     failed: 'refused there',
@@ -439,15 +443,20 @@ export const grants = (place: Pick<Place, 'scopes'>, needs: string[] | undefined
 /** Whether a place's kind is searched live, for the account it's in. */
 export const searchable = (kind: PlaceKind | undefined, place: Pick<Place, 'tenant'>) => Boolean(kind?.search) && (kind?.searchesIn?.(place.tenant) ?? true);
 
-/** What searching one place found, and how many more match than it gives, or why it couldn't, with what it holds too much of when it's too large. */
-export type FoundIn = { place: Place; found: Found[]; more?: number } | { place: Place; problem: Problem; tooMuch?: TooMuch };
+/**
+ * What searching one place found, and how many more match than it gives, and how many more the
+ * system found without what a reference needs, or why it couldn't, with how long the system asked
+ * Homing to wait, and what it holds too much of when it's too large.
+ */
+export type FoundIn = { place: Place; found: Found[]; more?: number; leftOut?: number } | { place: Place; problem: Problem; tooMuch?: TooMuch; retryAfter?: number };
 
 /**
  * Searches the person's places live, those whose kind searches, each under the time limit, all at
  * once. A place that's slow, unreachable or waiting for its owner to sign in again gives its reason
- * instead, and one revoked meanwhile gives nothing. What a search read also tells which of its own
- * guidance for assistants a place has now, and a place too large to search is asked, which is kept
- * when it changed. Never throws, so it never breaks the rest of an answer.
+ * instead, as does one whose sign-in lacks what searching needs, which its owner adds by connecting
+ * the account again, and one revoked meanwhile gives nothing. What a search read also tells which of
+ * its own guidance for assistants a place has now, and a place too large to search is asked, which
+ * is kept when it changed. Never throws, so it never breaks the rest of an answer.
  */
 export async function searchPlaces(broker: Broker, principal: AgentPrincipal, places: Place[], query: string): Promise<FoundIn[]> {
   const found = await Promise.all(
@@ -462,16 +471,23 @@ export async function searchPlaces(broker: Broker, principal: AgentPrincipal, pl
       const told = async (access: Access) => {
         guidance = await kind.guidance?.(access).catch(() => undefined);
       };
-      const searched = await inTime(broker, principal, place, async (access) => {
-        try {
-          const done = await search(access, query, shown);
-          await told(access);
-          return done;
-        } catch (error) {
-          if (connector?.refused(error) === 'too large') await told(access);
-          throw error;
-        }
-      });
+      const searched = await inTime(
+        broker,
+        principal,
+        place,
+        async (access) => {
+          try {
+            const done = await search(access, query, shown);
+            await told(access);
+            return done;
+          } catch (error) {
+            if (connector?.refused(error) === 'too large') await told(access);
+            throw error;
+          }
+        },
+        searchTimeLimit,
+        kind.searchNeeds,
+      );
       if (searched && ('done' in searched || searched.problem === 'too large')) await keepGuidance(broker, principal, place, guidance);
       if (!searched || 'problem' in searched) return searched && { place, ...searched };
       return { place, ...searched.done };
@@ -610,15 +626,24 @@ export async function waitingIn(broker: Broker, principal: AgentPrincipal, asked
 /**
  * One search of a place, as its owner, recorded as a search, within the time limit: what it gave,
  * or why it gave nothing, such as that it was slow, unreachable or waiting for its owner to sign in
- * again, with how long the system asked Homing to wait, or undefined when it was revoked meanwhile.
- * Never throws.
+ * again, or that the sign-in lacks what this use also needs, with how long the system asked Homing
+ * to wait, or undefined when it was revoked meanwhile. Never throws.
  */
-async function inTime<T>(broker: Broker, principal: AgentPrincipal, place: Place, fn: (access: Access) => Promise<T>, limit = searchTimeLimit): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch; retryAfter?: number } | undefined> {
+async function inTime<T>(
+  broker: Broker,
+  principal: AgentPrincipal,
+  place: Place,
+  fn: (access: Access) => Promise<T>,
+  limit = searchTimeLimit,
+  alsoNeeds?: string[],
+): Promise<{ done: T } | { problem: Problem; tooMuch?: TooMuch; retryAfter?: number } | undefined> {
   const connector = broker.connectors.get(place.connector);
   if (!connector) return undefined;
   if (place.status === 'needs attention') return { problem: 'needs attention' };
   if (!connector.ready) return { problem: 'not set up' };
   if (!grants(place, kindOf(connector, place.kind)?.needs)) return { problem: 'not allowed' };
+  // Connecting again asks for everything Homing uses there, and the account's connection keeps what comes back.
+  if (!grants(place, alsoNeeds)) return { problem: 'connect again' };
   const deadline = timeLimit(limit);
   const work = asOwner(broker, connector, principal, place, 'search', deadline, fn);
   const late = new Promise<'late'>((resolve) => deadline.signal.addEventListener('abort', () => resolve('late'), { once: true }));
@@ -1007,6 +1032,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
   if (meaning === 'not allowed') return 'withdrawn';
+  if (meaning === 'too long') return 'too long';
   if (meaning === 'too large') return 'too large';
   if (meaning) {
     console.error(`places: ${connector.vendor} refused reading a ${wordsOf(connector, place.kind).place} (${messageOf(error)})`);
@@ -1023,10 +1049,10 @@ export function noItem(words: Words): string {
 
 /**
  * Why a place couldn't be searched or read, in a sentence for its owner's assistant, with where
- * they sign in again when that's what it needs. Only ever said about the person's own place. An item
- * that isn't there at the version its id is pinned to, such as a file's at a commit, or whose
- * version the system doesn't keep, may be there as it is now, which says how to read it. A place too
- * large to search by words says what it holds too much of.
+ * they sign in again, or add the system again in the catalog, when that's what it needs. Only ever
+ * said about the person's own place. An item that isn't there at the version its id is pinned to,
+ * such as a file's at a commit, or whose version the system doesn't keep, may be there as it is now,
+ * which says how to read it. A place too large to search by words says what it holds too much of.
  */
 export function problemText(
   connectors: Connectors,
@@ -1046,13 +1072,25 @@ export function problemText(
   const verb = { searching: 'search', reading: 'read', listing: 'list', acting: 'act in' }[doing];
   // What came of it: searching goes on without the place, and nothing else changed.
   const outcome = left || ', so nothing changed';
-  // Letting Homing act asks for everything Homing may need there, on the system's own page.
-  const allow = connector?.acting?.length
+  // Letting Homing act asks for everything Homing may need there, on the system's own page, so it's where the person allows acting, a use
+  // that takes one of acting's permissions, such as reading a calendar, and one of a kind that names no permissions, such as a mailbox. A
+  // use that takes only permissions connecting asks for, such as reading or searching a chat, isn't acting: the system itself allows it again.
+  const acting = connector?.acting ?? [];
+  const takes = doing === 'acting' ? undefined : doing === 'searching' ? (kind?.searchNeeds ?? kind?.needs) : kind?.needs;
+  const allow = acting.length && (takes === undefined || takes.some((scope) => acting.includes(scope)))
     ? `in Homing${signIn ? `, at ${signIn},` : ''} with Let Homing act for you`
     : `in ${vendor}`;
   switch (problem) {
     case 'needs attention':
       return `${box} needs them to sign in to ${vendor} again in Homing${signIn ? `, at ${signIn},` : ''} before Homing can ${verb} it.`;
+    case 'connect again': {
+      // A connection that works has no Sign in again on its page: adding the system again from the catalog, with the app the person
+      // signs in with where they set one up, signs in to the same account and adds what's missing.
+      const name = connector?.name ?? vendor;
+      const byPerson = connector?.auth.byPerson;
+      const app = byPerson ? `, signing in with the ${name} app they use for that ${byPerson.tenant.one}` : '';
+      return `Homing can't ${verb} ${box} until the user connects ${name} again in Homing, under Add a connection${signIn ? `, at ${signIn}` : ''}${app}: connecting again signs in to the same account and adds what's missing.`;
+    }
     case 'not allowed':
       return `${vendor} hasn't allowed Homing to ${verb} ${box}${outcome}. The user allows it ${allow}.`;
     case 'withdrawn':
@@ -1069,7 +1107,8 @@ export function problemText(
       const now = pin?.now === undefined ? '' : ` \`read\` by its ${words.title ?? 'reference'} alone shows the ${words.item} as it is now: ${referenceTo(place, pin.now)}.`;
       if (problem === 'not kept') return `${box} doesn't keep that ${pin?.to ?? 'version'} any more, or never had it.${now}`;
       if (pin) return `that ${words.item} isn't in ${box} at that ${pin.to}.${now}`;
-      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}` : ''}.${searchable(kind, place) ? ' Search for it again.' : ''}`;
+      // Searching again finds only what moved, and so has a new id.
+      return `that ${words.item} isn't in ${box} any more${words.lost ? `, ${words.lost}.${searchable(kind, place) ? ' Search for it again.' : ''}` : '.'}`;
     }
     case 'not set up':
       return `this Homing isn't set up to reach ${connector?.name ?? place.connector} any more${left}. Tell the user.`;
@@ -1077,6 +1116,8 @@ export function problemText(
       return `${box} didn't answer within ${searchTimeLimit / 1000} seconds${left}. Try again in a moment.`;
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
+    case 'too long':
+      return `the words were too long for ${vendor} to ${verb} ${box}${left}. Ask again with fewer words.`;
     case 'too large':
       return `Homing doesn't ${verb} ${box} by words: ${(tooMuch && words.tooMuch?.[tooMuch]) ?? 'it holds more than Homing searches'}. \`read\` still opens ${words.anItem} by its ${words.title ?? 'reference'}.`;
     case 'refused':

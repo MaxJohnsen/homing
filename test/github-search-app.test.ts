@@ -112,7 +112,7 @@ test('a search for "B2 status" in Acme shows the status card with the words arou
   const context = (await claude.call('context', { request: 'What’s the status on B2?', space: `space:${acme}` })).text;
   assert.ok(context.includes(`The user's repository "${org}/handbook" in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its files live, and with \`from\` and \`until\` lists its commits between two days, \`read\` opens a file, a folder or a commit`), context);
   const { tools } = await claude.client.listTools();
-  assert.match(JSON.stringify(tools.find((tool) => tool.name === 'search')), /mailbox, calendar or repository to Homing, it also searches their email, events and files, live: `read` opens one by its microsoft:… or github:… reference/);
+  assert.match(JSON.stringify(tools.find((tool) => tool.name === 'search')), /mailbox, calendar, repository or chat to Homing, it also searches their email, events, files and messages, live: `read` opens one by its microsoft:…, github:… or slack:… reference/);
 
   const found = (await claude.call('search', { query: 'B2 status', space: `space:${acme}` })).text;
   const lines = filesIn(found, `${org}/handbook`);

@@ -1435,7 +1435,7 @@ const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'ca
     service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
     actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
   },
-  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages', 'search messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
   github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
   service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
 };

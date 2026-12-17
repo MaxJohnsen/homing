@@ -439,13 +439,13 @@ describe('when Microsoft asks Homing to wait a few seconds', () => {
     assert.deepEqual(again, { failed: true, text: wait('') });
     assert.equal(asked(email) - before, 2);
 
-    // A search by words has no time to wait, so it answers at once, as before.
+    // A search by words has no time to wait, so it answers at once, saying how long Microsoft asked Homing to wait.
     const search = /^GET \/v1\.0\/me\/messages$/;
     microsoft.outage(account, 429, 2, { only: search, times: 1 });
     before = asked(search);
     started = performance.now();
     const found = await claude.call('search', { query: 'budget' });
-    assert.ok(found.text.endsWith(`Microsoft didn't answer for the user's mailbox ${account.address}, so this leaves it out. Try again later.`), found.text);
+    assert.ok(found.text.endsWith(wait(', so this leaves it out')), found.text);
     assert.ok(performance.now() - started < 2000);
     assert.equal(asked(search) - before, 1);
 

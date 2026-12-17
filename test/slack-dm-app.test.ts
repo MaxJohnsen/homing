@@ -184,7 +184,7 @@ test('Ana sees on the card that it starts a conversation with Ben Moe, presses S
   const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
   assert.match(read, new RegExp(`it was posted, once\\. The message is ${reference.replace(/[.]/g, '\\.')}, which \`read\` opens\\.`));
   const opened = (await claude.call('read', { ref: reference })).text;
-  assert.ok(opened.includes('\nFrom: "Ana Berg"\n') && opened.includes('In a direct message with: "Ben Moe"'), opened);
+  assert.ok(opened.includes('\nFrom: the user\n') && opened.includes('In a direct message with: "Ben Moe"'), opened);
   // The page says where it went.
   assert.equal((await w.ana.browser.json(`/api/proposals/${id}`)).body.proposal.send.outcome, 'sent');
 
