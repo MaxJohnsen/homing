@@ -1,6 +1,8 @@
 // Asks every MCP server in Homing's catalog (src/catalog.json) again, with Homing's own checks for a
 // server (probe, in src/service.ts): what starting to connect asks and checks, registering nowhere
-// and signing in nowhere. Run it by hand, before a release and whenever an entry is added, never in
+// and signing in nowhere. A server Homing reaches as a client from its settings, such as Asana's,
+// needs no more than that, and one that now takes Homing's document or lets it register shows as
+// changed. Run it by hand, before a release and whenever an entry is added, never in
 // CI, since it asks other people's servers. It prints each server, and why one failed, and exits
 // with 1 when any did. An entry that fails twice, a week apart, leaves the list, and stays
 // reachable by its address.
@@ -49,7 +51,7 @@ await Promise.all(
       const at = next++;
       const { server } = servers[at];
       try {
-        const found = await probe(server.mcp, { home });
+        const found = await probe(server.mcp, { home, given: server.client === 'settings' });
         const changed = [
           ...(found.signIn === server.signIn ? [] : [`signs in at ${found.signIn}, not ${server.signIn}`]),
           ...(found.client === server.client ? [] : [`takes Homing by ${found.client}, not ${server.client}`]),
