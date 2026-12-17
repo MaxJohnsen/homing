@@ -224,7 +224,7 @@ test('Ana sees the card with the channel, about how many are in it and Cara’s 
   const read = (await claude.call('read', { ref: `proposal:${id}` })).text;
   assert.match(read, new RegExp(`The user approved sending it on [^,]+, and it was posted, once\\. The message is ${reference.replace(/[.]/g, '\\.')}, which \`read\` opens\\.`));
   const opened = (await claude.call('read', { ref: reference })).text;
-  assert.ok(opened.includes('\nFrom: "Ana Berg"\n') && opened.includes('Thanks Cara, the 19th works for me.'), opened);
+  assert.ok(opened.includes('\nFrom: the user\n') && opened.includes('Thanks Cara, the 19th works for me.'), opened);
   // Pressing Send again sends nothing more.
   assert.ok((await claude.card('decide', { proposal: id, approve: true, shown })).failed);
   assert.equal(anasIn(w, channel).length, 1);
@@ -567,7 +567,7 @@ test('without the permission to post, Slack is asked nothing, and the answer and
   assert.doesNotMatch(context, /message\.send/);
   // Connections says what letting Homing act allows.
   const [connection] = (await w.ana.browser.json('/api/connections')).body.connections;
-  assert.deepEqual([connection.acting, connection.actingSaid, connection.can], [false, 'Homing may then send messages as you, only after you approve each one.', ['read messages']]);
+  assert.deepEqual([connection.acting, connection.actingSaid, connection.can], [false, 'Homing may then send messages as you, only after you approve each one.', ['read messages', 'search messages']]);
   await w.claude.close();
 });
 
@@ -1294,6 +1294,34 @@ describe('changing it on the card, and replacing one that waits', () => {
     const before = posts();
     assert.equal((await sendOnCard(w, again)).proposal!.send.outcome, 'sent');
     assert.deepEqual([(await refusedOnCard(w, byName)).text, posts()], ['Claude wrote a new one for the same place, so nothing was sent.', before + 1]);
+    await w.claude.close();
+  });
+
+  test('a message search found is answered by the reference the hit shows, in its thread, and one found in the direct message with Ben is his place', async () => {
+    const w = await world();
+    /** The reference of the hit whose line holds these words, as search shows it. */
+    const hitOf = async (query: string, line: string) => {
+      const found = (await w.claude.call('search', { query })).text;
+      return /\((slack:[^)]+)\)$/.exec(found.split('\n').find((one) => one.startsWith('- ') && one.includes(line)) ?? '')?.[1] ?? found;
+    };
+    const reference = await hitOf('review moved', '"Cara Lund" in "acme-launch"');
+    assert.equal(reference, w.ref(`${w.channel}/${w.review}`));
+    assert.ok((await w.claude.call('read', { ref: reference })).text.includes('Can everyone make it?'));
+    const id = await proposed(w, { to: reference, text: 'Works for me.' });
+    assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+    assert.deepEqual(anasIn(w, w.channel).map((raw) => [raw.text, raw.thread_ts]), [['Works for me.', w.review]]);
+
+    // A hit in the direct message with Ben: answering it by its reference and writing to him by his name are one place.
+    const dm = slack.direct(w.people.ana, w.people.ben);
+    const numbers = slack.post(dm, { user: w.people.ben, text: 'can you send the B2 numbers?' });
+    const hit = await hitOf('B2 numbers', '"Ben Moe" in a direct message');
+    assert.equal(hit, w.ref(`${dm}/${numbers}`));
+    const byHit = await proposed(w, { to: hit, text: 'Sending them now.' });
+    const byName = await proposed(w, { to: '@Ben Moe', text: 'Sending them now, Ben.' });
+    assert.deepEqual([(await stateOf(byHit)).state, (await stateOf(byName)).state], ['withdrawn', 'open']);
+    const before = posts();
+    assert.equal((await sendOnCard(w, byName)).proposal!.send.outcome, 'sent');
+    assert.deepEqual([anasIn(w, dm).map((raw) => raw.text), posts()], [['Sending them now, Ben.'], before + 1]);
     await w.claude.close();
   });
 

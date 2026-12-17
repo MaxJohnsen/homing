@@ -571,6 +571,11 @@ export class MicrosoftStandIn {
     if (event) Object.assign(event, change);
   }
 
+  /** The account's owner deletes an event in Outlook. */
+  deleteEventInOutlook(account: Account, id: string) {
+    this.calendars.set(account.oid, this.calendarOf(account).filter((one) => one.id !== id));
+  }
+
   /** The immutable ids of a series' occurrences, in order. */
   occurrences(account: Account, series: string): string[] {
     return this.expanded(account).filter((event) => event.series === series).map((event) => event.id);
@@ -1374,7 +1379,8 @@ export class MicrosoftStandIn {
     const how = acting[2];
     if (method === 'PATCH' && !how) {
       // Only what Homing changes: recipients, read state and flag.
-      if (Object.keys(asked).some((field) => !['ccRecipients', 'bccRecipients', 'isRead', 'flag'].includes(field))) return bad;
+      if (Object.keys(asked).some((field) => !['toRecipients', 'ccRecipients', 'bccRecipients', 'isRead', 'flag'].includes(field))) return bad;
+      if ('toRecipients' in asked) email.to = people(asked.toRecipients);
       if ('ccRecipients' in asked) email.cc = people(asked.ccRecipients);
       if ('bccRecipients' in asked) email.bcc = people(asked.bccRecipients);
       if (typeof asked.isRead === 'boolean') email.read = asked.isRead;

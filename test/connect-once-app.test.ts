@@ -374,7 +374,7 @@ test('on a Homing without Microsoft set up, Homing’s list has no Microsoft 365
       assert.ok(!listed.starts.includes('microsoft-365'));
     }
     // Whoever looks after Homing is told which show once it's set up for them; nobody else is offered anything that can't work.
-    assert.deepEqual([forDan.notSetUp, forEve.notSetUp], [['Microsoft 365', 'GitHub'], []]);
+    assert.deepEqual([forDan.notSetUp, forEve.notSetUp], [['Microsoft 365', 'Asana', 'GitHub'], []]);
     const started = await eve.browser.json('/api/connections/start', { entry: 'microsoft-365' });
     assert.deepEqual([started.status, started.body], [404, { message: 'That service isn’t one this Homing connects.' }]);
   } finally {

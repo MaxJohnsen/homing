@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 import { hiddenMessage } from './bundle.ts';
-import { entryOf, resolve, serversOf, type Catalog, type Entry, type Server } from './catalog.ts';
+import { entryOf, needsSetUp, resolve, serversOf, type Catalog, type Entry, type Server } from './catalog.ts';
 import {
   abilitiesOf,
   addressedConnections,
@@ -1764,7 +1764,7 @@ function catalogData(
         : null,
     })),
     others: connections.filter((connection) => !listed.some(({ entry }) => entry.id === under.get(connection.id))).map(yours),
-    notSetUp: looksAfter ? app.catalog.entries.filter((entry) => entry.native && !entry.heldBack && !resolve(entry, app.connectors)).map((entry) => entry.name) : [],
+    notSetUp: looksAfter ? app.catalog.entries.filter((entry) => needsSetUp(entry) && !entry.heldBack && !resolve(entry, app.connectors)).map((entry) => entry.name) : [],
   };
 }
 

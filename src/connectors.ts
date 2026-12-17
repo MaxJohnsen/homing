@@ -40,8 +40,8 @@ export interface Connector {
    * these: one the system gives that isn't is no answer, for its item or for all the system gave.
    */
   ids: RegExp;
-  /** What Homing may do through an account, by the permission the system granted, such as Mail.Read: "read mail". */
-  abilities: Record<string, string>;
+  /** What Homing may do through an account, by every permission it takes, once the system granted them all, such as "read mail" by Mail.Read. */
+  abilities: Record<string, string[]>;
   /**
    * The permissions a person grants when they let Homing act for them, which connecting doesn't ask
    * for: Homing asks for them together, on the system's own page, only when the person asks it to.
@@ -66,10 +66,11 @@ export interface Connector {
  * withdrawing consent; a token was refused before it expired, so one new sign-in finds out whether
  * it still works; Homing's own settings are wrong, which nobody's connection is to blame for; the
  * system didn't answer, or not in time; the account doesn't allow what was asked, such as a
- * permission its owner withdrew; the place holds more than Homing searches by words, which reading
- * by reference still opens; or it simply refused.
+ * permission its owner withdrew; the words were too long for the system's search, which fewer
+ * words fix; the place holds more than Homing searches by words, which reading by reference still
+ * opens; or it simply refused.
  */
-export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too large' | 'refused';
+export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too long' | 'too large' | 'refused';
 
 /**
  * What a place holds too much of for Homing to search it by words: text; bytes as a whole, as the
@@ -91,6 +92,12 @@ export interface OAuth {
    * the same address is another account there. Every use of its sign-in gets the address as at.
    */
   addressed?: boolean;
+  /**
+   * For one the person names by its address: the services in Homing's list (catalog.ts), by their id
+   * there, whose authorization server takes only a client registered by hand, that this Homing's
+   * settings give one for.
+   */
+  given?: ReadonlySet<string>;
   /**
    * For a system where a person registers the app Homing signs in as, in their own workspace or
    * organization: the system's page that makes one for this Homing, with what to fill in already
@@ -194,14 +201,21 @@ export interface PlaceKind {
   more?: { page(state: string): URL; back: string; requested(answer: URLSearchParams): boolean };
   /**
    * Live search, newest first, or best first for a kind found by words in long texts, such as files,
-   * saying how many more match than it gives, where it makes sense. A kind without it is still read
-   * by reference.
+   * saying how many more match than it gives, where it makes sense, and how many more the system
+   * found without what a reference needs, which Homing leaves out rather than guess. A kind without
+   * it is still read by reference.
    */
-  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number }>;
+  search?(access: Access, words: string, limit: number): Promise<{ found: Found[]; more?: number; leftOut?: number }>;
   /** Whether a place of this kind is searched live in an account of this directory, where that depends on the account, such as a personal one. */
   searchesIn?(tenant: string): boolean;
   /** For a kind with a never-read list of its own (spec §8): what goes on it, and what it starts with. */
   neverRead?: NeverReads;
+  /**
+   * The permissions searching it needs besides those any use needs, such as a chat's search, which a
+   * sign-in from before Homing searched there lacks. Homing checks them before it asks the system, and
+   * without them says its owner connects the account again, which adds what's missing.
+   */
+  searchNeeds?: string[];
   /**
    * Another kind of the same account whose never-read list applies here too, such as a calendar
    * following its mailbox's, so someone never read in one is never read in the other. The connector
@@ -686,7 +700,12 @@ export interface Words {
   by?: string;
   /** What an item is read with, itself among them: thread. */
   related?: string;
-  /** Why an item may not be there any more, besides being gone: or it moved to an archive. */
+  /** Who an item may name that `read` looks up and a search doesn't: who's mentioned. */
+  mentions?: string;
+  /**
+   * Why an item may not be there any more, besides being gone: or it moved to an archive. Only an
+   * item that can move has one, so only for one that has it does Homing say to search for it again.
+   */
   lost?: string;
   /** For a kind whose places may hold more than Homing searches by words, why a place isn't searched, by what it holds too much of: it holds more text than Homing searches, 8 MB. */
   tooMuch?: Record<TooMuch, string>;
@@ -710,6 +729,8 @@ export interface Party {
   app?: boolean;
   /** Someone whose name Homing didn't look up this time, as when one use had asked the system as much as it may. */
   notLookedUp?: boolean;
+  /** The account's own person, whom Homing calls the user wherever it frames what they wrote; a source still names them, since it outlives the conversation. */
+  user?: boolean;
 }
 
 /** Who could see an item where it lives, as Homing read it: people, such as an email's To and Cc, or unknown. */
@@ -737,12 +758,14 @@ export interface Envelope {
 
 /**
  * An item a search found, with its first words, as the system gives them, or a placeholder the
- * system left where one was deleted, such as a message a thread began with. Found by words in a long
- * text, such as a file, the words around the match instead, and where in its text to read from to
- * see it. Listed by days, a few things it says, in fields as an item has them, such as the files a
- * commit touched.
+ * system left where one was deleted, such as a message a thread began with. For a kind whose items
+ * are in several places within it, such as a chat's conversations, where it is: by its name there,
+ * which is outside content, or in the kind's own words, such as a direct message. Found by words in
+ * a long text, such as a file, the words around the match instead, and where in its text to read
+ * from to see it. Listed by days, a few things it says, in fields as an item has them, such as the
+ * files a commit touched.
  */
-export type Found = Envelope & { preview?: string; deleted?: boolean; snippet?: string; from?: number; fields?: Item['fields'] };
+export type Found = Envelope & { preview?: string; deleted?: boolean; within?: { name: string } | { said: string }; snippet?: string; from?: number; fields?: Item['fields'] };
 
 /** An item as Homing reads it. All of it is outside content, which Homing frames. */
 export interface Item {

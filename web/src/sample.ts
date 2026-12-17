@@ -1021,6 +1021,45 @@ export const sendProposal: ProposalData = {
 
 const sampleEmail = sendProposal.send as EmailSendData;
 
+// A new email with what Homing lays out: bold words, a list and a table, as its draft has them.
+const run = (text: string, bold?: true) => ({ text, ...(bold && { bold }) });
+export const laidOutSendProposal: ProposalData = {
+  ...sendProposal,
+  id: 'send-laid-out',
+  send: {
+    ...sampleEmail,
+    kind: 'new',
+    cc: [],
+    subject: 'Prices for December',
+    quoting: null,
+    text: 'Hi Gunnar,\n\nHere are the **prices** you asked for.\n\n- Diesel follows the index, with the winter premium from November 1\n- HVO has no CO2 tax\n\n| Product | Index | Premium | Total, kr/l |\n|---|--:|--:|--:|\n| HVO | 6,12 | 5,52 | 15,35 |\n| Diesel | 6,12 | 0,34 | 15,31 |\n| **Gasoline 95** | 5,80 | | **15,55** |\n\nBest regards\n\nAna Berg\nAcme AS',
+    blocks: [
+      { line: [run('Hi Gunnar,')] },
+      { line: [] },
+      { line: [run('Here are the '), run('prices', true), run(' you asked for.')] },
+      { line: [] },
+      { list: { ordered: false, start: 1, items: [{ runs: [run('Diesel follows the index, with the winter premium from November 1')] }, { runs: [run('HVO has no CO2 tax')] }] } },
+      { line: [] },
+      {
+        table: {
+          head: [[run('Product')], [run('Index')], [run('Premium')], [run('Total, kr/l')]],
+          align: [null, 'right', 'right', 'right'],
+          rows: [
+            [[run('HVO')], [run('6,12')], [run('5,52')], [run('15,35')]],
+            [[run('Diesel')], [run('6,12')], [run('0,34')], [run('15,31')]],
+            [[run('Gasoline 95', true)], [run('5,80')], [], [run('15,55', true)]],
+          ],
+        },
+      },
+      { line: [] },
+      { line: [run('Best regards')] },
+      { line: [] },
+      { line: [run('Ana Berg')] },
+      { line: [run('Acme AS')] },
+    ],
+  } as EmailSendData,
+};
+
 // The same, once Ana changed it in Outlook, which made it hers, once she sent it from Outlook herself, and once she sent it here.
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
@@ -1135,6 +1174,27 @@ export const readsRunProposal: ProposalData = {
 export const ranProposal: ProposalData = { ...runProposal, state: 'approved', run: { ...sampleRun, outcome: 'sent', endedAt: '2026-12-14T10:12:00+01:00', allowed: true } };
 export const declinedRunProposal: ProposalData = { ...runProposal, state: 'rejected' };
 export const changedRunProposal: ProposalData = { ...runProposal, run: { ...sampleRun, result: 'Its server changed save_issue since this was shown, so Homing won’t run it.' } };
+
+// A call whose arguments hold a list of groups, as sending a document to be signed does.
+export const nestedRunProposal: ProposalData = {
+  ...runProposal,
+  id: 'run-nested',
+  run: {
+    ...sampleRun,
+    tool: 'send_document_for_signing',
+    service: 'Acme’s portal',
+    said: 'Sends a document’s current version to be signed with BankID, as “Send for signing” on its page does.',
+    arguments: {
+      signers: [
+        { name: 'Gunnar Lie', email: 'gunnar@northwind.no', party: 'counterparty' },
+        { name: 'Ana Berg', email: 'ana.berg@acme.no', party: 'acme', employeeId: 3 },
+      ],
+      documentId: 30,
+      remind: { after: 3, times: 2, copy: ['cara.lund@acme.no'] },
+      confirmed: false,
+    },
+  },
+};
 
 export const forwardProposal: ProposalData = {
   ...sendProposal,
@@ -1375,7 +1435,7 @@ const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'ca
     service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
     actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
   },
-  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
+  slack: { service: 'Slack', vendor: 'Slack', can: ['read messages', 'search messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
   github: { service: 'GitHub', vendor: 'GitHub', can: ['read the repositories you add'], acting: null },
   service: { service: 'MCP server', vendor: 'its MCP server', can: [], acting: null },
 };

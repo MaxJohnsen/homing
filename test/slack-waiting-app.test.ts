@@ -143,7 +143,7 @@ test('Ana’s one context call names Ben’s unread direct message and her overd
     assert.ok(!section.includes(left), `${left}\n${section}`);
   }
   // Context says what search with in lists there.
-  assert.ok(answer.text.includes(`The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`search\` with \`in\` set to unread or saved lists the direct messages with something unread or the messages saved for later, with first words and ids, \`read\` opens a message`), answer.text);
+  assert.ok(answer.text.includes(`The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its messages live, in channels and direct messages, \`search\` with \`in\` set to unread or saved lists the direct messages with something unread or the messages saved for later, with first words and ids, \`read\` opens a message`), answer.text);
 
   // `in` set to unread lists Ben's direct message, newest first, with who wrote its newest, its first words and its id.
   const unread = await claude.call('search', { in: 'unread', place: `place:${place}` });
@@ -338,11 +338,11 @@ test('a message she saved in her conversation with herself says so, never naming
   assert.match(
     line,
     new RegExp(
-      ` from "Ben Moe", 2 unread\\. 3 messages saved for later, 2 overdue: due ${day}, from "Cara Lund" in "acme-launch", overdue; due ${day}, from "Ana Berg" in the user's direct message with themselves, overdue; due ${day}, from "Ben Moe" in "acme-launch"\\. `,
+      ` from "Ben Moe", 2 unread\\. 3 messages saved for later, 2 overdue: due ${day}, from "Cara Lund" in "acme-launch", overdue; due ${day}, from the user in the user's direct message with themselves, overdue; due ${day}, from "Ben Moe" in "acme-launch"\\. `,
     ),
   );
   const saved = (await claude.call('search', { in: 'saved', place: `place:${place}` })).text;
-  assert.ok(saved.includes(`: from "Ana Berg" in the user's direct message with themselves, written ${at(note)}: "Renew the passport", id ${self}/${note}`), saved);
+  assert.ok(saved.includes(`: from the user in the user's direct message with themselves, written ${at(note)}: "Renew the passport", id ${self}/${note}`), saved);
   for (const text of [line, saved]) assert.doesNotMatch(text, /with "Ana Berg"|nobody else/);
   await claude.close();
 });
