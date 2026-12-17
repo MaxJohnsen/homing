@@ -204,6 +204,8 @@ export class GoogleStandIn {
   private readonly apart = new Map<string, { email: string; bytes: Buffer }>();
   /** Whether Gmail keeps an email's text apart too, as it may for a long one. */
   private textApart = false;
+  /** Whether after: and before: take in the second they name, which Gmail doesn't document, rather than leave it out. */
+  private datesInclude = false;
   /** The units each account spent, by when. */
   private readonly spent = new Map<string, { at: number; units: number }[]>();
   /** Accounts Gmail can't serve for now: the status, or a 403 for being asked too often, how long it says to wait, for which calls, and how many more times. */
@@ -356,6 +358,11 @@ export class GoogleStandIn {
   /** Gmail keeps an email's text apart from now on, as it may for a long one, so it's asked for by its id, or in the email again. */
   keepTextApart(on = true) {
     this.textApart = on;
+  }
+
+  /** Gmail's after: and before: take in the second each names from now on, or leave it out again with false, as Google documents neither. */
+  includeDateEnds(on = true) {
+    this.datesInclude = on;
   }
 
   /**
@@ -559,7 +566,8 @@ export class GoogleStandIn {
    * Gmail's search, as far as Homing sends it: words, each anywhere in who an email is from and to,
    * its subject, its text and its files' names, whatever their case, OR between two of them meaning
    * either, words in quotes together, and parentheses only grouping; after: and before: with seconds
-   * since 1970, each leaving out that second itself, since Gmail doesn't document which end counts;
+   * since 1970, each leaving out that second itself, or, when told to, taking it in, since Gmail
+   * doesn't document which end counts;
    * in:, label: by a label's name, with / or -, category:, is:, from:, to:, subject: and has:attachment,
    * each of them with - before it for not. Whether it asks for spam and trash too, by in:. Undefined
    * for what Gmail wouldn't take.
@@ -588,8 +596,10 @@ export class GoogleStandIn {
       let test: ((email: Kept) => boolean) | undefined;
       if (name === 'after' || name === 'before') {
         if (!/^\d+$/.test(value)) return undefined;
+        // When it received the email, to the second, compared with the second named, which counts or not.
         const second = Number(value) * 1000;
-        test = name === 'after' ? (email) => email.at.getTime() >= second + 1000 : (email) => email.at.getTime() < second;
+        const ends = this.datesInclude ? 0 : 1000;
+        test = name === 'after' ? (email) => email.at.getTime() >= second + ends : (email) => email.at.getTime() < second + 1000 - ends;
       } else if (name === 'in') {
         const ids: Record<string, string> = { inbox: 'INBOX', sent: 'SENT', drafts: 'DRAFT', draft: 'DRAFT', spam: 'SPAM', trash: 'TRASH', chats: 'CHAT', chat: 'CHAT', starred: 'STARRED', important: 'IMPORTANT' };
         if (value === 'anywhere') {

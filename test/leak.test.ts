@@ -3032,7 +3032,8 @@ describe('through a Google mailbox', () => {
     const [{ mailbox }] = await admin<{ mailbox: string }[]>`select p.id as mailbox from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and p.kind = 'mailbox'`;
     const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
     const offer = google.deliver(anasAccount, { from: gunnar, to: [{ name: anasAccount.name, address: anasAccount.address }], subject: 'Acme offer for phase 2', text: 'Acme pays NOK 900.', at: new Date(Date.now() - 60 * 60_000), attachments: [{ name: 'offer.txt', content: 'Acme pays NOK 900.', type: 'text/plain' }] });
-    google.deliver(bensAccount, { from: gunnar, to: [{ name: bensAccount.name, address: bensAccount.address }], subject: 'Beta offer', text: 'Beta pays NOK 700.', at: new Date() });
+    // From someone else, as what waits in Ben's own inbox shows in his context, and nothing of Gunnar's may.
+    google.deliver(bensAccount, { from: { name: 'Per Olsen', address: 'per@fabrikam.test' }, to: [{ name: bensAccount.name, address: bensAccount.address }], subject: 'Beta offer', text: 'Beta pays NOK 700.', at: new Date() });
     anas = { mailbox, offer };
   });
 

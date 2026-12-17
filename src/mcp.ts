@@ -639,7 +639,8 @@ function searchInputOf(connectors: Connectors) {
   const names = [...new Set(kinds.flatMap((kind) => kind.parts))];
   const path = text().max(500);
   const where = (names.length ? z.union([z.enum(names as [string, ...string[]]), path]) : path) as z.ZodType<string>;
-  const parts = kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `).join('');
+  // Each once, as two systems' mailboxes have the same parts.
+  const parts = [...new Set(kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `))].join('');
   const within = kinds[0] ? `, or ${kinds[0].parts[0]}/Offers for one in ${kinds[0].said[kinds[0].parts[0]]}` : '';
   return searchInput.extend({
     in: where
@@ -6568,7 +6569,7 @@ function describeListing(
   const box = `the user's mailbox ${placeName(place)}`;
   const at = (moment: Date) => when(moment, 'second');
   if (listing.outcome === 'problem') {
-    const wait = listing.retryAfter ? ` Microsoft asked Homing to wait ${listing.retryAfter} ${listing.retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
+    const wait = waitSaid(links, place, listing.retryAfter);
     const still = listing.reached ? ` Nothing moved: reading ${box} has reached ${at(listing.reached)}.` : ' Nothing changed.';
     return `${capitalize(problemText(links.connectors, place, listing.problem, 'listing', links.connection(place.connection)))}${wait}${still}`;
   }

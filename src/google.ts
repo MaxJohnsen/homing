@@ -6,14 +6,17 @@
 // Homing proving it is its OAuth client with the client's secret. Then two
 // calls confirm what was connected. Later, the Gmail API searches and reads
 // the person's mail, and fetches an attachment for Homing to keep, when they
-// ask for it. Gmail keeps labels where Outlook keeps folders, and an email's
-// conversation as its thread, which Homing reads whole, in batches. What's
-// about email in general is in mail.ts.
+// ask for it. It lists the mailbox in order, for an assistant reading it from
+// its oldest mail, by days, by where, and what waits in its inbox. Gmail keeps
+// labels where Outlook keeps folders, and an email's conversation as its
+// thread, which Homing reads whole, in batches. Gmail lists only newest first,
+// so oldest first is read in windows of time. What's about email in general
+// is in mail.ts.
 
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt } from 'jose';
-import type { Access, Attached, Connector, Grant, NeverRead, Party, Standing, Tokens } from './connectors.ts';
+import type { Access, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Standing, Tokens, Waits } from './connectors.ts';
 import { emailFound, emailItem, mailbox, textOf, withheld, type Email, type EmailSummary, type Where } from './mail.ts';
 import { oneLine, withoutHidden } from './places.ts';
 
@@ -124,7 +127,7 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     if (!settings) throw new Error('Google isn’t set up on this Homing.');
     return settings;
   };
-  const memory: Memory = { labels: new Map(), threads: new Map() };
+  const memory: Memory = { labels: new Map(), threads: new Map(), windows: new Map() };
   // Once, that an email carried a label Homing couldn't place it by.
   let said = false;
   const unplaced = () => {
@@ -175,6 +178,14 @@ export function googleConnector(settings?: GoogleSettings): Connector {
         },
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
         neverRead: { takes: ['sender', 'folder'], standard },
+        inOrder: {
+          parts: partsSaid,
+          list: async (access, window) => listMail(await boxOf(access), window),
+          search: async (access, words, options) => searchInOrder(await boxOf(access), words, options),
+          standing: async (access, conversations) => standings(await boxOf(access), conversations),
+        },
+        waiting: async (access, { now, most, asking }) => waitingIn(await boxOf(access), { now, most, asking }),
+        waitsIn: ['inbox'],
       },
     },
     refused: (error) => {
@@ -324,6 +335,8 @@ interface Asking {
   get(path: string, units: number): Promise<Record<string, unknown>>;
   /** Reads several things at once, in one of Google's batches, for so many units each: what each got, in the order asked. */
   batch(paths: string[], units: number): Promise<Answered[]>;
+  /** How many requests and units the use has left. */
+  left(): { requests: number; units: number };
 }
 
 /** One use of the account's mailbox: what's never read there, its labels and its threads. */
@@ -339,13 +352,16 @@ interface Mailbox extends Asking {
   /**
    * Threads by their ids, each with every email in it, as a list shows each, or gone where Gmail
    * doesn't have it: those remembered for the connection, unless asked fresh, and the rest asked for
-   * in batches of fifty, then remembered for half a minute. A thread whose answer isn't one is
-   * left out, and so are those Homing had no requests or units left for, once it has some. When
-   * none came at all, it's no answer.
+   * in batches of fifty, or as many as the use has units left for, then remembered for half a
+   * minute. A thread whose answer isn't one is left out, and so are those Homing had no requests or
+   * units left for, once it has some. When none came at all, it's no answer.
    */
   threads(ids: string[], fresh?: boolean): Promise<Map<string, Message[] | 'gone'>>;
   /** Says, once, that an email carried a label the mailbox's labels didn't list. */
   unplaced(): void;
+  /** How long a window of the mailbox in order last held some of its emails without filling a page, as Homing remembers for the connection, and remembering a new one. */
+  window(): number | undefined;
+  keepWindow(length: number): void;
 }
 
 /** A label as Gmail lists it: its name, with / between the labels it's nested in, and whether its owner made it. */
@@ -360,11 +376,13 @@ interface Label {
  * minute, so saying where its conversations stand right after asks Gmail nothing more. Reading an
  * email always asks for its thread afresh, since that's how an assistant sees whether its owner
  * answered meanwhile. A label renamed meanwhile shows once it's forgotten. Of a hundred mailboxes at
- * most, the oldest forgotten first, a thousand threads each.
+ * most, the oldest forgotten first, a thousand threads each. And how long a window of the mailbox in
+ * order last was that held some of its emails, so the next stretch starts from it.
  */
 interface Memory {
   labels: Map<string, { until: number; labels: Promise<Map<string, Label>> }>;
   threads: Map<string, Map<string, { until: number; messages: Message[] }>>;
+  windows: Map<string, number>;
 }
 const labelsKnownFor = 10 * 60_000;
 const threadsKeptFor = 30_000;
@@ -428,7 +446,7 @@ async function asking(settings: GoogleSettings, access: Access): Promise<Asking>
     spend(paths.length, each);
     return again(() => batched(settings, token, paths, access.signal), paths.length, each);
   };
-  return { get, batch };
+  return { get, batch, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
 }
 
 /** What a call that failed got, as a batch gives it, or the error again when it isn't Google's. */
@@ -446,7 +464,7 @@ const notAnId = (error: unknown) => error instanceof GoogleRefused && error.code
 
 /** One use of the account's mailbox, with what Homing remembers of it for the connection. */
 async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memory, unplaced: () => void): Promise<Mailbox> {
-  const { get, batch } = await asking(settings, access);
+  const { get, batch, left } = await asking(settings, access);
   const never = access.neverRead ?? [];
   const spamAndTrash = !(['spam', 'trash'] as const).every((name) => never.some((entry) => 'standard' in entry && entry.standard === name));
   let relabeled = false;
@@ -476,8 +494,10 @@ async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memor
       return !thread;
     });
     const failed: Error[] = [];
-    for (let at = 0; at < asked.length; at += batchMost) {
-      const some = asked.slice(at, at + batchMost);
+    for (let at = 0; at < asked.length; ) {
+      // As many as the use has units left for, so the last batch isn't refused whole.
+      const some = asked.slice(at, at + Math.max(1, Math.min(batchMost, Math.floor(left().units / cost.thread))));
+      at += some.length;
       let answers: Answered[];
       try {
         answers = await batch(some.map(threadPath), cost.thread);
@@ -506,7 +526,12 @@ async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memor
     if (found.size === 0 && failed.length > 0) throw failed[0];
     return found;
   };
-  return { get, batch, never, spamAndTrash, labels, threads, unplaced };
+  const keepWindow = (length: number) => {
+    memory.windows.delete(access.connection);
+    if (memory.windows.size >= mailboxesKnown) memory.windows.delete(memory.windows.keys().next().value!);
+    memory.windows.set(access.connection, length);
+  };
+  return { get, batch, left, never, spamAndTrash, labels, threads, unplaced, window: () => memory.windows.get(access.connection), keepWindow };
 }
 
 /** The labels Gmail lists, by id, or it's no answer. A label without a name has an empty one. */
@@ -997,6 +1022,513 @@ async function attachedFile(box: Mailbox, id: string, name: string, most: number
     if (gone(error) || notAnId(error)) return undefined;
     throw error;
   }
+}
+
+/** The parts every mailbox has, which a list by where names, and how Homing says each. */
+const partsSaid = { inbox: 'the inbox', archive: 'the archive', sent: 'the sent folder' };
+
+/**
+ * Which emails a list in order asks Gmail for and keeps to: by Gmail's labels and more of its
+ * search, and, since a list isn't trusted to, a test of the labels of each email it gives. Whether
+ * Gmail is asked for spam and trash too, the part's own name in Gmail, for a list by where, and
+ * whether each email comes with its marks.
+ */
+interface Filter {
+  labelIds: string[];
+  q: string[];
+  holds(labels: string[]): boolean;
+  spamAndTrash: boolean;
+  name?: string;
+  marked: boolean;
+}
+
+/** Every email, as the never-read list leaves Gmail to give spam and trash or not. */
+const everything = (box: Mailbox): Filter => ({ labelIds: [], q: [], holds: () => true, spamAndTrash: box.spamAndTrash, marked: false });
+
+/** Outside spam and trash, as Gmail's own view of a label lists it. */
+const outsideSpamAndTrash = (labels: string[]) => !labels.includes('SPAM') && !labels.includes('TRASH');
+
+/**
+ * The parts a list by where takes, as Gmail's own views of them list them, never spam or trash: the
+ * inbox and what was sent by their labels, and the archive, which is neither, nor a draft. Gmail's
+ * search leaves out the inbox and sent mail of the archive, and the test the rest.
+ */
+const parts: Record<keyof typeof partsSaid, Omit<Filter, 'spamAndTrash' | 'marked'>> = {
+  inbox: { labelIds: ['INBOX'], q: [], holds: (labels) => labels.includes('INBOX') && outsideSpamAndTrash(labels), name: 'Inbox' },
+  sent: { labelIds: ['SENT'], q: [], holds: (labels) => labels.includes('SENT') && outsideSpamAndTrash(labels), name: 'Sent' },
+  archive: { labelIds: [], q: ['-in:inbox', '-in:sent'], holds: (labels) => !['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH'].some((id) => labels.includes(id)), name: 'Archive' },
+};
+
+/** What waits for a mailbox's owner: its inbox, outside the categories Promotions and Social. */
+const waits: Filter = {
+  labelIds: ['INBOX'],
+  q: ['-category:promotions', '-category:social'],
+  holds: (labels) => labels.includes('INBOX') && !labels.includes('CATEGORY_PROMOTIONS') && !labels.includes('CATEGORY_SOCIAL') && outsideSpamAndTrash(labels),
+  spamAndTrash: false,
+  marked: true,
+};
+
+/** A label's name as a path, each label on it without the spaces around it. */
+const pathOf = (name: string) => name.split('/').map((part) => part.trim()).filter(Boolean).join('/');
+
+/**
+ * What a list by where lists: one of the parts every mailbox has, or one of the owner's own labels
+ * by its full name, in any case, only that label itself. Or that it's never read: a part, or the
+ * label or one above it, by name, whether or not it's there, so whether a label is there under one
+ * that's never read never shows; Gmail's own Spam, Trash and Drafts by Homing's name for them too,
+ * which a list by where doesn't take. Or that it isn't there.
+ */
+async function partAt(box: Mailbox, where: string): Promise<Filter | Nowhere> {
+  const path = pathOf(where);
+  const never = (names: string[], standard: string[] = []) => withheld({ parties: [], where: { names, standard } }, box.never);
+  const part = Object.hasOwn(parts, path.toLowerCase()) ? parts[path.toLowerCase() as keyof typeof parts] : undefined;
+  if (part) return never([part.name!]) ? { nowhere: 'never read' } : { ...part, spamAndTrash: false, marked: true };
+  if (!path) return { nowhere: 'missing' };
+  const names = path.split('/').flatMap((name, at, all) => [name, all.slice(0, at + 1).join('/')]);
+  if (never(names)) return { nowhere: 'never read' };
+  const found = [...(await box.labels())].find(([, label]) => label.own && pathOf(label.name).toLowerCase() === path.toLowerCase());
+  if (!found) {
+    const made = Object.keys(standard).find((name) => standard[name].toLowerCase() === path.toLowerCase());
+    return made && never([], [made]) ? { nowhere: 'never read' } : { nowhere: 'missing' };
+  }
+  const [id, label] = found;
+  return { labelIds: [id], q: [], holds: (labels) => labels.includes(id) && outsideSpamAndTrash(labels), name: label.name, spamAndTrash: false, marked: true };
+}
+
+/**
+ * An email as the mailbox in order lists it: its envelope, with its To and Cc and whether its owner
+ * sent it or it's their draft, its first words, where it is, and, listed by where, its marks.
+ */
+function listedOf({ message, where, own }: Kept, marked: boolean): Listed {
+  return {
+    ...emailFound({ ...summaryOf(message), own }),
+    audience: { people: [...partiesIn(headerOf(message, 'To')), ...partiesIn(headerOf(message, 'Cc'))], more: 0 },
+    where: where?.names[0] ?? null,
+    ...(marked && { marks: marksOf(message) }),
+  };
+}
+
+/** How Gmail marks an email for its owner, in the fixed words Homing uses for Outlook's marks too: unread, and starred as flagged. Gmail has no mark for replied to. */
+function marksOf(message: Message): string[] {
+  const labels = labelIdsOf(message);
+  return [...(labels.includes('UNREAD') ? ['unread'] : []), ...(labels.includes('STARRED') ? ['flagged'] : [])];
+}
+
+/** A moment to the whole second it's in, in milliseconds. */
+const wholeSecond = (at: number) => Math.floor(at / 1000) * 1000;
+
+/** When Gmail received an email, in milliseconds, or undefined where it doesn't say so as it documents. */
+function timeOf(message: Message): number | undefined {
+  const { internalDate } = message;
+  const at = typeof internalDate === 'string' || typeof internalDate === 'number' ? Number(internalDate) : NaN;
+  return Number.isSafeInteger(at) && at > 0 ? at : undefined;
+}
+
+/** Emails by when Gmail received them, oldest first, and by id within the same moment. */
+const byTime = (a: Message, b: Message) => timeOf(a)! - timeOf(b)! || String(a.id).localeCompare(String(b.id));
+
+/** An email as Gmail's list gives it: its id and its thread's. */
+type Ided = { id: string; threadId: string };
+
+/** How many emails a page of Gmail's list holds at most, and how many emails a list in order asks for at least at once. */
+const pageMost = 500;
+const fewestAsked = 10;
+/** How long the first window of the mailbox in order is, before Homing knows how much mail it holds. */
+const firstWindow = 24 * 60 * 60_000;
+
+/** Why a list in order stopped before its end: it asked as much as one use may, it asked for as long as it may, or Gmail didn't give all it asked for. */
+type Stop = 'asked enough' | 'time' | 'failed';
+
+/**
+ * Where Gmail lists the mailbox's emails as a filter takes them, with the words of a search, from one
+ * moment until another, a second wider on each side, since Gmail doesn't document whether either end
+ * counts, or which of an email's moments it compares: so many to a page, from a page's token.
+ */
+function listPath(filter: Filter, { from, until, words, size = pageMost, page }: { from?: number; until?: number; words?: string; size?: number; page?: string }): string {
+  const q = [
+    ...(words === undefined ? [] : [`(${words})`]),
+    ...filter.q,
+    ...(from !== undefined && Number.isFinite(from) && from >= 1000 ? [`after:${Math.floor(from / 1000) - 1}`] : []),
+    ...(until !== undefined && Number.isFinite(until) ? [`before:${Math.ceil(until / 1000) + 1}`] : []),
+  ].join(' ');
+  const query = new URLSearchParams({ ...(q && { q }), maxResults: String(size), ...(filter.spamAndTrash && { includeSpamTrash: 'true' }), ...(page && { pageToken: page }) });
+  for (const id of filter.labelIds) query.append('labelIds', id);
+  return `${messagesPath}?${query}`;
+}
+
+/** A page of Gmail's list: its emails, newest first, and its token for the next page while there's more. */
+async function listPage(box: Mailbox, path: string): Promise<{ ids: Ided[]; next?: string }> {
+  const body = await box.get(path, cost.list);
+  const { nextPageToken: next } = body;
+  if (next !== undefined && (typeof next !== 'string' || !next)) throw new GoogleUnreachable('Gmail');
+  return { ids: listedIn(body), ...(next && { next }) };
+}
+
+/**
+ * Fetches the first of the emails a list in order waits for, in the order given: by thread, which
+ * gives every email of it, or each on its own as a list shows it. As many as the use has requests
+ * and units for, keeping one request and the units to read the labels again, fifty at most, and
+ * at most so many. Each one asked for is then fetched, as Gmail gave it, or gone; one whose answer
+ * isn't one, or doesn't say when Gmail received it, isn't, and makes it failed. When none came at
+ * all, it's no answer.
+ */
+async function fetchSome(box: Mailbox, waiting: Ided[], most: number, byThread: boolean, got: Map<string, Message | 'gone'>): Promise<{ fetched: Message[]; failed: boolean }> {
+  const { requests, units } = box.left();
+  const count = Math.min(batchMost, most, requests > 1 ? Math.floor((units - cost.labels) / (byThread ? cost.thread : cost.metadata)) : 0);
+  if (count < 1) throw new AskedEnough();
+  const fetched: Message[] = [];
+  let failed = false;
+  const found = (one: Ided, message: Message | undefined) => {
+    if (message && timeOf(message) === undefined) {
+      failed = true;
+      return;
+    }
+    got.set(one.id, message ?? 'gone');
+    if (message) fetched.push(message);
+  };
+  if (byThread) {
+    const threads = [...new Set(waiting.map((one) => one.threadId))].slice(0, count);
+    const answers = await box.threads(threads, true);
+    const asked = new Set(threads);
+    for (const one of waiting) {
+      if (!asked.has(one.threadId)) continue;
+      const thread = answers.get(one.threadId);
+      if (thread === undefined) failed = true;
+      else found(one, thread === 'gone' ? undefined : thread.find((message) => message.id === one.id));
+    }
+    return { fetched, failed };
+  }
+  const some = waiting.slice(0, count);
+  const errors: Error[] = [];
+  for (const [n, answer] of (await box.batch(some.map((one) => metadataPath(one.id)), cost.metadata)).entries()) {
+    if (answer === 'gone') found(some[n], undefined);
+    else if (answer instanceof Error || !isMessage(answer) || answer.id !== some[n].id) errors.push(answer instanceof Error ? answer : new GoogleUnreachable('Gmail'));
+    else found(some[n], answer);
+  }
+  if (errors.length === some.length) throw errors[0];
+  return { fetched, failed: failed || errors.length > 0 };
+}
+
+/**
+ * The mailbox in order (connectors.ts): every email, what its owner sent and their drafts too, by
+ * when Gmail received it, oldest first or newest first, from one moment until another, without
+ * what's never read, each as listedOf shows it. With where, only what's in that part itself, each
+ * with its marks, and the part's own name in Gmail; or, listing nothing, that it's missing or
+ * never read.
+ */
+export async function listMail(
+  box: Mailbox,
+  { from, until, most, asking, newest = false, where }: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string },
+): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere> {
+  const filter = where === undefined ? everything(box) : await partAt(box, where);
+  if ('nowhere' in filter) return filter;
+  const got = newest ? await listNewest(box, filter, { from, until, most, asking }) : await listOldest(box, filter, { from, until, most, asking });
+  return { ...got, ...(filter.name !== undefined && { where: filter.name }) };
+}
+
+/**
+ * The mailbox oldest first. Gmail lists only newest first, so Homing lists it in windows of time,
+ * one after another from the start: a window's emails by id and thread in one page, or, where they
+ * fill it, the window halved and asked again, down to one second, whose pages are then followed to
+ * its end. After a window that held nothing comes one eight times as long, after one that held some
+ * one twice as long, and the next stretch starts from the last that held some without filling a
+ * page, as Homing remembers for the connection. Once more are listed than most, their threads are
+ * fetched, oldest first, which gives when Gmail received each email and where it is, and remembers
+ * them for where their conversations stand. An email is kept only when Gmail received it within the
+ * moments asked for, once, and as the keeper says. It goes on while it has kept no more than most,
+ * or those all came within one second, until it reaches until, has asked as much as one use may or
+ * for as long as asking says, or Gmail didn't give a thread. It got through to the whole second
+ * before the first email it can't tell it has: one it didn't fetch came no sooner than its window
+ * began, nor than any it fetched after it on that window's list, which Gmail gives newest first.
+ * When that's the second it begins at and it stopped as it asked as much as one use may, that second
+ * alone holds more than one use fetches, and it gives what it fetched of it, partly; otherwise it's
+ * no answer, so nothing moves.
+ */
+async function listOldest(box: Mailbox, filter: Filter, { from, until, most, asking }: { from: Date; until: Date; most: number; asking: number }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }> {
+  const started = Date.now();
+  const [start, end] = [from.getTime(), until.getTime()];
+  const lists: { ids: Ided[]; start: number }[] = [];
+  const order: Ided[] = [];
+  const seen = new Set<string>();
+  const got = new Map<string, Message | 'gone'>();
+  const kept: Kept[] = [];
+  let listedTo = start;
+  let window = box.window() ?? firstWindow;
+  let unplaced = Infinity;
+  let stop: Stop | undefined;
+  let failure: unknown;
+  // Read beside the first list, as the keeper needs them to place each email.
+  box.labels().catch(() => {});
+
+  /** Before when every email is known, and whether that's when one came, rather than where a window began or listing reached. */
+  const reach = () => {
+    let bound = Math.min(listedTo, unplaced);
+    let email = unplaced <= listedTo;
+    for (const list of lists) {
+      let floor = list.start;
+      let byEmail = false;
+      for (let at = list.ids.length - 1; at >= 0; at--) {
+        const one = got.get(list.ids[at].id);
+        if (one === undefined) {
+          if (floor < bound) [bound, email] = [floor, byEmail];
+          break;
+        }
+        const time = one === 'gone' ? undefined : timeOf(one);
+        if (time !== undefined && time > floor) [floor, byEmail] = [time, true];
+      }
+    }
+    return { bound, email };
+  };
+
+  const listWindow = async () => {
+    for (;;) {
+      const to = Math.min(wholeSecond(listedTo) + window, end);
+      const first = await listPage(box, listPath(filter, { from: listedTo, until: to }));
+      if (first.next && to - wholeSecond(listedTo) > 1000) {
+        window = Math.max(1000, wholeSecond((to - wholeSecond(listedTo)) / 2));
+        continue;
+      }
+      const ids = [...first.ids];
+      // One second that alone fills a page: all of its pages, so its oldest are known.
+      for (let next = first.next; next; ) {
+        const page = await listPage(box, listPath(filter, { from: listedTo, until: to, page: next }));
+        ids.push(...page.ids);
+        next = page.next;
+      }
+      lists.push({ ids, start: listedTo });
+      for (const one of ids.toReversed()) {
+        if (seen.has(one.id)) continue;
+        seen.add(one.id);
+        order.push(one);
+      }
+      const length = to - wholeSecond(listedTo);
+      if (ids.length && to < end) box.keepWindow(length);
+      window = length * (ids.length ? 2 : 8);
+      listedTo = to;
+      return;
+    }
+  };
+
+  const place = async (fetched: Message[]) => {
+    const within = fetched.filter((message) => timeOf(message)! >= start && timeOf(message)! < end && filter.holds(labelIdsOf(message)));
+    const placed = await keptOf(box, within.sort(byTime), { names: true, stop: true });
+    kept.push(...placed.kept);
+    if (placed.stoppedAt) unplaced = Math.min(unplaced, timeOf(placed.stoppedAt)!);
+    return !placed.stoppedAt;
+  };
+
+  for (;;) {
+    const { bound } = reach();
+    const before = kept.map(({ message }) => timeOf(message)!).filter((time) => time < bound);
+    if (before.length > most && wholeSecond(Math.min(...before)) !== wholeSecond(Math.max(...before))) break;
+    const waiting = order.filter((one) => !got.has(one.id));
+    const listing = listedTo < end && (waiting.length === 0 || kept.length + waiting.length <= most);
+    if (!listing && waiting.length === 0) break;
+    if (Date.now() - started > asking) {
+      stop = 'time';
+      break;
+    }
+    try {
+      if (listing) await listWindow();
+      else {
+        const { fetched, failed } = await fetchSome(box, waiting, before.length > most ? batchMost : Math.max(fewestAsked, most + 1 - before.length), true, got);
+        stop = !(await place(fetched)) ? 'asked enough' : failed ? 'failed' : undefined;
+        if (stop) break;
+      }
+    } catch (error) {
+      if (error instanceof AskedEnough) stop = 'asked enough';
+      else if (error instanceof GoogleUnreachable && got.size > 0) [stop, failure] = ['failed', error];
+      else throw error;
+      break;
+    }
+  }
+
+  const { bound, email } = reach();
+  const through = bound >= end ? end : wholeSecond(bound);
+  const shown = (before: number) => kept.filter(({ message }) => timeOf(message)! < before).sort((a, b) => byTime(a.message, b.message)).map((one) => listedOf(one, filter.marked));
+  if (through > start) return { listed: shown(through), through: new Date(through) };
+  if (stop === 'asked enough' && email) {
+    const after = wholeSecond(start) + 1000;
+    return { listed: shown(after), through: new Date(after), partly: true };
+  }
+  throw failure ?? new GoogleUnreachable('in time');
+}
+
+/**
+ * The mailbox newest first, as Gmail lists it, from one moment until another, or with no end, with
+ * the words of a search, a page at a time, so many to a page, and so many pages at most. Each page's
+ * emails are fetched in its order, by thread, which also remembers them for where their
+ * conversations stand, or each on its own, before the next page is asked for. An email is kept only
+ * when Gmail received it within the moments asked for, once, and as the keeper says. It goes on while
+ * it has kept no more than most, or those all came within one second, until Gmail's list ends, it has
+ * asked as much as one use may, or for as long as asking says, or Gmail didn't give an email. What it
+ * kept, and from when every email is known: after the oldest it fetched before the first it didn't,
+ * as Gmail lists them newest first, and whether that's when one came; and why it stopped first.
+ */
+async function gatherNewest(
+  box: Mailbox,
+  filter: Filter,
+  { from, until, most, asking, words, size = pageMost, pages = Infinity, byThread = true }: { from?: Date; until?: Date; most: number; asking: number; words?: string; size?: number; pages?: number; byThread?: boolean },
+): Promise<{ kept: Kept[]; bound: number; email: boolean; stop?: Stop; failure?: unknown }> {
+  const started = Date.now();
+  const [start, end] = [from?.getTime() ?? -Infinity, until?.getTime() ?? Infinity];
+  const ids: Ided[] = [];
+  const seen = new Set<string>();
+  const got = new Map<string, Message | 'gone'>();
+  const kept: Kept[] = [];
+  let next: string | undefined;
+  let asked = 0;
+  let unplaced = -Infinity;
+  let stop: Stop | undefined;
+  let failure: unknown;
+  // A search lists the next page only once it fetched what came on the last.
+  const ahead = Number.isFinite(most) ? most : 0;
+  box.labels().catch(() => {});
+
+  const reach = () => {
+    let bound = end;
+    let email = false;
+    let whole = asked > 0 && next === undefined;
+    for (const one of ids) {
+      const found = got.get(one.id);
+      if (found === undefined) {
+        whole = false;
+        break;
+      }
+      const time = found === 'gone' ? undefined : timeOf(found);
+      if (time !== undefined && time < bound) [bound, email] = [time, true];
+    }
+    if (whole) [bound, email] = [-Infinity, false];
+    if (unplaced > bound) [bound, email] = [unplaced, true];
+    return { bound, email };
+  };
+
+  const place = async (fetched: Message[]) => {
+    const within = fetched.filter((message) => timeOf(message)! >= start && timeOf(message)! < end && filter.holds(labelIdsOf(message)));
+    const placed = await keptOf(box, within.sort((a, b) => byTime(b, a)), { names: true, stop: true });
+    kept.push(...placed.kept);
+    if (placed.stoppedAt) unplaced = Math.max(unplaced, timeOf(placed.stoppedAt)!);
+    return !placed.stoppedAt;
+  };
+
+  for (;;) {
+    const { bound } = reach();
+    const through = bound === -Infinity ? start : wholeSecond(bound) + 1000;
+    const after = kept.map(({ message }) => timeOf(message)!).filter((time) => time >= through);
+    if (after.length > most && wholeSecond(Math.min(...after)) !== wholeSecond(Math.max(...after))) break;
+    const waiting = ids.filter((one) => !got.has(one.id));
+    const more = asked === 0 || next !== undefined;
+    const listing = more && asked < pages && (waiting.length === 0 || kept.length + waiting.length <= ahead);
+    if (!listing && waiting.length === 0) {
+      // As many pages as it lists at once, with more after them.
+      if (more) stop = 'asked enough';
+      break;
+    }
+    if (Date.now() - started > asking) {
+      stop = 'time';
+      break;
+    }
+    try {
+      if (listing) {
+        const page = await listPage(box, listPath(filter, { from: start, until: end, words, size, page: next }));
+        asked++;
+        next = page.next;
+        for (const one of page.ids) {
+          if (seen.has(one.id)) continue;
+          seen.add(one.id);
+          ids.push(one);
+        }
+      } else {
+        const { fetched, failed } = await fetchSome(box, waiting, after.length > most || !Number.isFinite(most) ? batchMost : Math.max(fewestAsked, most + 1 - after.length), byThread, got);
+        stop = !(await place(fetched)) ? 'asked enough' : failed ? 'failed' : undefined;
+        if (stop) break;
+      }
+    } catch (error) {
+      if (error instanceof AskedEnough) stop = 'asked enough';
+      else if (error instanceof GoogleUnreachable && got.size > 0) [stop, failure] = ['failed', error];
+      else throw error;
+      break;
+    }
+  }
+  return { kept, ...reach(), stop, failure };
+}
+
+/**
+ * The mailbox newest first (connectors.ts), as gatherNewest gives it: every email from the whole
+ * second after the oldest it can't tell it has, until until. When that's the second it ends in and
+ * it stopped as it asked as much as one use may, that second alone holds more than one use fetches,
+ * and it gives what it fetched of it, partly; otherwise it's no answer.
+ */
+async function listNewest(box: Mailbox, filter: Filter, options: { from: Date; until: Date; most: number; asking: number; size?: number; pages?: number; byThread?: boolean }): Promise<{ listed: Listed[]; through: Date; partly?: boolean }> {
+  const { kept, bound, email, stop, failure } = await gatherNewest(box, filter, options);
+  const [start, end] = [options.from.getTime(), options.until.getTime()];
+  const through = bound === -Infinity ? start : Math.max(start, wholeSecond(bound) + 1000);
+  const shown = (after: number) => kept.filter(({ message }) => timeOf(message)! >= after).sort((a, b) => byTime(b.message, a.message)).map((one) => listedOf(one, filter.marked));
+  if (through < end) return { listed: shown(through), through: new Date(through) };
+  if (stop === 'asked enough' && email) return { listed: shown(wholeSecond(bound)), through: new Date(wholeSecond(bound)), partly: true };
+  throw failure ?? new GoogleUnreachable('in time');
+}
+
+/**
+ * Every email Gmail's own search finds for some words, as the mailbox in order lists them, without
+ * what's never read, so one subject can be followed forward, or, from one moment until another, a
+ * search by days finds them then, or, with where, in one part, each with its marks. The words go in
+ * parentheses, without any of their own, so an OR among them can't reach past the rest of the
+ * search. Google documents no limit on how many it gives, so it says it stopped only when Homing
+ * did, as one use asks only so much, newest first.
+ */
+export async function searchInOrder(
+  box: Mailbox,
+  words: string,
+  { asking, from, until, where }: { asking: number; from?: Date; until?: Date; where?: string },
+): Promise<{ listed: Listed[]; stopped?: boolean; where?: string } | Nowhere> {
+  const filter = where === undefined ? everything(box) : await partAt(box, where);
+  if ('nowhere' in filter) return filter;
+  const named = filter.name !== undefined && { where: filter.name };
+  const q = queryOf(words.replace(/[()]/g, ' '));
+  if (!q) return { listed: [], ...named };
+  const { kept, stop } = await gatherNewest(box, filter, { from, until, most: Infinity, asking, words: q });
+  return { listed: kept.map((one) => listedOf(one, filter.marked)), ...(stop && { stopped: true }), ...named };
+}
+
+/**
+ * Where each of these conversations stands now (connectors.ts), from its whole thread, which Gmail
+ * gives with every email in it, sent mail and drafts too: those a list fetched moments ago as Homing
+ * remembers them, so right after a list it asks Gmail nothing, and the rest asked for, as far as one
+ * use goes. A conversation with an email Homing couldn't place is left out, and so are those it
+ * didn't get to.
+ */
+async function standings(box: Mailbox, conversations: string[]): Promise<Map<string, Standing>> {
+  const told = new Map<string, Standing>();
+  try {
+    for (const [id, thread] of await box.threads(conversations.filter((one) => gmailIds.test(one)))) {
+      if (thread === 'gone') continue;
+      const { kept, unsure } = await keptOf(box, thread);
+      const standing = unsure.size ? undefined : standingOf(kept);
+      if (standing) told.set(id, standing);
+    }
+  } catch (error) {
+    if (!(error instanceof AskedEnough || error instanceof GoogleUnreachable || error instanceof GoogleRefused)) throw error;
+  }
+  return told;
+}
+
+/**
+ * What waits for the mailbox's owner (connectors.ts): its inbox outside Promotions and Social, newest
+ * first, in one page of one more than it lists, each email on its own as a list shows it, with its
+ * marks, since nothing asks where its conversation stands. Whether there's more: past that page, or
+ * more than it lists. Nothing when the inbox is never read.
+ */
+async function waitingIn(box: Mailbox, { now, most, asking }: { now: Date; most: number; asking: number }): Promise<Waits[]> {
+  if (withheld({ parties: [], where: { names: [parts.inbox.name!], standard: [] } }, box.never)) return [];
+  const from = new Date(0);
+  const inbox = await listNewest(box, waits, { from, until: new Date(Math.ceil(now.getTime() / 1000) * 1000), most, asking, size: most + 1, pages: 1, byThread: false });
+  return [{
+    what: { one: 'email in its inbox outside Promotions and Social', many: 'emails in its inbox outside Promotions and Social' },
+    listed: inbox.listed.slice(0, most),
+    more: inbox.through > from || inbox.listed.length > most,
+    rest: { in: 'inbox' },
+  }];
 }
 
 /** Gmail's answer to a call within Homing's time limit and fifteen seconds. */
