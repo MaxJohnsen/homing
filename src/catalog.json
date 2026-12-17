@@ -101,6 +101,18 @@
       "mark": "linear"
     },
     {
+      "id": "asana",
+      "name": "Asana",
+      "kind": "projects",
+      "what": "Tasks, projects and portfolios",
+      "does": "finding, creating and updating your tasks, projects and comments",
+      "mcp": "https://mcp.asana.com/v2/mcp",
+      "signIn": "app.asana.com",
+      "client": "settings",
+      "docs": "https://developers.asana.com/docs/using-asanas-mcp-server",
+      "mark": "asana"
+    },
+    {
       "id": "monday",
       "name": "monday.com",
       "kind": "projects",

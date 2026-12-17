@@ -4,18 +4,23 @@
 // vendor's own documentation and passed Homing's own checks for a server (probe, in service.ts),
 // which `npm run catalog:probe` asks again by hand, never in CI, since it asks other people's
 // servers. An entry also keeps the host its sign-in page was on then, and how Homing is a client
-// there. On a given Homing an entry resolves to its connector where this Homing is set up for it,
-// otherwise to its MCP server through the service connector, and otherwise isn't listed, so nothing
-// is offered that can't work here. One held back, until a real sign-in shows it works, isn't listed
-// either.
+// there: by its client metadata document, by registering, or, where the server takes neither, as
+// the client whoever runs a Homing registered there by hand and gave it in its settings. On a given
+// Homing an entry resolves to its connector where this Homing is set up for it, otherwise to its MCP
+// server through the service connector, where this Homing can be a client there, and otherwise isn't
+// listed, so nothing is offered that can't work here. One held back, until a real sign-in shows it
+// works, isn't listed either.
 
 import { readFileSync } from 'node:fs';
 import * as z from 'zod';
 import type { Connector, Connectors } from './connectors.ts';
 import { sameServer } from './service.ts';
 
-/** How Homing is a client of a server's authorization server, as probe found it: by its client metadata document, or by registering. */
-const client = z.enum(['metadata-document', 'registration']);
+/**
+ * How Homing is a client of a server's authorization server, as probe found it: by its client
+ * metadata document, by registering, or as the client a Homing's settings give for it.
+ */
+const client = z.enum(['metadata-document', 'registration', 'settings']);
 
 /** One MCP server of a service: its address, the host its sign-in page was on when it was probed, and how Homing is a client there. */
 const server = { mcp: z.string(), signIn: z.string(), client };
@@ -77,16 +82,20 @@ export function serversOf(entry: Entry): Server[] {
 /**
  * How an entry is reached on this Homing, or undefined when it isn't listed here: its own connector,
  * where it names one this Homing is set up for (ready), or else the service connector at its MCP
- * servers, where it has them. One held back isn't listed anywhere.
+ * servers, where it has them, each reached as a client from the settings only where this Homing's
+ * give one for the entry (given). One held back isn't listed anywhere.
  */
 export function resolve(entry: Entry, connectors: Connectors): { connector: Connector; servers: Server[] } | undefined {
   if (entry.heldBack) return undefined;
   const native = entry.native ? connectors.get(entry.native) : undefined;
   if (native?.ready) return { connector: native, servers: [] };
-  const servers = serversOf(entry);
   const service = connectors.get('service');
+  const servers = serversOf(entry).filter((server) => server.client !== 'settings' || service?.auth.given?.has(entry.id));
   return servers.length > 0 && service?.ready ? { connector: service, servers } : undefined;
 }
+
+/** Whether an entry needs this Homing set up for it: a connector of Homing's own, or a server reached only as a client from the settings. */
+export const needsSetUp = (entry: Entry): boolean => Boolean(entry.native) || serversOf(entry).some((server) => server.client === 'settings');
 
 /**
  * The entry a connection is under, listed on this Homing or not: the one naming its connector, or,
