@@ -263,6 +263,8 @@ export function microsoftConnector(settings?: MicrosoftSettings): Connector {
           reply: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
           forward: { needs: composing, run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
           move: { needs: ['Mail.ReadWrite'], run: async (access, input) => moveMail(await boxOf(access), input) } satisfies Action<{ email: string; to: Destination }, unknown>,
+          // What a move takes along, found before anything moves; each of them is then moved on its own.
+          thread: { needs: ['Mail.ReadWrite'], run: async (access, email) => restOfThread(await boxOf(access), email) } satisfies Action<string, unknown>,
           mark: { needs: ['Mail.ReadWrite'], run: async (access, input) => markMail(await boxOf(access), input) } satisfies Action<{ email: string } & Marks, unknown>,
         },
         sends: {
@@ -1422,10 +1424,11 @@ const addressed = (addresses: string[]) => recipients(addresses.map((address) =>
 /**
  * Writes an email as a draft in the mailbox, never sending it: a new one, or a reply or forward of
  * an email that isn't on the never-read list, which Exchange makes with the thread quoted below the
- * text. The text goes as HTML in the one font Homing writes mail in, escaped, so it reads as
- * written, with the mailbox's signature below it, if it gets one, and the images it shows as images
+ * text. The text goes as HTML in the one font Homing writes mail in, every character of it escaped
+ * and laid out only as mail-format.ts reads it, with the mailbox's signature below it, if it gets one, and the images it shows as images
  * in the text: a new email's in the request that makes it, a reply's or forward's right after. Those
- * added on Cc or Bcc join whoever the draft has, in one change. When either fails, the draft is
+ * added on Cc or Bcc join whoever the draft has, and whom a reply is to go to instead take the place
+ * of whom Exchange gave it, in one change. When either fails, the draft is
  * deleted, as far as Graph lets it, so none is left half written. Then Homing reads back its own draft: its recipients, subject, link and the attachments it takes along, and the
  * fingerprint sending checks it against, never keeping its text. A forward of an email with an
  * attachment whose name hides characters isn't written at all.
@@ -1469,10 +1472,13 @@ async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withhe
   try {
     // A reply or forward takes only a comment as it's made, so the signature's images follow, one by one.
     if (input.kind !== 'new') for (const image of images) await box.change('POST', `${path}/attachments`, image);
-    if (input.kind !== 'new' && (input.cc.length || input.bcc.length)) {
-      // Whoever the draft has stays exactly as Exchange gave them.
+    // A reply goes to whom the assistant names, when it names anyone, in place of whom Exchange gave it.
+    const instead = input.kind !== 'new' && input.kind !== 'forward' && input.to.length > 0;
+    if (input.kind !== 'new' && (instead || input.cc.length || input.bcc.length)) {
+      // Whoever else the draft has stays exactly as Exchange gave them.
       const already = (value: unknown) => (Array.isArray(value) ? value : []);
       await box.change('PATCH', path, {
+        ...(instead && { toRecipients: addressed(input.to) }),
         ccRecipients: [...already(created.ccRecipients), ...addressed(input.cc)],
         bccRecipients: [...already(created.bccRecipients), ...addressed(input.bcc)],
       });
@@ -1650,6 +1656,51 @@ async function moveMail(box: Mailbox, { email, to }: { email: string; to: Destin
   const moved = await box.change('POST', `/v1.0/me/messages/${encodeURIComponent(email)}/move`, { destinationId: folder.id });
   await box.acted(typeof moved.id === 'string' && graphIds.test(moved.id) ? moved.id : email, outlookLink(moved.webLink));
   return { folder: folder.name };
+}
+
+/** How many more of an email's conversation one move takes along at most. */
+const takenAlong = 50;
+
+/**
+ * The rest of an email's conversation in the same folder as it now, which a move takes along: the
+ * folder's name, the ids of the other emails of its conversation there that keptOf keeps, newest
+ * first, as many as a move takes along, how many it left out as never read, and whether the folder
+ * holds more of it than that. Graph lists the folder's own emails by their conversationId, with when
+ * they arrived first in the filter, as it orders them only that way, following its next link within
+ * the requests one use makes. Withheld when the email is never read, whose conversation Homing
+ * doesn't look at, and undefined when it isn't in the mailbox.
+ */
+async function restOfThread(box: Mailbox, email: string): Promise<{ folder: string; others: string[]; withheld: number; more: boolean } | 'withheld' | undefined> {
+  let placing: Record<string, unknown>;
+  try {
+    placing = emailIn(await box.get(`/v1.0/me/messages/${encodeURIComponent(email)}?$select=id,conversationId,${placingFields}`));
+  } catch (error) {
+    if (error instanceof MicrosoftRefused && ['ErrorItemNotFound', 'ErrorInvalidIdMalformed', 'http_404'].includes(error.detail ?? '')) return undefined;
+    throw error;
+  }
+  const [itself] = (await keptOf(box, [placing], { names: true, sent: false })).kept;
+  if (!itself) return 'withheld';
+  const { parentFolderId: folder, conversationId: conversation } = placing;
+  const none = { folder: itself.folder ?? '', others: [], withheld: 0, more: false };
+  if (typeof folder !== 'string' || typeof conversation !== 'string') return none;
+  const filter = `receivedDateTime ge ${graphTime(new Date(0))} and conversationId eq '${conversation.replace(/'/g, "''")}'`;
+  let link: string | undefined = `${messagesIn({ id: folder })}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('receivedDateTime desc')}&$top=${takenAlong + 1}&$select=${lineFields}`;
+  const listed: Record<string, unknown>[] = [];
+  while (link && listed.length <= takenAlong) {
+    let page: ReturnType<typeof pageOf>;
+    try {
+      page = pageOf(await box.get(link));
+    } catch (error) {
+      if (error instanceof AskedEnough && listed.length) break;
+      throw error;
+    }
+    // Only the folder's own, as Graph lists them, and never the email itself.
+    listed.push(...page.value.filter((one) => one.parentFolderId === folder && one.id !== placing.id && one.id !== email));
+    link = page.next;
+  }
+  const looked = listed.slice(0, takenAlong);
+  const { kept } = await keptOf(box, looked);
+  return { ...none, others: kept.map(({ message }) => message.id as string), withheld: looked.length - kept.length, more: listed.length > takenAlong || link !== undefined };
 }
 
 /** Marks an email that isn't on the never-read list as read or unread, and flags it, marks its flag done, or clears it. */

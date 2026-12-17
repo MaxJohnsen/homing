@@ -3,6 +3,7 @@ import { Fragment, type ReactNode } from 'react';
 import type { SendView } from '@/components/proposal';
 import { RecipientLine } from '@/components/recipient-line';
 import { dateOf, focusRing } from '@/components/screen';
+import type { MailBlock, MailList, MailRun } from '@/lib/mail';
 import type { EmailSendData } from '@/lib/proposals';
 
 /**
@@ -63,7 +64,13 @@ function EmailShown({ send, settled = false }: { send: EmailSendData; settled?: 
       <figure className={cn('flex flex-col gap-1.5 rounded-lg px-4 py-3.5', settled ? 'bg-muted text-muted-foreground' : 'bg-change')}>
         <figcaption className="text-sm text-muted-foreground">Subject</figcaption>
         <p className="text-base font-semibold break-words">{send.subject ? <bdi>{send.subject}</bdi> : '(no subject)'}</p>
-        {send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>}
+        {send.blocks?.length ? (
+          <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words [unicode-bidi:isolate]">
+            {send.blocks.map((block, index) => <Block key={index} block={block} />)}
+          </blockquote>
+        ) : (
+          send.text && <blockquote className="mt-2 max-w-prose text-base leading-relaxed break-words whitespace-pre-line [unicode-bidi:isolate]">{send.text}</blockquote>
+        )}
         {quoting && (
           <p className="mt-2 text-sm text-muted-foreground">
             Below it, the thread it {send.kind === 'forward' ? 'forwards' : 'answers'}, starting with{' '}
@@ -78,6 +85,56 @@ function EmailShown({ send, settled = false }: { send: EmailSendData; settled?: 
           </p>
         )}
       </figure>
+    </div>
+  );
+}
+
+/** A line's runs, what's bold or italic as the email has it. */
+function Runs({ runs }: { runs: MailRun[] }) {
+  return runs.map((run, index) => {
+    const text = run.italic ? <i>{run.text}</i> : run.text;
+    return <Fragment key={index}>{run.bold ? <b>{text}</b> : text}</Fragment>;
+  });
+}
+
+/** A list as the email has it, with its bullets or its numbers, and the lists inside its items. */
+function ListShown({ list }: { list: MailList }) {
+  const items = list.items.map((item, index) => (
+    <li key={index}>
+      <Runs runs={item.runs} />
+      {item.list && <ListShown list={item.list} />}
+    </li>
+  ));
+  return list.ordered ? <ol start={list.start} className="list-decimal pl-6">{items}</ol> : <ul className="list-disc pl-6">{items}</ul>;
+}
+
+/**
+ * One part of an email's text, laid out as its draft is: a line, an empty one as tall as a line, a
+ * list, or a table with a line around every cell, which scrolls sideways when it's wider than the card.
+ */
+function Block({ block }: { block: MailBlock }) {
+  if ('line' in block) return <p>{block.line.length ? <Runs runs={block.line} /> : '\u00a0'}</p>;
+  if ('list' in block) return <ListShown list={block.list} />;
+  const { head, align, rows } = block.table;
+  return (
+    <div className="overflow-x-auto">
+      <table className="text-sm">
+        <tbody>
+          {[head, ...rows].map((row, index) => {
+            // The first row is the heading.
+            const Cell = index ? 'td' : 'th';
+            return (
+              <tr key={index}>
+                {row.map((runs, column) => (
+                  <Cell key={column} className="border border-input px-2 py-1 align-top" style={{ textAlign: align[column] ?? 'left' }}>
+                    <Runs runs={runs} />
+                  </Cell>
+                ))}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }

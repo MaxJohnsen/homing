@@ -8,6 +8,7 @@
 import type { Audience, Envelope, Found, Item, NeverRead, Party, SendAsked, SendWords, Standing, Unsent, Words } from './connectors.ts';
 import { inList, peopleLine, quoted, setApart } from './framing.ts';
 import { around } from './knowledge.ts';
+import { blocksOf, emptyLine, htmlOfBlocks, plainBlocks, type Block } from './mail-format.ts';
 import { oneLine, SourceRefused } from './places.ts';
 import { longDay, stamped } from './times.ts';
 
@@ -253,7 +254,7 @@ const flat = (value: string) => oneLine(value.normalize('NFC'));
  */
 export type Compose = { from: string; signature: Signature | null } & (
   | { kind: 'new'; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string }
-  | { kind: 'reply' | 'reply all'; email: string; cc: string[]; bcc: string[]; text: string }
+  | { kind: 'reply' | 'reply all'; email: string; to: string[]; cc: string[]; bcc: string[]; text: string }
   | { kind: 'forward'; email: string; to: string[]; cc: string[]; bcc: string[]; text: string }
 );
 
@@ -324,6 +325,8 @@ export interface OutgoingMail {
   bcc: Party[];
   subject: string | null;
   text: string;
+  /** How its text is laid out in its draft, which the card and the page show. None for an email written before Homing laid text out, which shows as its text, line for line. */
+  blocks?: Block[];
   quoting: { from: Party | null; at: string | null; subject: string | null } | null;
   attachments: Attachment[];
   link: string | null;
@@ -400,6 +403,7 @@ function emailCard(mail: OutgoingMail, draft: Unsent | null) {
     bcc: people(mail.bcc),
     subject: mail.subject,
     text: mail.text,
+    blocks: mail.blocks ?? null,
     quoting: mail.quoting,
     attachments: mail.attachments,
     link: mail.link,
@@ -463,19 +467,10 @@ export interface Marks {
  * Plain text as HTML that shows exactly that text, as Outlook itself writes it: every character that
  * means something in HTML escaped, each line a paragraph of its own without a margin, and each empty
  * line one holding a no-break space, since Outlook drops margins and empty paragraphs, so every
- * blank line stays. For where a system takes only HTML, such as the comment above a reply's quoted thread.
+ * blank line stays. For where a system takes only HTML and nothing in the text is laid out, such as
+ * a signature kept as text.
  */
-export function htmlOfText(text: string): string {
-  const escaped = (line: string) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => (line.trim() ? `<p style="margin: 0">${escaped(line)}</p>` : emptyLine))
-    .join('');
-}
-
-/** An empty line in the HTML Homing writes. */
-const emptyLine = '<p style="margin: 0">&nbsp;</p>';
+export const htmlOfText = (text: string) => htmlOfBlocks(plainBlocks(text));
 
 /** The fonts every email Homing writes is in: Outlook's own default, Aptos, then its default before it, Calibri, and common fallbacks. */
 const mailFonts = ['Aptos', 'Calibri', 'Arial', 'Helvetica', 'sans-serif'];
@@ -488,7 +483,7 @@ export const mailFont = `font-family: ${mailFonts.join(', ')}; font-size: 11pt;`
  * first font and shows Times New Roman when it's missing, as Aptos is before current Microsoft 365:
  * without Aptos, so it's Calibri. Only Word reads what's within [if mso].
  */
-const wordFont = `<!--[if mso]><style>div.homing-text { font-family: ${mailFonts.slice(1).join(', ')} !important; }</style><![endif]-->`;
+const wordFont = `<!--[if mso]><style>div.homing-text, th.homing-text, td.homing-text { font-family: ${mailFonts.slice(1).join(', ')} !important; }</style><![endif]-->`;
 
 /**
  * A mailbox's signature, as the person keeps it in Homing: its text, line by line, and unless it's
@@ -539,15 +534,28 @@ const imageTypes: [string, number[]][] = [
 export const imageTypeOf = (bytes: Uint8Array) => imageTypes.find(([, start]) => start.every((byte, at) => bytes[at] === byte))?.[0];
 
 /**
- * The text Homing writes in an email, as HTML in its one font, never what it quotes below it, with
- * the mailbox's signature below it after one empty line, as HTML, or its text as HTML when it's
- * plain text: what the card shows, line for line (`signed`).
+ * The text Homing writes in an email, as HTML in its one font, never what it quotes below it, laid
+ * out as mail-format.ts reads it, with the mailbox's signature below it after one empty line, as
+ * HTML, or its text as HTML when it's plain text: what the card shows, part for part (`laidOut`).
+ * A table's cells name the font themselves, since Outlook that shows mail with Word passes none on
+ * into a table.
  */
 export function mailOfText(text: string, signature: Signature | null = null): string {
   const above = signature ? aboveSignature(text, signature.text) : text;
-  const lines = above ? htmlOfText(above) : '';
+  const lines = above ? htmlOfBlocks(blocksOf(above), { name: 'homing-text', style: mailFont }) : '';
   const below = signature ? (signature.html ?? htmlOfText(signature.text)) : '';
   return `${wordFont}<div class="homing-text" style="${mailFont}">${lines}${lines && below ? emptyLine : ''}${below}</div>`;
+}
+
+/**
+ * An email's text as the card shows it, laid out as its draft is: what the assistant wrote, then
+ * the signature's text after one empty line, line for line, since nothing in a signature is read as
+ * a mark (`signed` is the same as text).
+ */
+export function laidOut(text: string, signature: string | null): Block[] {
+  if (signature === null) return blocksOf(text);
+  const above = aboveSignature(text, signature);
+  return [...(above ? [...blocksOf(above), { line: [] }] : []), ...plainBlocks(linesOf(signature))];
 }
 
 /** Text's lines as written, without the spaces that end them, and without empty lines around them. Line breaks as \n. */

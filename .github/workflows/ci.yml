@@ -14,6 +14,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      # Docker Hub refuses anonymous pulls at times; the same image comes through Google's mirror of it.
+      - run: docker pull mirror.gcr.io/library/postgres:18-alpine && docker tag mirror.gcr.io/library/postgres:18-alpine postgres:18-alpine
       - run: docker compose up -d --wait db
       - run: npm ci
       - run: npm run check

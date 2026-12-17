@@ -21,9 +21,11 @@
 // It can let clients register themselves (RFC 7591): as public clients, or with a secret it insists
 // on, by client_secret_post or client_secret_basic, which may run out, or by refusing public clients.
 // Where it registers can be named on another host, and what it answers changed. It can forget every
-// client it registered, and then refuses them at its token endpoint as invalid_client. It can list
-// scopes, and ways for clients to prove themselves, of its own. It keeps every request made to it
-// but to its MCP server, so a test can look for a secret where it must never be.
+// client it registered, and then refuses them at its token endpoint as invalid_client. A client can
+// also be registered with it by hand, as in a developer console, with a secret it proves itself with
+// in the form, for one redirect; forgetting forgets that one too. It can list scopes, and ways for
+// clients to prove themselves, of its own. It keeps every request made to it, without the body for
+// its MCP server, so a test can look for a secret where it must never be.
 //
 // Its tools are a list a test changes: each can lie in its only-reads mark, carry text that asks for
 // things, have a name or an input Homing doesn't take, and answer with text, a result marked as an
@@ -120,7 +122,7 @@ export class ServiceStandIn {
   /** What each client that registered asked for, in order, and every secret it issued. */
   registrations: Record<string, unknown>[] = [];
   secretsIssued: string[] = [];
-  /** Every request made to it, but to its MCP server: its method and path, headers and body. */
+  /** Every request made to it: its method and path, headers and body, but its MCP server's body. */
   received: string[] = [];
 
   /**
@@ -226,6 +228,11 @@ export class ServiceStandIn {
     return [...this.clients.keys()];
   }
 
+  /** A client registered with it by hand, as someone does in its developer console, with a secret it proves itself with in the form, for one redirect. */
+  registerByHand(client: string, secret: string, redirect: string) {
+    this.clients.set(client, { method: 'client_secret_post', secret, redirects: [redirect] });
+  }
+
   /** A token for its own address, as signing in gives one, for a test that makes a connection directly. */
   issue(): { access: string; refresh: string } {
     const { access_token: access, refresh_token: refresh } = this.tokens('', this.address);
@@ -278,7 +285,7 @@ export class ServiceStandIn {
       res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(body));
     // Everything but its MCP server reads its body here, once.
     const text = url.pathname === '/mcp' ? '' : await bodyOf(req);
-    if (url.pathname !== '/mcp') this.received.push(`${req.method} ${url.pathname} ${JSON.stringify(req.headers)} ${text}`);
+    this.received.push(`${req.method} ${url.pathname} ${JSON.stringify(req.headers)} ${text}`);
     if (url.pathname === '/mcp') {
       if (this.redirectTo) return res.writeHead(307, { location: this.redirectTo }).end();
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];

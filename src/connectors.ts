@@ -93,6 +93,12 @@ export interface OAuth {
    */
   addressed?: boolean;
   /**
+   * For one the person names by its address: the services in Homing's list (catalog.ts), by their id
+   * there, whose authorization server takes only a client registered by hand, that this Homing's
+   * settings give one for.
+   */
+  given?: ReadonlySet<string>;
+  /**
    * For a system where a person registers the app Homing signs in as, in their own workspace or
    * organization: the system's page that makes one for this Homing, with what to fill in already
    * filled in; what they paste back, in the system's words, and what each must look like; where they

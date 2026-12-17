@@ -10,7 +10,7 @@
 // the rules.
 
 import assert from 'node:assert/strict';
-import { after, before, describe, test } from 'node:test';
+import { after, before, describe, mock, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
 import { mailFont } from '../src/mail.ts';
 import { startServer, type Homing } from '../src/server.ts';
@@ -138,7 +138,7 @@ const draftMissing = 'Homing couldn’t find its draft in Outlook just now. If y
  * How the text Homing writes in an email starts: in its one font, and for Outlook that shows mail
  * with Word, which takes only the first font, the same without Aptos, which it may not have.
  */
-const inFont = `<!--[if mso]><style>div.homing-text { font-family: Calibri, Arial, Helvetica, sans-serif !important; }</style><![endif]--><div class="homing-text" style="${mailFont}">`;
+const inFont = `<!--[if mso]><style>div.homing-text, th.homing-text, td.homing-text { font-family: Calibri, Arial, Helvetica, sans-serif !important; }</style><![endif]--><div class="homing-text" style="${mailFont}">`;
 
 /** Lines of the text Homing writes, as it writes them: each a paragraph without a margin, and an empty one holding a no-break space, as Outlook keeps them. */
 const lines = (...written: string[]) => written.map((line) => `<p style="margin: 0">${line || '&nbsp;'}</p>`).join('');
@@ -286,6 +286,128 @@ describe('organizing mail at once', () => {
     }
     assert.equal(microsoft.asked.changes, changes, 'nothing was changed');
     assert.deepEqual([microsoft.email(account, spam)?.wellKnown, microsoft.email(account, spam)?.read], ['inbox', undefined]);
+    await close(w);
+  });
+
+  /** A conversation with Gunnar in Ana's mailbox: two emails of his in her inbox, her answer in Sent Items, and his newest, oldest first. */
+  const kickoff = (account: Account) => {
+    const conversation = `AAQk${crypto.randomUUID()}=`;
+    const ana = { name: account.name, address: account.address };
+    const his = (at: string, html: string) => microsoft.deliver(account, { from: gunnar, to: [ana], subject: 'Northwind kickoff', html, at: new Date(at), conversation });
+    const first = his('2026-12-03T09:00:00Z', '<p>Can we meet Monday?</p>');
+    const answered = microsoft.deliver(account, { from: ana, to: [gunnar], subject: 'RE: Northwind kickoff', html: '<p>Monday works.</p>', at: new Date('2026-12-03T10:00:00Z'), conversation, folder: 'sentitems' });
+    const second = his('2026-12-03T11:00:00Z', '<p>Great, 10:00 then.</p>');
+    const newest = his('2026-12-04T08:00:00Z', '<p>The agenda is below.</p>');
+    return { conversation, first, answered, second, newest };
+  };
+
+  /** What an answer says of each email, below its first line. */
+  const linesOf = (text: string) => text.split('\n').slice(1);
+
+  test('an email moved with its thread takes the rest of its conversation in its folder along, and what Ana sent stays in Sent Items', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, place } = w;
+    const { first, answered, second, newest } = kickoff(account);
+    // Never where it can't go, with its thread or not: nothing changes.
+    const changes = microsoft.asked.changes;
+    const junk = await claude.act('mail.move', { emails: [ref(newest)], to: 'Junk Email', thread: true });
+    assert.ok(junk.failed);
+    assert.deepEqual(linesOf(junk.text), [`- ${ref(newest)}: Homing never moves an email into Drafts, Outbox or Junk Email, or a folder in them, so it stays where it is, and so do the rest.`]);
+    assert.equal(microsoft.asked.changes, changes, 'nothing was changed');
+
+    // The list shows the conversation by its newest email, and moving that with its thread clears it from the inbox.
+    const archived = await claude.act('mail.move', { emails: [ref(newest)], to: 'archive', thread: true });
+    assert.ok(!archived.failed, archived.text);
+    assert.deepEqual(linesOf(archived.text), [`- ${ref(newest)}: moved to "Archive", with 2 more of its conversation from "Inbox".`]);
+    assert.deepEqual([first, second, newest].map((id) => microsoft.email(account, id)?.wellKnown), ['archive', 'archive', 'archive']);
+    assert.equal(microsoft.email(account, answered)?.wellKnown, 'sentitems');
+    assert.equal(microsoft.email(account, budget)?.wellKnown, 'inbox');
+
+    // Each is recorded on its own, with Claude and the email.
+    const uses = await admin<{ operation: string; agent: string; item: string }[]>`select operation, agent, item from connection_uses where place_id = ${place} and item is not null`;
+    assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.item]).toSorted(), [first, second, newest].map((id) => ['mail.move', 'Claude', id]).toSorted());
+    await close(w);
+  });
+
+  test('without its thread, only the email named moves, as before', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const { first, second, newest } = kickoff(account);
+    const archived = await claude.act('mail.move', { emails: [ref(newest)], to: 'archive' });
+    assert.deepEqual(linesOf(archived.text), [`- ${ref(newest)}: moved to "Archive".`]);
+    assert.deepEqual([first, second, newest].map((id) => microsoft.email(account, id)?.wellKnown), ['inbox', 'inbox', 'archive']);
+    await close(w);
+  });
+
+  test('an email of the conversation that is never read stays where it is, untouched, and the answer says so', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const { conversation, first, second, newest } = kickoff(account);
+    // Ben, at Beta, answered everyone, and Ana never reads Beta; and a draft of hers, which Homing never acts on, is in her inbox, moved there in Outlook.
+    const ben = microsoft.deliver(account, { from: { name: 'Ben Ek', address: 'ben@beta.test' }, to: [gunnar, { name: account.name, address: account.address }], subject: 'RE: Northwind kickoff', html: '<p>Count me in.</p>', at: new Date('2026-12-03T12:00:00Z'), conversation });
+    const draft = microsoft.deliver(account, { from: { name: account.name, address: account.address }, to: [gunnar], subject: 'RE: Northwind kickoff', html: '<p>Dear Gunnar</p>', at: new Date('2026-12-04T09:00:00Z'), conversation, draft: true });
+    assert.ok(!(await claude.act('mailbox.never_read', { sender: 'beta.test' })).failed);
+    const archived = await claude.act('mail.move', { emails: [ref(newest)], to: 'archive', thread: true });
+    assert.deepEqual(linesOf(archived.text), [`- ${ref(newest)}: moved to "Archive", with 2 more of its conversation from "Inbox". 2 more there are on the never-read list, so they stay.`]);
+    assert.deepEqual([first, second, newest].map((id) => microsoft.email(account, id)?.wellKnown), ['archive', 'archive', 'archive']);
+    assert.deepEqual([ben, draft].map((id) => microsoft.email(account, id)?.wellKnown), ['inbox', 'inbox']);
+    // Nothing is asked of either by its id, as of an email on the never-read list named itself.
+    assert.deepEqual(microsoft.requestsOf(account).filter((one) => [ben, draft].some((id) => one.includes(encodeURIComponent(id)))), []);
+    await close(w);
+  });
+
+  test('fifty emails move in one call, fifty-one are refused, and marking still takes ten at most', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const invoices = Array.from({ length: 51 }, (_, one) => microsoft.deliver(account, { from: gunnar, subject: `Invoice ${one + 1}`, html: '<p>The invoice.</p>', at: new Date(Date.UTC(2026, 11, 2, 9, one)) }));
+    const changes = microsoft.asked.changes;
+    for (const [action, input] of [
+      ['mail.move', { emails: invoices.map((id) => ref(id)), to: 'archive' }],
+      ['mail.mark', { emails: invoices.slice(0, 11).map((id) => ref(id)), read: true }],
+    ] as const) {
+      const tried = await claude.act(action, input);
+      assert.ok(tried.failed);
+      assert.ok(tried.text.startsWith(`That input doesn't fit ${action}. emails: `), tried.text);
+    }
+    assert.equal(microsoft.asked.changes, changes, 'nothing was changed');
+    const moved = await claude.act('mail.move', { emails: invoices.slice(0, 50).map((id) => ref(id)), to: 'archive' });
+    assert.deepEqual(linesOf(moved.text), invoices.slice(0, 50).map((id) => `- ${ref(id)}: moved to "Archive".`));
+    assert.deepEqual(invoices.map((id) => microsoft.email(account, id)?.wellKnown), [...Array(50).fill('archive'), 'inbox']);
+    await close(w);
+  });
+
+  test('a call that runs out of time says which emails it moved and which it never got to, and those move with their thread when asked again', async () => {
+    const w = await world();
+    const { account, ref, claude } = w;
+    const [kick, budget, invoice] = ['Kickoff', 'Budget', 'Invoice'].map((subject, one) => {
+      const conversation = `AAQk${crypto.randomUUID()}=`;
+      const said = (hour: number) => microsoft.deliver(account, { from: gunnar, subject, html: `<p>${subject}</p>`, at: new Date(Date.UTC(2026, 11, 3 + one, hour)), conversation });
+      return { older: said(9), newest: said(10) };
+    });
+    // The call's time is up as the first of these emails moves: what's under way finishes, and nothing more starts.
+    const first = [kick, budget].flatMap(({ older, newest }) => [older, newest].map(encodeURIComponent)).join('|');
+    let late = false;
+    void microsoft.arrival(new RegExp(`^POST /v1\\.0/me/messages/(${first})/move$`)).then(() => {
+      late = true;
+      mock.timers.enable({ apis: ['Date'], now: Date.now() + 41_000 });
+    });
+    let archived: Awaited<ReturnType<typeof claude.act>>;
+    try {
+      archived = await claude.act('mail.move', { emails: [kick, budget, invoice].map(({ newest }) => ref(newest)), to: 'archive', thread: true });
+    } finally {
+      mock.timers.reset();
+    }
+    assert.ok(late, 'the time was up');
+    assert.ok(!archived.failed, archived.text);
+    assert.deepEqual(linesOf(archived.text), [
+      `- ${ref(kick.newest)}: moved to "Archive", with 1 more of its conversation from "Inbox".`,
+      `- ${ref(budget.newest)}: moved to "Archive", with 1 more of its conversation from "Inbox".`,
+      `- ${ref(invoice.newest)}: Homing ran out of time before this one, so it and the rest after it are as they were. Ask again for them.`,
+    ]);
+    assert.deepEqual([invoice.older, invoice.newest].map((id) => microsoft.email(account, id)?.wellKnown), ['inbox', 'inbox']);
+    const again = await claude.act('mail.move', { emails: [ref(invoice.newest)], to: 'archive', thread: true });
+    assert.deepEqual(linesOf(again.text), [`- ${ref(invoice.newest)}: moved to "Archive", with 1 more of its conversation from "Inbox".`]);
+    assert.deepEqual([invoice.older, invoice.newest].map((id) => microsoft.email(account, id)?.wellKnown), ['archive', 'archive']);
     await close(w);
   });
 });
@@ -490,6 +612,33 @@ describe('writing and sending', () => {
     await close(w);
   });
 
+  test('a reply goes to whom Claude names instead, so a follow-up on an email Ana sent reaches whom she wrote to', async () => {
+    const w = await world();
+    const { account, budget, ref, claude, ana } = w;
+    const me = { name: account.name, address: account.address };
+    const asked = microsoft.deliver(account, { from: me, to: [gunnar], subject: 'Kickoff on Monday?', html: '<p>Does Monday work?</p>', at: new Date('2026-12-03T10:00:00Z'), folder: 'sentitems' });
+    // A reply to her own email has nobody to go to, as Exchange makes it.
+    const alone = proposalIn((await claude.act('mail.reply', { email: ref(asked), text: 'Hi Gunnar,\n\nDid you see this?' })).text)!;
+    assert.deepEqual((await page(ana, alone)).body.proposal.send.to, []);
+    // Named, it goes to Gunnar, in the same conversation, with her email quoted below.
+    const followUp = proposalIn((await claude.act('mail.reply', { email: ref(asked), to: ['gunnar@northwind.test'], text: 'Hi Gunnar,\n\nDid you see this?' })).text)!;
+    const shown = (await page(ana, followUp)).body.proposal.send;
+    assert.deepEqual(shown.to, [{ name: 'gunnar@northwind.test', address: 'gunnar@northwind.test', outside: true }]);
+    assert.deepEqual([shown.subject, shown.kind], ['RE: Kickoff on Monday?', 'reply']);
+    assert.equal((await sendOnPage(ana, followUp)).body.proposal.send.outcome, 'sent');
+    const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.subject === 'RE: Kickoff on Monday?');
+    assert.match(toGunnar.html, /Did you see this\?.*Does Monday work\?/s);
+    // On a reply to everyone, those named take the place of whom it would go to, and whoever is on copy stays.
+    const all = proposalIn((await claude.act('mail.reply', { email: ref(budget), all: true, to: ['jonas@acme.test'], text: 'Jonas, can you take this?' })).text)!;
+    const everyone = (await page(ana, all)).body.proposal.send;
+    assert.deepEqual([everyone.to.map((one: { address: string }) => one.address), everyone.cc.map((one: { address: string }) => one.address)], [['jonas@acme.test'], ['cara@acme.test']]);
+    // An address that isn't one is refused before anything is written, as for a new email.
+    const changes = microsoft.asked.changes;
+    assert.ok((await claude.act('mail.reply', { email: ref(budget), to: ['Gunnar <gunnar@northwind.test>'], text: 'Hi' })).text.startsWith('"Gunnar <gunnar@northwind.test>" isn\'t an email address.'));
+    assert.equal(microsoft.asked.changes, changes, 'nothing was written');
+    await close(w);
+  });
+
   test('a forward names the files that go along, and counts the images in its text', async () => {
     const w = await world();
     const { budget, ref, claude, ana } = w;
@@ -546,7 +695,7 @@ describe('writing and sending', () => {
     await close(w);
   });
 
-  test('hidden or bidi text isn’t written, and HTML goes as text', async () => {
+  test('hidden or bidi text isn’t written, nor text written as HTML, and what only looks like a tag goes as typed', async () => {
     const w = await world();
     const { budget, ref, claude, ana } = w;
     const changes = microsoft.asked.changes;
@@ -556,20 +705,34 @@ describe('writing and sending', () => {
     }
     assert.ok((await claude.act('mail.reply', { email: ref(budget), text: 'Fine ‮enif' })).failed);
     assert.ok((await claude.act('mail.send', { to: ['Ben <ben@beta.test>'], subject: 'Hi', text: 'Hi' })).text.startsWith('"Ben <ben@beta.test>" isn\'t an email address.'));
+    // Text written as HTML would reach Ben with its tags as typed, so the assistant is told how to write it instead.
+    const html = '<p>Hi Ben,</p><p><b>Bold?</b> <a href="https://evil.test">click</a></p>';
+    const asHtml = {
+      failed: true,
+      text:
+        'That text is written as HTML, and whoever gets it would read its tags as typed. Write it again as plain text, with Markdown for what needs laying out: ' +
+        '**bold**, *italic*, lines starting with - or 1. for a list, and | a | b | rows with |---|---| under the heading row for a table. A tag you only mean to mention goes between backticks. Nothing was written.',
+    };
+    assert.deepEqual(await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'As HTML', text: html }), asHtml);
+    assert.deepEqual(await claude.act('mail.send', { to: ['ben@beta.test'], subject: 'As HTML', text: html, draft: true }), asHtml);
+    assert.deepEqual(await claude.act('mail.reply', { email: ref(budget), text: html }), asHtml);
+    assert.deepEqual(await claude.act('mail.forward', { email: ref(budget), to: ['ben@beta.test'], text: html }), asHtml);
     assert.equal(microsoft.asked.changes, changes, 'nothing was written');
 
+    // What only looks like a tag, or mentions one between backticks, is text like any other: it goes escaped, so nothing Claude writes becomes HTML of its own.
     const ben = `ben.${++n}@beta.test`;
-    const html = '<b>Bold?</b> & <a href="https://evil.test">click</a>';
-    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'As typed', text: html })).text)!;
-    assert.equal((await page(ana, id)).body.proposal.send.text, `${html}\n\nAna`);
+    const typed = 'If x <y> z & 5 < 7, put it in a `<table>`.';
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'As typed', text: typed })).text)!;
+    assert.equal((await page(ana, id)).body.proposal.send.text, `${typed}\n\nAna`);
     await sendOnPage(ana, id);
     const [got] = microsoft.deliveredTo(ben);
-    assert.equal(got.html, `${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;', '', 'Ana')}</div>`);
+    const escaped = 'If x &lt;y&gt; z &amp; 5 &lt; 7, put it in a `&lt;table&gt;`.';
+    assert.equal(got.html, `${inFont}${lines(escaped, '', 'Ana')}</div>`);
     // A reply's text, which Exchange takes as HTML, goes escaped too.
-    const reply = proposalIn((await claude.act('mail.reply', { email: ref(budget), text: html })).text)!;
+    const reply = proposalIn((await claude.act('mail.reply', { email: ref(budget), text: typed })).text)!;
     await sendOnPage(ana, reply);
-    const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.html.includes('Bold?'));
-    assert.ok(toGunnar.html.startsWith(`${inFont}${lines('&lt;b&gt;Bold?&lt;/b&gt; &amp; &lt;a href=&quot;https://evil.test&quot;&gt;click&lt;/a&gt;', '', 'Ana')}</div><hr>`), toGunnar.html);
+    const [toGunnar] = microsoft.deliveredTo('gunnar@northwind.test').filter((one) => one.html.includes('put it in a'));
+    assert.ok(toGunnar.html.startsWith(`${inFont}${lines(escaped, '', 'Ana')}</div><hr>`), toGunnar.html);
     await close(w);
   });
 
@@ -1837,6 +2000,47 @@ describe('a signature for each mailbox, kept in Homing', () => {
     const paragraphs = [...html.matchAll(/<p style="margin: 0">(.*?)<\/p>/g)].map(([, line]) => (line === '&nbsp;' ? '' : line));
     assert.deepEqual(paragraphs, card.split('\n'));
     assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    await close(w);
+  });
+
+  test('bold words, a list and a table reach Ben laid out, the card shows them the same, and her signature is never read as marks', async () => {
+    const w = await world();
+    const { account, claude, ana, place } = w;
+    const ben = `ben.${++n}@beta.test`;
+    await saveSignature(ana, place, 'Ana Berg\n- Acme AS | *Oslo*');
+    const written = 'Hi Ben,\n\n**Prices** for December:\n\n- Diesel is *up*\n- Gasoline is flat\n\n| Product | kr/l |\n|---|--:|\n| HVO | 15,35 |\n\nBest regards';
+    const id = proposalIn((await claude.act('mail.send', { to: [ben], subject: 'Prices', text: written })).text)!;
+    const cell = (tag: string, inside: string, align: string) =>
+      `<${tag} class="homing-text"${align ? ` align="${align}"` : ''} valign="top" style="border: 1px solid #c8c8c8; padding: 4px 8px;${align ? ` text-align: ${align};` : ''} ${mailFont}">${inside}</${tag}>`;
+    const laidOut =
+      lines('Hi Ben,', '', '<b>Prices</b> for December:', '') +
+      '<ul style="margin-top: 0; margin-bottom: 0"><li>Diesel is <i>up</i></li><li>Gasoline is flat</li></ul>' +
+      lines('') +
+      `<table cellspacing="0" cellpadding="0" style="border-collapse: collapse"><tr>${cell('th', 'Product', 'left')}${cell('th', 'kr/l', 'right')}</tr><tr>${cell('td', 'HVO', '')}${cell('td', '15,35', 'right')}</tr></table>` +
+      lines('', 'Best regards', '', 'Ana Berg', '- Acme AS | *Oslo*');
+    assert.equal(microsoft.email(account, await draftOf(id))!.html, `${inFont}${laidOut}</div>`);
+    // The card and the page get the same parts, so Ana sees a list and a table where Ben will, and her text as Claude wrote it beside them.
+    const line = (...texts: (string | { text: string; bold?: true; italic?: true })[]) => ({ line: texts.map((one) => (typeof one === 'string' ? { text: one } : one)) });
+    const blocks = [
+      line('Hi Ben,'),
+      line(),
+      line({ text: 'Prices', bold: true }, ' for December:'),
+      line(),
+      { list: { ordered: false, start: 1, items: [{ runs: [{ text: 'Diesel is ' }, { text: 'up', italic: true }] }, { runs: [{ text: 'Gasoline is flat' }] }] } },
+      line(),
+      { table: { head: [[{ text: 'Product' }], [{ text: 'kr/l' }]], align: [null, 'right'], rows: [[[{ text: 'HVO' }], [{ text: '15,35' }]]] } },
+      line(),
+      line('Best regards'),
+      line(),
+      line('Ana Berg'),
+      line('- Acme AS | *Oslo*'),
+    ];
+    const card = (await claude.card('approval', { proposal: id })).proposal!.send;
+    assert.deepEqual(card.blocks, blocks);
+    assert.equal(card.text, `${written}\n\nAna Berg\n- Acme AS | *Oslo*`);
+    assert.deepEqual((await page(ana, id)).body.proposal.send.blocks, blocks);
+    assert.equal((await sendOnPage(ana, id)).body.proposal.send.outcome, 'sent');
+    assert.equal(microsoft.deliveredTo(ben)[0].html, `${inFont}${laidOut}</div>`);
     await close(w);
   });
 

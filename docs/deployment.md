@@ -47,6 +47,8 @@ Put them in `.env`, next to `compose.yaml`.
 | `GITHUB_CLIENT_ID` | Lets people add GitHub repositories to a space: the client ID of this Homing's GitHub App. See [GitHub](#github) |
 | `GITHUB_CLIENT_SECRET` | A client secret the GitHub App generated |
 | `GITHUB_APP` | The GitHub App's name, as in `github.com/apps/<name>`, for the link where people install it |
+| `ASANA_CLIENT_ID` | Lets people connect Asana: the client ID of this Homing's MCP app at Asana. See [Asana](#asana) |
+| `ASANA_CLIENT_SECRET` | The MCP app's client secret |
 | `MODEL_API_KEY` | Gives Homing a model of its own, for learning in the background: your API key at the provider. See [A model](#a-model) |
 | `MODEL_API_URL` | The provider's OpenAI-compatible API. Without it, Homing uses OpenRouter's, `https://openrouter.ai/api/v1`, and takes only an OpenRouter key |
 | `MODEL_DEFAULT` | The model for understanding and upkeep. On OpenRouter it defaults to `anthropic/claude-sonnet-5.5`; elsewhere it's required |
@@ -179,13 +181,29 @@ GitHub allows each person 5,000 requests an hour, shared with their other tools.
 
 To search, Homing holds a repository's text in memory for ten minutes after its last use, once for each person who connected it, never on disk: at most 8 MB of text a repository, and 48 MB in all as it costs in memory, where a file with a character outside Latin-1 takes two bytes a character. A full memory takes about 50 MB of heap. A load also holds the repository's archive, up to 32 MB, until it's read, and four at most run at once, so loading can add up to 130 MB for a moment. Plan for about 180 MB beside the rest of Homing. A repository with more text, an archive over 32 MB, counting files Homing never reads such as images, or more than 200,000 files says which to the assistant, and its files are still read.
 
+## Asana
+
+People connect Asana from Homing's list, through Asana's own MCP server, and sign in on Asana's page. Asana's server takes only an app made by hand in its developer console, so your Homing needs one of its own there, which everyone who connects Asana signs in through.
+
+1. In Asana's [developer console](https://app.asana.com/0/my-apps), choose "Create new app", give it a name, such as Homing or what people know your Homing as, and choose "Asana MCP" as its type, not "API app" or "External MCP". People see the name on Asana's page.
+2. Under OAuth, add the redirect URL: your `HOMING_URL` followed by `/connections/service/callback`, such as `https://homing.example.com/connections/service/callback`. It must match exactly.
+3. Under Manage distribution, choose "Any workspace", or the workspaces whose people may connect, and save.
+4. Set the app's client ID and client secret in `.env`. Then `docker compose up -d`. Homing won't start with only one of the two, and says so.
+
+   ```sh
+   ASANA_CLIENT_ID=1200000000000000
+   ASANA_CLIENT_SECRET=0123456789abcdef0123456789abcdef
+   ```
+
+Without these settings, Asana isn't in Homing's list of services, and whoever looks after Homing is told at its end that it shows once Homing is set up for it. Homing keeps the secret in its settings only, sends it only to Asana's token endpoint, and signs people in through the app only at Asana's own server. If Asana refuses the app, as after its secret was reset or the app deleted, nobody's connection is marked: the log names the two settings to check. With another app, each connection made with the old one needs its owner to sign in again.
+
 ## Other services
 
-People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from Connections: from Homing's list of services, or by the server's address. Nothing needs setting up, and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
+People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from Connections: from Homing's list of services, or by the server's address. Nothing needs setting up, but for Asana (above), and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
 
-- **The list of services.** Microsoft 365 and GitHub show in it only once this Homing is set up for them, above. Slack and the others need nothing.
+- **The list of services.** Microsoft 365, GitHub and Asana show in it only once this Homing is set up for them, above. Slack and the others need nothing.
 - **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT. Each request Homing makes to a service's server says it comes from Homing, with `User-Agent: Homing (+https://homing.place)`, and nothing about the person or your Homing.
-- **A server that takes only apps registered with it,** and lets apps register themselves, gets one registration from your Homing, made when the first person connects to it and used by everyone after. A server that takes only apps registered in advance, such as Asana's or Slack's, can't be connected: Homing says so when someone tries.
+- **A server that takes only apps registered with it,** and lets apps register themselves, gets one registration from your Homing, made when the first person connects to it and used by everyone after. A server that takes only apps registered in advance, such as Slack's, can't be connected: Homing says so when someone tries. Asana's is connected with the app you set up for it, above.
 - **A server that forgets your Homing's registration,** and says so only on its own sign-in page, keeps sending people to an error there. Delete the rows in `registrations` whose `tenant` is its issuer, such as with `docker compose exec db psql -U homing`, and the next person who signs in there registers Homing again.
 - **A server whose organization approves clients,** such as [Atlassian's](https://support.atlassian.com/security-and-access-policies/docs/available-atlassian-rovo-mcp-server-domains/), needs its admin to add your `HOMING_URL` to the domains allowed there.
 - **Your network.** Homing asks only public HTTPS addresses on the usual port, 443, for the server itself and every address it names for signing in, never one inside your network, and follows no redirect. A server on your own network, or on another port, can't be connected. Each person can have Homing try to connect servers ten times an hour, adding services or signing in to them again, and ask their services 120 times an hour, lists and calls together.

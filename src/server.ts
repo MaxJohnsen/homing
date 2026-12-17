@@ -22,7 +22,7 @@ import { githubFromEnvironment, type GitHubSettings } from './github.ts';
 import { microsoftFromEnvironment, type MicrosoftSettings } from './microsoft.ts';
 import { modelFromEnvironment, modelOf, type ModelSettings } from './model.ts';
 import type { Guard } from './guard.ts';
-import { clientDocument, clientDocumentPath } from './service.ts';
+import { clientDocument, clientDocumentPath, clientsFromEnvironment, type GivenClient } from './service.ts';
 import { vault } from './vault.ts';
 import { handleApi, serveApp, type App } from './web.ts';
 
@@ -65,6 +65,8 @@ export interface ServerOptions {
   slackSite?: string;
   /** How people connect GitHub. By default from GITHUB_CLIENT_ID and the settings beside it; null for none. */
   github?: GitHubSettings | null;
+  /** The clients Homing is given for services that take only one registered by hand, such as Asana's. By default from ASANA_CLIENT_ID and ASANA_CLIENT_SECRET; empty for none. */
+  serviceClients?: GivenClient[];
   /** Systems to connect to beside Homing's own connectors. Tests add stand-ins. */
   connectors?: Connector[];
   /** The services Homing offers by name: src/catalog.json, unless a test lists its stand-ins. */
@@ -92,9 +94,10 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   const proxies = trustedProxies(options.trustedProxies ?? process.env.HOMING_TRUSTED_PROXIES);
   const microsoft = options.microsoft === undefined ? microsoftFromEnvironment() : (options.microsoft ?? undefined);
   const github = options.github === undefined ? githubFromEnvironment() : (options.github ?? undefined);
+  const clients = options.serviceClients ?? clientsFromEnvironment();
   // Services read Homing's address once it listens, as their sign-in needs it.
   const sealing = vault(secret);
-  const connectors = connectorsFor({ microsoft, slack: options.slackSite, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing } }, options.connectors);
+  const connectors = connectorsFor({ microsoft, slack: options.slackSite, github, service: { home: () => app!.url, guard: options.guard, sql, vault: sealing, clients } }, options.connectors);
   // Where each system sends people back after they sign in there, as its app registration has it.
   const callbacks = new Map([...connectors.values()].map((connector) => [connector.auth.callback, connector]));
   // Where a person sets out to let Homing reach more there, such as installing GitHub's app on more repositories, and where it sends them back, its Setup URL.
