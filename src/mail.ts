@@ -1,9 +1,10 @@
 // Email in general, for any connector with a mailbox (spec §7, §10): how
 // Homing words a mailbox, what it reads of an email as an item, who could
 // see it, what a source keeps of one, and how an email that waits to be sent
-// reads to its owner and their assistant. What's Microsoft's own, such as
-// Graph, stays in microsoft.ts, and what's the same for every system, such
-// as finding places and framing, is in places.ts and mcp.ts.
+// reads to its owner and their assistant. What's one system's own, such as
+// Graph or the Gmail API, stays in its connector, microsoft.ts or google.ts,
+// and what's the same for every system, such as finding places and framing,
+// is in places.ts and mcp.ts.
 
 import type { Audience, Envelope, Found, Item, NeverRead, Party, SendAsked, SendWords, Standing, Unsent, Words } from './connectors.ts';
 import { inList, peopleLine, quoted, setApart } from './framing.ts';
@@ -245,6 +246,28 @@ function addressLine(address: Party | null): string {
 
 /** Text as compared and kept: in one form of Unicode, without characters that hide or turn text around, with single spaces. */
 const flat = (value: string) => oneLine(value.normalize('NFC'));
+
+/**
+ * HTML as plain text, for an email a mailbox gives as HTML: its words and line breaks, without tags,
+ * scripts, styles or anything to fetch.
+ */
+export function textOf(html: string): string {
+  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return html
+    .replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|table)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string) => {
+      if (name[0] !== '#') return entities[name.toLowerCase()] ?? whole;
+      const code = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 /**
  * An email an assistant writes in the person's mailbox (spec §6): a new one, a reply to its sender

@@ -18,6 +18,7 @@
 import type { Agenda, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
+import { googleConnector, type GoogleSettings } from './google.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 import { serviceConnector, type ServiceSettings } from './service.ts';
 import { slackConnector } from './slack.ts';
@@ -857,14 +858,16 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID, or there but not ready without them. GitHub is there only once it's set up, so
- * nothing about it shows on a Homing that isn't. Slack needs nothing, since each person sets up its
- * app, and is reached where the tests point it. Services, any system's own MCP server, are there once
- * Homing knows its own address, which every Homing does. Tests add stand-ins of their own.
+ * MICROSOFT_CLIENT_ID or GOOGLE_CLIENT_ID, or there but not ready without them. GitHub is there only
+ * once it's set up, so nothing about it shows on a Homing that isn't. Slack needs nothing, since each
+ * person sets up its app, and is reached where the tests point it. Services, any system's own MCP
+ * server, are there once Homing knows its own address, which every Homing does. Tests add stand-ins
+ * of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; google?: GoogleSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
   const all = [
     microsoftConnector(settings.microsoft),
+    googleConnector(settings.google),
     slackConnector(settings.slack),
     ...(settings.github ? [githubConnector(settings.github)] : []),
     ...(settings.service ? [serviceConnector(settings.service)] : []),

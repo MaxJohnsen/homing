@@ -20,7 +20,7 @@ import {
   type Agenda, type Answer, type CalendarEvent, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent, type Window,
 } from './calendar.ts';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Standing, Taken, Tokens } from './connectors.ts';
-import { emailFound, emailItem, htmlOfText, imageTypeOf, mailbox, mailOfText, namesFolders, signatureHtmlLength, signatureImages, signatureLength, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type SignatureImage, type SignatureSuggested, type Where } from './mail.ts';
+import { emailFound, emailItem, htmlOfText, imageTypeOf, mailbox, mailOfText, namesFolders, signatureHtmlLength, signatureImages, signatureLength, textOf, withheld, type Attachment, type Compose, type Composed, type Destination, type Draft, type Marks, type OutgoingMail, type Quoting, type SignatureImage, type SignatureSuggested, type Where } from './mail.ts';
 import { sharedEnding, signatureOfHtml } from './signature-html.ts';
 import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 import { isZone, offsetIn, wallTime } from './times.ts';
@@ -2270,28 +2270,6 @@ function eventOf(body: Record<string, unknown>): CalendarEvent {
     cancelled: body.isCancelled === true,
     link: outlookLink(body.webLink),
   };
-}
-
-/**
- * HTML as plain text, for an email Microsoft gives as HTML all the same: its words and line breaks,
- * without tags, scripts, styles or anything to fetch.
- */
-export function textOf(html: string): string {
-  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-  return html
-    .replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|table)\s*>/gi, '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string) => {
-      if (name[0] !== '#') return entities[name.toLowerCase()] ?? whole;
-      const code = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
-    })
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 /**

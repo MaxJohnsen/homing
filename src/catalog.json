@@ -80,6 +80,15 @@
       "mark": "microsoft"
     },
     {
+      "id": "google",
+      "name": "Google",
+      "kind": "mail",
+      "what": "Your Gmail, work or personal",
+      "native": "google",
+      "docs": null,
+      "mark": "google"
+    },
+    {
       "id": "slack",
       "name": "Slack",
       "kind": "mail",

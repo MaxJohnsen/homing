@@ -195,7 +195,7 @@ interface Described {
 const deepest = 10;
 
 /** The kinds of reference Homing gives, which are all a record keeps of one. */
-const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'slack', 'mail', 'service']);
+const referenceKinds = new Set(['space', 'page', 'item', 'source', 'proposal', 'task', 'place', 'microsoft', 'google', 'slack', 'mail', 'service']);
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const reference = new RegExp(`^\\s*([a-z]+):${uuid}(?:[:#]\\S*)?\\s*$`, 'i');
 const bareId = new RegExp(`^\\s*${uuid}\\s*$`, 'i');

@@ -3,7 +3,7 @@
 // under 3:1 on the page's tone. A mark only names its service. Don't change it here: run npm run marks.
 
 /** The marks Homing ships itself, in web/src/components/provider-logos.tsx. */
-export const ownMarks = ['github', 'microsoft'];
+export const ownMarks = ['github', 'microsoft', 'google'];
 
 /** Each mark by Simple Icons' name for it: the service, the color it shows in, and its path on a 24 by 24 grid. */
 export const marks: Record<string, { title: string; color: string; path: string }> = {
