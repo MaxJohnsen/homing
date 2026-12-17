@@ -219,8 +219,8 @@ test('“which emails in my inbox need an answer?” is one search: the list wit
   const instructions = claude.client.getInstructions() ?? '';
   assert.match(instructions, /When the user says where or when something is found, such as in yesterday's mail or in the inbox, list that with `search` and `from` or `in` instead of guessing words\./);
   const search = (await claude.client.listTools()).tools.find((tool) => tool.name === 'search')!;
-  assert.match(search.description!, /With in, what's in one part of a place, such as a mailbox's inbox, newest first, and nothing else\./);
-  assert.match((search.inputSchema.properties as Record<string, { description?: string }>).in.description!, /^Where in a place: a mailbox's inbox, archive or sent, or a folder by its path/);
+  assert.match(search.description!, /With in, what's in one part of a place, such as a mailbox's inbox, newest first, or what's unread in a chat, and nothing else\./);
+  assert.match((search.inputSchema.properties as Record<string, { description?: string }>).in.description!, /^Where in a place: a mailbox's inbox, archive or sent, a chat's unread or saved, or a folder by its path/);
 
   const inbox = await claude.call('search', { in: 'inbox' });
   // Who sent each, when, how the mailbox marks it and its first words: enough to judge which need an answer.
@@ -388,6 +388,26 @@ test('a mailbox without an archive says so, however Graph says it isn’t there,
     assert.ok(moved.failed && /has no Archive folder/.test(moved.text), `${code}: ${moved.text}`);
     await close(setup);
   }
+});
+
+test('a folder of hers named as a chat’s part is, in a mailbox alone, reads as any folder of hers, and unread isn’t a folder there', async () => {
+  const setup = await world();
+  const { account, acme, claude } = setup;
+  const kept = microsoft.deliver(account, { from: ben, to: [{ name: account.name, address: account.address }], subject: 'Keep this', html: '<p>For later.</p>', at: at('2026-12-02T09:00:00'), read: true, folder: 'Saved' });
+  const saved = await claude.call('search', { in: 'Saved' });
+  const [first, blank, heading] = saved.text.split('\n');
+  assert.deepEqual([first, blank, heading], [
+    `Everything in "Saved", newest first, up to now. Only the user's mailboxes were asked: nothing else was searched.`,
+    '',
+    `# "Saved" in the user's mailbox ${account.address} in Acme (space:${acme})`,
+  ]);
+  assert.deepEqual(idsOf(saved.text), [kept]);
+  const unread = await claude.call('search', { in: 'unread' });
+  assert.deepEqual(unread.text.split('\n\n'), [
+    `Everything in "unread", newest first, up to now. Only the user's mailboxes were asked: nothing else was searched.`,
+    `"unread" isn't in the user's mailbox ${account.address}. \`in\` takes inbox, archive or sent, or a folder by its path, such as Clients/Acme.`,
+  ]);
+  await close(setup);
 });
 
 test('a kind without parts gives no answer to in: Ledger is asked nothing, and its company says so', async () => {

@@ -18,7 +18,7 @@ import { kindOf, type Broker, type Use } from './connections.ts';
 import type { Connectors, Listed, NeverReads, Standing } from './connectors.ts';
 import { withPrincipal, type Session } from './db.ts';
 import { current, visible, visibleContent } from './knowledge.ts';
-import { listPlace, neverReadIn, oneLine, placesFor, searchInOrder, standingsIn, type Between, type Place, type Problem } from './places.ts';
+import { listPlace, neverReadIn, oneLine, placesFor, readInOrder, searchInOrder, standingsIn, type Between, type Place, type Problem } from './places.ts';
 import { sendsOfDrafts } from './proposals.ts';
 import { answerZone, midnightIn, when } from './times.ts';
 
@@ -125,7 +125,7 @@ export const newestFirst: Way = { inside: (at, cut) => at >= cut, without: (at) 
  * address, or their only one. Only their own, as everywhere places are found.
  */
 async function placeNamed(s: Session, broker: Broker, named: string | undefined): Promise<Place | { refused: string; refusal: Refusal }> {
-  const places = (await placesFor(s)).filter((place) => kindOf(broker.connectors.get(place.connector), place.kind)?.inOrder);
+  const places = (await placesFor(s)).filter((place) => readInOrder(kindOf(broker.connectors.get(place.connector), place.kind)));
   if (named !== undefined) {
     const wanted = named.trim().toLowerCase();
     return places.find((place) => place.address.toLowerCase() === wanted) ?? { refused: 'There is no mailbox with that address that you can see. Name it by its address, as `context` gives it.', refusal: 'not found' };

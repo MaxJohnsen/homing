@@ -2640,7 +2640,7 @@ describe('through a chat', () => {
     const claude = new Assistant(homing.url);
     await claude.connect(ben.browser);
     const his = await claude.open();
-    const asked = { ...slack.asked };
+    const requested = slack.requests.length;
     const theirs = await his.call('read', { ref: `slack:${anas.place}:${anas.message}` });
     assert.deepEqual(theirs, { failed: true, text: 'There is no message with that reference that you can see.' });
     assert.deepEqual(await his.call('read', { ref: `slack:${crypto.randomUUID()}:${anas.message}` }), theirs);
@@ -2651,13 +2651,14 @@ describe('through a chat', () => {
     assert.ok(found.includes(`source:${bens.source}`) && found.includes(`(slack:${bens.place}:${bens.message})`), found);
     assert.doesNotMatch(found, new RegExp(`Acme|acme-launch|${anas.source}|${anas.place}|${anas.message.split('/')[0]}`));
     assert.deepEqual(slack.searchedAs.slice(searched), [bens.person.id]);
-    asked[searchMethod] = (asked[searchMethod] ?? 0) + 1;
     assert.deepEqual(await his.call('read', { ref: `source:${anas.source}` }), await his.call('read', { ref: `source:${crypto.randomUUID()}` }));
     assert.deepEqual(await his.call('remember', { space: `space:${bens.space}`, text: 'Acme launches on 1 March.', sources: [{ reference: `source:${anas.source}` }] }), {
       failed: true,
       text: 'Nothing was saved: there is no source with that reference that you can see.',
     });
-    assert.deepEqual(slack.asked, asked);
+    // Slack was asked only what waits in his own chat and his search, as him, and nothing of hers.
+    const [channel] = anas.message.split('/');
+    assert.deepEqual(slack.requests.slice(requested).filter((one) => one.person !== bens.person.id || one.channel === channel), []);
     await his.close();
     for (const path of [`/api/sources/${anas.source}`, `/api/spaces/${anas.space}/sources`]) assert.equal((await ben.browser.json(path)).status, 404, path);
     assert.equal((await ben.browser.json(`/api/spaces/${anas.space}/connections`)).status, 404);
@@ -2867,6 +2868,49 @@ describe('through a chat', () => {
       select r.never_read from readings r where r.private_to = ${ana.id} and r.kind = 'chat'
     `;
     assert.deepEqual(neverRead.map(({ conversation, by }) => [conversation, by]), [[channel, 'Claude']]);
+  });
+
+  // After the one before, so Cara has a chat of her own in Acme, in Ana's workspace.
+  test('what waits in Ana’s chat is hers alone: Cara, in Acme and the same workspace with her own Slack, learns nothing of it, with or without row-level security', async () => {
+    const workspace = anas.person.workspace;
+    const dan = slack.person(workspace, 'Dan at Acme');
+    const direct = slack.direct(anas.person, dan);
+    slack.post(direct, { user: dan, text: 'The Acme budget is NOK 900.' });
+    const board = slack.channel(workspace, 'acme-board', [anas.person, dan], { private: true });
+    const meets = slack.post(board, { user: dan, text: 'The board meets on Friday.' });
+    slack.saveForLater(anas.person, board, meets, { due: new Date(Date.now() - 86_400_000) });
+    const now = new Date();
+    const day = { now, today: now.toISOString().slice(0, 10), dayEnds: new Date(Date.parse(now.toISOString().slice(0, 10)) + 86_400_000) };
+    const [carasChat] = await admin<{ place: string; person: string }[]>`
+      select p.id as place, c.account as person from connections c join places p on p.connection_id = c.id where c.person_id = ${cara.id} and c.provider = 'slack' and c.revoked_at is null
+    `;
+    // What waits for Ana: Dan's direct message, and the message she saved, overdue.
+    const hers = (await waitingIn(broker(db), { person: ana.id, agent: 'Claude', clientId: 'claude' }, day)).find((one) => one.place.place === anas.place)!;
+    const listed = 'waits' in hers ? hers.waits.map((list) => ('listed' in list ? list.listed.map((one) => one.id) : [])) : [];
+    assert.equal(listed.flat().length, 2, JSON.stringify(hers));
+    for (const sql of [db, admin]) {
+      const requested = slack.requests.length;
+      const theirs = await waitingIn(broker(sql), { person: cara.id, agent: 'Claude', clientId: 'claude' }, day);
+      // Only her own chat, where nothing waits, and nothing of Ana's in what it said.
+      assert.deepEqual(theirs.map((one) => one.place.place), [carasChat.place]);
+      assert.deepEqual(theirs.flatMap((one) => ('waits' in one ? one.waits.flatMap((list) => ('listed' in list ? list.listed : [])) : [])), []);
+      assert.doesNotMatch(JSON.stringify(theirs), new RegExp(`${direct}|${board}|${anas.place}|Dan at Acme|NOK|acme-board`));
+      // Slack was asked as her alone, and nothing about Ana's conversations.
+      const asked = slack.requests.slice(requested);
+      assert.ok(asked.length > 0);
+      assert.deepEqual(asked.filter((one) => one.person !== carasChat.person || one.channel === direct || one.channel === board), []);
+    }
+    // Through her assistant, in Acme and without a space, nothing waits for her. It's ChatGPT, as she connected Claude above.
+    const assistant = new Assistant(homing.url, assistants.chatgpt);
+    await assistant.connect(cara.browser);
+    const carasClaude = await assistant.open();
+    for (const input of [{ request: 'What is waiting for me?', space: `space:${anas.space}` }, { request: 'What is waiting for me?' }]) {
+      const text = (await carasClaude.call('context', input)).text;
+      const section = text.slice(text.indexOf('## Waiting for the user')).split('\n\n## ')[0];
+      assert.equal(section, '## Waiting for the user\nNothing waits for the user now.', JSON.stringify(input));
+      assert.doesNotMatch(text, /Dan at Acme|NOK 900|acme-board|overdue|\d+ unread/);
+    }
+    await carasClaude.close();
   });
 });
 
@@ -3321,6 +3365,13 @@ describe('a message to send through a chat', () => {
     const sent = await ana.browser.json(`/api/proposals/${id}/decide`, { approve: true, shown: page.body.proposal.send.shown });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(slack.asked['conversations.open'], opened + 1);
+    // Ana's message is now a direct message in Cara's own Slack, which Slack marks unread for her, so her own chat says so, as
+    // Slack shows her, from her own connection. Once she reads it in Slack, Homing's answers are as they were before, and her
+    // own Slack finds Ana's message.
+    const theirs = (await carasClaude.call('context', { request: 'What did Ana write to Cara?', space: `space:${acme}` })).text;
+    assert.match(theirs, /\n- Chat acme-send\.slack\.com in Acme: 1 direct message with something unread: .+ from "Ana Berg", 1 unread\. /);
+    assert.doesNotMatch(theirs, /Thursday works/);
+    slack.markRead(slack.directBetween(inSlack.ana, inSlack.cara)!, inSlack.cara);
     sentShows(await answers(), before, slack.directBetween(inSlack.ana, inSlack.cara)!, 'a direct message', 'Thursday works, between us.');
     await onlyAnas(id, false);
     for (const one of [claude, carasClaude, bensClaude]) await one.close();

@@ -339,27 +339,75 @@ export async function askSlack(site: string, token: string, say: (line: string) 
   } else say('assistant.search.context: not granted');
 
   say('# PR 7: what waits');
+  // Whether a list gives every direct message's read state at once, which would make what waits one request: users.conversations, which
+  // Homing lists them with, and conversations.list, whose page says unread counts come "for DM conversations only".
   const directs = conversations.filter((one) => one.is_im === true);
+  const groups = conversations.filter((one) => one.is_mpim === true);
+  const given = (all: Record<string, unknown>[], field: string) => all.filter((one) => field in one).length;
   say(`users.conversations gives read state for direct messages: ${directs.filter((one) => 'last_read' in one || 'unread_count' in one).length} of ${directs.length}`);
-  let withCount = 0;
-  for (const direct of directs.slice(0, 5)) {
-    const info = await ask('conversations.info', { channel: String(direct.id) });
-    if ('unread_count' in ((info.body.channel ?? {}) as object)) withCount++;
-  }
-  say(`conversations.info gives an unread count for a direct message: ${withCount} of ${Math.min(5, directs.length)}`);
-  const groups = conversations.filter((one) => one.is_mpim === true).slice(0, 3);
-  let groupCount = 0;
-  for (const group of groups) if ('unread_count' in (((await ask('conversations.info', { channel: String(group.id) })).body.channel ?? {}) as object)) groupCount++;
-  say(`conversations.info gives an unread count for a group conversation: ${groupCount} of ${groups.length}`);
+  const priorities = new Set(directs.map((one) => one.priority).filter((value) => typeof value === 'number'));
+  say(`users.conversations for direct messages: is_open given: ${given(directs, 'is_open')}; priority given: ${given(directs, 'priority')}, in ${priorities.size} different values; latest given: ${given(directs, 'latest')}; updated given: ${given(directs, 'updated')}; is_user_deleted true: ${directs.filter((one) => one.is_user_deleted === true).length}`);
+  const everyDirect = await ask('conversations.list', { types: 'im,mpim', exclude_archived: 'true', limit: '200' });
+  if (everyDirect.body.ok === true) {
+    const all = Array.isArray(everyDirect.body.channels) ? (everyDirect.body.channels as Record<string, unknown>[]) : [];
+    const ims = all.filter((one) => one.is_im === true);
+    say(`conversations.list gives read state for direct messages: unread_count_display ${given(ims, 'unread_count_display')} of ${ims.length}; last_read ${given(ims, 'last_read')}; latest ${given(ims, 'latest')}; for group conversations: unread_count_display ${given(all.filter((one) => one.is_mpim === true), 'unread_count_display')} of ${all.filter((one) => one.is_mpim === true).length}`);
+  } else say(`conversations.list: ${failed(everyDirect)}`);
+  // What conversations.info gives of each, which is what Homing asks, one at a time.
+  const stateOf = async (sample: Record<string, unknown>[]) => {
+    const fields = { answered: 0, display: 0, count: 0, lastRead: 0, latest: 0, latestTs: 0, unread: 0 };
+    for (const one of sample) {
+      const info = await ask('conversations.info', { channel: String(one.id) });
+      const channel = (info.body.channel ?? {}) as Record<string, unknown>;
+      if (info.body.ok !== true) continue;
+      fields.answered++;
+      if ('unread_count_display' in channel) fields.display++;
+      if ('unread_count' in channel) fields.count++;
+      if ('last_read' in channel) fields.lastRead++;
+      if ('latest' in channel) fields.latest++;
+      if (typeof (channel.latest as { ts?: unknown } | null)?.ts === 'string') fields.latestTs++;
+      if (typeof channel.unread_count_display === 'number' && channel.unread_count_display > 0) fields.unread++;
+    }
+    return `${fields.answered} answered; unread_count_display ${fields.display}, unread_count ${fields.count}, last_read ${fields.lastRead}, latest ${fields.latest}, with a ts ${fields.latestTs}; something unread in ${fields.unread}`;
+  };
+  say(`conversations.info for ${Math.min(5, directs.length)} direct messages: ${await stateOf(directs.slice(0, 5))}`);
+  say(`conversations.info for ${Math.min(3, groups.length)} group conversations: ${await stateOf(groups.slice(0, 3))}`);
   if (directs[0]) {
-    const before = ((await ask('conversations.info', { channel: String(directs[0].id) })).body.channel as Record<string, unknown> | undefined)?.last_read;
+    const markOf = async () => ((await ask('conversations.info', { channel: String(directs[0].id) })).body.channel as Record<string, unknown> | undefined)?.last_read;
+    const before = await markOf();
     await ask('conversations.history', { channel: String(directs[0].id), limit: '5' });
-    const after = ((await ask('conversations.info', { channel: String(directs[0].id) })).body.channel as Record<string, unknown> | undefined)?.last_read;
-    say(`reading a direct message leaves its read mark where it was: ${yes(before === after)}`);
+    const after = await markOf();
+    say(`reading a direct message, and asking its read state, leaves its read mark where it was: ${yes(before === after)}`);
   }
+  // Whether a message the person posts moves their read mark, as the stand-in has it, so their own newest message never shows as
+  // unread where Slack gives no count: of up to 20 direct messages, those whose newest message is their own, how many have the read
+  // mark at it, and of those posted through an app, as Homing posts with a user token, the same.
+  const own = { newest: 0, marked: 0, app: 0, appMarked: 0 };
+  for (const one of directs.slice(0, 20)) {
+    const info = await ask('conversations.info', { channel: String(one.id) });
+    const channel = (info.body.channel ?? {}) as Record<string, unknown>;
+    const latest = channel.latest as Record<string, unknown> | null | undefined;
+    if (info.body.ok !== true || typeof latest?.ts !== 'string' || latest.user !== who.body.user_id || typeof channel.last_read !== 'string') continue;
+    const marked = order(channel.last_read, latest.ts) >= 0;
+    const app = typeof latest.app_id === 'string' || typeof latest.bot_id === 'string';
+    own.newest++;
+    own.marked += marked ? 1 : 0;
+    own.app += app ? 1 : 0;
+    own.appMarked += app && marked ? 1 : 0;
+  }
+  say(`direct messages whose newest message is yours: ${own.newest}, with your read mark at it: ${own.marked}; of those posted through an app: ${own.app}, with your read mark at it: ${own.appMarked}`);
   if (todos) {
-    const saved = await ask('todos.list', { limit: '3' });
-    say(`todos.list: ${saved.body.ok === true ? `ok, fields of the answer ${keysOf(saved.body)}` : failed(saved)}`);
+    const saved = await ask('todos.list', { status: 'pending', sort_by: 'date_due', sort_direction: 'asc', limit: '50' });
+    if (saved.body.ok === true) {
+      const all = Array.isArray(saved.body.todos) ? (saved.body.todos as Record<string, unknown>[]) : [];
+      const sources = new Map<string, number>();
+      for (const one of all) sources.set(code(one.source_type ?? 'none'), (sources.get(code(one.source_type ?? 'none')) ?? 0) + 1);
+      const messages = all.filter((one) => one.source_type === 'message');
+      const threaded = messages.filter((one) => typeof one.permalink === 'string' && one.permalink.includes('thread_ts=')).length;
+      const statuses = [...new Set(all.map((one) => code(one.status ?? 'none')))].sort().join(',') || 'none';
+      say(`todos.list: ok, fields of the answer ${keysOf(saved.body)}; ${all.length} pending to-dos; by source_type: ${[...sources].map(([name, count]) => `${name} ${count}`).join(', ') || 'none'}; statuses ${statuses}; next_cursor set: ${yes(cursorOf(saved.body) !== undefined)}`);
+      say(`todos.list: fields of a saved message ${keysOf(messages[0])}; date_due given: ${messages.filter((one) => typeof one.date_due === 'number').length} of ${messages.length}; a link naming its thread: ${threaded}`);
+    } else say(`todos.list: ${failed(saved)}`);
   } else say('todos.list: not granted');
 
   say('# PR 6: a direct message with someone by their name');

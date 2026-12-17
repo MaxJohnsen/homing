@@ -280,14 +280,16 @@ export interface PlaceKind {
    * in the connector's own words, newest or soonest first, at most most, without what's never read,
    * with whether there's more and how `search` lists them all. Asked live for `context`, within the
    * time a search gives a place, so it stops asking for more after asking, in milliseconds. Now, the
-   * owner's day, as YYYY-MM-DD, and the moment it ends, as Homing tells them.
+   * owner's day, as YYYY-MM-DD, and the moment it ends, as Homing tells them, and how many of each
+   * list Homing shows, for a kind that asks the system more for each one shown, such as who wrote a
+   * saved message, and gives the rest without it.
    */
-  waiting?(access: Access, asked: { now: Date; today: string; dayEnds: Date; most: number; asking: number }): Promise<Waits[]>;
+  waiting?(access: Access, asked: { now: Date; today: string; dayEnds: Date; most: number; shown: number; asking: number }): Promise<Waits[]>;
   /**
-   * The part of the place, as `in` names it, that `waiting` lists, where it lists one, such as a
-   * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches it.
+   * The parts of the place, as `in` names them, that `waiting` lists, where it lists any, such as a
+   * mailbox's inbox, so a place that doesn't answer in time can still say how `search` reaches them.
    */
-  waitsIn?: string;
+  waitsIn?: string[];
   /**
    * For a mailbox: the signature its owner's newest sent emails that aren't withheld share at the end
    * of what they wrote, with the images it shows, for the app to suggest, or why there's none: they
@@ -502,6 +504,13 @@ export interface InOrder {
    */
   parts?: Record<string, string>;
   /**
+   * For a kind listed only a part at a time, such as a chat, which has no order across its
+   * conversations: never read in order or listed by days, and listed only with where, a name from
+   * parts, each part as the system marks it now, such as a chat's direct messages with something
+   * unread, from one moment until another by when each came.
+   */
+  partsOnly?: boolean;
+  /**
    * The items that came from one moment until another, oldest first, without what's never read:
    * every one up to the whole second it says it got through, which is until when nothing more came
    * before it. It stops once it has more than most, or has asked the system as much as it may at once
@@ -513,9 +522,10 @@ export interface InOrder {
    * from parts or a path, only what's in that part itself, not in the parts within it, each with its
    * marks, and the part's own name in the system, such as a mailbox's word for its inbox; or, listing
    * nothing, that the part is missing, or that it's on the never-read list or inside a part that is,
-   * whether or not it's there.
+   * whether or not it's there. A part the system is asked for one item at a time, such as a chat's
+   * direct messages, says how many it asked about, where it couldn't ask about them all.
    */
-  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string }): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string } | Nowhere>;
+  list(access: Access, window: { from: Date; until: Date; most: number; asking: number; newest?: boolean; where?: string }): Promise<{ listed: Listed[]; through: Date; partly?: boolean; where?: string; asked?: AskedAbout } | Nowhere>;
   /**
    * The items the system's own search finds for some words, as a list in order gives them, in any
    * order, without what's never read, so Homing can follow one subject forward, or, from one moment
@@ -542,32 +552,67 @@ export interface Dated {
   empty?: boolean;
 }
 
-/** Why a list by where lists nothing: the part isn't there, or it's on the place's never-read list. */
-export type Nowhere = { nowhere: 'missing' | 'never read' };
+/**
+ * Why a list by where lists nothing: the part isn't there, it's on the place's never-read list, the
+ * system doesn't let Homing see it with what the account granted, which signing in again asks for,
+ * such as a chat's saved messages on a connection made before Homing asked for them, or the system
+ * doesn't give it to Homing at all, such as to that sort of token or in that workspace.
+ */
+export type Nowhere = { nowhere: 'missing' | 'never read' | 'not allowed' | 'not given' };
 
 /**
  * One list of what waits for a place's owner, in one of the two shapes Homing already frames: the
- * entries of a list in order, newest first, or a calendar's events, in the order the section shows
- * them, such as those still to start before those already on. What it is, after how many, one and
- * several, in the connector's own words: "email in its inbox", "event left today", "invitation the
- * user hasn't answered". Whether there's more than it lists, which with nothing listed says Homing
- * didn't get through it this time, and how `search` lists them all: by the part of the place
- * they're in, as `in` names it, or from now until a moment. Each list gets its own hint.
+ * entries of a list in order, newest first, or soonest due first for what its owner set a time to act
+ * on, such as messages saved for later, or a calendar's events, in the order the section shows them,
+ * such as those still to start before those already on. What it is, after how many, one and several,
+ * in the connector's own words: "email in its inbox", "event left today", "invitation the user hasn't
+ * answered". Whether there's more than it lists, which with nothing listed says Homing didn't get
+ * through it this time, how many it asked about, where it couldn't ask about them all, and how
+ * `search` lists them all: by the part of the place they're in, as `in` names it, or from now until a
+ * moment. Each list gets its own hint, and lists by parts share one.
  */
 export type Waits = {
   what: { one: string; many: string };
   more: boolean;
   rest: { in?: string; until?: Date };
+  asked?: AskedAbout;
 } & ({ listed: Listed[] } | { events: ShownEvent[] });
 
 /**
- * An item as a list in order gives it: its envelope, with what it is for its owner, its first words,
- * and where it is there, such as an email's folder by name. Listed by where, how the system itself
- * marks it for its owner, such as unread, flagged or replied to, which Homing shows as given and
- * never reads anything into. A mark is one of the connector's own fixed words, never text from the
- * system.
+ * Of a list the system is asked for one at a time, such as a chat's direct messages, each for its
+ * own read state: how many the system told Homing about, of how many there are, in the connector's
+ * own words, where it couldn't tell them all, as when Homing couldn't ask about them all in time, or
+ * within what it may ask, or the system answered without saying. None means the system was asked and
+ * said nothing of any, so Homing can't tell.
  */
-export type Listed = Found & { where: string | null; marks?: string[] };
+export interface AskedAbout {
+  some: number;
+  of: number;
+  items: string;
+}
+
+/**
+ * An item as a list in order gives it: its envelope, with what it is for its owner, its first words,
+ * and where it is there, such as an email's folder by name, or a channel's. Listed by where, how the
+ * system itself marks it for its owner, such as unread, flagged or replied to, which Homing shows as
+ * given and never reads anything into. A mark is one of the connector's own fixed words, never text
+ * from the system. Where it is with people rather than in a place with a name, such as a chat's
+ * group conversation, the connector's own fixed words for that and who it's with besides its owner.
+ * For an entry that stands for a conversation, such as a chat's direct message with something
+ * unread, how many of its messages the system marks unread, or null where it marks some without
+ * saying how many, and, listed with words, who wrote its newest message; and for what its owner set a
+ * time to act on, such as a message saved for later, when it's due, or null for no time. Where it is
+ * with nobody but its owner, such as a chat's conversation with themselves, `among` has the fixed
+ * words for that and nobody in it.
+ */
+export type Listed = Found & {
+  where: string | null;
+  marks?: string[];
+  among?: { said: string; people: Party[] };
+  unread?: number | null;
+  newestFrom?: Party | null;
+  due?: Date | null;
+};
 
 /**
  * Where a conversation stands for the place's owner now, from its newest items anywhere in the
@@ -616,6 +661,11 @@ export interface Access {
   /** The place's resource, such as the account's id, and the connection it's used through, for what a connector remembers of the system for a while. */
   resource: string;
   connection: string;
+  /**
+   * The account's tenant, such as a Slack workspace, for what a connector keeps across everyone's
+   * accounts there, such as how much of a limit the system sets for all of them it has used.
+   */
+  tenant?: string;
   /** A current token. Homing records the use before the first, and refreshes it when it needs to. */
   token(): Promise<string>;
   /** Homing's time limit, which the connector stops at, and how many milliseconds of it are left. */
@@ -623,6 +673,12 @@ export interface Access {
   left(): number;
   /** What's never read in the place, for a kind that has the list, which the connector withholds wherever it reads it. */
   neverRead?: NeverRead;
+  /**
+   * What the system granted the account, for a kind that asks for something connecting asks for but
+   * doesn't need, such as a chat's saved messages, which not every workspace has: without it, the
+   * connector asks nothing of it.
+   */
+  scopes?: string[];
   /** Records the item an action acted on there, once the system did it, and a link to it in the system's own app, if there is one. */
   acted(item: string, link?: string | null): Promise<void>;
 }

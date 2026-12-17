@@ -299,7 +299,7 @@ test("what's waiting for Ana is answered from one context call, with only the to
   // What her assistant reads before any call says that context answers it.
   const { tools } = await claude.client.listTools();
   const context = tools.find((tool) => tool.name === 'context')!;
-  assert.match(context.description!, /and what waits for the user: tasks due, changes to decide, and what's in their inbox and left in their calendar today\./);
+  assert.match(context.description!, /and what waits for the user: tasks due, changes to decide, what's in their inbox and left in their calendar today, and what's unread or saved in their chat\./);
   assert.match(claude.client.getInstructions() ?? '', /call `context` first with the user's request\. .+ Its answer also says what waits for the user, such as tasks due and what's in their inbox\./);
   // One call, as the instructions say, with her words, and everything that waits is in its answer.
   const answer = await claude.call('context', { request: "What's waiting for me?" });

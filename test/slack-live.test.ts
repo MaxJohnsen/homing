@@ -30,8 +30,14 @@ test('the live check answers each question, and prints no name, id, word of a me
   slack.post(channel, { user: ana, text: 'Still here', thread: deleted });
   slack.remove(channel, deleted);
   slack.post(slack.direct(ana, cara), { user: cara, text: 'Private note' });
+  // Her own answer to Ben, posted through an app, as Homing posts.
+  slack.post(slack.direct(ana, ben), { user: ana, text: 'Sent through an app', more: { bot_id: 'B0HOMING01', app_id: 'A0HOMING01' } });
   const group = slack.group([ana, cara, ben]);
   slack.post(group, { user: ben, text: 'Group note' });
+  // Ana saved a reply for later, with a time, and a message without one, and wrote a to-do of her own.
+  slack.saveForLater(ana, channel, replies[0], { due: new Date(Date.now() + 86_400_000), title: 'Answer the reply' });
+  slack.saveForLater(ana, channel, posted[0], { title: 'Plan the kickoff' });
+  slack.writeToDo(ana, 'Book the room');
   const board = slack.channel(workspace, 'board-room', [ana, cara], { private: true });
   const numbers = slack.post(board, { user: cara, text: 'Quarterly numbers ready' });
   slack.share(channel, ana, board, numbers);
@@ -40,7 +46,7 @@ test('the live check answers each question, and prints no name, id, word of a me
   const lines: string[] = [];
   await askSlack(slack.url, token, (line) => lines.push(line));
   const said = lines.join('\n');
-  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, board, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', 'board-room', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Group note', 'Quarterly numbers ready', numbers, ...posted, ...replies]) {
+  for (const secret of [token, ana.id, cara.id, ben.id, workspace.id, workspace.domain, channel, group, board, 'Ana Berg', 'Cara Lund', 'Ben Moe', 'launch-plans', 'board-room', ...words, ...answers, 'Gone soon', 'Still here', 'Private note', 'Sent through an app', 'Group note', 'Quarterly numbers ready', numbers, 'Answer the reply', 'Plan the kickoff', 'Book the room', ...posted, ...replies]) {
     assert.ok(!said.includes(secret), `it printed ${secret}`);
   }
   for (const answer of [
@@ -76,11 +82,18 @@ test('the live check answers each question, and prints no name, id, word of a me
     'a direct message: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: yes, is someone\'s id there: yes, begins with mpdm-: no; channel_id begins with D: yes',
     'a group conversation: found: yes; content is its text as history gives it: yes; channel_name given: yes, looks like an id: no, is someone\'s id there: no, begins with mpdm-: yes; channel_id begins with D: no',
     'a message shared without a comment, by the words it shares: found: no',
-    'todos.list: unknown_method',
+    'users.conversations gives read state for direct messages: 0 of 2',
+    'users.conversations for direct messages: is_open given: 0; priority given: 2, in 1 different values; latest given: 0; updated given: 0; is_user_deleted true: 0',
+    'conversations.info for 2 direct messages: 2 answered; unread_count_display 2, unread_count 2, last_read 2, latest 2, with a ts 2; something unread in 1',
+    'conversations.info for 1 group conversations: 1 answered; unread_count_display 0, unread_count 0, last_read 0, latest 0, with a ts 0; something unread in 0',
+    'reading a direct message, and asking its read state, leaves its read mark where it was: yes',
+    'direct messages whose newest message is yours: 1, with your read mark at it: 1; of those posted through an app: 1, with your read mark at it: 1',
+    'todos.list: ok, fields of the answer ok,response_metadata,todos; 3 pending to-dos; by source_type: message 2, manual 1; statuses pending; next_cursor set: no',
+    'todos.list: fields of a saved message channel_id,date_created,date_due,id,message_ts,permalink,source_type,status,title; date_due given: 1 of 2; a link naming its thread: 1',
     'users.list: 4 on its first page of 200; next_cursor set: no; you among them: yes',
     'users.list: deleted given: 4, true: 0; is_bot given: 4, true: 0; is_app_user true: 0; Slackbot listed: yes',
     'users.list: is_stranger true: 0; another team_id than yours: 0; enterprise_user given: 0; profile.title given: 0, not empty: 0',
-    "users.conversations with direct messages: each says is_im: yes; each says who it's with: 1 of 1",
+    "users.conversations with direct messages: each says is_im: yes; each says who it's with: 2 of 2",
   ]) {
     assert.ok(said.includes(answer), `${answer}\n\n${said}`);
   }

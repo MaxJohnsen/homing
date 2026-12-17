@@ -457,6 +457,47 @@ test('Slack asking Homing to wait is a refusal: one post a second in a channel',
   await w.claude.close();
 });
 
+test('what waits leaves most of Slack’s limit to reading and sending: after three context calls in a minute for 34 direct messages, Ana and Cara still read, and Ana’s message still goes', async () => {
+  const w = await world();
+  const { cara, acme, workspace, people, channel, review, address, claude } = w;
+  // Ana has 34 direct messages, two of them with something unread; Cara connected her own Slack in Acme, in the same workspace.
+  const directs = Array.from({ length: 34 }, (_, at) => {
+    const someone = slack.person(workspace, `Colleague ${at + 1}`);
+    const direct = slack.direct(people.ana, someone);
+    const ts = slack.post(direct, { user: someone, text: `Hello ${at + 1}` });
+    if (at >= 2) slack.markRead(direct, people.ana);
+    return { direct, ts };
+  });
+  const carasChat = await connect(cara, acme, people.cara, { act: false });
+  const asked = slack.asked['conversations.info'] ?? 0;
+  const lines: string[] = [];
+  for (let round = 0; round < 3; round++) {
+    const text = (await claude.call('context', { request: 'What is waiting for me?', space: `space:${acme}` })).text;
+    lines.push(text.split('\n').find((line) => line.startsWith(`- Chat ${address} in Acme`)) ?? text);
+  }
+  // The first asked Slack about 15 of them; the others, in the same minute, asked nothing more of conversations.info and say so.
+  assert.match(lines[0], / 2 direct messages with something unread: .+ from "Colleague \d", 1 unread; .+ from "Colleague \d", 1 unread\. Homing asked Slack about 15 of the user's 34 direct messages, so there may be more\. /);
+  for (const line of lines.slice(1)) assert.ok(line.startsWith(`- Chat ${address} in Acme: Homing didn't get through the direct messages with something unread this time.`), line);
+  assert.equal((slack.asked['conversations.info'] ?? 0) - asked, 15);
+  // In the same minute, Ana and Cara each read Cara's message in acme-launch, with their own tokens, which Slack counts with Ana's.
+  const hers = await claude.call('read', { ref: w.ref(`${channel}/${review}`) });
+  assert.ok(!hers.failed && hers.text.includes('Review moved to 19 December.'), hers.text);
+  const carasClaude = await assistantOf(cara);
+  const theirs = await carasClaude.call('read', { ref: `slack:${carasChat.place}:${channel}/${review}` });
+  assert.ok(!theirs.failed && theirs.text.includes('Review moved to 19 December.'), theirs.text);
+  // A direct message what waits asked about, already read and so not shown, opens without Slack being asked about the conversation again.
+  const requested = slack.requests.length;
+  const sixth = await claude.call('read', { ref: w.ref(`${directs[5].direct}/${directs[5].ts}`) });
+  assert.ok(!sixth.failed && sixth.text.includes('Hello 6'), sixth.text);
+  assert.deepEqual(slack.requests.slice(requested).filter((one) => one.method === 'conversations.info'), []);
+  // And Ana's reply to Cara still goes, once.
+  const id = await proposed(w, { to: w.ref(`${channel}/${review}`), text: 'See you on the 19th.' });
+  assert.equal((await sendOnCard(w, id)).proposal!.send.outcome, 'sent');
+  assert.deepEqual(anasIn(w, channel).map((raw) => raw.text), ['See you on the 19th.']);
+  await carasClaude.close();
+  await claude.close();
+});
+
 test('a name that differs by a hidden character, two that look the same, and a channel Ana isn’t in, aren’t found, and nothing waits', async () => {
   const w = await world();
   slack.channel(w.workspace, 'acme\u200b-ops', [w.people.ana]);

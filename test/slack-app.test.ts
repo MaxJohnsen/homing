@@ -15,7 +15,7 @@ import { bundleManifest } from '../src/export.ts';
 import { searchTimeLimit } from '../src/places.ts';
 import { stamped } from '../src/times.ts';
 import { developmentSecret, startServer, type Homing } from '../src/server.ts';
-import { readingScopes, scopes, searchScopes, setUpPage as pageFor, slackConnector } from '../src/slack.ts';
+import { readingScopes, savedScope, scopes, searchScopes, setUpPage as pageFor, slackConnector } from '../src/slack.ts';
 import { vault } from '../src/vault.ts';
 import { addMember, archiveSpace, createSpace, deleteSpace, removeMember } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
@@ -126,6 +126,7 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   assert.ok(
     context.includes(
       `The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`search\` here also searches its messages live, in channels and direct messages, ` +
+        '`search` with `in` set to unread or saved lists the direct messages with something unread or the messages saved for later, with first words and ids, ' +
         '`read` opens a message with its thread by its slack:… reference, `remember` keeps what one says, cited by that reference, ' +
         'and `act` chat.never_read adds a conversation to its never-read list, only when the user says so.',
     ),
@@ -177,9 +178,9 @@ test('Ana connects Slack in Acme, and her assistant reads Cara’s message with 
   }
   assert.deepEqual((await placesOf(cara, acme)), []);
 
-  // Each read was recorded, as reading, for Ana's assistant; nothing Slack or Homing holds of the sign-in went anywhere.
-  const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection}`;
-  assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.privateTo]), [['read', 'Claude', ana.id], ['read', 'Claude', ana.id]]);
+  // Each read was recorded, as reading, for Ana's assistant, and what waits there, which context asked, as a search; nothing Slack or Homing holds of the sign-in went anywhere.
+  const uses = await admin`select operation, agent, private_to from connection_uses where connection_id = ${connection} order by operation`;
+  assert.deepEqual(uses.map((use) => [use.operation, use.agent, use.privateTo]), [['read', 'Claude', ana.id], ['read', 'Claude', ana.id], ['search', 'Claude', ana.id]]);
   for (const secret of slack.issued) for (const text of [context, read.text, reply.text, ...logged]) assert.ok(!text.includes(secret));
   await closeAll(w);
 });
@@ -1049,12 +1050,13 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     };
     const count = async () => (await admin`select count(*)::int as count from connections where person_id = ${ana.id}`)[0].count;
 
-    // Slack's page asks for user scopes only, those reading and searching messages need, with the app she set up, no bot, and takes no PKCE.
+    // Slack's page asks for user scopes only, those reading and searching messages need and seeing what she saved for later, with the
+    // app she set up, no bot, and takes no PKCE.
     const address = new URL(url);
     assert.deepEqual([...address.searchParams.keys()].sort(), ['client_id', 'redirect_uri', 'state', 'user_scope']);
     assert.equal(
       address.searchParams.get('user_scope'),
-      'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read,search:read.public,search:read.private,search:read.im,search:read.mpim',
+      'channels:history,groups:history,im:history,mpim:history,channels:read,groups:read,im:read,mpim:read,users:read,search:read.public,search:read.private,search:read.im,search:read.mpim,todos:read',
     );
     assert.equal(address.searchParams.get('redirect_uri'), new URL('/connections/slack/callback', homing.url).toString());
 
@@ -1076,7 +1078,7 @@ describe('connecting Slack connects nothing when it doesn’t finish as Homing t
     assert.doesNotMatch(logged.join('\n'), /refused this Homing itself/);
     assert.equal(await count(), 1);
 
-    // Slack granting less than Homing asked for connects nothing it couldn't use.
+    // Slack granting less than Homing asked for connects nothing it couldn't use; saved items, which not every workspace has, it can go without.
     assert.equal(await back(ana, slack.signIn(await start(), person, { without: ['users:read'] })), `/connections/add/slack?connection=failed&space=${space}`);
     assert.match(logged.join('\n'), /connections: connecting a Slack account failed \(Slack refused oauth\.v2\.access: scopes_not_granted\)/);
     assert.equal(await count(), 1);
@@ -1136,9 +1138,8 @@ describe('setting up Slack for a workspace from Homing’s list', () => {
     assert.deepEqual({ ...slackData.byPerson.setUp, page: undefined }, { page: undefined, clientId: 'Client ID', clientSecret: 'Client Secret', where: 'Basic Information, App Credentials' });
     assert.deepEqual(slackData.byPerson.registrations, []);
 
-    // The page is Slack's own, for a new app, with the manifest filled in: user scopes only, those reading and searching use, which
-    // connecting asks for, and those for later,
-    // Homing's callback as its one redirect, no token rotation, one workspace, and a description naming this Homing.
+    // The page is Slack's own, for a new app, with the manifest filled in: user scopes only, those reading, searching and seeing saved
+    // messages use, which connecting asks for, and acting's, Homing's callback as its one redirect, no token rotation, one workspace, and a description naming this Homing.
     const page = new URL(slackData.byPerson.setUp.page);
     assert.equal(`${page.origin}${page.pathname}`, 'https://api.slack.com/apps');
     assert.ok(slackData.byPerson.setUp.page.includes('manifest_yaml=display_information%3A%0A'), slackData.byPerson.setUp.page);
@@ -2051,6 +2052,17 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     assert.ok(wait > 50 && wait <= 60, limited);
     assert.ok(limited.endsWith(`\n\nSlack didn't answer for the user's chat ${address}, so this leaves it out. Try again later. Slack asked Homing to wait ${wait} seconds, so ask again after that.`), limited);
     assert.doesNotMatch(limited, /Nothing in the user's chat/);
+    // Homing keeps that wait for her: her next search asks Slack nothing, and says how long is left.
+    const searched = slack.asked[searchMethod] ?? 0;
+    const again = (await claude.call('search', { query: 'review moved' })).text;
+    const left = Number(/Slack asked Homing to wait (\d+) seconds, so ask again after that\.$/.exec(again)?.[1]);
+    assert.ok(left > 0 && left <= wait, again);
+    assert.ok(again.endsWith(`\n\nSlack didn't answer for the user's chat ${address}, so this leaves it out. Try again later. Slack asked Homing to wait ${left} seconds, so ask again after that.`), again);
+    assert.equal(slack.asked[searchMethod] ?? 0, searched);
+    // Slack counts it for her alone, so Cara, in the same workspace with her own Slack, still searches.
+    await connect(w.cara, w.acme, w.people.cara);
+    assert.ok((await w.carasClaude.call('search', { query: 'review moved' })).text.includes(`## Messages in the user's chat ${address}\n`));
+    assert.equal(slack.asked[searchMethod] ?? 0, searched + 1);
     await closeAll(w);
   });
 
@@ -2059,8 +2071,6 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     const { connection, address, claude, place, channel, review } = w;
     const searching = async () => (await claude.call('search', { query: 'review moved' })).text.split('\n\n').at(-1);
     const noAnswer = `Slack didn't answer for the user's chat ${address}, so this leaves it out. Try again later.`;
-    slack.refuse(w.workspace, searchMethod, 'ratelimited');
-    assert.equal(await searching(), `${noAnswer} Slack asked Homing to wait 30 seconds, so ask again after that.`);
     slack.refuse(w.workspace, searchMethod, 'assistant_search_context_disabled');
     assert.equal(await searching(), noAnswer);
     // Too many words is the assistant's to fix, so it says how, and nothing goes to the log.
@@ -2078,6 +2088,15 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
     }
     slack.answerBadly(w.workspace);
     assert.ok((await searching())?.includes(`(slack:${place}:${channel}/${review})`));
+    // Slack's own wait, with ok false, says how long, and Homing keeps it for her: her next search asks Slack nothing until then.
+    slack.refuse(w.workspace, searchMethod, 'ratelimited');
+    assert.equal(await searching(), `${noAnswer} Slack asked Homing to wait 30 seconds, so ask again after that.`);
+    slack.refuse(w.workspace, searchMethod);
+    const searched = slack.asked[searchMethod] ?? 0;
+    const again = await searching();
+    assert.match(again ?? '', /Slack asked Homing to wait (2\d|30) seconds, so ask again after that\.$/);
+    assert.ok(again?.startsWith(`${noAnswer} Slack asked Homing to wait `), again);
+    assert.equal(slack.asked[searchMethod] ?? 0, searched);
     assert.equal((await admin`select status from connections where id = ${connection}`)[0].status, 'connected');
     await closeAll(w);
   });
@@ -2127,15 +2146,18 @@ describe('finding messages by words: one request to Slack, shown and forgotten',
       `Homing can't search the user's chat ${address} until the user connects Slack again in Homing, under Add a connection, at ${adding}, ` +
       "signing in with the Slack app they use for that workspace: connecting again signs in to the same account and adds what's missing.";
     const reads =
-      `The user's chat ${address} in Acme (space:${acme}) is connected to Homing: \`read\` opens a message with its thread by its slack:… reference, \`remember\` keeps what one says, cited by that reference, ` +
+      `The user's chat ${address} in Acme (space:${acme}) is connected to Homing: ` +
+      '`search` with `in` set to unread or saved lists the direct messages with something unread or the messages saved for later, with first words and ids, ' +
+      '`read` opens a message with its thread by its slack:… reference, `remember` keeps what one says, cited by that reference, ' +
       'and `act` chat.never_read adds a conversation to its never-read list, only when the user says so.';
 
     // Signed in before Homing searched, and again with one of searching's permissions withheld, as Slack might: it connects, and reads,
     // and neither the app nor context says Homing searches, nor is Slack asked.
     for (const withheld of [searchScopes, ['search:read.im']]) {
       if (withheld !== searchScopes) await connectAgain(withheld);
+      // Connecting asks for what she saved for later too, which Slack granted.
       const scopes = (await admin<{ scopes: string[] }[]>`select scopes from connections where id = ${connection}`)[0].scopes;
-      assert.deepEqual(scopes, [...readingScopes, ...searchScopes.filter((scope) => !withheld.includes(scope))]);
+      assert.deepEqual([...scopes].sort(), [...readingScopes, ...searchScopes.filter((scope) => !withheld.includes(scope)), savedScope].sort());
       const [shown] = await placesOf(ana, acme);
       assert.deepEqual([shown.connection.can, shown.connection.status], [['read messages'], 'connected'], withheld.join());
       const context = (await claude.call('context', { request: 'When is the launch?', space: `space:${acme}` })).text;
