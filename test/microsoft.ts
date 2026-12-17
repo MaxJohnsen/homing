@@ -1374,7 +1374,8 @@ export class MicrosoftStandIn {
     const how = acting[2];
     if (method === 'PATCH' && !how) {
       // Only what Homing changes: recipients, read state and flag.
-      if (Object.keys(asked).some((field) => !['ccRecipients', 'bccRecipients', 'isRead', 'flag'].includes(field))) return bad;
+      if (Object.keys(asked).some((field) => !['toRecipients', 'ccRecipients', 'bccRecipients', 'isRead', 'flag'].includes(field))) return bad;
+      if ('toRecipients' in asked) email.to = people(asked.toRecipients);
       if ('ccRecipients' in asked) email.cc = people(asked.ccRecipients);
       if ('bccRecipients' in asked) email.bcc = people(asked.bccRecipients);
       if (typeof asked.isRead === 'boolean') email.read = asked.isRead;

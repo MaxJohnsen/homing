@@ -209,8 +209,18 @@ async function notice(broker: Broker, person: string, place: Place, tools: Tool[
   }
 }
 
-/** The start of what a system says a tool does, as people see it: its first line, on one line, at most 200 characters. */
-export const toolSaid = (tool: Pick<Tool, 'description'>) => Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((line) => line.trim()) ?? '')).slice(0, 200).join('');
+/**
+ * The start of what a system says a tool does, as people see it: its first line, on one line, at
+ * most 200 characters. A longer one ends with the last sentence that fits, or, when its first
+ * sentence is longer than that, with its last whole word and an ellipsis, never in the middle of a word.
+ */
+export function toolSaid(tool: Pick<Tool, 'description'>): string {
+  const line = Array.from(oneLine(tool.description?.split(/\n\s*\n|\r?\n/).find((one) => one.trim()) ?? ''));
+  if (line.length <= 200) return line.join('');
+  const start = line.slice(0, 200).join('');
+  const sentences = /^.*[.!?](?=\s)/.exec(line.slice(0, 201).join(''))?.[0];
+  return sentences ?? `${start.replace(/\s*\S*$/, '') || start}…`;
+}
 
 /** What's never read in a place: as its owner left it, or as its kind starts it, or nothing for a kind without the list. */
 export function neverReadIn(connectors: Connectors, place: Pick<Place, 'connector' | 'kind' | 'neverRead'>): NeverRead | undefined {
@@ -885,7 +895,7 @@ export async function askTool(
 }
 
 /** How long listing one stretch of a place in order, or searching it to follow a subject, may take, and how long either keeps asking the system for more. */
-const listTimeLimit = 40_000;
+export const listTimeLimit = 40_000;
 const listAsking = 25_000;
 
 /** What listing a place in order gave: its items and how far it got, or why it couldn't, with how long the system asked Homing to wait. */
