@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { CircleCheck, CircleSlash, Clock, Send } from 'lucide-react';
 import { cn } from 'cn';
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { AlreadyApplies } from '@/components/already-applies';
 import { emailView } from '@/components/email-send';
 import { eventView } from '@/components/event-send';
@@ -692,10 +692,46 @@ function RunDetails({ run, assistant }: { run: RunData; assistant: string }) {
   );
 }
 
+/** Whether a value is one thing to show: a text, a number, true or false, nothing, or a list or group with nothing in it. */
+const single = (value: unknown) => value === null || typeof value !== 'object' || Object.keys(value).length === 0;
+
+/**
+ * An argument's value as people read it, never cut. A text shows as it is, and a number, true or
+ * false, nothing, or an empty text, list or group as JSON writes it, in the other font, so a text
+ * that says 3 is told from the number. A list shows its items one under another. A group shows its
+ * fields by name beside a line at its side, which sets it off from what's around it: the value
+ * beside the name when it's one thing, and under it otherwise. Every name and text is isolated.
+ */
+function Value({ value }: { value: unknown }) {
+  if (single(value)) {
+    return typeof value === 'string' && value !== '' ? (
+      <p className="max-w-prose text-base leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]">{value}</p>
+    ) : (
+      <pre className="font-mono text-sm leading-[1.625rem] whitespace-pre-wrap [overflow-wrap:anywhere]">{JSON.stringify(value)}</pre>
+    );
+  }
+  if (Array.isArray(value)) {
+    const plain = value.every(single);
+    return <ul className={plain ? 'list-disc pl-6' : 'flex flex-col gap-2'}>{value.map((item, index) => <li key={index}><Value value={item} /></li>)}</ul>;
+  }
+  return (
+    <dl className="grid grid-cols-[fit-content(40%)_minmax(0,1fr)] items-baseline gap-x-3 border-l-2 border-input pl-3">
+      {Object.entries(value as object).map(([name, inner]) => {
+        const wide = single(inner) ? undefined : 'col-span-2';
+        return (
+          <Fragment key={name}>
+            <dt className={cn('min-w-20 text-sm text-muted-foreground [overflow-wrap:anywhere] [unicode-bidi:isolate]', wide)}>{name}</dt>
+            <dd className={cn('min-w-0', wide)}><Value value={inner} /></dd>
+          </Fragment>
+        );
+      })}
+    </dl>
+  );
+}
+
 /**
  * A call as it would run, or ran, greyed once it's decided: who wants it, then each argument on its
- * own line, by its name, a text as it is and anything else as formatted JSON, never cut, every name
- * and text isolated so none can turn the text around it.
+ * own line, by its name, with its value as people read it (`Value`), never cut.
  */
 function RunShown({ run, assistant, settled = false }: { run: RunData; assistant?: string; settled?: boolean }) {
   const args = Object.entries(run.arguments);
@@ -709,13 +745,7 @@ function RunShown({ run, assistant, settled = false }: { run: RunData; assistant
           {args.map(([name, value]) => (
             <div key={name} className="flex min-w-0 flex-col gap-0.5">
               <dt className="text-sm text-muted-foreground [overflow-wrap:anywhere] [unicode-bidi:isolate]">{name}</dt>
-              <dd className="min-w-0">
-                {typeof value === 'string' && value !== '' ? (
-                  <p className="max-w-prose text-base leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]">{value}</p>
-                ) : (
-                  <pre className="font-mono text-sm whitespace-pre-wrap [overflow-wrap:anywhere] [unicode-bidi:isolate]">{JSON.stringify(value, null, 2)}</pre>
-                )}
-              </dd>
+              <dd className="min-w-0"><Value value={value} /></dd>
             </div>
           ))}
         </dl>

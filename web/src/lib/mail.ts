@@ -13,6 +13,8 @@ export interface EmailSendData extends Sending {
   bcc: Recipient[];
   subject: string | null;
   text: string;
+  /** How its text is laid out in its draft: lines, lists and tables. None for an email written before Homing laid text out, which shows as its text. */
+  blocks?: MailBlock[] | null;
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
@@ -22,6 +24,26 @@ export interface EmailSendData extends Sending {
    */
   draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
 }
+
+/** A stretch of a line of an email's text: its text, and whether it's bold or italic. */
+export interface MailRun {
+  text: string;
+  bold?: true;
+  italic?: true;
+}
+
+/** A list in an email's text: bullets, or numbers from its first, each item with the list inside it, if it has one. */
+export interface MailList {
+  ordered: boolean;
+  start: number;
+  items: { runs: MailRun[]; list?: MailList }[];
+}
+
+/** One part of an email's text, top to bottom: a line, empty when it has no runs, a list, or a table with how each column lines up. */
+export type MailBlock =
+  | { line: MailRun[] }
+  | { list: MailList }
+  | { table: { head: MailRun[][]; align: ('left' | 'center' | 'right' | null)[]; rows: MailRun[][][] } };
 
 /** Where an email's draft is once Homing sent nothing, as Homing found it. */
 const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
