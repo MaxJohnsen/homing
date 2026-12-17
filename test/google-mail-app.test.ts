@@ -13,7 +13,7 @@ import { searchTimeLimit } from '../src/places.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
-import { admin, as, db, member, startConnecting, type Member } from './helpers.ts';
+import { admin, as, connectionPage, db, member, startConnecting, type Member } from './helpers.ts';
 import { googleAccount, GoogleStandIn, type Account, type Email } from './google.ts';
 import { inTestDatabase } from './reset.ts';
 
@@ -323,11 +323,12 @@ describe('when Google doesn’t answer as it should', () => {
     const gone = await claude.call('read', { ref: ref(answer) });
     assert.deepEqual(gone, { failed: true, text: `That email isn't in the user's mailbox ${account.address} any more.` });
 
+    // Letting Homing act asks Google for reading too, so that's where Ana allows it again.
     google.withdraw(account, ['https://www.googleapis.com/auth/gmail.readonly']);
     const withdrawn = await claude.call('read', { ref: ref(w.question) });
     assert.deepEqual(withdrawn, {
       failed: true,
-      text: `Google didn't let Homing read the user's mailbox ${account.address}, so nothing changed: the permission it needs may have been withdrawn. The user can allow it again in Google.`,
+      text: `Google didn't let Homing read the user's mailbox ${account.address}, so nothing changed: the permission it needs may have been withdrawn. The user can allow it again in Homing, at ${await connectionPage(homing.url, w.place)}, with Let Homing act for you.`,
     });
     await close(w);
   });

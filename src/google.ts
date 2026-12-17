@@ -1,24 +1,26 @@
 // Google, for a person's Gmail (spec §7), as a connector (connectors.ts). A
 // person signs in on Google's own page, with a Google Workspace account or a
 // personal one, and allows Homing to read their mail; Homing then reads it as
-// them, with what they allowed only. This is the sign-in itself, over plain
-// HTTPS: OAuth 2.0's authorization code flow with PKCE and OpenID Connect,
-// Homing proving it is its OAuth client with the client's secret. Then two
-// calls confirm what was connected. Later, the Gmail API searches and reads
-// the person's mail, and fetches an attachment for Homing to keep, when they
-// ask for it. It lists the mailbox in order, for an assistant reading it from
-// its oldest mail, by days, by where, and what waits in its inbox. Gmail keeps
-// labels where Outlook keeps folders, and an email's conversation as its
-// thread, which Homing reads whole, in batches. Gmail lists only newest first,
-// so oldest first is read in windows of time. What's about email in general
-// is in mail.ts.
+// them, with what they allowed only. Letting Homing act for them asks once
+// more, on the same page. This is the sign-in itself, over plain HTTPS: OAuth
+// 2.0's authorization code flow with PKCE and OpenID Connect, Homing proving it
+// is its OAuth client with the client's secret. Then two calls confirm what
+// was connected. Later, the Gmail API searches and reads the person's mail,
+// and fetches an attachment for Homing to keep, when they ask for it. It lists
+// the mailbox in order, for an assistant reading it from its oldest mail, by
+// days, by where, and what waits in its inbox. Acting, it files and marks
+// emails as the person would. Gmail keeps labels where Outlook keeps folders,
+// and an email's conversation as its thread, which Homing reads whole, in
+// batches. Gmail lists only newest first, so oldest first is read in windows
+// of time. What's about email in general is in mail.ts.
 
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt } from 'jose';
-import type { Access, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Standing, Tokens, Waits } from './connectors.ts';
-import { emailFound, emailItem, mailbox, textOf, withheld, type Email, type EmailSummary, type Where } from './mail.ts';
-import { oneLine, withoutHidden } from './places.ts';
+import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Standing, Tokens, Waits } from './connectors.ts';
+import { emailFound, emailItem, mailbox, signatureHtmlLength, signatureLength, textOf, withheld, type Destination, type Email, type EmailSummary, type Marks, type SignatureSuggested, type Where } from './mail.ts';
+import { oneLine, quoted, withoutHidden } from './places.ts';
+import { signatureOfHtml } from './signature-html.ts';
 
 /** How this Homing signs people in with Google: its OAuth client, a web application in Google Cloud. */
 export interface GoogleSettings {
@@ -37,6 +39,12 @@ export const gmailRead = 'https://www.googleapis.com/auth/gmail.readonly';
 
 /** What connecting asks for: signing in, the person's address and name, and reading their mail. */
 export const scopes = ['openid', 'email', 'profile', gmailRead];
+
+/** Organizing mail, as Google names it, which Google's page says also writes and sends it. */
+export const gmailModify = 'https://www.googleapis.com/auth/gmail.modify';
+
+/** What letting Homing act for them asks for, on Google's page: organizing their mail. Nothing more until the person asks for that. */
+export const acting = [gmailModify];
 
 /** Where Google sends the person back to, the same on every Homing. */
 export const callbackPath = '/connections/google/callback';
@@ -127,7 +135,7 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     if (!settings) throw new Error('Google isn’t set up on this Homing.');
     return settings;
   };
-  const memory: Memory = { labels: new Map(), threads: new Map(), windows: new Map() };
+  const memory: Memory = { labels: new Map(), threads: new Map(), windows: new Map(), addresses: new Map() };
   // Once, that an email carried a label Homing couldn't place it by.
   let said = false;
   const unplaced = () => {
@@ -142,7 +150,9 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     ready: settings !== undefined,
     settings: 'Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and the OAuth client in Google Cloud. See docs/deployment.md.',
     ids: gmailIds,
-    abilities: { 'read mail': [gmailRead] },
+    abilities: { 'read mail': [gmailRead], 'organize mail': [gmailModify] },
+    acting,
+    actingSaid: 'Homing may then organize your mail, moving emails and marking them as you would.',
     auth: {
       callback: callbackPath,
       scopes,
@@ -177,6 +187,8 @@ export function googleConnector(settings?: GoogleSettings): Connector {
           return read === 'withheld' ? read : read && emailItem(read.mail, read.thread, read.moreInThread, read.standing);
         },
         file: async (access, id, name, most) => attachedFile(await boxOf(access), id, name, most),
+        // Reading mail reads its settings, so suggesting it needs nothing more.
+        signature: async (access) => ownSignature(await boxOf(access)),
         neverRead: { takes: ['sender', 'folder'], standard },
         inOrder: {
           parts: partsSaid,
@@ -186,6 +198,13 @@ export function googleConnector(settings?: GoogleSettings): Connector {
         },
         waiting: async (access, { now, most, asking }) => waitingIn(await boxOf(access), { now, most, asking }),
         waitsIn: ['inbox'],
+        // Organizing mail, at once, as its owner would.
+        actions: {
+          move: { needs: [gmailModify], run: async (access, input) => moveMail(await boxOf(access), input) } satisfies Action<{ email: string; to: Destination }, unknown>,
+          // What a move takes along, found before anything moves; each of them is then moved on its own.
+          thread: { needs: [gmailModify], run: async (access, email) => restOfThread(await boxOf(access), email) } satisfies Action<string, unknown>,
+          mark: { needs: [gmailModify], run: async (access, input) => markMail(await boxOf(access), input) } satisfies Action<{ email: string } & Marks, unknown>,
+        },
       },
     },
     refused: (error) => {
@@ -288,6 +307,11 @@ const fullPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}?form
 const threadPath = (id: string) => `/gmail/v1/users/me/threads/${encodeURIComponent(id)}?format=metadata&${metadataHeaders}`;
 /** One part of an email's MIME tree that Gmail keeps apart, by the id it gave it in that email. */
 const attachmentPath = (id: string, attachment: string) => `${messagesPath}/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachment)}`;
+/** Changing an email's labels, and putting it in Gmail's Trash. */
+const modifyPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}/modify`;
+const trashPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}/trash`;
+/** The addresses the account sends as, each with the signature Gmail adds to what's written in its own app. */
+const sendAsPath = '/gmail/v1/users/me/settings/sendAs';
 
 /** How many emails of a thread on each side of the one read, itself among those before, and how many of a search's a page asks for, Homing reads. */
 const listLength = 25;
@@ -315,7 +339,7 @@ export const mostRequests = 40;
 export const unitsAtMost = 4_000;
 
 /** What each call costs in Google's quota units, as Google lists them since 1 May 2026. */
-const cost = { list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1 } as const;
+const cost = { list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1, sendAs: 1, modify: 5, trash: 20 } as const;
 
 /** How many calls one of Google's batches holds: 100 at most, and Google recommends 50. */
 const batchMost = 50;
@@ -335,6 +359,8 @@ interface Asking {
   get(path: string, units: number): Promise<Record<string, unknown>>;
   /** Reads several things at once, in one of Google's batches, for so many units each: what each got, in the order asked. */
   batch(paths: string[], units: number): Promise<Answered[]>;
+  /** Changes something in the account's own mailbox, at a path of its own, with what to change, if anything, for so many units. Never asked twice. */
+  change(path: string, body: unknown, units: number): Promise<Record<string, unknown>>;
   /** How many requests and units the use has left. */
   left(): { requests: number; units: number };
 }
@@ -357,6 +383,12 @@ interface Mailbox extends Asking {
    * units left for, once it has some. When none came at all, it's no answer.
    */
   threads(ids: string[], fresh?: boolean): Promise<Map<string, Message[] | 'gone'>>;
+  /** Forgets a thread Homing remembers, once something in it changed. */
+  forget(thread: string): void;
+  /** The account's own address, as Gmail says, read once and remembered for the connection. */
+  address(): Promise<string | null>;
+  /** Records the email an action acted on, once Gmail did it. */
+  acted: Access['acted'];
   /** Says, once, that an email carried a label the mailbox's labels didn't list. */
   unplaced(): void;
   /** How long a window of the mailbox in order last held some of its emails without filling a page, as Homing remembers for the connection, and remembering a new one. */
@@ -377,12 +409,14 @@ interface Label {
  * email always asks for its thread afresh, since that's how an assistant sees whether its owner
  * answered meanwhile. A label renamed meanwhile shows once it's forgotten. Of a hundred mailboxes at
  * most, the oldest forgotten first, a thousand threads each. And how long a window of the mailbox in
- * order last was that held some of its emails, so the next stretch starts from it.
+ * order last was that held some of its emails, so the next stretch starts from it, and the account's
+ * own address, which never changes, for a link to an email Homing acted on.
  */
 interface Memory {
   labels: Map<string, { until: number; labels: Promise<Map<string, Label>> }>;
   threads: Map<string, Map<string, { until: number; messages: Message[] }>>;
   windows: Map<string, number>;
+  addresses: Map<string, string>;
 }
 const labelsKnownFor = 10 * 60_000;
 const threadsKeptFor = 30_000;
@@ -409,8 +443,9 @@ const leftToAsk = 2_000;
 
 /**
  * The Gmail API as the place's owner, for one use, which asks at most so many times, for so many
- * units. When Google asks Homing to wait a few seconds and the use's time limit holds the wait and
- * the request, Homing waits and asks once more, which counts too.
+ * units. When Google asks Homing to wait a few seconds before reading something, and the use's time
+ * limit holds the wait and the request, Homing waits and asks once more, which counts too. A change
+ * is never asked twice.
  */
 async function asking(settings: GoogleSettings, access: Access): Promise<Asking> {
   const token = await access.token();
@@ -438,7 +473,7 @@ async function asking(settings: GoogleSettings, access: Access): Promise<Asking>
   };
   const get = async (path: string, each: number) => {
     spend(1, each);
-    return again(() => gmail(settings, token, path, access.signal), 1, each);
+    return again(() => gmail(settings, token, path, { signal: access.signal }), 1, each);
   };
   const batch = async (paths: string[], each: number): Promise<Answered[]> => {
     if (paths.length === 0) return [];
@@ -446,7 +481,11 @@ async function asking(settings: GoogleSettings, access: Access): Promise<Asking>
     spend(paths.length, each);
     return again(() => batched(settings, token, paths, access.signal), paths.length, each);
   };
-  return { get, batch, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
+  const change = async (path: string, body: unknown, each: number) => {
+    spend(1, each);
+    return gmail(settings, token, path, { signal: access.signal, change: { body } });
+  };
+  return { get, batch, change, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
 }
 
 /** What a call that failed got, as a batch gives it, or the error again when it isn't Google's. */
@@ -464,7 +503,7 @@ const notAnId = (error: unknown) => error instanceof GoogleRefused && error.code
 
 /** One use of the account's mailbox, with what Homing remembers of it for the connection. */
 async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memory, unplaced: () => void): Promise<Mailbox> {
-  const { get, batch, left } = await asking(settings, access);
+  const { get, batch, change, left } = await asking(settings, access);
   const never = access.neverRead ?? [];
   const spamAndTrash = !(['spam', 'trash'] as const).every((name) => never.some((entry) => 'standard' in entry && entry.standard === name));
   let relabeled = false;
@@ -531,7 +570,19 @@ async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memor
     if (memory.windows.size >= mailboxesKnown) memory.windows.delete(memory.windows.keys().next().value!);
     memory.windows.set(access.connection, length);
   };
-  return { get, batch, left, never, spamAndTrash, labels, threads, unplaced, window: () => memory.windows.get(access.connection), keepWindow };
+  const address = async () => {
+    const known = memory.addresses.get(access.connection);
+    if (known) return known;
+    const found = textIn((await get(profilePath, cost.profile)).emailAddress);
+    if (found) memoryOf(memory.addresses, access.connection, () => found);
+    return found;
+  };
+  return {
+    get, batch, change, left, never, spamAndTrash, labels, threads, unplaced, keepWindow, address,
+    window: () => memory.windows.get(access.connection),
+    forget: (thread) => void memory.threads.get(access.connection)?.delete(thread),
+    acted: access.acted,
+  };
 }
 
 /** The labels Gmail lists, by id, or it's no answer. A label without a name has an empty one. */
@@ -570,6 +621,12 @@ function labelIdsOf(message: Message): string[] {
   return Array.isArray(message.labelIds) ? (message.labelIds as unknown[]).filter((id): id is string => typeof id === 'string') : [];
 }
 
+/** The one place Gmail itself has an email in, by its labels: Trash, Spam, Drafts, Inbox, Sent, or Archive when it has none of those. */
+function placeOf(ids: string[]): string {
+  const has = (id: string) => ids.includes(id);
+  return has('TRASH') ? 'Trash' : has('SPAM') ? 'Spam' : has('DRAFT') ? 'Drafts' : has('INBOX') ? 'Inbox' : has('SENT') ? 'Sent' : 'Archive';
+}
+
 /**
  * Where an email is, by its labels, and whether every one of them is a label Homing knows. First the
  * one place a list shows: its owner's own labels, up to three, or else Trash, Spam, Drafts, Inbox,
@@ -589,7 +646,7 @@ function whereOf(ids: string[], labels?: Map<string, Label>): { where: Where; co
     if (!label) complete = false;
     else if (label.own && label.name.trim()) own.push(label.name.trim());
   }
-  const place = has('TRASH') ? 'Trash' : has('SPAM') ? 'Spam' : has('DRAFT') ? 'Drafts' : has('INBOX') ? 'Inbox' : has('SENT') ? 'Sent' : 'Archive';
+  const place = placeOf(ids);
   const category = categories.find(([id]) => has(id))?.[1];
   const line = [...(own.length ? own.slice(0, 3) : [place]), ...(category ? [category] : [])].join(', ');
   const within = own.flatMap((name) => {
@@ -1086,13 +1143,19 @@ async function partAt(box: Mailbox, where: string): Promise<Filter | Nowhere> {
   if (!path) return { nowhere: 'missing' };
   const names = path.split('/').flatMap((name, at, all) => [name, all.slice(0, at + 1).join('/')]);
   if (never(names)) return { nowhere: 'never read' };
-  const found = [...(await box.labels())].find(([, label]) => label.own && pathOf(label.name).toLowerCase() === path.toLowerCase());
+  const found = await ownLabel(box, path);
   if (!found) {
     const made = Object.keys(standard).find((name) => standard[name].toLowerCase() === path.toLowerCase());
     return made && never([], [made]) ? { nowhere: 'never read' } : { nowhere: 'missing' };
   }
-  const [id, label] = found;
-  return { labelIds: [id], q: [], holds: (labels) => labels.includes(id) && outsideSpamAndTrash(labels), name: label.name, spamAndTrash: false, marked: true };
+  const { id, name } = found;
+  return { labelIds: [id], q: [], holds: (labels) => labels.includes(id) && outsideSpamAndTrash(labels), name, spamAndTrash: false, marked: true };
+}
+
+/** One of the owner's own labels by its full name as a path, in any case, with its id, or undefined when there's none: of those remembered, or read again. */
+async function ownLabel(box: Mailbox, path: string, again = false): Promise<{ id: string; name: string } | undefined> {
+  const found = [...(await box.labels(again))].find(([, label]) => label.own && pathOf(label.name).toLowerCase() === pathOf(path).toLowerCase());
+  return found && { id: found[0], name: found[1].name };
 }
 
 /**
@@ -1531,19 +1594,157 @@ async function waitingIn(box: Mailbox, { now, most, asking }: { now: Date; most:
   }];
 }
 
+/**
+ * An email an action is about, as a list shows it, with its labels and its thread, placed as reading
+ * places it, so one on the never-read list is withheld and nothing is done with it, whatever the
+ * action. Undefined when it isn't in the mailbox. A draft is in Drafts, which the list starts with.
+ */
+async function toActOn(box: Mailbox, id: string): Promise<Message | 'withheld' | undefined> {
+  let placing: Message;
+  try {
+    placing = messageIn(await box.get(metadataPath(id), cost.metadata), id);
+  } catch (error) {
+    if (gone(error) || notAnId(error)) return undefined;
+    throw error;
+  }
+  return (await keptOf(box, [placing])).kept.length ? placing : 'withheld';
+}
+
+/**
+ * Where an email is in Gmail on the web, by its thread, for the account's own address, or null when
+ * Homing couldn't tell the address. Google documents no link to an email for the API, so this is the
+ * form Gmail's own pages use.
+ */
+async function gmailLink(box: Mailbox, thread: string): Promise<string | null> {
+  const address = await box.address().catch(() => null);
+  return address && `https://mail.google.com/mail/?authuser=${encodeURIComponent(address)}#all/${encodeURIComponent(thread)}`;
+}
+
+/** Gmail's own places Homing never files an email into, by their names in any case: what's never sent, and spam. */
+const neverInto = new Set(['drafts', 'draft', 'spam']);
+
+/**
+ * What filing an email changes, as Gmail's own Move to does, by labels: to the archive, it's out of
+ * the inbox; to the inbox, in it; to one of the owner's own labels, by its full name as a path in any
+ * case, in that label and out of the inbox. Each is out of Trash and Spam too, so it's where it went,
+ * and its other labels stay. Deleted is Gmail's Trash. Never Drafts or Spam, and never a label that
+ * isn't there once the mailbox's labels are read again, since Homing doesn't make labels. With the
+ * name Gmail shows it under, or why it can't go there.
+ */
+async function destinationOf(box: Mailbox, to: Destination): Promise<{ name: string; add: string[]; remove: string[] } | { name: string; trash: true } | { refused: string }> {
+  const out = ['TRASH', 'SPAM'];
+  if (to === 'deleted') return { name: 'Trash', trash: true };
+  if (to === 'archive') return { name: 'Archive', add: [], remove: ['INBOX', ...out] };
+  if (to === 'inbox') return { name: 'Inbox', add: ['INBOX'], remove: out };
+  const path = pathOf(to.path.join('/'));
+  if (neverInto.has(path.toLowerCase())) return { refused: 'Homing never moves an email into Drafts or Spam' };
+  const label = path ? ((await ownLabel(box, path)) ?? (await ownLabel(box, path, true))) : undefined;
+  if (!label) return { refused: `there's no label ${quoted(path)} in the mailbox, and Homing doesn't make labels` };
+  return { name: label.name, add: [label.id], remove: ['INBOX', ...out] };
+}
+
+/**
+ * Files an email that isn't on the never-read list as its owner would, in one change. Its id stays
+ * the same wherever it goes. The name of where it went, or why it can't go there.
+ */
+async function moveMail(box: Mailbox, { email, to }: { email: string; to: Destination }): Promise<{ folder: string } | { refused: string } | 'withheld' | undefined> {
+  const found = await toActOn(box, email);
+  if (found === undefined || found === 'withheld') return found;
+  const going = await destinationOf(box, to);
+  if ('refused' in going) return going;
+  if ('trash' in going) await box.change(trashPath(email), undefined, cost.trash);
+  else await box.change(modifyPath(email), { addLabelIds: going.add, removeLabelIds: going.remove }, cost.modify);
+  await done(box, found);
+  return { folder: going.name };
+}
+
+/** Once Gmail changed an email: its thread, as Homing remembers it, is forgotten, and what the action acted on is recorded, with where it is in Gmail. */
+async function done(box: Mailbox, message: Message): Promise<void> {
+  const thread = String(message.threadId);
+  box.forget(thread);
+  await box.acted(String(message.id), await gmailLink(box, thread));
+}
+
+/** How many more of an email's thread one move takes along at most. */
+const takenAlong = 50;
+
+/**
+ * The rest of an email's thread that's where it is now, which a move takes along: Gmail's own place
+ * for it (placeOf), the ids of the other emails of its thread there that keptOf keeps, newest first,
+ * as many as a move takes along, how many it left out as never read, and whether there's more of it
+ * there than that. The thread is read afresh, every email in it with its labels. Withheld when the
+ * email is never read, whose thread Homing doesn't look at, and undefined when it isn't in the mailbox.
+ */
+async function restOfThread(box: Mailbox, email: string): Promise<{ folder: string; others: string[]; withheld: number; more: boolean } | 'withheld' | undefined> {
+  const found = await toActOn(box, email);
+  if (found === undefined || found === 'withheld') return found;
+  const place = placeOf(labelIdsOf(found));
+  const conversation = String(found.threadId);
+  const thread = (await box.threads([conversation], true)).get(conversation);
+  if (!Array.isArray(thread)) return { folder: place, others: [], withheld: 0, more: false };
+  // Only those where it is, never itself, and never a chat, which isn't mail.
+  const there = thread
+    .filter((one) => one.id !== email && !labelIdsOf(one).includes('CHAT') && placeOf(labelIdsOf(one)) === place)
+    .sort((a, b) => byTime(b, a));
+  const looked = there.slice(0, takenAlong);
+  const { kept } = await keptOf(box, looked);
+  return { folder: place, others: kept.map(({ message }) => String(message.id)), withheld: looked.length - kept.length, more: there.length > takenAlong };
+}
+
+/**
+ * Marks an email that isn't on the never-read list as read or unread, and stars it or takes its star
+ * away, in one change of its labels. Gmail's star has no done, so one marked done loses its star, as
+ * its owner would take it away, and says so.
+ */
+async function markMail(box: Mailbox, { email, ...marks }: { email: string } & Marks): Promise<{ marked: Marks } | 'withheld' | undefined> {
+  const found = await toActOn(box, email);
+  if (found === undefined || found === 'withheld') return found;
+  const starred = marks.flag === 'flagged';
+  await box.change(modifyPath(email), {
+    addLabelIds: [...(marks.read === false ? ['UNREAD'] : []), ...(starred ? ['STARRED'] : [])],
+    removeLabelIds: [...(marks.read === true ? ['UNREAD'] : []), ...(marks.flag && !starred ? ['STARRED'] : [])],
+  }, cost.modify);
+  await done(box, found);
+  return { marked: { ...marks, ...(marks.flag === 'done' && { flag: 'none' as const }) } };
+}
+
+/**
+ * The signature Gmail has for the account's default address to send as, which its own app adds to
+ * new mail, as a suggestion, or why there's none: it has none, or it's longer than a signature may
+ * be. Kept only as far as a signature keeps it (signature-html.ts): images it shows from the web over
+ * https stay, and any other, such as one by a content id, which nothing here carries, is left out and
+ * counted. Without a default, the account's own address's.
+ */
+async function ownSignature(box: Mailbox): Promise<SignatureSuggested | 'none shared' | 'too long'> {
+  const { sendAs } = await box.get(sendAsPath, cost.sendAs);
+  if (!Array.isArray(sendAs)) throw new GoogleUnreachable('Gmail');
+  const aliases = (sendAs as unknown[]).filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null);
+  const chosen = aliases.find((one) => one.isDefault === true) ?? aliases.find((one) => one.isPrimary === true);
+  const found = typeof chosen?.signature === 'string' ? signatureOfHtml(chosen.signature, () => null) : undefined;
+  if (!found?.text) return 'none shared';
+  if (found.text.length > signatureLength || found.html.length > signatureHtmlLength) return 'too long';
+  return { text: found.text, html: found.html, images: [], left: { large: 0, many: 0, missing: found.dropped } };
+}
+
 /** Gmail's answer to a call within Homing's time limit and fifteen seconds. */
 const within = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
 
 /**
  * Calls the Gmail API with the account's token, at a path of the account's own mailbox only, so the
- * token never goes anywhere else, to read what's there.
+ * token never goes anywhere else, to read what's there, or, posted, to change it, with what to change
+ * as JSON, where there's anything to say.
  */
-async function gmail(settings: GoogleSettings, token: string, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+async function gmail(settings: GoogleSettings, token: string, path: string, { signal, change }: { signal?: AbortSignal; change?: { body: unknown } } = {}): Promise<Record<string, unknown>> {
   if (!path.startsWith(ownPath)) throw new GoogleRefused('api_refused', 'not_own');
   let response: Response;
   let text: string;
   try {
-    response = await fetch(`${settings.api}${path}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/json' }, signal: within(signal) });
+    const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json', ...(change?.body !== undefined && { 'content-type': 'application/json' }) };
+    response = await fetch(`${settings.api}${path}`, {
+      headers,
+      ...(change && { method: 'POST', ...(change.body !== undefined && { body: JSON.stringify(change.body) }) }),
+      signal: within(signal),
+    });
     text = await response.text();
   } catch {
     throw new GoogleUnreachable('Gmail');

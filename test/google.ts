@@ -7,9 +7,10 @@
 // for, and Google remembers what each account granted, which a sign-in that
 // includes what was granted before gives again. Each token carries what was
 // granted, and Gmail refuses a call it doesn't cover (403
-// insufficientPermissions). It counts what it's asked, in requests and in
-// Google's quota units, and holds each account to the units Google gives a
-// person in a minute.
+// insufficientPermissions): reading takes any of Gmail's permissions to read,
+// and a change takes gmail.modify or the whole mailbox's. It counts what it's
+// asked, in requests and in Google's quota units, every change it's asked for
+// too, and holds each account to the units Google gives a person in a minute.
 //
 // Gmail keeps a mailbox for each account: the labels Gmail makes and the
 // owner's own, nested by /, and emails in threads, each with its labels,
@@ -22,10 +23,13 @@
 // headers asked for, or whole, with its MIME tree, in which each file, and
 // text when told to, is kept apart by an id that differs in every answer; a
 // thread with every email in it, spam and trash too; what was kept apart, by
-// that id; the mailbox's labels and its profile. It takes a batch of up to 100
-// of those reads, answered in an order of its own. Its headers can come as RFC
-// 2047's encoded words. It can be told to answer badly, slowly, or with rate
-// limits, and to refuse refreshing an account's sign-in.
+// that id; the mailbox's labels, its profile, and the addresses it sends as,
+// each with its signature. It takes a batch of up to 100 of those reads,
+// answered in an order of its own. It changes an email's labels, puts it in
+// Trash and takes it out again, one email at a time. Its headers can come as
+// RFC 2047's encoded words. It can be told to answer badly, slowly, or with
+// rate limits, to do a change and lose its answer on the way back, and to
+// refuse refreshing an account's sign-in.
 
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -107,6 +111,16 @@ interface Label {
   type: 'system' | 'user';
 }
 
+/** An address an account sends as, as Gmail's settings list it, with the signature its own app adds to new mail, as HTML. */
+interface SendAs {
+  sendAsEmail: string;
+  displayName: string;
+  replyToAddress: string;
+  signature: string;
+  isPrimary: boolean;
+  isDefault: boolean;
+}
+
 /** A mailbox's labels and emails. */
 interface Mailbox {
   labels: Label[];
@@ -139,8 +153,12 @@ const answered: Record<string, string> = { email: 'https://www.googleapis.com/au
 /** How Gmail answers a request badly, with a 200 all the same. */
 export type Badly = 'cut short' | 'not JSON' | 'not what Google documents';
 
+/** Gmail's permissions for changing mail, either of which changes it. */
+const modifying = ['https://www.googleapis.com/auth/gmail.modify', 'https://mail.google.com/'];
+
 /** What each call costs in Google's quota units, as Google lists them since 1 May 2026. */
-function unitsOf(path: string, format: string | null): number {
+function unitsOf(path: string, format: string | null, method = 'GET'): number {
+  if (method === 'POST') return /\/trash$/.test(path) ? 20 : 5;
   if (/^\/gmail\/v1\/users\/me\/messages$/.test(path)) return 5;
   if (/^\/gmail\/v1\/users\/me\/messages\/[^/]+$/.test(path)) return format === 'full' || format === 'raw' || format === null ? 60 : 20;
   if (/^\/gmail\/v1\/users\/me\/threads\/[^/]+$/.test(path)) return format === 'full' || format === null ? 120 : 40;
@@ -156,6 +174,24 @@ function failure(code: number, status: string, reason: string, message: string, 
 
 const notFound = { status: 404, body: failure(404, 'NOT_FOUND', 'notFound', 'Requested entity was not found.') };
 const badRequest = (message = 'Invalid argument') => ({ status: 400, body: failure(400, 'INVALID_ARGUMENT', 'invalidArgument', message) });
+
+/** Gmail's answer to a call the token's permissions don't cover. */
+const insufficient = {
+  status: 403,
+  body: failure(403, 'PERMISSION_DENIED', 'insufficientPermissions', 'Request had insufficient authentication scopes.', [
+    { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', domain: 'googleapis.com' },
+  ]),
+};
+
+/** Its answer once an account spent the units Google gives it in a minute. */
+const quotaExceeded = { status: 429, body: failure(429, 'RESOURCE_EXHAUSTED', 'rateLimitExceeded', 'Quota exceeded for quota metric \'Queries\' per minute per user.') };
+
+/** Its answer while it can't serve a mailbox: the status, or a 403 for being asked too often, saying how long to wait or not. */
+function outageAnswer(outage: { status: number | 'rate limited'; retryAfter?: number }) {
+  const headers = outage.retryAfter !== undefined ? { 'retry-after': String(outage.retryAfter) } : undefined;
+  if (outage.status === 'rate limited') return { status: 403, body: failure(403, 'PERMISSION_DENIED', 'userRateLimitExceeded', 'User-rate limit exceeded.'), headers };
+  return { status: outage.status, body: failure(outage.status, outage.status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE', outage.status === 429 ? 'rateLimitExceeded' : 'backendError', 'Try again later.'), headers };
+}
 
 /** Text as Gmail's first words of an email give it: HTML's characters as entities. */
 const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -175,11 +211,11 @@ export class GoogleStandIn {
   /**
    * What it was asked: codes redeemed, refreshes, who signed in, and of Gmail, its requests, a batch
    * counting as one, its calls, each call in a batch counting on its own, the quota units they cost,
-   * and lists, emails read as metadata and whole, threads, what was kept apart, labels, profiles and
-   * batches.
+   * and lists, emails read as metadata and whole, threads, what was kept apart, labels, profiles,
+   * addresses to send as and batches, and every change, whether it was made or not.
    */
-  readonly asked = { codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, batches: 0 };
-  /** Every call to Gmail, a batch's on their own, by the account it was for, its path and what it cost. */
+  readonly asked = { codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, sendAs: 0, batches: 0, changes: 0 };
+  /** Every call to Gmail, a batch's on their own, by the account it was for, its method and path, and what it cost. */
   readonly called: { account: string; path: string; units: number }[] = [];
   /** What Homing searched for last, as Gmail got its q, and everything its last list asked. */
   lastSearch?: string;
@@ -212,6 +248,10 @@ export class GoogleStandIn {
   private readonly outages = new Map<string, { status: number | 'rate limited'; retryAfter?: number; only: RegExp; times: number }>();
   private readonly slowness = new Map<string, number>();
   private readonly badly = new Map<string, { how: Badly; only: RegExp }>();
+  /** Accounts whose changes that match are made, and their answers lost on the way back, so many more times. */
+  private readonly losing = new Map<string, { only: RegExp; times: number }>();
+  /** The addresses each account sends as, by its id, as Gmail's settings list them. */
+  private readonly aliases = new Map<string, SendAs[]>();
   /** How the ID token's issuer is written, as Google writes it either way. */
   private issuerAs: 'url' | 'host' = 'url';
   private refreshDelay = 0;
@@ -221,7 +261,9 @@ export class GoogleStandIn {
   async start(): Promise<this> {
     this.server = createServer((req, res) => {
       void this.handle(req).then(
-        ({ status, body, headers = {}, badly, text }) => {
+        ({ status, body, headers = {}, badly, text, lost }) => {
+          // Done, and the connection dropped before a word of the answer.
+          if (lost) return res.destroy();
           if (text !== undefined) return res.writeHead(status, headers).end(text);
           const json = JSON.stringify(badly === 'not what Google documents' ? { value: {} } : body);
           if (badly === 'not JSON') return res.writeHead(status, { 'content-type': 'text/html' }).end('<html><body>Something went wrong</body></html>');
@@ -367,9 +409,9 @@ export class GoogleStandIn {
 
   /**
    * Gmail can't serve the account's mailbox for now, for the calls that match, as "GET
-   * /gmail/v1/users/me/threads/…" or "POST /batch/gmail/v1": with a status, such as 503 or 429, or a
-   * 403 for being asked too often, saying how long to wait or not, so many times. Or serves it
-   * again with 0.
+   * /gmail/v1/users/me/threads/…", "POST /gmail/v1/users/me/messages/…/modify" or "POST
+   * /batch/gmail/v1": with a status, such as 503 or 429, or a 403 for being asked too often, saying
+   * how long to wait or not, so many times. Or serves it again with 0.
    */
   outage(account: Account, status: number | 'rate limited' = 503, retryAfter?: number, { only = /./, times = Infinity }: { only?: RegExp; times?: number } = {}) {
     if (status) this.outages.set(account.sub, { status, retryAfter, only, times });
@@ -387,7 +429,27 @@ export class GoogleStandIn {
     else this.badly.delete(account.sub);
   }
 
-  /** The calls made to Gmail for an account, as "GET /gmail/v1/users/me/messages/…", a batch's on their own. */
+  /**
+   * Gmail makes the changes to the account's mailbox that match, as "POST
+   * /gmail/v1/users/me/messages/…/modify", and loses each answer on the way back, so many times.
+   */
+  loseAnswer(account: Account, only: RegExp = /./, times = 1) {
+    this.losing.set(account.sub, { only, times });
+  }
+
+  /**
+   * The addresses the account sends as, in Gmail's settings: its own, with its signature, as HTML, and
+   * others besides, each with theirs. Its own is the default unless another is said to be.
+   */
+  sendAs(account: Account, { signature = '', others = [] }: { signature?: string; others?: { address: string; name?: string; signature?: string; default?: boolean }[] } = {}) {
+    const fallback = !others.some((one) => one.default);
+    this.aliases.set(account.sub, [
+      { sendAsEmail: account.address, displayName: account.name, replyToAddress: '', signature, isPrimary: true, isDefault: fallback },
+      ...others.map((one) => ({ sendAsEmail: one.address, displayName: one.name ?? '', replyToAddress: '', signature: one.signature ?? '', isPrimary: false, isDefault: one.default === true })),
+    ]);
+  }
+
+  /** The calls made to Gmail for an account, as "GET /gmail/v1/users/me/messages/…" or "POST …/modify", a batch's on their own. */
   callsOf(account: Account): string[] {
     return this.called.filter((one) => one.account === account.sub).map((one) => one.path);
   }
@@ -416,7 +478,7 @@ export class GoogleStandIn {
     return label;
   }
 
-  private async handle(req: IncomingMessage): Promise<{ status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; text?: string }> {
+  private async handle(req: IncomingMessage): Promise<{ status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; text?: string; lost?: boolean }> {
     const url = new URL(req.url ?? '/', this.url);
     const method = req.method ?? 'GET';
     let text = '';
@@ -432,13 +494,83 @@ export class GoogleStandIn {
       return { status: 200, body: { sub: account.sub, name: account.name, given_name: account.name.split(' ')[0], email: account.address, email_verified: true, ...(account.hd && { hd: account.hd }) } };
     }
     const batching = method === 'POST' && url.pathname === '/batch/gmail/v1';
-    if (!batching && !(method === 'GET' && url.pathname.startsWith('/gmail/v1/'))) return { status: 404, body: notFound.body };
+    const changing = method === 'POST' && !batching && url.pathname.startsWith('/gmail/v1/');
+    if (!batching && !changing && !(method === 'GET' && url.pathname.startsWith('/gmail/v1/'))) return { status: 404, body: notFound.body };
     this.asked.requests++;
+    if (changing) this.asked.changes++;
     if (!held || held.expiresAt < Date.now()) return unauthenticated;
     const delay = this.slowness.get(held.account.sub) ?? 0;
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     if (batching) return this.batch(held, url, String(req.headers['content-type'] ?? ''), text);
+    if (changing) return this.change(held, url, text);
     return this.call(held, `${url.pathname}${url.search}`);
+  }
+
+  /**
+   * One change to a mailbox, as the token's account: refused when the token's permissions don't cover
+   * it, when Gmail can't serve the mailbox, or once the account spent the units Google gives it in a
+   * minute; otherwise made, and counted, and answered, unless its answer is lost on the way back.
+   */
+  private change(held: { account: Account; scopes: Set<string> }, url: URL, text: string): { status: number; body?: unknown; headers?: Record<string, string>; lost?: boolean } {
+    const { account } = held;
+    const path = url.pathname;
+    if (!modifying.some((scope) => held.scopes.has(scope))) return insufficient;
+    const outage = this.outages.get(account.sub);
+    if (outage?.only.test(`POST ${path}`)) {
+      if (--outage.times <= 0) this.outages.delete(account.sub);
+      return outageAnswer(outage);
+    }
+    const units = unitsOf(path, null, 'POST');
+    if (!this.spend(account, units)) return quotaExceeded;
+    this.asked.calls++;
+    this.asked.units += units;
+    this.called.push({ account: account.sub, path: `POST ${path}`, units });
+    const answer = this.changed(account, path, text);
+    const losing = this.losing.get(account.sub);
+    if (answer.status !== 200 || !losing?.only.test(`POST ${path}`)) return answer;
+    if (--losing.times <= 0) this.losing.delete(account.sub);
+    return { ...answer, lost: true };
+  }
+
+  /**
+   * Gmail's changes to an email, as far as Homing makes them, by its id: its labels changed, those
+   * asked for added and taken away, each a label the mailbox has, never what was sent or a draft, nor
+   * any label of a draft; or put in Trash, its other labels kept, or taken out of it.
+   */
+  private changed(account: Account, path: string, text: string): { status: number; body: unknown } {
+    const mailbox = this.mailboxOf(account);
+    const found = /^\/gmail\/v1\/users\/me\/messages\/([^/]+)\/(modify|trash|untrash)$/.exec(path);
+    if (!found) return notFound;
+    const id = decodeURIComponent(found[1]);
+    if (!/^[0-9a-f]{1,32}$/.test(id)) return badRequest('Invalid id value');
+    const email = mailbox.emails.find((one) => one.id === id);
+    if (!email) return notFound;
+    if (found[2] === 'trash') email.labelIds = [...new Set([...email.labelIds, 'TRASH'])];
+    else if (found[2] === 'untrash') email.labelIds = email.labelIds.filter((label) => label !== 'TRASH');
+    else {
+      let asked: { addLabelIds?: unknown; removeLabelIds?: unknown };
+      try {
+        asked = JSON.parse(text);
+      } catch {
+        return badRequest('Invalid JSON payload received.');
+      }
+      const ids = (list: unknown) => (Array.isArray(list) && list.every((one) => typeof one === 'string') ? (list as string[]) : list === undefined ? [] : undefined);
+      const [add, remove] = [ids(asked.addLabelIds), ids(asked.removeLabelIds)];
+      if (!add || !remove) return badRequest('Invalid value at label ids');
+      if ([...add, ...remove].some((label) => label === 'SENT' || label === 'DRAFT' || !mailbox.labels.some((one) => one.id === label))) return badRequest('Invalid label');
+      if (email.labelIds.includes('DRAFT')) return badRequest('Labels can’t be applied to a draft');
+      email.labelIds = [...new Set([...email.labelIds.filter((label) => !remove.includes(label)), ...add])];
+    }
+    return { status: 200, body: { id: email.id, threadId: email.threadId, labelIds: [...email.labelIds] } };
+  }
+
+  /** Whether the account has the units a call costs left in this minute, which it then spends. */
+  private spend(account: Account, units: number): boolean {
+    const now = Date.now();
+    const lately = (this.spent.get(account.sub) ?? []).filter((one) => one.at > now - 60_000);
+    if (lately.reduce((sum, one) => sum + one.units, 0) + units > this.perMinute) return false;
+    this.spent.set(account.sub, [...lately, { at: now, units }]);
+    return true;
   }
 
   /**
@@ -449,28 +581,14 @@ export class GoogleStandIn {
   private call(held: { account: Account; scopes: Set<string> }, asked: string): { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly } {
     const url = new URL(asked, this.url);
     const { account } = held;
-    if (!reading.some((scope) => held.scopes.has(scope))) {
-      return {
-        status: 403,
-        body: failure(403, 'PERMISSION_DENIED', 'insufficientPermissions', 'Request had insufficient authentication scopes.', [
-          { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', domain: 'googleapis.com' },
-        ]),
-      };
-    }
+    if (!reading.some((scope) => held.scopes.has(scope))) return insufficient;
     const outage = this.outages.get(account.sub);
     if (outage?.only.test(`GET ${url.pathname}`)) {
       if (--outage.times <= 0) this.outages.delete(account.sub);
-      const wait = outage.retryAfter !== undefined ? { 'retry-after': String(outage.retryAfter) } : undefined;
-      if (outage.status === 'rate limited') return { status: 403, body: failure(403, 'PERMISSION_DENIED', 'userRateLimitExceeded', 'User-rate limit exceeded.'), headers: wait };
-      return { status: outage.status, body: failure(outage.status, outage.status === 429 ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE', outage.status === 429 ? 'rateLimitExceeded' : 'backendError', 'Try again later.'), headers: wait };
+      return outageAnswer(outage);
     }
     const units = unitsOf(url.pathname, url.searchParams.get('format'));
-    const now = Date.now();
-    const lately = (this.spent.get(account.sub) ?? []).filter((one) => one.at > now - 60_000);
-    if (lately.reduce((sum, one) => sum + one.units, 0) + units > this.perMinute) {
-      return { status: 429, body: failure(429, 'RESOURCE_EXHAUSTED', 'rateLimitExceeded', 'Quota exceeded for quota metric \'Queries\' per minute per user.') };
-    }
-    this.spent.set(account.sub, [...lately, { at: now, units }]);
+    if (!this.spend(account, units)) return quotaExceeded;
     this.asked.calls++;
     this.asked.units += units;
     this.called.push({ account: account.sub, path: `GET ${url.pathname}`, units });
@@ -488,6 +606,11 @@ export class GoogleStandIn {
     if (path === '/gmail/v1/users/me/profile') {
       this.asked.profiles++;
       return { status: 200, body: { emailAddress: account.address, messagesTotal: mailbox.emails.length, threadsTotal: new Set(mailbox.emails.map((one) => one.threadId)).size, historyId: '1000' } };
+    }
+    if (path === '/gmail/v1/users/me/settings/sendAs') {
+      this.asked.sendAs++;
+      const own: SendAs = { sendAsEmail: account.address, displayName: account.name, replyToAddress: '', signature: '', isPrimary: true, isDefault: true };
+      return { status: 200, body: { sendAs: this.aliases.get(account.sub) ?? [own] } };
     }
     if (path === '/gmail/v1/users/me/labels') {
       this.asked.labels++;
