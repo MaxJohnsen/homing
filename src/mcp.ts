@@ -5007,7 +5007,7 @@ const htmlText =
 /**
  * Writes an email in the user's mailbox at once, as a draft, as the user: a new one from the mailbox
  * they name or their only one, or a reply or forward of an email by its reference. It's never sent
- * here. Left as a draft for them, it's theirs to send in Outlook. Otherwise sending it waits for
+ * here. Left as a draft for them, it's theirs to send in the mailbox's own app. Otherwise sending it waits for
  * them, as a proposal they approve on the card or the page, which shows exactly what goes.
  */
 async function composeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.send' | 'mail.reply' | 'mail.forward', input: unknown, card: boolean): Promise<CallToolResult> {
@@ -5069,11 +5069,13 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
     ].filter(Boolean).join(', ');
     const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(takesAlong(draft.attachments, quoted))}` : ''}.`;
+    // Where the user finds it: the mailbox's own app, as its draft says.
+    const app = draft.app ?? 'Outlook';
     if (asked.draft) {
       return {
         content: [{
           type: 'text',
-          text: `${written} It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent. It's theirs to finish and send in Outlook: Homing never sends this draft.`,
+          text: `${written} It's in their Drafts in ${app}${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent. It's theirs to finish and send in ${app}: Homing never sends this draft.`,
         }],
       };
     }
@@ -5081,7 +5083,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if (draft.hidden.length) {
       return refusedWith(
         `${written} But ${listed(draft.hidden)} on it ${draft.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so it wouldn't go as the user sees it, and Homing won't send it. ` +
-          `It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
+          `It's in their Drafts in ${app}${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
         'not allowed',
       );
     }
@@ -5100,6 +5102,8 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       quoting: quoting && { from: quoting.from, at: quoting.at?.toISOString() ?? null, subject: quoting.subject },
       attachments: draft.attachments,
       link: draft.link,
+      ...(draft.app && { app: draft.app }),
+      ...(draft.ids && { ids: draft.ids }),
     };
     const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, mail }));
     const where = card

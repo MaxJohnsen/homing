@@ -9,18 +9,25 @@
 // and fetches an attachment for Homing to keep, when they ask for it. It lists
 // the mailbox in order, for an assistant reading it from its oldest mail, by
 // days, by where, and what waits in its inbox. Acting, it files and marks
-// emails as the person would. Gmail keeps labels where Outlook keeps folders,
-// and an email's conversation as its thread, which Homing reads whole, in
-// batches. Gmail lists only newest first, so oldest first is read in windows
-// of time. What's about email in general is in mail.ts.
+// emails as the person would, and writes drafts, as MIME Homing writes whole,
+// which it sends only once the person approves each. Gmail keeps labels where
+// Outlook keeps folders, and an email's conversation as its thread, which
+// Homing reads whole, in batches. Gmail lists only newest first, so oldest
+// first is read in windows of time. What's about email in general is in
+// mail.ts, and the MIME itself in mime.ts.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt } from 'jose';
-import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Standing, Tokens, Waits } from './connectors.ts';
-import { emailFound, emailItem, mailbox, signatureHtmlLength, signatureLength, textOf, withheld, type Destination, type Email, type EmailSummary, type Marks, type SignatureSuggested, type Where } from './mail.ts';
-import { oneLine, quoted, withoutHidden } from './places.ts';
+import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Standing, Taken, Tokens, Unsent, Waits } from './connectors.ts';
+import {
+  emailFound, emailItem, htmlOfText, mailbox, mailOfText, signatureHtmlLength, signatureLength, signed, textOf, withheld,
+  type Attachment, type Compose, type Composed, type Destination, type Draft, type Email, type EmailSummary, type Marks, type OutgoingMail, type Quoting, type SignatureSuggested, type Where,
+} from './mail.ts';
+import { mimeOf, messageIdIn, messageIdsIn, NotWritable, writableAddress, type Carried, type Mailbox as Addressed } from './mime.ts';
+import { hides, oneLine, quoted, withoutHidden } from './places.ts';
 import { signatureOfHtml } from './signature-html.ts';
+import { answerZone } from './times.ts';
 
 /** How this Homing signs people in with Google: its OAuth client, a web application in Google Cloud. */
 export interface GoogleSettings {
@@ -114,9 +121,15 @@ export class GoogleUnreachable extends Error {
   override name = 'GoogleUnreachable';
   /** How many seconds Google asked Homing to wait, when it was asked too often or was busy and said so. */
   readonly retryAfter?: number;
-  constructor(what: string, retryAfter?: number) {
+  /**
+   * Whether Google said Homing asked too often, or the account sent as much mail as it may for now,
+   * which it says instead of doing what was asked, so nothing was done.
+   */
+  readonly limited: boolean;
+  constructor(what: string, retryAfter?: number, limited = false) {
     super(`Google didn’t answer ${what}.`);
     this.retryAfter = retryAfter;
+    this.limited = limited;
   }
 }
 
@@ -150,9 +163,10 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     ready: settings !== undefined,
     settings: 'Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and the OAuth client in Google Cloud. See docs/deployment.md.',
     ids: gmailIds,
-    abilities: { 'read mail': [gmailRead], 'organize mail': [gmailModify] },
+    // Google's page says organizing mail writes drafts and sends them too.
+    abilities: { 'read mail': [gmailRead], 'organize mail and write drafts': [gmailModify], 'send mail you approve': [gmailModify] },
     acting,
-    actingSaid: 'Homing may then organize your mail, moving emails and marking them as you would.',
+    actingSaid: 'Homing may then organize your mail and write drafts, and send mail only after you approve each one.',
     auth: {
       callback: callbackPath,
       scopes,
@@ -198,17 +212,31 @@ export function googleConnector(settings?: GoogleSettings): Connector {
         },
         waiting: async (access, { now, most, asking }) => waitingIn(await boxOf(access), { now, most, asking }),
         waitsIn: ['inbox'],
-        // Organizing mail, at once, as its owner would.
+        // Writing drafts and organizing mail, at once, as its owner would, and sending what its owner approves.
         actions: {
+          send: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
+          reply: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
+          forward: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
           move: { needs: [gmailModify], run: async (access, input) => moveMail(await boxOf(access), input) } satisfies Action<{ email: string; to: Destination }, unknown>,
           // What a move takes along, found before anything moves; each of them is then moved on its own.
           thread: { needs: [gmailModify], run: async (access, email) => restOfThread(await boxOf(access), email) } satisfies Action<string, unknown>,
           mark: { needs: [gmailModify], run: async (access, input) => markMail(await boxOf(access), input) } satisfies Action<{ email: string } & Marks, unknown>,
         },
+        sends: {
+          needs: [gmailModify],
+          personal: (tenant) => tenant.toLowerCase() === personalAccounts,
+          taken: async (access, mail) => takenOf(await checkDraft(await boxOf(access), mail), mail),
+          send: async (access, mail) => sendDraft(await boxOf(access), mail),
+          went: async (access, mail) => wentDraft(await boxOf(access), mail),
+          refusal: sendRefusal,
+          discard: async (access, mail) => discardDraft(await boxOf(access), mail),
+        } satisfies Sends<OutgoingMail>,
       },
     },
     refused: (error) => {
       if (error instanceof GoogleUnreachable) return 'try later';
+      // An email Homing can't write as MIME, such as to an address that isn't plain ASCII, which nothing asked of Google can change.
+      if (error instanceof NotWritable) return 'refused';
       if (!(error instanceof GoogleRefused)) return undefined;
       if (error.signInAgain) return 'sign in again';
       if (error.homingItself) return 'homing settings';
@@ -312,6 +340,23 @@ const modifyPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}/mo
 const trashPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}/trash`;
 /** The addresses the account sends as, each with the signature Gmail adds to what's written in its own app. */
 const sendAsPath = '/gmail/v1/users/me/settings/sendAs';
+/**
+ * Where Gmail takes what's uploaded to the account's own mailbox, as an email whole for a draft, which
+ * only a change goes to; its drafts, one of them by Gmail's id for the draft, with its email as a list
+ * shows it, whole, or only its id and labels; and sending one.
+ */
+const uploadPath = '/upload/gmail/v1/users/me/';
+const draftUpload = '/upload/gmail/v1/users/me/drafts?uploadType=multipart';
+const draftsPath = '/gmail/v1/users/me/drafts';
+const draftPath = (id: string, format?: 'full' | 'minimal') => `${draftsPath}/${encodeURIComponent(id)}${format ? `?format=${format}` : ''}`;
+const sendPath = '/gmail/v1/users/me/drafts/send';
+/** An email, and every email of a thread, with only its Message-ID, by which Homing finds what it sent. */
+const sentIdPath = (id: string) => `${messagesPath}/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Message-ID`;
+const sentThreadPath = (id: string) => `/gmail/v1/users/me/threads/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Message-ID`;
+/** Gmail's id for a draft, which isn't its email's: such as r-5367958493047234561. */
+const draftIds = /^[\w-]{1,100}$/;
+/** The most an email Gmail takes through its upload endpoint may be, in bytes, as its reference says. */
+const uploadMost = 36_700_160;
 
 /** How many emails of a thread on each side of the one read, itself among those before, and how many of a search's a page asks for, Homing reads. */
 const listLength = 25;
@@ -339,7 +384,10 @@ export const mostRequests = 40;
 export const unitsAtMost = 4_000;
 
 /** What each call costs in Google's quota units, as Google lists them since 1 May 2026. */
-const cost = { list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1, sendAs: 1, modify: 5, trash: 20 } as const;
+const cost = {
+  list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1, sendAs: 1, modify: 5, trash: 20,
+  draftCreate: 10, draftDelete: 10, draftGet: 20, draftFull: 60, draftList: 5, send: 100,
+} as const;
 
 /** How many calls one of Google's batches holds: 100 at most, and Google recommends 50. */
 const batchMost = 50;
@@ -359,8 +407,12 @@ interface Asking {
   get(path: string, units: number): Promise<Record<string, unknown>>;
   /** Reads several things at once, in one of Google's batches, for so many units each: what each got, in the order asked. */
   batch(paths: string[], units: number): Promise<Answered[]>;
-  /** Changes something in the account's own mailbox, at a path of its own, with what to change, if anything, for so many units. Never asked twice. */
-  change(path: string, body: unknown, units: number): Promise<Record<string, unknown>>;
+  /**
+   * Changes something in the account's own mailbox, at a path of its own, with what to change, if
+   * anything, as JSON or as it is uploaded, for so many units, by posting it, or deleting what's
+   * there. Never asked twice.
+   */
+  change(path: string, body: unknown, units: number, method?: 'POST' | 'DELETE'): Promise<Record<string, unknown>>;
   /** How many requests and units the use has left. */
   left(): { requests: number; units: number };
 }
@@ -481,9 +533,9 @@ async function asking(settings: GoogleSettings, access: Access): Promise<Asking>
     spend(paths.length, each);
     return again(() => batched(settings, token, paths, access.signal), paths.length, each);
   };
-  const change = async (path: string, body: unknown, each: number) => {
+  const change = async (path: string, body: unknown, each: number, method: 'POST' | 'DELETE' = 'POST') => {
     spend(1, each);
-    return gmail(settings, token, path, { signal: access.signal, change: { body } });
+    return gmail(settings, token, path, { signal: access.signal, change: { body, method } });
   };
   return { get, batch, change, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
 }
@@ -769,9 +821,10 @@ function entitiesIn(text: string): string {
  * The people a header such as To names, as RFC 5322 writes them: each by the name before their
  * address, quoted or not, with its encoded words decoded, and the address in angle brackets, or an
  * address alone. Groups count as the people in them, comments as nothing, and a name or address is
- * without characters that hide or turn text around, as reading gives them.
+ * without characters that hide or turn text around, as reading gives them, unless they're kept, so
+ * what has them can be told.
  */
-export function partiesIn(value: string | undefined): Party[] {
+export function partiesIn(value: string | undefined, { hidden = false }: { hidden?: boolean } = {}): Party[] {
   if (!value) return [];
   const parties: Party[] = [];
   let phrase = '';
@@ -779,7 +832,7 @@ export function partiesIn(value: string | undefined): Party[] {
   let inAngle = false;
   let quoting = false;
   let comment = 0;
-  const plain = (text: string) => withoutHidden(text).replace(/\s+/g, ' ').trim() || null;
+  const plain = (text: string) => (hidden ? text : withoutHidden(text)).replace(/\s+/g, ' ').trim() || null;
   const end = () => {
     const words = phrase.trim();
     const address = angle !== null ? plain(angle) : words.includes('@') ? plain(words) : null;
@@ -1016,18 +1069,62 @@ async function bodyOf(box: Mailbox, id: string, payload: unknown): Promise<strin
     textParts(payload).map(async (part) => {
       const bytes = await bytesOf(box, id, part);
       if (!bytes) return '';
-      const charset = /charset\s*=\s*"?([^";\s]+)"?/i.exec(headerOf(part, 'Content-Type') ?? '')?.[1];
-      let text: string;
-      try {
-        text = new TextDecoder(charset ?? 'utf-8').decode(bytes);
-      } catch {
-        text = new TextDecoder().decode(bytes);
-      }
+      const text = decodedIn(part, bytes);
       return typeOf(part) === 'text/html' ? textOf(text) : text.replace(/\s+$/, '');
     }),
   );
   return texts.filter((text) => text.trim()).join('\n\n');
 }
+
+/** A part's text, in the character set it names, or UTF-8 where it names none Homing knows. */
+function decodedIn(part: Part, bytes: Buffer): string {
+  const charset = /charset\s*=\s*"?([^";\s]+)"?/i.exec(headerOf(part, 'Content-Type') ?? '')?.[1];
+  try {
+    return new TextDecoder(charset ?? 'utf-8').decode(bytes);
+  } catch {
+    return new TextDecoder().decode(bytes);
+  }
+}
+
+/**
+ * The part of an email's MIME tree that's its text as HTML, never one attached to it or inside an
+ * email attached to it: of a choice of forms, its HTML. Undefined for an email without HTML.
+ */
+function htmlPartIn(part: unknown, depth = 0): Part | undefined {
+  if (typeof part !== 'object' || part === null || depth > 20) return undefined;
+  const one = part as Part;
+  if (attached(one) || typeOf(one) === 'message/rfc822') return undefined;
+  if (typeOf(one) === 'text/html') return one;
+  for (const child of partsOf(one)) {
+    const found = htmlPartIn(child, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** An email's text as HTML, its part asked for by its id where Gmail keeps it apart, or null for an email without HTML. */
+async function htmlOf(box: Mailbox, id: string, payload: unknown): Promise<string | null> {
+  const part = htmlPartIn(payload);
+  if (!part) return null;
+  const bytes = await bytesOf(box, id, part);
+  return bytes ? decodedIn(part, bytes) : '';
+}
+
+/**
+ * The images an email's text shows, as its MIME tree has them: each part with a content id that
+ * isn't attached and isn't text, never one inside an email attached to it.
+ */
+function imagesIn(part: unknown, depth = 0): Part[] {
+  if (typeof part !== 'object' || part === null || depth > 20) return [];
+  const one = part as Part;
+  const type = typeOf(one);
+  if (type === 'message/rfc822') return [];
+  if (!type.startsWith('multipart/')) return contentIdOf(one) && !attached(one) && !type.startsWith('text/') ? [one] : [];
+  return partsOf(one).flatMap((child) => imagesIn(child, depth + 1));
+}
+
+/** A part's content id, as its HTML names it, without its angle brackets, or undefined for none. */
+const contentIdOf = (part: Part) => /^\s*<?([^<>\s]{1,250})>?\s*$/.exec(headerOf(part, 'Content-ID') ?? '')?.[1];
 
 /** A part's bytes, as Gmail gives them in base64url, in the part or asked for by the id it keeps them apart by, or undefined for a part without a body. */
 async function bytesOf(box: Mailbox, id: string, part: Part): Promise<Buffer | undefined> {
@@ -1716,39 +1813,582 @@ async function markMail(box: Mailbox, { email, ...marks }: { email: string } & M
  * counted. Without a default, the account's own address's.
  */
 async function ownSignature(box: Mailbox): Promise<SignatureSuggested | 'none shared' | 'too long'> {
-  const { sendAs } = await box.get(sendAsPath, cost.sendAs);
-  if (!Array.isArray(sendAs)) throw new GoogleUnreachable('Gmail');
-  const aliases = (sendAs as unknown[]).filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null);
-  const chosen = aliases.find((one) => one.isDefault === true) ?? aliases.find((one) => one.isPrimary === true);
-  const found = typeof chosen?.signature === 'string' ? signatureOfHtml(chosen.signature, () => null) : undefined;
+  const aliases = await aliasesOf(box);
+  const chosen = aliases.find((one) => one.isDefault) ?? aliases.find((one) => one.isPrimary);
+  const found = chosen?.signature != null ? signatureOfHtml(chosen.signature, () => null) : undefined;
   if (!found?.text) return 'none shared';
   if (found.text.length > signatureLength || found.html.length > signatureHtmlLength) return 'too long';
   return { text: found.text, html: found.html, images: [], left: { large: 0, many: 0, missing: found.dropped } };
 }
 
+/** An address the account sends as, as Gmail's settings list it: the address, the name mail from it goes with, its signature, and whether it's the default and the account's own. */
+interface Alias {
+  address: string;
+  name: string | null;
+  signature: string | null;
+  isDefault: boolean;
+  isPrimary: boolean;
+}
+
+/** Every address the account sends as, as Gmail's settings list them, its own among them, or it's no answer. */
+async function aliasesOf(box: Mailbox): Promise<Alias[]> {
+  const { sendAs } = await box.get(sendAsPath, cost.sendAs);
+  if (!Array.isArray(sendAs)) throw new GoogleUnreachable('Gmail');
+  return (sendAs as unknown[])
+    .filter((one): one is Record<string, unknown> => typeof one === 'object' && one !== null)
+    .map((one) => ({
+      address: textIn(one.sendAsEmail) ?? '',
+      name: textIn(one.displayName) && oneLine(String(one.displayName)),
+      signature: typeof one.signature === 'string' ? one.signature : null,
+      isDefault: one.isDefault === true,
+      isPrimary: one.isPrimary === true,
+    }));
+}
+
+/**
+ * The email a reply or forward is of, as Homing quotes it, as Gmail's own app does: its thread, who
+ * it's from, who answers go to and who it went to, when it came, its subject, its Message-ID and those
+ * before it, its text, and its text as HTML, kept only as far as a signature keeps HTML, so nothing in
+ * it can hide or restyle what's written above it, or its plain text as HTML where it has none; and
+ * what goes along with it: the images that HTML shows, and for a forward, the files attached to it.
+ */
+interface Original {
+  thread: string;
+  from: Party[];
+  replyTo: Party[];
+  to: Party[];
+  cc: Party[];
+  at: Date | null;
+  subject: string;
+  messageId?: string;
+  references: string[];
+  text: string;
+  html: string;
+  files: Carried[];
+}
+
+/**
+ * The email a reply or forward is of, as reading places it, so one on the never-read list is
+ * withheld and nothing more of it is asked for; then whole, with the bytes of what goes along with
+ * it, in batches. A forward of an email with a file whose name has characters that hide or turn text
+ * around isn't written, naming it. Undefined when it isn't in the mailbox, or went meanwhile.
+ */
+async function originalOf(box: Mailbox, id: string, forward: boolean): Promise<Original | { hidden: string[] } | 'withheld' | undefined> {
+  const found = await toActOn(box, id);
+  if (found === undefined || found === 'withheld') return found;
+  let whole: Message;
+  try {
+    whole = messageIn(await box.get(fullPath(id), cost.full), id);
+  } catch (error) {
+    if (gone(error) || notAnId(error)) return undefined;
+    throw error;
+  }
+  const attachments = forward ? attachmentsIn(whole.payload) : [];
+  const hidden = attachments.filter((part) => hides(filenameOf(part))).map((part) => `the attachment ${quoted(filenameOf(part))}`);
+  if (hidden.length) return { hidden };
+  const images = new Map(imagesIn(whole.payload).map((part) => [contentIdOf(part)!, part]));
+  const [html, text] = await Promise.all([htmlOf(box, id, whole.payload), bodyOf(box, id, whole.payload)]);
+  const kept = html === null ? undefined : signatureOfHtml(html, (cid) => (images.has(cid) ? `cid:${cid}` : null));
+  const shown = [...new Set(kept?.images ?? [])].flatMap((cid): Part[] => (images.has(cid) ? [images.get(cid)!] : []));
+  const going: Part[] = [...attachments, ...shown];
+  // Gmail takes an email of at most so many bytes, which base64 makes a third larger.
+  if (going.reduce((sum, part) => sum + (Number(bodyIn(part).size) || 0), 0) > (uploadMost * 3) / 4) throw new GoogleRefused('api_refused', 'tooLarge', 413);
+  const bytes = await bytesOfAll(box, id, going);
+  if (!bytes) return undefined;
+  const files = going.map((part, at): Carried => {
+    const inline = at >= attachments.length ? contentIdOf(part) : undefined;
+    const name = oneLine(filenameOf(part)) || `${inline ? 'image' : 'attachment'}-${at + 1}`;
+    return { type: typeOf(part) || 'application/octet-stream', name, bytes: bytes[at], ...(inline && { inline }) };
+  });
+  const references = messageIdsIn(headerOf(whole, 'References') ?? '');
+  const summary = summaryOf(whole);
+  const messageId = messageIdIn(headerOf(whole, 'Message-ID') ?? '');
+  return {
+    thread: String(whole.threadId),
+    from: partiesIn(headerOf(whole, 'From')),
+    replyTo: partiesIn(headerOf(whole, 'Reply-To')),
+    to: partiesIn(headerOf(whole, 'To')),
+    cc: partiesIn(headerOf(whole, 'Cc')),
+    at: summary.at,
+    subject: summary.subject ? oneLine(summary.subject) : '',
+    ...(messageId && { messageId }),
+    // Without References, the one it answered, as RFC 5322 says.
+    references: references.length ? references : messageIdsIn(headerOf(whole, 'In-Reply-To') ?? '').slice(0, 1),
+    text,
+    html: kept?.html ?? htmlOfText(text),
+    files,
+  };
+}
+
+/**
+ * The bytes of parts of an email, in the order given: in each part, or asked for by the ids Gmail
+ * keeps them apart by in this answer, in batches of fifty. Undefined once the email isn't there.
+ */
+async function bytesOfAll(box: Mailbox, id: string, parts: Part[]): Promise<Buffer[] | undefined> {
+  const bytes = parts.map(() => Buffer.alloc(0));
+  const apart: [number, string][] = [];
+  for (const [at, part] of parts.entries()) {
+    const body = bodyIn(part);
+    if (typeof body.data === 'string') bytes[at] = Buffer.from(body.data, 'base64url');
+    else if (typeof body.attachmentId === 'string') apart.push([at, body.attachmentId]);
+  }
+  for (let from = 0; from < apart.length; from += batchMost) {
+    const some = apart.slice(from, from + batchMost);
+    for (const [n, answer] of (await box.batch(some.map(([, attachment]) => attachmentPath(id, attachment)), cost.attachment)).entries()) {
+      if (answer === 'gone') return undefined;
+      if (answer instanceof Error) throw answer;
+      bytes[some[n][0]] = Buffer.from(dataIn(answer), 'base64url');
+    }
+  }
+  return bytes;
+}
+
+/** A subject with Gmail's mark for a reply or a forward before it, unless it has that already, as Gmail's own app writes it. */
+const prefixed = (mark: 'Re' | 'Fwd', subject: string) => ((mark === 'Re' ? /^re\s*:/i : /^fwd?\s*:/i).test(subject) ? subject : `${mark}: ${subject}`.trimEnd());
+
+/** Someone as Gmail writes them above what it quotes: "Gunnar Lie <gunnar@northwind.test>". */
+const partySaid = (party: Party) => [party.name && party.name !== party.address ? party.name : '', party.address ? `<${party.address}>` : ''].filter(Boolean).join(' ');
+
+/** Text as HTML shows it, every character that means something in HTML escaped. */
+const escaped = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+/** Someone as Gmail writes them in HTML above what it quotes, their address as a link to write to them. */
+const partyHtml = (party: Party) =>
+  [party.name && party.name !== party.address ? escaped(party.name) : '', party.address ? `&lt;<a href="mailto:${escaped(party.address)}">${escaped(party.address)}</a>&gt;` : ''].filter(Boolean).join(' ');
+
+/**
+ * A moment as Gmail writes it above what it quotes, "Mon, Dec 1, 2026 at 9:00 AM", in the user's own
+ * time zone, as Homing last saw it in the app, or in UTC, named, when it doesn't know theirs.
+ */
+function gmailDate(at: Date | null): string {
+  if (!at) return '';
+  const { zone, zoneFrom } = answerZone();
+  const part = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', { timeZone: zone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+      .formatToParts(at)
+      .map((one) => [one.type, one.value]),
+  );
+  return `${part.weekday}, ${part.month} ${part.day}, ${part.year} at ${part.hour}:${part.minute} ${part.dayPeriod}${zoneFrom === 'none' ? ' UTC' : ''}`;
+}
+
+/** The style of Gmail's own quote of an email below a reply. */
+const quoteStyle = 'margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex';
+
+/**
+ * What goes below a reply, as Gmail's own app writes it: who wrote the email it answers, and when,
+ * then that email, in plain text each line after "> ", and in HTML set apart as Gmail sets it apart.
+ */
+function quotedBelow(original: Original): { text: string; html: string } {
+  const who = original.from[0];
+  const on = `On ${gmailDate(original.at)}`;
+  const text = `${on} ${who ? `${partySaid(who)} ` : ''}wrote:\n\n${original.text.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')}`;
+  const html =
+    `<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${escaped(on)} ${who ? `${partyHtml(who)} ` : ''}wrote:<br></div>` +
+    `<blockquote class="gmail_quote" style="${quoteStyle}">${original.html}</blockquote></div>`;
+  return { text, html };
+}
+
+/**
+ * What goes below a forward, as Gmail's own app writes it: "Forwarded message", who the email is
+ * from, when it came, its subject, who it went to, then the email itself.
+ */
+function forwardedBelow(original: Original): { text: string; html: string } {
+  const people = (parties: Party[], said: (party: Party) => string) => parties.map(said).join(', ');
+  const lines: [string, string, string][] = [
+    ['From', people(original.from, partySaid), original.from.map((party) => `<strong class="gmail_sendername" dir="auto">${escaped(party.name ?? party.address ?? '')}</strong>${party.address ? ` <span dir="auto">&lt;<a href="mailto:${escaped(party.address)}">${escaped(party.address)}</a>&gt;</span>` : ''}`).join(', ')],
+    ['Date', gmailDate(original.at), escaped(gmailDate(original.at))],
+    ['Subject', original.subject, escaped(original.subject)],
+    ['To', people(original.to, partySaid), people(original.to, partyHtml)],
+    ...(original.cc.length ? [['Cc', people(original.cc, partySaid), people(original.cc, partyHtml)] as [string, string, string]] : []),
+  ];
+  const mark = '---------- Forwarded message ---------';
+  const text = `${mark}\n${lines.map(([name, said]) => `${name}: ${said}`).join('\n')}\n\n\n${original.text}`;
+  const html =
+    `<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">${mark}<br>${lines.map(([name, , said]) => `${name}: ${said}<br>`).join('')}</div><br><br>` +
+    `${original.html}</div>`;
+  return { text, html };
+}
+
+/**
+ * Whom an email goes to. A new one or a forward, to whom the assistant names. A reply, as Gmail's own
+ * app builds one: to whom answers to the email go, its Reply-To or else its sender, or, for an email
+ * the account itself sent, to whom it went; a reply to all, to everyone on To besides, with its Cc on
+ * Cc. Never to the account's own addresses, or one it can't write, each once. Those the assistant
+ * names take the place of whom it would go to, and those on Cc and Bcc join them.
+ */
+function recipientsOf(input: Compose, original: Original | undefined, own: Set<string>): { to: Addressed[]; cc: Addressed[]; bcc: Addressed[] } {
+  // One the assistant named that can't be written refuses the email as it's written.
+  const named = (addresses: string[]) => addresses.map((address): Addressed => ({ name: null, address: writableAddress(address) ?? address }));
+  let [to, cc]: Addressed[][] = [named(input.to), named(input.cc)];
+  if (original && input.kind !== 'forward' && input.kind !== 'new') {
+    const mine = original.from.some((party) => party.address && own.has(party.address.toLowerCase()));
+    const answer = mine ? original.to : original.replyTo.length ? original.replyTo : original.from;
+    // One an email gave that can't be written is left out, as are the account's own.
+    const theirs = (parties: Party[]) =>
+      parties.flatMap((party): Addressed[] => {
+        const address = party.address && writableAddress(party.address);
+        return address && !own.has(address.toLowerCase()) && !own.has(party.address!.toLowerCase()) ? [{ name: party.name, address }] : [];
+      });
+    if (!input.to.length) to = theirs(input.kind === 'reply all' && !mine ? [...answer, ...original.to] : answer);
+    cc = [...(input.kind === 'reply all' ? theirs(original.cc) : []), ...cc];
+  }
+  const seen = new Set<string>();
+  const once = (people: Addressed[]) => people.filter((person) => !seen.has(person.address.toLowerCase()) && Boolean(seen.add(person.address.toLowerCase())));
+  return { to: once(to), cc: once(cc), bcc: once(named(input.bcc)) };
+}
+
+/** Message ids a reply or forward names in References: the email's own before it and its own, the first and the newest nineteen of a long one. */
+function referencesOf(original: Original): string[] {
+  if (!original.messageId) return [];
+  const all = [...original.references.filter((id) => id !== original.messageId), original.messageId];
+  return all.length > 20 ? [all[0], ...all.slice(-19)] : all;
+}
+
+/**
+ * Writes an email as a draft in the mailbox, never sending it: a new one, or a reply or forward of an
+ * email that isn't on the never-read list, which Homing builds as Gmail's own app does, since Gmail
+ * builds none through its API: who it goes to, its subject, the email it answers quoted below the
+ * text, or for a forward, its header and the email itself, with its files and the images it shows.
+ * A reply or forward goes in the thread of the email it's of, with In-Reply-To and References, which
+ * Gmail asks for to put it there. The text goes as HTML in the one font Homing writes mail in, laid
+ * out as mail-format.ts reads it, with the mailbox's signature below it, if it gets one, and its
+ * images in the text, and beside it the same as plain text, as Homing shows it. From the account's
+ * own address, by the name Gmail sends it with, under a Message-ID of Homing's own. One upload to
+ * Gmail, as MIME, and then Homing reads back its draft as Gmail keeps it: who it goes to, its subject,
+ * what it takes along and the fingerprint sending checks it against, never keeping its text. A draft
+ * Homing can't read back goes, as far as Gmail lets it, so none is left half known.
+ */
+async function compose(box: Mailbox, input: Compose): Promise<Composed | 'withheld' | undefined> {
+  let original: Original | undefined;
+  if (input.kind !== 'new') {
+    const found = await originalOf(box, input.email, input.kind === 'forward');
+    if (found === undefined || found === 'withheld' || 'hidden' in found) return found;
+    original = found;
+  }
+  const aliases = await aliasesOf(box);
+  const own = new Set([input.from, ...aliases.map((one) => one.address)].filter(Boolean).map((address) => address.toLowerCase()));
+  const alias = aliases.find((one) => one.address.toLowerCase() === input.from.toLowerCase()) ?? aliases.find((one) => one.isPrimary);
+  const { to, cc, bcc } = recipientsOf(input, original, own);
+  const subject = input.kind === 'new' ? input.subject : prefixed(input.kind === 'forward' ? 'Fwd' : 'Re', original!.subject);
+  const below = original && (input.kind === 'forward' ? forwardedBelow(original) : quotedBelow(original));
+  const plain = input.signature ? signed(input.text, input.signature.text) : input.text;
+  const html = mailOfText(input.text, input.signature);
+  // The signature's images, shown in its HTML by their content ids, as images in the text.
+  const images = (input.signature?.html ? input.signature.images : []).map((image, at): Carried => ({
+    type: image.type,
+    name: `signature-${at + 1}.${image.type.slice('image/'.length).replace('jpeg', 'jpg')}`,
+    bytes: image.bytes,
+    inline: image.id,
+  }));
+  const messageId = `<${randomBytes(16).toString('hex')}@${writableAddress(input.from)?.split('@')[1] ?? 'homing.invalid'}>`;
+  const raw = mimeOf({
+    from: { name: alias?.name ?? null, address: input.from },
+    to,
+    cc,
+    bcc,
+    subject,
+    date: new Date(),
+    messageId,
+    ...(original?.messageId && { inReplyTo: original.messageId, references: referencesOf(original) }),
+    text: below ? `${plain}\n\n${below.text}` : plain,
+    html: below ? `${html}<br>${below.html}` : html,
+    files: [...images, ...(original?.files ?? [])],
+  });
+  if (raw.length > uploadMost) throw new GoogleRefused('api_refused', 'tooLarge', 413);
+  const id = await createDraft(box, raw, original?.thread, messageId);
+  let draft: Draft;
+  try {
+    draft = await draftOf(box, id, input.from, messageId);
+  } catch (error) {
+    await box.change(draftPath(id), undefined, cost.draftDelete, 'DELETE').catch(() => undefined);
+    throw error;
+  }
+  box.forget(draft.ids!.thread);
+  await box.acted(draft.id, draft.link);
+  const quoting: Quoting | null = original ? { from: original.from[0] ?? null, at: original.at, subject: original.subject || null } : null;
+  return { draft, quoting };
+}
+
+/**
+ * Uploads an email as a draft, as MIME, in a thread, if it goes in one, and gives Gmail's id for the
+ * draft. When Google's answer doesn't come, Gmail may have written it all the same: Homing looks for
+ * it once, by the Message-ID it wrote, and never writes it twice.
+ */
+async function createDraft(box: Mailbox, raw: string, thread: string | undefined, messageId: string): Promise<string> {
+  const between = `homing_${randomBytes(16).toString('hex')}`;
+  const metadata = JSON.stringify({ message: thread ? { threadId: thread } : {} });
+  const body = `--${between}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${between}\r\nContent-Type: message/rfc822\r\n\r\n${raw}\r\n--${between}--\r\n`;
+  try {
+    const created = await box.change(draftUpload, new Upload(`multipart/related; boundary=${between}`, body), cost.draftCreate);
+    if (typeof created.id !== 'string' || !draftIds.test(created.id)) throw new GoogleUnreachable('Gmail');
+    return created.id;
+  } catch (error) {
+    // Asked too often, Gmail wrote nothing.
+    if (!(error instanceof GoogleUnreachable) || error.limited) throw error;
+    const found = await draftWritten(box, messageId).catch(() => undefined);
+    if (!found) throw error;
+    return found;
+  }
+}
+
+/** The draft Gmail has with a Message-ID, by Gmail's id for it, found by Gmail's own search, or undefined when it doesn't find one, alone. */
+async function draftWritten(box: Mailbox, messageId: string): Promise<string | undefined> {
+  const query = new URLSearchParams({ q: `rfc822msgid:${messageId.slice(1, -1)}`, maxResults: '2' });
+  const { drafts } = await box.get(`${draftsPath}?${query}`, cost.draftList);
+  if (!Array.isArray(drafts) || drafts.length !== 1) return undefined;
+  const id = (drafts[0] as { id?: unknown } | null)?.id;
+  return typeof id === 'string' && draftIds.test(id) ? id : undefined;
+}
+
+/** Where drafts are in Gmail on the web, for the account's own address, or null when Homing couldn't tell the address. Google documents none for the API, so this is the form Gmail's own pages use. */
+async function draftsLink(box: Mailbox): Promise<string | null> {
+  const address = await box.address().catch(() => null);
+  return address && `https://mail.google.com/mail/?authuser=${encodeURIComponent(address)}#drafts`;
+}
+
+/**
+ * A draft Homing wrote, as Gmail keeps it, never its text: its email's id, which a list and a thread
+ * give, its fingerprint, who it goes to, its subject, the files it takes along by name and the images
+ * in its text, where drafts open, and Gmail's ids for it: the draft's, its thread's, and its
+ * Message-ID. Names and its subject come without characters that hide or turn text around, as
+ * reading gives them, and an address or file name that has them is said, since it wouldn't go as shown.
+ */
+async function draftOf(box: Mailbox, id: string, account: string, messageId: string): Promise<Draft> {
+  const { message } = await box.get(draftPath(id, 'full'), cost.draftFull);
+  if (!isMessage(message)) throw new GoogleUnreachable('Gmail');
+  const files = attachmentsIn(message.payload);
+  const hidden = [
+    ...['To', 'Cc', 'Bcc'].flatMap((name) => partiesIn(headerOf(message, name), { hidden: true }).flatMap((party) => (party.address && hides(party.address) ? [`the address <${oneLine(party.address)}>`] : []))),
+    ...files.flatMap((part) => (hides(filenameOf(part)) ? [`the attachment ${quoted(filenameOf(part))}`] : [])),
+  ];
+  const subject = headerOf(message, 'Subject');
+  return {
+    id: String(message.id),
+    shown: await fingerprintOf(box, message, account),
+    to: partiesIn(headerOf(message, 'To')),
+    cc: partiesIn(headerOf(message, 'Cc')),
+    bcc: partiesIn(headerOf(message, 'Bcc')),
+    subject: subject === undefined ? null : oneLine(wordsIn(subject)),
+    attachments: [...files.map((part): Attachment => ({ name: oneLine(filenameOf(part)) || null, inline: false })), ...imagesIn(message.payload).map((): Attachment => ({ name: null, inline: true }))],
+    link: await draftsLink(box),
+    hidden,
+    app: 'Gmail',
+    ids: { draft: id, thread: String(message.threadId), message: messageIdIn(headerOf(message, 'Message-ID') ?? '') ?? messageId },
+  };
+}
+
+/** The parts of what a draft's recipients would get, in the order its fingerprint has them. */
+const draftParts = ['recipients', 'sender', 'subject', 'text', 'attachments'] as const;
+
+/**
+ * A draft's fingerprint: what its recipients would get, each part a SHA-256 hash of its own, so a
+ * change in Gmail is told apart from Gmail saving it again as it was, which gives its email a new id:
+ * who it goes to, on To, Cc and Bcc, by address in any order or case; who it's from, the account
+ * itself when it doesn't say, and who answers go to; its subject and its text by their words, however
+ * they're spaced, the text from its HTML where it has HTML, since Gmail writes its plain form its own
+ * way; and its files by name and size, with how many images are in its text. Its text is only hashed,
+ * never kept.
+ */
+async function fingerprintOf(box: Mailbox, message: Message, account: string): Promise<string> {
+  const { payload } = message;
+  if (typeof payload !== 'object' || payload === null) throw new GoogleUnreachable('Gmail');
+  const id = String(message.id);
+  const addresses = (name: string) => partiesIn(headerOf(message, name)).map((party) => (party.address ?? '').toLowerCase()).sort();
+  const words = (value: string) => value.replace(/\s+/g, ' ').trim();
+  const html = await htmlOf(box, id, payload);
+  const text = html === null ? await bodyOf(box, id, payload) : textOf(html);
+  const subject = headerOf(message, 'Subject');
+  const parts = [
+    [addresses('To'), addresses('Cc'), addresses('Bcc')],
+    [partiesIn(headerOf(message, 'From'))[0]?.address?.toLowerCase() ?? account.toLowerCase(), addresses('Reply-To')],
+    subject === undefined ? null : words(wordsIn(subject)),
+    words(text),
+    {
+      files: attachmentsIn(payload).map((part) => JSON.stringify([filenameOf(part).trim() || null, typeof bodyIn(part).size === 'number' ? bodyIn(part).size : null])).sort(),
+      images: imagesIn(payload).length,
+    },
+  ];
+  return parts.map((part) => createHash('sha256').update(JSON.stringify(part)).digest('base64url').slice(0, 22)).join('.');
+}
+
+/** The parts two fingerprints of a draft differ in, by name, such as text. */
+const changedIn = (was: string, now: string) => draftParts.filter((_, at) => was.split('.')[at] !== now.split('.')[at]);
+
+/** Gmail's ids for a draft Homing wrote, as its send proposal holds them, or it's no answer. */
+function idsOf(mail: OutgoingMail): { draft: string; thread: string; message: string } {
+  const { draft, thread, message } = mail.ids ?? {};
+  if (typeof draft !== 'string' || !draftIds.test(draft) || typeof thread !== 'string' || !gmailIds.test(thread) || typeof message !== 'string' || !messageIdIn(message)) {
+    throw new GoogleUnreachable('Gmail');
+  }
+  return { draft, thread, message };
+}
+
+/**
+ * A draft Homing wrote, as it is now, never its text: its fingerprint, and whether it's in Trash, by
+ * Gmail's id for the draft, which stays while its email changes. Once Gmail doesn't have the draft,
+ * the email Gmail sent from it, as Homing wrote it, if Homing finds one.
+ */
+async function checkDraft(box: Mailbox, mail: OutgoingMail): Promise<{ shown: string; trashed: boolean } | { sent: Sent | undefined }> {
+  const ids = idsOf(mail);
+  let found: Record<string, unknown>;
+  try {
+    found = await box.get(draftPath(ids.draft, 'full'), cost.draftFull);
+  } catch (error) {
+    if (!gone(error) && !notAnId(error)) throw error;
+    return { sent: await sentFrom(box, ids) };
+  }
+  const { message } = found;
+  if (!isMessage(message)) throw new GoogleUnreachable('Gmail');
+  return { shown: await fingerprintOf(box, message, mail.from), trashed: labelIdsOf(message).includes('TRASH') };
+}
+
+/**
+ * The email Gmail sent from a draft Homing wrote, found by the Message-ID Homing wrote in it: in the
+ * draft's thread, where Gmail keeps what it sent from it, or else by Gmail's own search for that id,
+ * spam and trash too, one that's sent mail. Undefined when neither holds one, as for a draft deleted,
+ * or changed in Gmail before it went, which Homing can't tell apart.
+ */
+async function sentFrom(box: Mailbox, ids: { thread: string; message: string }): Promise<Sent | undefined> {
+  const ours = (message: Message) => {
+    const labels = labelIdsOf(message);
+    return labels.includes('SENT') && !labels.includes('DRAFT') && messageIdIn(headerOf(message, 'Message-ID') ?? '')?.toLowerCase() === ids.message.toLowerCase();
+  };
+  let found: Message | undefined;
+  try {
+    found = threadIn(await box.get(sentThreadPath(ids.thread), cost.thread), ids.thread)?.find(ours);
+  } catch (error) {
+    if (!gone(error) && !notAnId(error)) throw error;
+  }
+  if (!found) {
+    const query = new URLSearchParams({ q: `rfc822msgid:${ids.message.slice(1, -1)}`, maxResults: '10', includeSpamTrash: 'true' });
+    const listed = listedIn(await box.get(`${messagesPath}?${query}`, cost.list));
+    for (const [n, answer] of (await box.batch(listed.map((one) => sentIdPath(one.id)), cost.metadata)).entries()) {
+      if (answer !== 'gone' && !(answer instanceof Error) && isMessage(answer) && answer.id === listed[n].id && ours(answer)) {
+        found = answer;
+        break;
+      }
+    }
+  }
+  return found && { id: String(found.id), link: await gmailLink(box, String(found.threadId)) };
+}
+
+/**
+ * Whether the owner took a draft over in Gmail, as it is now: sent, as Homing wrote it, which Gmail
+ * shows; in Trash; changed, with a fingerprint other than the one shown; or missing when Gmail doesn't
+ * have it and shows no email sent from it, as while it's being sent, or since it was deleted, or
+ * changed and sent. Undefined while it's a draft as Homing wrote it.
+ */
+function takenOf(now: Awaited<ReturnType<typeof checkDraft>>, mail: OutgoingMail): Taken | 'missing' | undefined {
+  if ('sent' in now) return now.sent ? 'sent' : 'missing';
+  if (now.trashed) return 'gone';
+  if (now.shown === mail.shown) return undefined;
+  // Which parts, never what they say, so a change nobody made can be told from the journal.
+  console.warn(`send: draft changed (${changedIn(mail.shown ?? '', now.shown).join(', ')})`);
+  return 'kept';
+}
+
+/** Sends a draft Homing wrote, once, as Gmail has it, by Gmail's id for it: the email Gmail sent, under its new id, in the draft's thread. */
+async function sendDraft(box: Mailbox, mail: OutgoingMail): Promise<Sent> {
+  const sent = await box.change(sendPath, { id: idsOf(mail).draft }, cost.send);
+  // An answer that isn't the email sent is no answer, so whether it went is looked for, never asked again.
+  if (!isMessage(sent)) throw new GoogleUnreachable('Gmail');
+  box.forget(String(sent.threadId));
+  return { id: String(sent.id), link: await gmailLink(box, String(sent.threadId)) };
+}
+
+/**
+ * Whether a draft Homing sent went, by looking: still a draft, it didn't, and an hour on, Homing
+ * didn't send it; gone, the email Gmail sent from it, or undefined when Gmail shows none.
+ */
+async function wentDraft(box: Mailbox, mail: OutgoingMail): Promise<Sent | { waiting: string } | undefined> {
+  const ids = idsOf(mail);
+  try {
+    await box.get(draftPath(ids.draft, 'minimal'), cost.draftGet);
+    return { waiting: 'it was still in your Drafts an hour after you approved it, so Homing didn’t send it' };
+  } catch (error) {
+    if (!gone(error) && !notAnId(error)) throw error;
+  }
+  return sentFrom(box, ids);
+}
+
+/**
+ * Once a draft won't be sent: Gmail keeps no deleted draft where its owner gets it back, so Homing
+ * deletes its own for good, only while it's a draft as Homing wrote it, never one its owner changed,
+ * sent or deleted, which it says as a look at one that waits says it. Gmail can't make deleting
+ * depend on that, so a change made in the moment between looking and deleting can't be ruled out.
+ */
+async function discardDraft(box: Mailbox, mail: OutgoingMail): Promise<Unsent> {
+  const taken = takenOf(await checkDraft(box, mail), mail);
+  if (taken) return taken === 'missing' ? 'gone' : taken;
+  const ids = idsOf(mail);
+  try {
+    await box.change(draftPath(ids.draft), undefined, cost.draftDelete, 'DELETE');
+  } catch (error) {
+    // Gone a moment before, sent or deleted in Gmail.
+    if (!gone(error) && !notAnId(error)) throw error;
+    return (await sentFrom(box, ids)) ? 'sent' : 'gone';
+  }
+  box.forget(ids.thread);
+  await box.acted(mail.draft, null);
+  return 'discarded';
+}
+
+/**
+ * Why Gmail didn't send a draft, in plain words, by its status and reason. Undefined when it didn't
+ * say it refused, as when it didn't answer, so whether it went is looked for instead.
+ */
+function sendRefusal(error: unknown): string | undefined {
+  // Asked too often, or past what the account may send for now, Gmail sends nothing.
+  if (error instanceof GoogleUnreachable) return error.limited ? 'Google doesn’t let the account send more mail for now' : undefined;
+  if (!(error instanceof GoogleRefused)) return undefined;
+  if (error.signInAgain) return 'the account needs its owner to sign in to Google again';
+  if (notAllowed.has(error.detail ?? '')) return 'Google didn’t allow Homing to send from the account: the permission may have been withdrawn';
+  if (error.status === 404) return 'the draft was gone from Gmail';
+  if (error.status === 413) return 'it’s larger than Google lets the account send';
+  return `Google refused it (${error.detail ?? error.code})`;
+}
+
 /** Gmail's answer to a call within Homing's time limit and fifteen seconds. */
 const within = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
+
+/** What's uploaded to Gmail as it is, rather than as JSON, such as an email as MIME, with its type. */
+class Upload {
+  readonly type: string;
+  readonly text: string;
+  constructor(type: string, text: string) {
+    this.type = type;
+    this.text = text;
+  }
+}
 
 /**
  * Calls the Gmail API with the account's token, at a path of the account's own mailbox only, so the
  * token never goes anywhere else, to read what's there, or, posted, to change it, with what to change
- * as JSON, where there's anything to say.
+ * as JSON, or uploaded as it is, where there's anything to say, or to delete it. A change's answer
+ * with nothing in it, as to deleting, is an empty one.
  */
-async function gmail(settings: GoogleSettings, token: string, path: string, { signal, change }: { signal?: AbortSignal; change?: { body: unknown } } = {}): Promise<Record<string, unknown>> {
-  if (!path.startsWith(ownPath)) throw new GoogleRefused('api_refused', 'not_own');
+async function gmail(
+  settings: GoogleSettings,
+  token: string,
+  path: string,
+  { signal, change }: { signal?: AbortSignal; change?: { body: unknown; method?: 'POST' | 'DELETE' } } = {},
+): Promise<Record<string, unknown>> {
+  if (!path.startsWith(ownPath) && !(change && path.startsWith(uploadPath))) throw new GoogleRefused('api_refused', 'not_own');
+  const upload = change?.body instanceof Upload ? change.body : undefined;
   let response: Response;
   let text: string;
   try {
-    const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json', ...(change?.body !== undefined && { 'content-type': 'application/json' }) };
+    const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json', ...(change?.body !== undefined && { 'content-type': upload ? upload.type : 'application/json' }) };
     response = await fetch(`${settings.api}${path}`, {
       headers,
-      ...(change && { method: 'POST', ...(change.body !== undefined && { body: JSON.stringify(change.body) }) }),
+      ...(change && { method: change.method ?? 'POST', ...(change.body !== undefined && { body: upload ? upload.text : JSON.stringify(change.body) }) }),
       signal: within(signal),
     });
     text = await response.text();
   } catch {
     throw new GoogleUnreachable('Gmail');
   }
+  if (change && response.status === 204) return {};
   return answerOf(response.status, response.headers.get('retry-after'), text, path);
 }
 
@@ -1828,9 +2468,10 @@ function answerOf(status: number, retryAfter: string | null, text: string, path:
   }
   const wait = Number(retryAfter);
   const waiting = wait > 0 ? Math.min(Math.ceil(wait), 3600) : undefined;
-  if (status >= 500 || status === 429) throw new GoogleUnreachable('Gmail', waiting);
+  if (status >= 500) throw new GoogleUnreachable('Gmail', waiting);
+  if (status === 429) throw new GoogleUnreachable('Gmail', waiting, true);
   const reasons = reasonsOf(body);
-  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable('Gmail', waiting);
+  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable('Gmail', waiting, true);
   if (path === profilePath && reasons.includes('failedPrecondition')) throw new GoogleRefused('no_mailbox', 'failedPrecondition');
   throw new GoogleRefused('api_refused', reasons.find((reason) => notAllowed.has(reason)) ?? reasons[0] ?? `http_${status}`, status);
 }

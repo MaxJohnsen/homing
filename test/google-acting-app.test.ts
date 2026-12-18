@@ -137,9 +137,9 @@ describe('letting Homing act for you', () => {
     // Allowed, the connection says what Homing may do, and what letting it act allowed, where she lets it.
     assert.equal(await letAct(ana, acme, connection, account), `/connections/${connection}?connection=connected`);
     assert.deepEqual(await scopesOf(), ['email', gmailModify, gmailRead, 'openid', 'profile'].sort());
-    assert.deepEqual((await placesOf(ana, acme)).map((place) => [place.kind, place.connection.can, place.connection.acting]), [['mailbox', ['read mail', 'organize mail'], true]]);
+    assert.deepEqual((await placesOf(ana, acme)).map((place) => [place.kind, place.connection.can, place.connection.acting]), [['mailbox', ['read mail', 'organize mail and write drafts', 'send mail you approve'], true]]);
     const listed = ((await ana.browser.json('/api/connections')).body.connections as { id: string; actingSaid: string }[]).find((one) => one.id === connection)!;
-    assert.equal(listed.actingSaid, 'Homing may then organize your mail, moving emails and marking them as you would.');
+    assert.equal(listed.actingSaid, 'Homing may then organize your mail and write drafts, and send mail only after you approve each one.');
     // Only for Ana: Cara sees nothing of it in Acme.
     assert.deepEqual(await placesOf(cara, acme), []);
     // Signing in again keeps acting, without her asking for it.
