@@ -15,7 +15,7 @@
 // such as a mailbox's drafts, a calendar's invitations or a chat's messages,
 // says how to send what its owner approved.
 
-import type { Agenda, ShownEvent } from './calendar.ts';
+import type { Agenda, CalendarApp, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { googleConnector, type GoogleSettings } from './google.ts';
@@ -254,6 +254,11 @@ export interface PlaceKind {
    * kind read in order gives what's in it by days through that instead, newest first.
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
+  /**
+   * For a calendar whose own app isn't Outlook: its app, and what Homing takes for an event there
+   * otherwise than Outlook takes it, which Homing checks before it asks the system anything.
+   */
+  calendarApp?: CalendarApp;
   /**
    * For `search` with days, in a kind whose items each have a moment, such as a repository's commits
    * or a chat's messages: its items from one moment until another, newest first, at most so many,

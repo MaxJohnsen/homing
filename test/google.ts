@@ -42,6 +42,22 @@
 // save, send or delete a draft as its owner would in Gmail's own app, which
 // writes its own MIME and its own Message-ID when it edits one, and can make
 // Gmail refuse to send.
+//
+// Google Calendar keeps a primary calendar for each account, in a time zone
+// of its own: single events and series, whose occurrences it lists one by one
+// under ids of their own, all-day events by their days, private ones, out of
+// office, working locations and birthdays, and a Meet link made at once when
+// asked for as Google documents. It lists events as events.list does, by q,
+// timeMin, timeMax, singleEvents, orderBy, the kinds asked for, the fields
+// asked for and a page at a time, and gives one, a deleted one too. It makes
+// an event once by its id, changes one only at the version If-Match names,
+// field by field as patch does, and deletes one into its trash. An organizer's
+// event has a copy by the same id in the calendar of each invited who's an
+// account here, which its changes and deletion reach, and an answer reaches
+// the organizer's; each is told as sendUpdates says. It answers free and busy
+// times for its own organization's accounts. A test can change or delete an
+// event as its owner would in Google Calendar, even a moment before Homing's
+// change reaches it.
 
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -251,6 +267,172 @@ const encodedWord = (text: string) => `=?UTF-8?B?${Buffer.from(text, 'utf8').toS
 /** A Gmail id: 16 hex digits. */
 const hexId = () => randomBytes(8).toString('hex');
 
+/** How someone answered an invitation, as Google Calendar keeps it. */
+export type Response = 'needsAction' | 'accepted' | 'tentative' | 'declined';
+
+/** An event, as someone puts it in an account's calendar. */
+export interface CalendarEntry {
+  subject: string;
+  /** When it starts and ends; for all day, the start of its first day and of the day after its last, given in UTC, whose dates Google keeps. */
+  start: Date;
+  end: Date;
+  allDay?: boolean;
+  /** Its own time zone, by its IANA name: its calendar's by default. */
+  zone?: string;
+  where?: string;
+  organizer: Person;
+  /** Who's invited, each with their answer, as optional, or as a room booked for it. */
+  attendees?: (Person & { answer?: Response; optional?: boolean; room?: boolean; comment?: string })[];
+  /** The account's own answer, for one someone else organizes: none yet by default. */
+  answer?: Response;
+  /** A Google Meet meeting, with its link. */
+  meet?: boolean;
+  private?: boolean;
+  /** Its text, as plain text, or as HTML, as Google Calendar's own app writes it. */
+  text?: string;
+  html?: string;
+  /** A series, once a week this many times from its start, or once a day. */
+  weekly?: number;
+  daily?: number;
+  /** A kind of event other than an ordinary one. */
+  type?: 'outOfOffice' | 'workingLocation' | 'birthday' | 'focusTime';
+  /** Its owner shows as free meanwhile. */
+  free?: boolean;
+  /** Its id, when it was made with one, as Homing makes an event's: one of Google's own by default. */
+  id?: string;
+}
+
+/** When an event starts or ends, as Google keeps it: a day, for all day, or a moment, with the time zone it's in, if it has its own. */
+interface Moment {
+  date?: string;
+  at?: Date;
+  timeZone?: string;
+}
+
+/** Someone invited, as Google Calendar keeps them. */
+interface Invited {
+  email: string;
+  displayName?: string;
+  responseStatus: Response;
+  optional?: boolean;
+  resource?: boolean;
+  organizer?: boolean;
+  comment?: string;
+}
+
+/**
+ * An event as Google Calendar keeps it, in one calendar: a copy of the organizer's in each calendar
+ * of those invited, by the same id, and deleted ones kept, as their organizer can restore them. A
+ * series by its rule, and an occurrence changed or deleted on its own by its own id.
+ */
+export interface StoredEvent {
+  id: string;
+  etag: string;
+  status: 'confirmed' | 'cancelled';
+  summary?: string;
+  description?: string;
+  location?: string;
+  start: Moment;
+  end: Moment;
+  organizer: { email: string; displayName?: string };
+  attendees?: Invited[];
+  visibility?: string;
+  transparency?: string;
+  eventType: string;
+  recurrence?: string[];
+  recurringEventId?: string;
+  originalStartTime?: Moment;
+  conferenceData?: Record<string, unknown>;
+  hangoutLink?: string;
+  created: string;
+  updated: string;
+  sequence: number;
+}
+
+/** What reached someone about an event: an invitation, a change or a cancellation from its organizer, or an answer to it, with what it says. */
+export interface Notice {
+  meeting: 'invitation' | 'update' | 'cancellation' | 'accepted' | 'tentative' | 'declined';
+  from: string;
+  subject: string;
+  event: string;
+  start?: string;
+  description?: string;
+  comment?: string;
+  meet?: string;
+}
+
+/** Google Calendar's permissions for reading events, for changing them, and for free and busy times. */
+const calendarReading = ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.readonly', 'https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/calendar.events.readonly', 'https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events.owned.readonly'];
+const calendarChanging = ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.events', 'https://www.googleapis.com/auth/calendar.events.owned'];
+const freeBusyReading = ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.readonly', 'https://www.googleapis.com/auth/calendar.freebusy', 'https://www.googleapis.com/auth/calendar.events.freebusy'];
+
+/** An id as Google makes an event's: base32hex, lower case letters a to v and digits. */
+const eventId = () => Array.from(randomBytes(26), (byte) => '0123456789abcdefghijklmnopqrstuv'[byte % 32]).join('');
+/** A version of an event, as Google gives its etag. */
+const etag = () => `"${BigInt(`0x${randomBytes(8).toString('hex')}`)}"`;
+
+/** How many minutes a time zone, by its IANA name, is ahead of UTC at a moment. */
+function offsetOf(zone: string, at: Date): number {
+  const named = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' }).formatToParts(at).find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
+  const [, sign, hours, minutes] = /^GMT(?:([+-])(\d{2}):(\d{2}))?$/.exec(named) ?? [];
+  return sign ? (sign === '-' ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : 0;
+}
+
+/** Whether a time zone is one, by its IANA name. */
+function isIana(zone: unknown): zone is string {
+  if (typeof zone !== 'string' || !/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/.test(zone)) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A wall time in a time zone, YYYY-MM-DDTHH:MM:SS, as the moment it is. */
+function momentIn(wall: string, zone: string): Date {
+  const at = Date.parse(`${wall}Z`);
+  const first = at - offsetOf(zone, new Date(at)) * 60_000;
+  return new Date(at - offsetOf(zone, new Date(first)) * 60_000);
+}
+
+/** A moment as Google gives an event's time: its wall time in a time zone, with that zone's offset, as RFC 3339 has it. */
+function rfc3339In(at: Date, zone: string): string {
+  const offset = offsetOf(zone, at);
+  const wall = new Date(at.getTime() + offset * 60_000).toISOString().slice(0, 19);
+  const sign = offset < 0 ? '-' : '+';
+  const abs = Math.abs(offset);
+  return `${wall}${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+}
+
+/** A time as Google takes one in a query or an event: RFC 3339 with its offset, or undefined for anything else. */
+function rfc3339(value: unknown): Date | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.test(value)) return undefined;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? undefined : at;
+}
+
+/** A day, in milliseconds. */
+const dayMs = 24 * 60 * 60 * 1000;
+
+/** What a selector of fields keeps of an answer: names at its top, and of each of a list's items, as Google's fields parameter takes them. */
+function selectorOf(fields: string | null): { top: Set<string>; items?: Set<string> } | undefined {
+  if (!fields) return undefined;
+  const top = new Set<string>();
+  let items: Set<string> | undefined;
+  for (const part of fields.match(/[A-Za-z]+(\([^)]*\))?/g) ?? []) {
+    const nested = /^([A-Za-z]+)\(([^)]*)\)$/.exec(part);
+    if (nested) {
+      top.add(nested[1]);
+      if (nested[1] === 'items') items = new Set(nested[2].split(',').map((one) => one.trim()).filter(Boolean));
+    } else top.add(part);
+  }
+  return { top, items };
+}
+
+/** An object with only the fields a selector names, or all of them without one. */
+const selected = (value: Record<string, unknown>, names?: Set<string>) => (names ? Object.fromEntries(Object.entries(value).filter(([name]) => names.has(name))) : value);
+
 export class GoogleStandIn {
   readonly clientId = `${randomBytes(6).toString('hex')}-homing.apps.googleusercontent.test`;
   readonly secret = `GOCSPX-${randomBytes(18).toString('base64url')}`;
@@ -260,7 +442,15 @@ export class GoogleStandIn {
    * and lists, emails read as metadata and whole, threads, what was kept apart, labels, profiles,
    * addresses to send as and batches, and every change, whether it was made or not.
    */
-  readonly asked = { codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, sendAs: 0, batches: 0, changes: 0, sends: 0 };
+  readonly asked = {
+    codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, sendAs: 0, batches: 0, changes: 0, sends: 0,
+    // Of Google Calendar: its requests, lists of events, events read, changes asked for, made or not, and free and busy times.
+    calendar: 0, eventLists: 0, eventReads: 0, eventChanges: 0, freeBusy: 0,
+  };
+  /** Every event whose text Google Calendar gave Homing, by its id. */
+  readonly textsGiven: string[] = [];
+  /** What Homing asked Google Calendar's list for last. */
+  lastEventList?: URLSearchParams;
   /** Every call to Gmail, a batch's on their own, by the account it was for, its method and path, and what it cost. */
   readonly called: { account: string; path: string; units: number }[] = [];
   /** What Homing searched for last, as Gmail got its q, and everything its last list asked. */
@@ -304,6 +494,12 @@ export class GoogleStandIn {
   private readonly arrived = new Map<string, Arrived[]>();
   /** Accounts whose sends Gmail refuses: past what the account may send for now, or an email it won't take as it is. */
   private readonly refusingSends = new Map<string, 'limit' | 'invalid'>();
+  /** Each account's primary calendar: its time zone, and its events. */
+  private readonly calendars = new Map<string, { zone: string; events: StoredEvent[]; pageCap?: number }>();
+  /** What reached each address about an event, by the address in lower case. */
+  private readonly notices = new Map<string, Notice[]>();
+  /** Changes an account's owner makes in Google Calendar just before Homing's next change reaches it, as a race would have it. */
+  private readonly meanwhile = new Map<string, Record<string, unknown>>();
   /** How the ID token's issuer is written, as Google writes it either way. */
   private issuerAs: 'url' | 'host' = 'url';
   private refreshDelay = 0;
@@ -340,7 +536,7 @@ export class GoogleStandIn {
 
   /** Homing's settings for this stand-in. */
   settings(): GoogleSettings {
-    return { clientId: this.clientId, secret: this.secret, accounts: this.url, token: this.url, userinfo: this.url, api: this.url };
+    return { clientId: this.clientId, secret: this.secret, accounts: this.url, token: this.url, userinfo: this.url, api: this.url, calendar: this.url };
   }
 
   /**
@@ -681,11 +877,621 @@ export class GoogleStandIn {
     return label;
   }
 
+  /** The account's primary calendar tells time in this IANA time zone, Europe/Oslo unless set. */
+  calendarZone(account: Account, zone: string) {
+    this.calendarOf(account).zone = zone;
+  }
+
+  /**
+   * Someone puts an event in the account's calendar, as it is there: its organizer's copy, when the
+   * account organizes it, or an invited one's, with the account among those invited. Returns its id;
+   * a series' occurrences have their own.
+   */
+  schedule(account: Account, entry: CalendarEntry): string {
+    const calendar = this.calendarOf(account);
+    const now = new Date().toISOString();
+    const me = account.address.toLowerCase();
+    const organizes = entry.organizer.address.toLowerCase() === me;
+    const zone = entry.zone ?? calendar.zone;
+    const day = (at: Date) => at.toISOString().slice(0, 10);
+    const birthday = entry.type === 'birthday';
+    const invited: Invited[] = (entry.attendees ?? []).map((one) => ({
+      email: one.address,
+      ...(one.name && { displayName: one.name }),
+      responseStatus: one.answer ?? 'needsAction',
+      ...(one.optional && { optional: true }),
+      ...(one.room && { resource: true }),
+      ...(one.comment && { comment: one.comment }),
+    }));
+    if (organizes && invited.length) invited.unshift({ email: account.address, displayName: account.name, responseStatus: 'accepted', organizer: true });
+    if (!organizes) {
+      const self = invited.find((one) => one.email.toLowerCase() === me);
+      if (self && entry.answer) self.responseStatus = entry.answer;
+      if (!self) invited.push({ email: account.address, displayName: account.name, responseStatus: entry.answer ?? 'needsAction' });
+    }
+    const event: StoredEvent = {
+      id: entry.id ?? eventId(),
+      etag: etag(),
+      status: 'confirmed',
+      summary: entry.subject,
+      ...((entry.html ?? entry.text) !== undefined && { description: entry.html ?? entry.text }),
+      ...(entry.where && { location: entry.where }),
+      start: entry.allDay || birthday ? { date: day(entry.start) } : { at: entry.start, timeZone: zone },
+      end: entry.allDay || birthday ? { date: day(entry.end) } : { at: entry.end, timeZone: zone },
+      organizer: { email: entry.organizer.address, ...(entry.organizer.name && { displayName: entry.organizer.name }) },
+      ...(invited.length && { attendees: invited }),
+      ...((entry.private || birthday) && { visibility: 'private' }),
+      ...(entry.type === 'workingLocation' && { visibility: 'public' }),
+      ...((entry.free || birthday || entry.type === 'workingLocation') && { transparency: 'transparent' }),
+      eventType: entry.type ?? 'default',
+      ...(entry.weekly && { recurrence: [`RRULE:FREQ=WEEKLY;COUNT=${entry.weekly}`] }),
+      ...(entry.daily && { recurrence: [`RRULE:FREQ=DAILY;COUNT=${entry.daily}`] }),
+      ...(birthday && { recurrence: ['RRULE:FREQ=YEARLY'] }),
+      created: now,
+      updated: now,
+      sequence: 0,
+    };
+    if (entry.meet) Object.assign(event, this.meeting(randomUUID()));
+    calendar.events.push(event);
+    return event.id;
+  }
+
+  /** Someone who's an account here invites others to an event they organize: in their calendar, and a copy in that of each invited who's an account here, by the same id. Returns its id. */
+  invite(organizer: Account, entry: Omit<CalendarEntry, 'organizer'>): string {
+    const id = this.schedule(organizer, { ...entry, organizer: { name: organizer.name, address: organizer.address } });
+    this.spread(organizer, this.calendarOf(organizer).events.find((one) => one.id === id)!);
+    return id;
+  }
+
+  /** An event in the account's calendar as Google gives it now, deleted ones too, by its id or an occurrence's, or undefined when it never was. */
+  event(account: Account, id: string): Record<string, unknown> | undefined {
+    const found = this.storedOf(account, id);
+    return found && this.eventAsGiven(account, found);
+  }
+
+  /** Every event in the account's calendar now, as Google gives each, a series once, without those deleted. */
+  events(account: Account): Record<string, unknown>[] {
+    return this.calendarOf(account).events.filter((one) => one.status === 'confirmed' && !one.recurringEventId).map((one) => this.eventAsGiven(account, one));
+  }
+
+  /** The ids of a series' occurrences, in order. */
+  occurrences(account: Account, series: string): string[] {
+    return this.expanded(account).filter((one) => one.recurringEventId === series).map((one) => one.id);
+  }
+
+  /** What reached an address about events, once for each time, oldest first. */
+  noticesTo(address: string): Notice[] {
+    return [...(this.notices.get(address.toLowerCase()) ?? [])];
+  }
+
+  /**
+   * The account's owner changes an event in Google Calendar, as Google takes such a change, such as
+   * { location } or { attendees }: its version changes, and, for its organizer, the copies of those
+   * invited, without telling anyone.
+   */
+  changeInCalendar(account: Account, id: string, change: Record<string, unknown>) {
+    const event = this.storedOf(account, id, true);
+    if (!event) throw new Error('No such event');
+    this.merged(account, event, change, false);
+    this.touched(event);
+    if (event.organizer.email.toLowerCase() === account.address.toLowerCase()) this.spread(account, event);
+  }
+
+  /**
+   * The account's owner deletes an event in Google Calendar, which keeps it, deleted, for its
+   * organizer to restore, and, for its organizer, takes it out of the calendar of each invited.
+   */
+  deleteInCalendar(account: Account, id: string) {
+    const event = this.storedOf(account, id, true);
+    if (!event) throw new Error('No such event');
+    event.status = 'cancelled';
+    this.touched(event);
+    if (event.organizer.email.toLowerCase() === account.address.toLowerCase()) this.spread(account, event);
+  }
+
+  /** The account's owner changes the event Homing changes next, in Google Calendar, a moment before Homing's change reaches it. */
+  changeBeforeNext(account: Account, change: Record<string, unknown>) {
+    this.meanwhile.set(account.sub, change);
+  }
+
+  /** A page of the account's events holds at most so many, with a token for the next while there are more, or as many as asked for again without a number. */
+  shortPages(account: Account, most?: number) {
+    this.calendarOf(account).pageCap = most;
+  }
+
+  private calendarOf(account: Account): { zone: string; events: StoredEvent[]; pageCap?: number } {
+    let calendar = this.calendars.get(account.sub);
+    if (!calendar) {
+      calendar = { zone: 'Europe/Oslo', events: [] };
+      this.calendars.set(account.sub, calendar);
+      this.byAddress.set(account.address.toLowerCase(), account);
+    }
+    return calendar;
+  }
+
+  /** A Meet meeting as Google makes one for an event, at once: its conference, with its link, and its link alone besides. */
+  private meeting(requestId: string): { conferenceData: Record<string, unknown>; hangoutLink: string } {
+    const letters = (n: number) => Array.from(randomBytes(n), (byte) => 'abcdefghijklmnopqrstuvwxyz'[byte % 26]).join('');
+    const code = `${letters(3)}-${letters(4)}-${letters(3)}`;
+    const link = `https://meet.google.com/${code}`;
+    return {
+      conferenceData: {
+        createRequest: { requestId, conferenceSolutionKey: { type: 'hangoutsMeet' }, status: { statusCode: 'success' } },
+        entryPoints: [{ entryPointType: 'video', uri: link, label: `meet.google.com/${code}` }],
+        conferenceSolution: { key: { type: 'hangoutsMeet' }, name: 'Google Meet' },
+        conferenceId: code,
+      },
+      hangoutLink: link,
+    };
+  }
+
+  /** When an event starts or ends, as a moment: all day, at midnight in the calendar's time zone. */
+  private momentOf(moment: Moment, zone: string): Date {
+    return moment.date ? momentIn(`${moment.date}T00:00:00`, zone) : moment.at!;
+  }
+
+  /**
+   * Every event of the account's calendar, each occurrence of a series on its own, with its own id,
+   * the series' and when it would start, unless it's one changed or deleted on its own, which is
+   * kept by that id. Deleted ones too.
+   */
+  private expanded(account: Account): StoredEvent[] {
+    const calendar = this.calendarOf(account);
+    const own = new Map(calendar.events.filter((one) => one.recurringEventId).map((one) => [one.id, one]));
+    return calendar.events.flatMap((event) => {
+      if (event.recurringEventId) return [];
+      const rule = /FREQ=(WEEKLY|DAILY|YEARLY)(?:;COUNT=(\d+))?/.exec(event.recurrence?.[0] ?? '');
+      if (!rule) return [event];
+      const every = rule[1] === 'WEEKLY' ? 7 * dayMs : rule[1] === 'DAILY' ? dayMs : 365 * dayMs;
+      const times = Number(rule[2] ?? 3);
+      const shift = (moment: Moment, n: number): Moment =>
+        moment.date ? { date: new Date(Date.parse(moment.date) + n * every).toISOString().slice(0, 10) } : { ...moment, at: new Date(moment.at!.getTime() + n * every) };
+      return Array.from({ length: times }, (_, n) => {
+        const start = shift(event.start, n);
+        const stamp = start.date ? start.date.replace(/-/g, '') : start.at!.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+        const id = `${event.id}_${stamp}`;
+        const { recurrence: _rule, ...rest } = event;
+        return own.get(id) ?? { ...rest, id, start, end: shift(event.end, n), recurringEventId: event.id, originalStartTime: start };
+      });
+    });
+  }
+
+  /** An event of the account's calendar by its id, or an occurrence's, deleted ones too; an occurrence is kept on its own once it's to change. */
+  private storedOf(account: Account, id: string, toChange = false): StoredEvent | undefined {
+    const calendar = this.calendarOf(account);
+    const kept = calendar.events.find((one) => one.id === id);
+    if (kept || !toChange) return kept ?? this.expanded(account).find((one) => one.id === id);
+    const occurrence = this.expanded(account).find((one) => one.id === id);
+    if (occurrence) calendar.events.push(occurrence);
+    return occurrence;
+  }
+
+  /** An event as Google gives it to the account, with what's its own marked as self, and a link to it in Google Calendar on the web. */
+  private eventAsGiven(account: Account, event: StoredEvent): Record<string, unknown> {
+    const calendar = this.calendarOf(account);
+    const me = account.address.toLowerCase();
+    const time = (moment: Moment) => (moment.date ? { date: moment.date } : { dateTime: rfc3339In(moment.at!, moment.timeZone ?? calendar.zone), ...(moment.timeZone && { timeZone: moment.timeZone }) });
+    return {
+      kind: 'calendar#event',
+      etag: event.etag,
+      id: event.id,
+      status: event.status,
+      htmlLink: `https://www.google.com/calendar/event?eid=${Buffer.from(`${event.id} ${account.address}`).toString('base64url')}`,
+      created: event.created,
+      updated: event.updated,
+      ...(event.summary !== undefined && { summary: event.summary }),
+      ...(event.description !== undefined && { description: event.description }),
+      ...(event.location !== undefined && { location: event.location }),
+      creator: { email: event.organizer.email, ...(event.organizer.email.toLowerCase() === me && { self: true }) },
+      organizer: { ...event.organizer, ...(event.organizer.email.toLowerCase() === me && { self: true }) },
+      start: time(event.start),
+      end: time(event.end),
+      ...(event.recurrence && { recurrence: event.recurrence }),
+      ...(event.recurringEventId && { recurringEventId: event.recurringEventId, originalStartTime: time(event.originalStartTime!) }),
+      ...(event.transparency && { transparency: event.transparency }),
+      ...(event.visibility && { visibility: event.visibility }),
+      iCalUID: `${event.id.split('_')[0]}@google.com`,
+      sequence: event.sequence,
+      ...(event.attendees && { attendees: event.attendees.map((one) => ({ ...one, ...(one.email.toLowerCase() === me && { self: true }) })) }),
+      ...(event.hangoutLink && { hangoutLink: event.hangoutLink }),
+      ...(event.conferenceData && { conferenceData: event.conferenceData }),
+      reminders: { useDefault: true },
+      eventType: event.eventType,
+    };
+  }
+
+  /** An event as Google gives it, with only the fields asked for, noting when its text went. */
+  private given(account: Account, event: StoredEvent, names?: Set<string>): Record<string, unknown> {
+    const answer = selected(this.eventAsGiven(account, event), names);
+    if (typeof answer.description === 'string' && answer.description) this.textsGiven.push(event.id);
+    return answer;
+  }
+
+  /** An event changed: a new version, when, and how many times. */
+  private touched(event: StoredEvent) {
+    event.etag = etag();
+    event.updated = new Date().toISOString();
+    event.sequence++;
+  }
+
+  /** Something about an event reaches an address, once. */
+  private notify(address: string, notice: Notice) {
+    const key = address.toLowerCase();
+    this.notices.set(key, [...(this.notices.get(key) ?? []), notice]);
+  }
+
+  /** Whom Google tells about a change, as sendUpdates says: everyone, only those who aren't Google Calendar's own users, here accounts, or nobody. By default, only those outside. */
+  private tells(sendUpdates: string | null, address: string): boolean {
+    const how = sendUpdates ?? 'externalOnly';
+    return how === 'all' || (how === 'externalOnly' && !this.byAddress.has(address.toLowerCase()));
+  }
+
+  /**
+   * An organizer's event, as it is now, in the calendar of each invited who's an account here: a copy
+   * by the same id, made for one invited since, updated for one invited still, and deleted for one no
+   * longer invited, or for everyone once the event is.
+   */
+  private spread(organizer: Account, event: StoredEvent, before: string[] = []) {
+    const invited = (event.attendees ?? []).filter((one) => !one.organizer).map((one) => one.email.toLowerCase());
+    for (const address of new Set([...invited, ...before])) {
+      const them = this.byAddress.get(address);
+      if (!them || them.sub === organizer.sub) continue;
+      const theirs = this.calendarOf(them);
+      const copy = theirs.events.find((one) => one.id === event.id);
+      const keeps = invited.includes(address) && event.status === 'confirmed';
+      if (!keeps) {
+        if (copy) {
+          copy.status = 'cancelled';
+          this.touched(copy);
+        }
+        continue;
+      }
+      const fresh: StoredEvent = structuredClone({ ...event, transparency: copy?.transparency, etag: etag() });
+      if (copy) Object.assign(copy, fresh);
+      else theirs.events.push(fresh);
+    }
+  }
+
+  /**
+   * A change to an event as Google takes one: each field given takes the place of what was there, null
+   * taking it away, those invited as a whole list, keeping a room a room and its organizer's own entry
+   * and making someone new not answered yet, when and where by the fields of each, and with Meet
+   * conferences understood, a Meet link made or taken away. Undefined when it holds, or Google's
+   * refusal.
+   */
+  private merged(account: Account, event: StoredEvent, change: Record<string, unknown>, meetings: boolean): { status: number; body: unknown } | undefined {
+    const calendar = this.calendarOf(account);
+    const raw = (moment: Moment): Record<string, unknown> => (moment.date ? { date: moment.date } : moment.at ? { dateTime: moment.at.toISOString(), ...(moment.timeZone && { timeZone: moment.timeZone }) } : {});
+    const parsed = (value: Record<string, unknown>): Moment | undefined => {
+      const { date, dateTime, timeZone } = value;
+      if (date !== undefined && dateTime !== undefined) return undefined;
+      if (typeof date === 'string') return /^\d{4}-\d{2}-\d{2}$/.test(date) ? { date } : undefined;
+      if (typeof dateTime !== 'string') return undefined;
+      if (timeZone !== undefined && !isIana(timeZone)) return undefined;
+      const at = rfc3339(dateTime) ?? (isIana(timeZone) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(dateTime) ? momentIn(dateTime, timeZone) : undefined);
+      return at && { at, ...(isIana(timeZone) && { timeZone }) };
+    };
+    const times: Moment[] = [];
+    for (const name of ['start', 'end'] as const) {
+      if (change[name] === undefined) {
+        times.push(event[name]);
+        continue;
+      }
+      const into = { ...raw(event[name]) };
+      for (const [field, value] of Object.entries((change[name] ?? {}) as Record<string, unknown>)) {
+        if (value === null) delete into[field];
+        else into[field] = value;
+      }
+      const moment = parsed(into);
+      if (!moment) return { status: 400, body: failure(400, 'INVALID_ARGUMENT', 'invalid', `Invalid ${name} time.`) };
+      times.push(moment);
+    }
+    if (Boolean(times[0].date) !== Boolean(times[1].date) || this.momentOf(times[1], calendar.zone) <= this.momentOf(times[0], calendar.zone)) {
+      return { status: 400, body: failure(400, 'INVALID_ARGUMENT', 'timeRangeEmpty', 'The specified time range is empty.') };
+    }
+    [event.start, event.end] = times;
+    for (const name of ['summary', 'description', 'location', 'visibility', 'transparency'] as const) {
+      if (change[name] === null) delete event[name];
+      else if (typeof change[name] === 'string') event[name] = change[name] as string;
+    }
+    if (Array.isArray(change.attendees)) {
+      const before = new Map((event.attendees ?? []).map((one) => [one.email.toLowerCase(), one]));
+      const asked = (change.attendees as Record<string, unknown>[]).filter((one) => typeof one?.email === 'string');
+      const list: Invited[] = asked.map((one) => {
+        const was = before.get(String(one.email).toLowerCase());
+        return {
+          email: String(one.email),
+          ...(typeof one.displayName === 'string' && { displayName: one.displayName }),
+          responseStatus: (typeof one.responseStatus === 'string' ? one.responseStatus : 'needsAction') as Response,
+          ...(one.optional === true && { optional: true }),
+          // A room is one only as it was first invited.
+          ...((was ? was.resource : one.resource === true) && { resource: true }),
+          ...(was?.organizer && { organizer: true }),
+          ...(typeof one.comment === 'string' && { comment: one.comment }),
+        };
+      });
+      const organizer = (event.attendees ?? []).find((one) => one.organizer);
+      if (organizer && !list.some((one) => one.organizer)) list.unshift(organizer);
+      if (!organizer && list.length && event.organizer.email.toLowerCase() === account.address.toLowerCase()) {
+        list.unshift({ email: account.address, displayName: account.name, responseStatus: 'accepted', organizer: true });
+      }
+      event.attendees = list.filter((one) => !one.organizer || list.length > 1);
+      if (event.attendees.length === 0) delete event.attendees;
+    }
+    if (meetings && change.conferenceData === null) {
+      delete event.conferenceData;
+      delete event.hangoutLink;
+    } else if (meetings && change.conferenceData !== undefined) {
+      const asked = (change.conferenceData as { createRequest?: { requestId?: unknown; conferenceSolutionKey?: { type?: unknown } } }).createRequest;
+      if (asked?.conferenceSolutionKey?.type !== 'hangoutsMeet' || typeof asked.requestId !== 'string') return { status: 400, body: failure(400, 'INVALID_ARGUMENT', 'invalid', 'Invalid conference type value.') };
+      const made = (event.conferenceData?.createRequest as { requestId?: string } | undefined)?.requestId;
+      if (made !== asked.requestId) Object.assign(event, this.meeting(asked.requestId));
+    }
+    return undefined;
+  }
+
+  /**
+   * One call to Google Calendar, as the token's account: refused when the token's permissions don't
+   * cover it, when Google can't serve the account, or, for a change, at a version other than the
+   * event's; otherwise answered, and counted, unless a change's answer is lost on the way back.
+   */
+  private calendarCall(held: { account: Account; scopes: Set<string> }, method: string, url: URL, ifMatch: string | undefined, text: string): { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; lost?: boolean } {
+    const { account } = held;
+    const path = url.pathname;
+    const said = `${method} ${path}`;
+    const freeBusy = method === 'POST' && path === '/calendar/v3/freeBusy';
+    const changing = !freeBusy && method !== 'GET';
+    if (changing) this.asked.eventChanges++;
+    const scopes = freeBusy ? freeBusyReading : changing ? calendarChanging : calendarReading;
+    if (!scopes.some((scope) => held.scopes.has(scope))) return insufficient;
+    const outage = this.outages.get(account.sub);
+    if (outage?.only.test(said)) {
+      if (--outage.times <= 0) this.outages.delete(account.sub);
+      return outageAnswer(outage);
+    }
+    this.called.push({ account: account.sub, path: said, units: 0 });
+    let body: Record<string, unknown> = {};
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return badRequest('Invalid JSON payload received.');
+      }
+    }
+    let answer: { status: number; body?: unknown };
+    if (freeBusy) answer = this.freeBusy(account, body);
+    else {
+      const one = /^\/calendar\/v3\/calendars\/primary\/events(?:\/([^/]+))?$/.exec(path);
+      if (!one) return notFound;
+      const id = one[1] === undefined ? undefined : decodeURIComponent(one[1]);
+      if (method === 'GET' && id === undefined) answer = this.listEvents(account, url);
+      else if (method === 'GET') {
+        this.asked.eventReads++;
+        const found = this.storedOf(account, id!);
+        answer = found ? { status: 200, body: this.given(account, found, selectorOf(url.searchParams.get('fields'))?.top) } : notFound;
+      } else {
+        const change = this.meanwhile.get(account.sub);
+        if (change && id !== undefined && this.storedOf(account, id)) {
+          this.meanwhile.delete(account.sub);
+          this.changeInCalendar(account, id, change);
+        }
+        answer =
+          method === 'POST' && id === undefined ? this.insertEvent(account, url, body)
+          : method === 'PATCH' && id !== undefined ? this.patchEvent(account, id, url, body, ifMatch)
+          : method === 'DELETE' && id !== undefined ? this.deleteEvent(account, id, url, ifMatch)
+          : notFound;
+      }
+    }
+    const bad = this.badly.get(account.sub);
+    if (answer.status === 200 && bad?.only.test(said)) return { ...answer, badly: bad.how };
+    const losing = this.losing.get(account.sub);
+    if (!changing || answer.status >= 300 || !losing?.only.test(said)) return answer;
+    if (--losing.times <= 0) this.losing.delete(account.sub);
+    return { ...answer, lost: true };
+  }
+
+  /**
+   * A page of the account's events as Google lists them: those whose end is after timeMin and whose
+   * start is before timeMax, each occurrence of a series on its own when asked for single events,
+   * whose words all match the search, of the kinds asked for, never one deleted, by when each starts
+   * when asked, so many to a page, with a token for the next while there are more.
+   */
+  private listEvents(account: Account, url: URL): { status: number; body: unknown } {
+    const asked = url.searchParams;
+    this.lastEventList = asked;
+    this.asked.eventLists++;
+    const calendar = this.calendarOf(account);
+    const most = Number(asked.get('maxResults') ?? 250);
+    if (!Number.isInteger(most) || most < 1 || most > 2500) return badRequest('Invalid maxResults');
+    const single = asked.get('singleEvents') === 'true';
+    if (asked.get('orderBy') === 'startTime' && !single) return badRequest('The requested ordering is not available for the particular query.');
+    const [from, until] = [asked.get('timeMin'), asked.get('timeMax')].map((value) => (value === null ? null : rfc3339(value)));
+    if (from === undefined || until === undefined) return badRequest('Bad time');
+    if (from && until && until <= from) return { status: 400, body: failure(400, 'INVALID_ARGUMENT', 'timeRangeEmpty', 'The specified time range is empty.') };
+    const types = asked.getAll('eventTypes');
+    const words = (asked.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const said = (event: StoredEvent) =>
+      [event.summary, wordsOfHtml(event.description ?? ''), event.location, event.organizer.displayName, event.organizer.email, ...(event.attendees ?? []).flatMap((one) => [one.displayName, one.email])]
+        .filter(Boolean).join(' ').toLowerCase();
+    const found = (single ? this.expanded(account) : calendar.events)
+      .filter((event) => event.status === 'confirmed' && (types.length === 0 || types.includes(event.eventType)))
+      .filter((event) => (!from || this.momentOf(event.end, calendar.zone) > from) && (!until || this.momentOf(event.start, calendar.zone) < until))
+      .filter((event) => words.every((word) => said(event).includes(word)))
+      .sort((a, b) => (asked.get('orderBy') === 'startTime' ? this.momentOf(a.start, calendar.zone).getTime() - this.momentOf(b.start, calendar.zone).getTime() : 0) || a.id.localeCompare(b.id));
+    const size = Math.min(most, calendar.pageCap ?? most);
+    const token = asked.get('pageToken');
+    const at = token ? Number(Buffer.from(token, 'base64url').toString()) : 0;
+    if (!Number.isInteger(at) || at < 0) return badRequest('Invalid pageToken');
+    const page = found.slice(at, at + size);
+    const selector = selectorOf(asked.get('fields'));
+    const whole = {
+      kind: 'calendar#events',
+      etag: etag(),
+      summary: account.address,
+      updated: new Date().toISOString(),
+      timeZone: calendar.zone,
+      accessRole: 'owner',
+      defaultReminders: [],
+      items: page.map((event) => this.given(account, event, selector?.items)),
+      ...(at + size < found.length && { nextPageToken: Buffer.from(String(at + size)).toString('base64url') }),
+    };
+    return { status: 200, body: selected(whole, selector?.top) };
+  }
+
+  /**
+   * A new event in the account's calendar, which it organizes, as Google makes one: with the id asked
+   * for, base32hex, never one the calendar has, deleted or not, or one of its own; with a Meet link,
+   * once asked for with conferences understood; in the calendar of each invited who's an account here;
+   * and told to those sendUpdates says.
+   */
+  private insertEvent(account: Account, url: URL, body: Record<string, unknown>): { status: number; body: unknown } {
+    const calendar = this.calendarOf(account);
+    const id = body.id === undefined ? eventId() : body.id;
+    if (typeof id !== 'string' || !/^[a-v0-9]{5,1024}$/.test(id)) return badRequest('Invalid resource id value.');
+    if (calendar.events.some((one) => one.id === id)) return { status: 409, body: failure(409, 'ALREADY_EXISTS', 'duplicate', 'The requested identifier already exists.') };
+    if (typeof body.start !== 'object' || typeof body.end !== 'object') return badRequest('Missing end time.');
+    const now = new Date().toISOString();
+    const event: StoredEvent = {
+      id, etag: etag(), status: 'confirmed', start: {}, end: {}, organizer: { email: account.address, displayName: account.name },
+      eventType: 'default', created: now, updated: now, sequence: 0,
+    };
+    const meetings = url.searchParams.get('conferenceDataVersion') === '1';
+    const refused = this.merged(account, event, { ...body, start: { ...(body.start as object) }, end: { ...(body.end as object) } }, meetings);
+    if (refused) return refused;
+    calendar.events.push(event);
+    this.spread(account, event);
+    for (const one of (event.attendees ?? []).filter((invited) => !invited.organizer)) {
+      if (this.tells(url.searchParams.get('sendUpdates'), one.email)) this.notify(one.email, this.noticeOf('invitation', account, event));
+    }
+    return { status: 200, body: this.eventAsGiven(account, event) };
+  }
+
+  /** What an event's notice says, from someone. */
+  private noticeOf(meeting: Notice['meeting'], from: Account, event: StoredEvent, comment?: string): Notice {
+    return {
+      meeting,
+      from: from.address,
+      subject: event.summary ?? '',
+      event: event.id,
+      ...(event.start.at && { start: event.start.at.toISOString() }),
+      ...(event.description !== undefined && { description: event.description }),
+      ...(comment && { comment }),
+      ...(event.hangoutLink && { meet: event.hangoutLink }),
+    };
+  }
+
+  /**
+   * A change to an event of the account's calendar, as Google takes one, only while it's at the
+   * version If-Match names, if it names one. Its organizer changes it as a whole: its new version goes
+   * to the calendar of each invited who's an account here, those invited since getting it, and those
+   * no longer invited losing it, each told as sendUpdates says. Someone invited changes only their own
+   * answer, with those invited left out, which goes to its organizer's calendar and is told to its
+   * organizer as sendUpdates says.
+   */
+  private patchEvent(account: Account, id: string, url: URL, body: Record<string, unknown>, ifMatch: string | undefined): { status: number; body: unknown } {
+    const event = this.storedOf(account, id, true);
+    if (!event || event.status === 'cancelled') return notFound;
+    if (ifMatch !== undefined && ifMatch !== event.etag) return { status: 412, body: failure(412, 'FAILED_PRECONDITION', 'conditionNotMet', 'Precondition Failed') };
+    const sendUpdates = url.searchParams.get('sendUpdates');
+    const me = account.address.toLowerCase();
+    if (event.organizer.email.toLowerCase() !== me) {
+      if (body.attendeesOmitted !== true || !Array.isArray(body.attendees)) return { status: 403, body: failure(403, 'PERMISSION_DENIED', 'forbiddenForNonOrganizer', 'Shared properties can only be changed by the organizer of the event.') };
+      const asked = (body.attendees as Record<string, unknown>[]).find((one) => String(one?.email ?? '').toLowerCase() === me);
+      const own = event.attendees?.find((one) => one.email.toLowerCase() === me);
+      if (!asked || !own || !['accepted', 'tentative', 'declined', 'needsAction'].includes(String(asked.responseStatus))) return badRequest('Invalid attendee');
+      own.responseStatus = asked.responseStatus as Response;
+      if (typeof asked.comment === 'string' && asked.comment) own.comment = asked.comment;
+      else delete own.comment;
+      this.touched(event);
+      // Its organizer's copy, and through it everyone's, when they're an account here.
+      const organizer = this.byAddress.get(event.organizer.email.toLowerCase());
+      const theirs = organizer && this.storedOf(organizer, id, true);
+      if (organizer && theirs) {
+        const entry = theirs.attendees?.find((one) => one.email.toLowerCase() === me);
+        if (entry) Object.assign(entry, { responseStatus: own.responseStatus }, own.comment ? { comment: own.comment } : {});
+        if (entry && !own.comment) delete entry.comment;
+        this.touched(theirs);
+        this.spread(organizer, theirs);
+      }
+      if (own.responseStatus !== 'needsAction' && this.tells(sendUpdates, event.organizer.email)) this.notify(event.organizer.email, this.noticeOf(own.responseStatus, account, event, own.comment));
+      return { status: 200, body: this.eventAsGiven(account, event) };
+    }
+    const before = (event.attendees ?? []).filter((one) => !one.organizer).map((one) => one.email.toLowerCase());
+    const refused = this.merged(account, event, body, url.searchParams.get('conferenceDataVersion') === '1');
+    if (refused) return refused;
+    this.touched(event);
+    this.spread(account, event, before);
+    const after = (event.attendees ?? []).filter((one) => !one.organizer).map((one) => one.email);
+    for (const address of after) {
+      if (this.tells(sendUpdates, address)) this.notify(address, this.noticeOf(before.includes(address.toLowerCase()) ? 'update' : 'invitation', account, event));
+    }
+    for (const address of before.filter((one) => !after.some((still) => still.toLowerCase() === one))) {
+      if (this.tells(sendUpdates, address)) this.notify(address, this.noticeOf('cancellation', account, event));
+    }
+    return { status: 200, body: this.eventAsGiven(account, event) };
+  }
+
+  /**
+   * Deletes an event of the account's calendar, only while it's at the version If-Match names, if it
+   * names one: its organizer's goes to Google Calendar's trash, deleted, and from the calendar of each
+   * invited who's an account here, each told as sendUpdates says. One deleted already is gone.
+   */
+  private deleteEvent(account: Account, id: string, url: URL, ifMatch: string | undefined): { status: number; body?: unknown } {
+    const event = this.storedOf(account, id, true);
+    if (!event) return notFound;
+    if (event.status === 'cancelled') return { status: 410, body: failure(410, 'NOT_FOUND', 'deleted', 'Resource has been deleted') };
+    if (ifMatch !== undefined && ifMatch !== event.etag) return { status: 412, body: failure(412, 'FAILED_PRECONDITION', 'conditionNotMet', 'Precondition Failed') };
+    event.status = 'cancelled';
+    this.touched(event);
+    if (event.organizer.email.toLowerCase() === account.address.toLowerCase()) {
+      this.spread(account, event, (event.attendees ?? []).map((one) => one.email.toLowerCase()));
+      for (const one of (event.attendees ?? []).filter((invited) => !invited.organizer)) {
+        if (this.tells(url.searchParams.get('sendUpdates'), one.email)) this.notify(one.email, this.noticeOf('cancellation', account, event));
+      }
+    }
+    return { status: 204 };
+  }
+
+  /**
+   * When each calendar asked about is busy, as Google gives them: the account's own, and those of
+   * accounts here in its organization, from what's on that blocks their time and they haven't
+   * declined, merged; anyone else's not found.
+   */
+  private freeBusy(account: Account, body: Record<string, unknown>): { status: number; body: unknown } {
+    this.asked.freeBusy++;
+    const [from, until] = [rfc3339(body.timeMin), rfc3339(body.timeMax)];
+    const items = Array.isArray(body.items) ? (body.items as { id?: unknown }[]) : [];
+    if (!from || !until || until <= from || items.length < 1 || items.length > 50 || !items.every((one) => typeof one?.id === 'string')) return badRequest('Invalid free/busy request');
+    const calendars: Record<string, unknown> = {};
+    for (const { id } of items as { id: string }[]) {
+      const them = this.byAddress.get(id.toLowerCase());
+      if (!them || (them.sub !== account.sub && (!them.hd || them.hd !== account.hd))) {
+        calendars[id] = { errors: [{ domain: 'global', reason: 'notFound' }], busy: [] };
+        continue;
+      }
+      const zone = this.calendarOf(them).zone;
+      const times = this.expanded(them)
+        .filter((event) => event.status === 'confirmed' && event.transparency !== 'transparent')
+        .filter((event) => event.attendees?.find((one) => one.email.toLowerCase() === them.address.toLowerCase())?.responseStatus !== 'declined')
+        .map((event) => [Math.max(this.momentOf(event.start, zone).getTime(), from.getTime()), Math.min(this.momentOf(event.end, zone).getTime(), until.getTime())])
+        .filter(([start, end]) => start < end)
+        .sort((a, b) => a[0] - b[0]);
+      const merged: number[][] = [];
+      for (const [start, end] of times) {
+        const last = merged.at(-1);
+        if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+        else merged.push([start, end]);
+      }
+      calendars[id] = { busy: merged.map(([start, end]) => ({ start: new Date(start).toISOString().replace('.000', ''), end: new Date(end).toISOString().replace('.000', '') })) };
+    }
+    return { status: 200, body: { kind: 'calendar#freeBusy', timeMin: body.timeMin, timeMax: body.timeMax, calendars } };
+  }
+
   private async handle(req: IncomingMessage): Promise<{ status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; text?: string; lost?: boolean }> {
     const url = new URL(req.url ?? '/', this.url);
     const method = req.method ?? 'GET';
     let text = '';
-    if (method === 'POST' || method === 'PUT') {
+    if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
       text = Buffer.concat(chunks).toString('utf8');
@@ -699,6 +1505,14 @@ export class GoogleStandIn {
       if (!held || held.expiresAt < Date.now()) return unauthenticated;
       const { account } = held;
       return { status: 200, body: { sub: account.sub, name: account.name, given_name: account.name.split(' ')[0], email: account.address, email_verified: true, ...(account.hd && { hd: account.hd }) } };
+    }
+    if (url.pathname.startsWith('/calendar/v3/')) {
+      this.asked.calendar++;
+      if (!held || held.expiresAt < Date.now()) return unauthenticated;
+      const delay = this.slowness.get(held.account.sub) ?? 0;
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      const ifMatch = req.headers['if-match'];
+      return this.calendarCall(held, method, url, typeof ifMatch === 'string' ? ifMatch : undefined, text);
     }
     const batching = method === 'POST' && url.pathname === '/batch/gmail/v1';
     const uploading = (method === 'POST' || method === 'PUT') && url.pathname.startsWith('/upload/gmail/v1/');

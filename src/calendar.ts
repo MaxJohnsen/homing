@@ -56,8 +56,8 @@ export interface CalendarEvent {
   showAs: ShowAs | null;
   /** The account's own answer, or that it organizes it. */
   answer: Answer;
-  /** Its online meeting's link, and whether it's a Teams meeting. */
-  join: { link: string; teams: boolean } | null;
+  /** Its online meeting's link, and whether it's a Teams meeting, or a Meet one. */
+  join: { link: string; teams: boolean; meet?: boolean } | null;
   /** Its text, never its HTML, where it was read with it. */
   text: string | null;
   /** Its first words, as the calendar gives them. */
@@ -265,7 +265,7 @@ export function eventItem(event: ShownEvent): Item {
   const rooms = event.attendees.filter((attendee) => attendee.room).map(({ name, address }) => ({ name, address }));
   if (rooms.length) fields.push(['Rooms', { parties: rooms }]);
   fields.push(["The user's answer", { text: answered[event.answer] }]);
-  if (event.join) fields.push([event.join.teams ? 'Teams link' : 'Online meeting link', { text: event.join.link }]);
+  if (event.join) fields.push([event.join.teams ? 'Teams link' : event.join.meet ? 'Meet link' : 'Online meeting link', { text: event.join.link }]);
   return {
     envelope: envelopeOf(event),
     fields,
@@ -314,12 +314,27 @@ function partyLine(someone: Party | null): string {
 export type ShowAs = 'free' | 'tentative' | 'busy' | 'oof' | 'workingElsewhere';
 
 /**
+ * A calendar's own app where it isn't Outlook, and what it takes otherwise than Outlook does: its
+ * name, as what Homing says of the calendar names it, such as Google Calendar; the online meeting it
+ * adds a link for, by the input that asks for one; how its owner can show while an event Homing makes
+ * or changes is on; whether a cancellation it sends carries a message; and what it does with an event
+ * deleted there, as a clause. A calendar without one is Outlook's.
+ */
+export interface CalendarApp {
+  name: string;
+  meeting: 'meet';
+  shows: ShowAs[];
+  cancellationText: boolean;
+  deleted: string;
+}
+
+/**
  * What an assistant asks to make or change in an event, each part left out staying as it is: its
  * subject; when it is, from one moment until another, in UTC, or all day, from midnight to midnight in
  * its own time zone; its own time zone, by its IANA name; where; its text, as plain text; whether it
- * has a Teams link; who's invited, by address alone, which replaces everyone invited before; and how
- * the person shows meanwhile. Rooms aren't the assistant's to give: when who's invited changes, Homing
- * keeps the rooms booked for it as they are.
+ * has a Teams link, or in a calendar that makes Meet's, a Meet link; who's invited, by address alone,
+ * which replaces everyone invited before; and how the person shows meanwhile. Rooms aren't the
+ * assistant's to give: when who's invited changes, Homing keeps the rooms booked for it as they are.
  */
 export interface EventChange {
   subject?: string;
@@ -330,6 +345,7 @@ export interface EventChange {
   where?: string;
   text?: string;
   teams?: boolean;
+  meet?: boolean;
   attendees?: string[];
   optional?: string[];
   rooms?: string[];
@@ -365,6 +381,10 @@ export interface OutgoingEvent {
   iana?: string | null;
   where: string | null;
   teams: boolean;
+  /** For a calendar that makes Meet links rather than Teams ones, whether it has one. */
+  meet?: boolean;
+  /** The calendar's own app, by its name, where it isn't Outlook, as every event proposed before Homing kept it is. */
+  app?: string;
   organizer: Party | null;
   attendees: Party[];
   optional: Party[];
@@ -396,12 +416,13 @@ export const eventSorts: Record<OutgoingEvent['what'], string> = {
 };
 
 /**
- * How Homing words what waits to go from a calendar (spec §6). The card and the page show what it
- * is, the account it goes from and whether it's a personal one, the event as it will be, when in
- * UTC, for the card to show in the reader's own time zone, or for all day its days, where, whether
- * it has a Teams link, everyone it reaches by address, marked when they're outside the account's
- * organization, those a change no longer invites, the rooms booked, the text that goes with it, what
- * a change changes, and the answer. Nothing of it waits anywhere before it's sent.
+ * How Homing words what waits to go from a calendar (spec §6), in its own app's words, Outlook's
+ * unless it says another. The card and the page show what it is, the account it goes from and
+ * whether it's a personal one, the event as it will be, when in UTC, for the card to show in the
+ * reader's own time zone, or for all day its days, where, whether it has a Teams link, or a Meet
+ * one, everyone it reaches by address, marked when they're outside the account's organization, those
+ * a change no longer invites, the rooms booked, the text that goes with it, what a change changes,
+ * and the answer. Nothing of it waits anywhere before it's sent.
  */
 export function eventWords(event: OutgoingEvent): SendWords {
   return {
@@ -425,7 +446,7 @@ export function eventWords(event: OutgoingEvent): SendWords {
       return `the answer, ${answerSaid[event.answer ?? 'accept']}, went to its organizer.${named('event')}`;
     },
     refused: "Tell the user; don't propose it again unless they ask.",
-    lookIn: 'their calendar in Outlook',
+    lookIn: `their calendar in ${event.app ?? 'Outlook'}`,
   };
 }
 
@@ -438,9 +459,10 @@ function eventCard(event: OutgoingEvent) {
     (change.start !== undefined || change.allDay !== undefined) && 'time',
     change.where !== undefined && 'where',
     change.teams !== undefined && 'teams',
+    change.meet !== undefined && 'meet',
     (change.attendees !== undefined || change.optional !== undefined) && 'invited',
     change.text !== undefined && 'text',
-  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'invited' | 'text' => Boolean(one));
+  ].filter((one): one is 'subject' | 'time' | 'where' | 'teams' | 'meet' | 'invited' | 'text' => Boolean(one));
   return {
     what: event.what,
     from: event.from,
@@ -453,6 +475,9 @@ function eventCard(event: OutgoingEvent) {
     zone: event.zone,
     where: event.where,
     teams: event.teams,
+    // Only from a calendar that makes Meet links, and in its own app.
+    ...(event.meet !== undefined && { meet: event.meet }),
+    ...(event.app && { app: event.app }),
     organizer: event.organizer && person(event.organizer),
     attendees: event.attendees.map(person),
     optional: event.optional.map(person),
@@ -469,13 +494,13 @@ function eventCard(event: OutgoingEvent) {
 export type EventCard = ReturnType<typeof eventCard>;
 
 /** What a change to a meeting changes, as the page says it. */
-const changesSaid = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' } as const;
+const changesSaid = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', meet: 'its Meet link', invited: 'who’s invited', text: 'its text' } as const;
 
 /**
  * How Homing asks the person in the conversation to send what goes from a calendar (spec §6), from
  * what its card shows, as its decision page says it: the question, who prepared it as what, from
- * whom to whom, when in their own time zone, where, the rooms, whether it has a Teams link, its
- * subject and the text that goes with it.
+ * whom to whom, when in their own time zone, where, the rooms, whether it has a Teams link, or for a
+ * calendar that makes Meet links, a Meet one, its subject and the text that goes with it.
  */
 export function eventAsked(send: EventCard, assistant: string, zone: string): SendAsked {
   const changes = send.changes.map((change) => changesSaid[change]);
@@ -491,7 +516,7 @@ export function eventAsked(send: EventCard, assistant: string, zone: string): Se
     `When: ${askedWhen(send, zone)}`,
     ...(send.where ? [`Where: ${send.where}`] : []),
     ...send.rooms.map((room) => `${send.rooms.length === 1 ? 'Room' : 'Rooms'}: ${recipientAsked(room, outside)}`),
-    `Teams: ${send.teams ? 'With a Teams link' : 'No Teams link'}`,
+    send.meet === undefined ? `Teams: ${send.teams ? 'With a Teams link' : 'No Teams link'}` : `Meet: ${send.meet ? 'With a Meet link' : 'No Meet link'}`,
     ...send.attendees.map((person) => `${send.what === 'invitation' ? 'To' : 'Invited'}: ${recipientAsked(person, outside)}`),
     ...send.optional.map((person) => `Optional: ${recipientAsked(person, outside)}`),
     ...send.removed.map((person) => `No longer invited: ${recipientAsked(person, outside)}`),
@@ -543,7 +568,8 @@ function askedWhen(event: Pick<EventCard, 'start' | 'end' | 'allDay' | 'days'>, 
  * What approving a change to an event checks it against: the event as it was shown, by what others
  * see of it, so a change made in the calendar meanwhile is never overwritten: its subject, times,
  * where, organizer, who's invited and the rooms booked, its Teams link and a hash of its text, such as
- * an agenda edited since. Its attendees' answers and the person's own aren't part of it, since they
+ * an agenda edited since, and a Meet link where it has one, so an event without stands as it stood
+ * before Homing knew them. Its attendees' answers and the person's own aren't part of it, since they
  * come in all the time.
  */
 export function fingerprintOf(event: CalendarEvent): string {
@@ -551,6 +577,7 @@ export function fingerprintOf(event: CalendarEvent): string {
   const shown = [
     event.subject, event.start?.toISOString() ?? null, event.end?.toISOString() ?? null, event.allDay, event.where,
     event.organizer?.address?.toLowerCase() ?? null, event.attendees.map(invited).sort(), Boolean(event.join?.teams), textHash(event.text),
+    ...(event.join?.meet ? ['meet'] : []),
   ];
   return createHash('sha256').update(JSON.stringify(shown)).digest('base64url').slice(0, 22);
 }
@@ -577,8 +604,8 @@ export const startPassed = (outgoing: Pick<OutgoingEvent, 'what' | 'start'>) => 
 
 /**
  * Whether an event now has what a change asked of it, so Homing knows the change was made when the
- * system didn't answer: its subject, when it is, all-day ones by their days, where, its Teams link,
- * who's invited and the rooms, how the person shows, and its text, by its words. False when a part
+ * system didn't answer: its subject, when it is, all-day ones by their days, where, its Teams or Meet
+ * link, who's invited and the rooms, how the person shows, and its text, by its words. False when a part
  * plainly isn't so; undefined when the rest is but a part can't be compared, as when the calendar gave
  * no text or put the text in its own form, so Homing can't tell.
  */
@@ -597,6 +624,7 @@ export function hasChange(event: CalendarEvent, change: EventChange): boolean | 
     timing() &&
     (change.where === undefined || (event.where ?? '') === change.where.trim()) &&
     (change.teams === undefined || Boolean(event.join?.teams) === change.teams) &&
+    (change.meet === undefined || Boolean(event.join?.meet) === change.meet) &&
     (change.attendees === undefined || same(invited('required'), lower(change.attendees))) &&
     (change.optional === undefined || same(invited('optional'), lower(change.optional))) &&
     (change.rooms === undefined || same(invited('room'), lower(change.rooms))) &&

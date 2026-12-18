@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { authDatabaseUrl } from '../src/db.ts';
-import { gmailModify, gmailRead } from '../src/google.ts';
+import { acting, calendarEvents, calendarFreeBusy, gmailModify, gmailRead } from '../src/google.ts';
 import { startServer, type Homing } from '../src/server.ts';
 import { addMember, createSpace } from '../src/spaces.ts';
 import { Assistant, testAssistants } from './assistant.ts';
@@ -38,7 +38,7 @@ const cara = { name: 'Cara Lund', address: 'cara@acme.test' };
 
 /** What connecting asks Google for, and letting Homing act besides. */
 const reading = `openid email profile ${gmailRead}`;
-const everything = `${reading} ${gmailModify}`;
+const everything = `${reading} ${acting.join(' ')}`;
 
 /** Starts signing in starting in a space, as the app does: Google's page, for this attempt. */
 async function start(who: Member, space: string, body: Record<string, unknown> = {}): Promise<string> {
@@ -136,10 +136,11 @@ describe('letting Homing act for you', () => {
 
     // Allowed, the connection says what Homing may do, and what letting it act allowed, where she lets it.
     assert.equal(await letAct(ana, acme, connection, account), `/connections/${connection}?connection=connected`);
-    assert.deepEqual(await scopesOf(), ['email', gmailModify, gmailRead, 'openid', 'profile'].sort());
-    assert.deepEqual((await placesOf(ana, acme)).map((place) => [place.kind, place.connection.can, place.connection.acting]), [['mailbox', ['read mail', 'organize mail and write drafts', 'send mail you approve'], true]]);
+    assert.deepEqual(await scopesOf(), ['email', gmailModify, gmailRead, calendarEvents, calendarFreeBusy, 'openid', 'profile'].sort());
+    const can = ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'];
+    assert.deepEqual((await placesOf(ana, acme)).map((place) => [place.kind, place.connection.can, place.connection.acting]), [['mailbox', can, true], ['calendar', can, true]]);
     const listed = ((await ana.browser.json('/api/connections')).body.connections as { id: string; actingSaid: string }[]).find((one) => one.id === connection)!;
-    assert.equal(listed.actingSaid, 'Homing may then organize your mail and write drafts, and send mail only after you approve each one.');
+    assert.equal(listed.actingSaid, 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.');
     // Only for Ana: Cara sees nothing of it in Acme.
     assert.deepEqual(await placesOf(cara, acme), []);
     // Signing in again keeps acting, without her asking for it.

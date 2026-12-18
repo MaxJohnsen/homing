@@ -1,8 +1,9 @@
-// Google, for a person's Gmail (spec §7), as a connector (connectors.ts). A
-// person signs in on Google's own page, with a Google Workspace account or a
-// personal one, and allows Homing to read their mail; Homing then reads it as
-// them, with what they allowed only. Letting Homing act for them asks once
-// more, on the same page. This is the sign-in itself, over plain HTTPS: OAuth
+// Google, for a person's Gmail and Google Calendar (spec §7), as a connector
+// (connectors.ts). A person signs in on Google's own page, with a Google
+// Workspace account or a personal one, and allows Homing to read their mail;
+// Homing then reads it as them, with what they allowed only. Letting Homing act
+// for them asks once more, on the same page, and brings their calendar, which
+// is in google-calendar.ts. This is the sign-in itself, over plain HTTPS: OAuth
 // 2.0's authorization code flow with PKCE and OpenID Connect, Homing proving it
 // is its OAuth client with the client's secret. Then two calls confirm what
 // was connected. Later, the Gmail API searches and reads the person's mail,
@@ -20,6 +21,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt } from 'jose';
 import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Standing, Taken, Tokens, Unsent, Waits } from './connectors.ts';
+import { googleCalendar } from './google-calendar.ts';
 import {
   emailFound, emailItem, htmlOfText, mailbox, mailOfText, signatureHtmlLength, signatureLength, signed, textOf, withheld,
   type Attachment, type Compose, type Composed, type Destination, type Draft, type Email, type EmailSummary, type Marks, type OutgoingMail, type Quoting, type SignatureSuggested, type Where,
@@ -34,11 +36,12 @@ export interface GoogleSettings {
   /** The client's id and secret, which Google's web clients prove themselves with. */
   clientId: string;
   secret: string;
-  /** Where Google signs people in, gives tokens and says who signed in, and the Gmail API. Tests point them at a stand-in. */
+  /** Where Google signs people in, gives tokens and says who signed in, the Gmail API, and the Calendar API. Tests point them at a stand-in. */
   accounts: string;
   token: string;
   userinfo: string;
   api: string;
+  calendar: string;
 }
 
 /** Reading mail, as Google names it. */
@@ -50,8 +53,21 @@ export const scopes = ['openid', 'email', 'profile', gmailRead];
 /** Organizing mail, as Google names it, which Google's page says also writes and sends it. */
 export const gmailModify = 'https://www.googleapis.com/auth/gmail.modify';
 
-/** What letting Homing act for them asks for, on Google's page: organizing their mail. Nothing more until the person asks for that. */
-export const acting = [gmailModify];
+/** Seeing and changing events in the person's calendars, as Google names it, which is what reading and acting in their calendar takes. */
+export const calendarEvents = 'https://www.googleapis.com/auth/calendar.events';
+
+/**
+ * Seeing when the calendars the account has access to are busy, as Google names it: the narrowest
+ * permission free and busy times take that seeing and changing events doesn't cover.
+ */
+export const calendarFreeBusy = 'https://www.googleapis.com/auth/calendar.events.freebusy';
+
+/**
+ * What letting Homing act for them asks for, on Google's page, together: organizing their mail, seeing
+ * and changing the events in their calendar, and seeing when colleagues are busy. Nothing more until
+ * the person asks for that.
+ */
+export const acting = [gmailModify, calendarEvents, calendarFreeBusy];
 
 /** Where Google sends the person back to, the same on every Homing. */
 export const callbackPath = '/connections/google/callback';
@@ -81,16 +97,17 @@ export function googleFromEnvironment(env: Record<string, string | undefined> = 
     token: 'https://oauth2.googleapis.com',
     userinfo: 'https://openidconnect.googleapis.com',
     api: 'https://gmail.googleapis.com',
+    calendar: 'https://www.googleapis.com',
   };
 }
 
-/** Google refused, with its error code, such as invalid_grant, and of the Gmail API, its reason and the status it answered with. Never with a token in it. */
+/** Google refused, with its error code, such as invalid_grant, and of its APIs, its reason and the status it answered with. Never with a token in it. */
 export class GoogleRefused extends Error {
   override name = 'GoogleRefused';
   readonly code: string;
   /** Google's own reason, such as insufficientPermissions, when it gave one. */
   readonly detail?: string;
-  /** The HTTP status the Gmail API answered with. */
+  /** The HTTP status Google's API answered with. */
   readonly status?: number;
   constructor(code: string, detail?: string, status?: number) {
     // Only what Google's codes are made of, so nothing it sent can shape a log line.
@@ -133,15 +150,16 @@ export class GoogleUnreachable extends Error {
   }
 }
 
-/** The Gmail API's reasons for refusing what the account doesn't allow Homing, such as a permission its owner withdrew, or one their organization doesn't. */
-const notAllowed = new Set(['insufficientPermissions', 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', 'domainPolicy']);
+/** Google's APIs' reasons for refusing what the account doesn't allow Homing, such as a permission its owner withdrew, or one their organization doesn't. */
+export const notAllowed = new Set(['insufficientPermissions', 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', 'domainPolicy']);
 /** Its reasons for being asked too often, which it answers with 403, as well as with 429. */
 const rateLimited = new Set(['rateLimitExceeded', 'userRateLimitExceeded', 'RATE_LIMIT_EXCEEDED']);
 
 /**
- * Google as a connector: the account's own mailbox, wherever the connection is used, and, once this
- * Homing is set up for it, the sign-in and the Gmail API. Its account is the Workspace domain, or
- * personal, and the account's id at Google.
+ * Google as a connector: the account's own mailbox, wherever the connection is used, and its calendar
+ * once the person lets Homing act for them, and, once this Homing is set up for it, the sign-in, the
+ * Gmail API and the Calendar API. Its account is the Workspace domain, or personal, and the account's
+ * id at Google.
  */
 export function googleConnector(settings?: GoogleSettings): Connector {
   const set = (): GoogleSettings => {
@@ -162,11 +180,16 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     vendor: 'Google',
     ready: settings !== undefined,
     settings: 'Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and the OAuth client in Google Cloud. See docs/deployment.md.',
-    ids: gmailIds,
+    ids: googleIds,
     // Google's page says organizing mail writes drafts and sends them too.
-    abilities: { 'read mail': [gmailRead], 'organize mail and write drafts': [gmailModify], 'send mail you approve': [gmailModify] },
+    abilities: {
+      'read mail': [gmailRead],
+      'organize mail and write drafts': [gmailModify],
+      'send mail and invitations you approve': [gmailModify, calendarEvents],
+      'read and change your calendar': [calendarEvents, calendarFreeBusy],
+    },
     acting,
-    actingSaid: 'Homing may then organize your mail and write drafts, and send mail only after you approve each one.',
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
     auth: {
       callback: callbackPath,
       scopes,
@@ -178,8 +201,8 @@ export function googleConnector(settings?: GoogleSettings): Connector {
         if (!address) throw new GoogleRefused('no_address');
         return { address, name: account.name };
       },
-      // The account's mailbox, which is what reading mail reaches.
-      own: ({ account }) => [{ kind: 'mailbox', resource: account }],
+      // The account's mailbox, and its calendar once the person let Homing act for them, which is what reaches it.
+      own: ({ account, scopes }) => [{ kind: 'mailbox', resource: account }, ...(scopes.includes(calendarEvents) ? [{ kind: 'calendar', resource: account }] : [])],
       refresh: (kept) => refresh(set(), kept),
       notice: (error) => {
         if (!(error instanceof GoogleRefused)) return undefined;
@@ -232,6 +255,7 @@ export function googleConnector(settings?: GoogleSettings): Connector {
           discard: async (access, mail) => discardDraft(await boxOf(access), mail),
         } satisfies Sends<OutgoingMail>,
       },
+      calendar: googleCalendar(set),
     },
     refused: (error) => {
       if (error instanceof GoogleUnreachable) return 'try later';
@@ -240,7 +264,7 @@ export function googleConnector(settings?: GoogleSettings): Connector {
       if (!(error instanceof GoogleRefused)) return undefined;
       if (error.signInAgain) return 'sign in again';
       if (error.homingItself) return 'homing settings';
-      // Gmail refused a token before it expired, such as after the person revoked Homing's access.
+      // Google refused a token before it expired, such as after the person revoked Homing's access.
       if (error.code === 'api_refused' && error.status === 401) return 'renew';
       // The account doesn't allow what was asked, such as a permission its owner withdrew.
       if (error.code === 'api_refused' && notAllowed.has(error.detail ?? '')) return 'not allowed';
@@ -317,6 +341,17 @@ const textIn = (value: unknown) => (typeof value === 'string' && value.trim() ? 
 
 /** Gmail's ids for emails and threads, which are hex and stay the same while an email's labels change. */
 const gmailIds = /^[0-9a-f]{1,32}$/;
+
+/**
+ * Google's ids for events: lower case letters and digits, from 5 to 1,024 of them, with _ in those
+ * Google makes for events that came from elsewhere, and for one occurrence of a series, the series'
+ * id, _ and when it would start, its day, and for one at a time, its time in UTC, such as
+ * 20270104T080000Z.
+ */
+export const eventIds = /^[a-z0-9_]{5,1024}(?:_\d{8}(?:T\d{6}Z)?)?$/;
+
+/** The ids of the account's items: an email's, as Gmail gives them, or an event's, as Google Calendar does. */
+const googleIds = /^(?:[0-9a-f]{1,32}|[a-z0-9_]{5,1024}(?:_\d{8}(?:T\d{6}Z)?)?)$/;
 
 /** What Homing reads of the account's own mailbox: its paths in the Gmail API, and nothing else there. */
 const ownPath = '/gmail/v1/users/me/';
@@ -490,8 +525,8 @@ function memoryOf<T>(memories: Map<string, T>, connection: string, made: () => T
  * The longest Google may ask Homing to wait, in seconds, for Homing to wait and ask once more itself,
  * and how much of the use's time limit, in milliseconds, it leaves the request after the wait.
  */
-const waitsAtMost = 10;
-const leftToAsk = 2_000;
+export const waitsAtMost = 10;
+export const leftToAsk = 2_000;
 
 /**
  * The Gmail API as the place's owner, for one use, which asks at most so many times, for so many
@@ -2349,7 +2384,7 @@ function sendRefusal(error: unknown): string | undefined {
 }
 
 /** Gmail's answer to a call within Homing's time limit and fifteen seconds. */
-const within = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
+export const within = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000));
 
 /** What's uploaded to Gmail as it is, rather than as JSON, such as an email as MIME, with its type. */
 class Upload {
@@ -2456,35 +2491,35 @@ function answersIn(type: string | null, text: string): Map<string, { status: num
 /**
  * What Google's answer to a call means: its body, a JSON object, or, for anything else, why not. A
  * status of 5xx or 429, or a 403 for being asked too often, is Google not answering, with how long it
- * asked Homing to wait, and an answer cut short, or that isn't JSON, is no answer. Every other is a
- * refusal, by Google's reason for it, and for the mailbox's profile, one that says the account has
- * no Gmail, that it has no mailbox.
+ * asked Homing to wait, and an answer cut short, or that isn't JSON, is no answer, from what was
+ * asked, Gmail unless it says. Every other is a refusal, by Google's reason for it, and for the
+ * mailbox's profile, one that says the account has no Gmail, that it has no mailbox.
  */
-function answerOf(status: number, retryAfter: string | null, text: string, path: string): Record<string, unknown> {
+export function answerOf(status: number, retryAfter: string | null, text: string, path: string, what = 'Gmail'): Record<string, unknown> {
   const body = objectIn(text);
   if (status >= 200 && status < 300) {
-    if (!body) throw new GoogleUnreachable('Gmail');
+    if (!body) throw new GoogleUnreachable(what);
     return body;
   }
   const wait = Number(retryAfter);
   const waiting = wait > 0 ? Math.min(Math.ceil(wait), 3600) : undefined;
-  if (status >= 500) throw new GoogleUnreachable('Gmail', waiting);
-  if (status === 429) throw new GoogleUnreachable('Gmail', waiting, true);
+  if (status >= 500) throw new GoogleUnreachable(what, waiting);
+  if (status === 429) throw new GoogleUnreachable(what, waiting, true);
   const reasons = reasonsOf(body);
-  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable('Gmail', waiting, true);
+  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable(what, waiting, true);
   if (path === profilePath && reasons.includes('failedPrecondition')) throw new GoogleRefused('no_mailbox', 'failedPrecondition');
   throw new GoogleRefused('api_refused', reasons.find((reason) => notAllowed.has(reason)) ?? reasons[0] ?? `http_${status}`, status);
 }
 
 /** Google's reasons in an error it answered with: each of its errors', those of its details, then its status. */
-function reasonsOf(body: Record<string, unknown> | undefined): string[] {
+export function reasonsOf(body: Record<string, unknown> | undefined): string[] {
   const error = (body?.error ?? {}) as { errors?: unknown; details?: unknown; status?: unknown };
   const reasons = (list: unknown) => (Array.isArray(list) ? list.flatMap((one) => (typeof one?.reason === 'string' ? [one.reason as string] : [])) : []);
   return [...reasons(error.errors), ...reasons(error.details), ...(typeof error.status === 'string' ? [error.status] : [])];
 }
 
 /** A JSON object, or undefined for anything else. */
-function objectIn(text: string): Record<string, unknown> | undefined {
+export function objectIn(text: string): Record<string, unknown> | undefined {
   let value: unknown;
   try {
     value = JSON.parse(text);

@@ -23,7 +23,7 @@ const service = { home: () => new URL('https://homing.example'), sql: db, vault:
 /** A Homing set up for Microsoft 365, Google, GitHub and Asana, and one set up for none. Slack needs nothing set up, since each person sets up its app. */
 const setUp = connectorsFor({
   microsoft: { clientId: 'homing', tenant: 'common', credential: { secret: 'secret' }, login: 'https://login.microsoftonline.com', graph: 'https://graph.microsoft.com' },
-  google: { clientId: 'homing', secret: 'secret', accounts: 'https://accounts.google.com', token: 'https://oauth2.googleapis.com', userinfo: 'https://openidconnect.googleapis.com', api: 'https://gmail.googleapis.com' },
+  google: { clientId: 'homing', secret: 'secret', accounts: 'https://accounts.google.com', token: 'https://oauth2.googleapis.com', userinfo: 'https://openidconnect.googleapis.com', api: 'https://gmail.googleapis.com', calendar: 'https://www.googleapis.com' },
   github: { clientId: 'homing', secret: 'secret', app: 'homing', login: 'https://github.com', api: 'https://api.github.com', archives: 'https://codeload.github.com' },
   service: {
     ...service,
