@@ -6,13 +6,13 @@ import { focusRing } from '@/components/screen';
 import type { EventSendData, Recipient } from '@/lib/proposals';
 
 /** What a change to a meeting changes, as the page says it. */
-const changesSaid: Record<EventSendData['changes'][number], string> = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', invited: 'who’s invited', text: 'its text' };
+const changesSaid: Record<EventSendData['changes'][number], string> = { subject: 'its subject', time: 'when it is', where: 'where it is', teams: 'its Teams link', meet: 'its Meet link', invited: 'who’s invited', text: 'its text' };
 
 /**
  * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
  * you organize, or your answer to an invitation. Then the event as it will be, everyone it reaches by
  * full address, those outside the account's organization marked, and the text that goes with it. One that
- * changed in Outlook since, or whose start passed, says so and can only be declined.
+ * changed in its calendar's app since, or whose start passed, says so and can only be declined.
  */
 function EventSendDetails({ send, assistant }: { send: EventSendData; assistant: string }) {
   const changes = send.changes.map((change) => changesSaid[change]);
@@ -31,7 +31,7 @@ function EventSendDetails({ send, assistant }: { send: EventSendData; assistant:
         send.link && (
           <p className="text-sm text-muted-foreground">
             <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-              Open it in Outlook
+              Open it in {send.app ?? 'Outlook'}
             </a>
           </p>
         )
@@ -64,8 +64,8 @@ export function eventWhen(event: Pick<EventSendData, 'start' | 'end' | 'allDay' 
 }
 
 /**
- * An event as it would go, or went, greyed once it's decided: when, where, its rooms, its Teams link
- * and who it reaches, those a change no longer invites among them, then its subject and the text that
+ * An event as it would go, or went, greyed once it's decided: when, where, its rooms, its Teams link,
+ * or from Google Calendar its Meet link, and who it reaches, those a change no longer invites among them, then its subject and the text that
  * goes with it, set apart. Every name, address, subject and place from outside is isolated, so none
  * can turn the text around it.
  */
@@ -90,7 +90,7 @@ function EventShown({ send, settled = false }: { send: EventSendData; settled?: 
         {row('When', eventWhen(send))}
         {send.where && row('Where', <bdi>{send.where}</bdi>)}
         {send.rooms.length > 0 && row(send.rooms.length === 1 ? 'Room' : 'Rooms', people(send.rooms))}
-        {row('Teams', send.teams ? 'With a Teams link' : 'No Teams link')}
+        {send.meet === undefined ? row('Teams', send.teams ? 'With a Teams link' : 'No Teams link') : row('Meet', send.meet ? 'With a Meet link' : 'No Meet link')}
         {send.attendees.length > 0 && row(send.what === 'invitation' ? 'To' : 'Invited', people(send.attendees))}
         {send.optional.length > 0 && row('Optional', people(send.optional))}
         {send.removed.length > 0 &&

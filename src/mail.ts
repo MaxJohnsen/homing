@@ -1,9 +1,10 @@
 // Email in general, for any connector with a mailbox (spec §7, §10): how
 // Homing words a mailbox, what it reads of an email as an item, who could
 // see it, what a source keeps of one, and how an email that waits to be sent
-// reads to its owner and their assistant. What's Microsoft's own, such as
-// Graph, stays in microsoft.ts, and what's the same for every system, such
-// as finding places and framing, is in places.ts and mcp.ts.
+// reads to its owner and their assistant. What's one system's own, such as
+// Graph or the Gmail API, stays in its connector, microsoft.ts or google.ts,
+// and what's the same for every system, such as finding places and framing,
+// is in places.ts and mcp.ts.
 
 import type { Audience, Envelope, Found, Item, NeverRead, Party, SendAsked, SendWords, Standing, Unsent, Words } from './connectors.ts';
 import { inList, peopleLine, quoted, setApart } from './framing.ts';
@@ -247,6 +248,28 @@ function addressLine(address: Party | null): string {
 const flat = (value: string) => oneLine(value.normalize('NFC'));
 
 /**
+ * HTML as plain text, for an email a mailbox gives as HTML: its words and line breaks, without tags,
+ * scripts, styles or anything to fetch.
+ */
+export function textOf(html: string): string {
+  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return html
+    .replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|table)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string) => {
+      if (name[0] !== '#') return entities[name.toLowerCase()] ?? whole;
+      const code = name[1].toLowerCase() === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
  * An email an assistant writes in the person's mailbox (spec §6): a new one, a reply to its sender
  * or to everyone on it, or a forward, always as a draft first, by the email it answers or forwards,
  * from the mailbox's own address. Its text is plain text, which goes as it is, HTML and all, with
@@ -276,6 +299,14 @@ export interface Draft {
    * shows of it, such as an address or a file's name, so the person couldn't see it as it goes.
    */
   hidden: string[];
+  /** The mailbox's own app, by its name, where the person finds the draft, such as Gmail. None for Outlook's. */
+  app?: string;
+  /**
+   * The system's own ids for the draft besides its email's, where it has more, such as Gmail's for
+   * the draft itself, which stays while its email's changes on every edit: what checking, sending
+   * and deleting it go by. Only its connector reads them.
+   */
+  ids?: Record<string, string>;
 }
 
 /**
@@ -330,66 +361,100 @@ export interface OutgoingMail {
   quoting: { from: Party | null; at: string | null; subject: string | null } | null;
   attachments: Attachment[];
   link: string | null;
+  /** The mailbox's own app, where the person finds the draft and what became of it, as its draft says (`Draft.app`). None for Outlook's, as every email proposed before Homing kept it is. */
+  app?: string;
+  /** The system's own ids for the draft besides its email's, as its draft gives them (`Draft.ids`). */
+  ids?: Record<string, string>;
 }
 
 /** An email that waits to be sent, as what waits for the user names it. */
 export const emailSorts = { email: 'an email' };
 
 /**
- * How Homing words an email that waits to be sent (spec §6), in Outlook's own words for where its
- * draft is. The card and the page show what it is, the account it goes from and whether it's a
- * personal one, every recipient by address, marked when they're outside the account's organization,
- * or for a personal account, anyone but itself, its subject and text, what it quotes and takes along,
- * where its draft opens, and once it ended without going, what became of its draft.
+ * What becomes of a draft Homing doesn't send, in its mail app's own words, where they differ by
+ * more than its name: Outlook keeps one Homing discards in Deleted Items, where its owner gets it
+ * back, and a draft gone from Drafts there was deleted or moved, since one sent is found as sent.
+ * Gmail keeps no deleted draft, so Homing deletes one for good, and a draft gone from Drafts there was
+ * sent or deleted, which Homing can't tell when Gmail shows no email sent as Homing wrote it.
+ */
+function draftEnds(app: string) {
+  if (app === 'Gmail') {
+    return {
+      gone: 'Its draft is gone from Gmail: you sent or deleted it there, and Homing can’t tell which, so it won’t send it.',
+      discarded: 'Nothing was sent, and Homing deleted its draft in Gmail, where a deleted draft can’t be got back; its text is still here in Homing.',
+      unsentGone: "Homing sent nothing, and its draft is gone from Gmail: the user sent or deleted it there, and Homing can't tell which.",
+      goneOver: "the draft is gone from Gmail: the user sent or deleted it there, and Homing can't tell which, so it ended, and Homing sent nothing. Don't write it again unless the user asks.",
+      sentPlace: 'their Sent mail in Gmail',
+      slow: (seconds: number) => `Homing couldn't delete its draft in Gmail within ${seconds} seconds, so it's still in their Drafts for now.`,
+      problem: (problem: string) => `Homing couldn't delete its draft in Gmail now: ${problem}`,
+    };
+  }
+  return {
+    gone: `Its draft was deleted or moved in ${app}, so there’s nothing to send.`,
+    discarded: 'Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.',
+    unsentGone: `Nothing was sent, and its draft was deleted or moved in ${app}.`,
+    goneOver: `the draft was deleted or moved in ${app}, so it ended, and Homing sent nothing. Don't write it again unless the user asks.`,
+    sentPlace: `their Sent Items in ${app}`,
+    slow: (seconds: number) => `Homing couldn't move its draft to Deleted Items within ${seconds} seconds, so it's still in their Drafts for now.`,
+    problem: (problem: string) => `Homing couldn't move its draft to Deleted Items now: ${problem}`,
+  };
+}
+
+/**
+ * How Homing words an email that waits to be sent (spec §6), in its mail app's own words for where
+ * its draft is: the one it holds, or Outlook's for one proposed before it held one. The card and the
+ * page show what it is, the account it goes from and whether it's a personal one, every recipient by
+ * address, marked when they're outside the account's organization, or for a personal account, anyone
+ * but itself, its subject and text, what it quotes and takes along, where its draft opens, its app,
+ * and once it ended without going, what became of its draft.
  */
 export function emailWords(mail: OutgoingMail): SendWords {
+  const app = mail.app ?? 'Outlook';
+  const ends = draftEnds(app);
   return {
     card: (draft) => emailCard(mail, draft),
     // Proposed before Homing kept its draft's fingerprint, there's nothing to check the draft against.
-    unchecked: mail.shown ? undefined : 'Homing can’t check this draft any more. Ask your assistant to write it again, or send it from Outlook.',
-    missing: 'Homing couldn’t find its draft in Outlook just now. If you sent or deleted it there, this ends by itself.',
+    unchecked: mail.shown ? undefined : `Homing can’t check this draft any more. Ask your assistant to write it again, or send it from ${app}.`,
+    missing: `Homing couldn’t find its draft in ${app} just now. If you sent or deleted it there, this ends by itself.`,
     taken: {
-      sent: 'It was sent from Outlook, not by Homing, so Homing won’t send it again.',
-      kept: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.',
-      gone: 'Its draft was deleted or moved in Outlook, so there’s nothing to send.',
+      sent: `It was sent from ${app}, not by Homing, so Homing won’t send it again.`,
+      kept: `It was changed in ${app}, so the draft is yours now, and Homing won’t send it.`,
+      gone: ends.gone,
     },
     said: (recipientsAtMost = Infinity) => {
       const what = { new: 'an email', reply: 'a reply', 'reply all': 'a reply to all', forward: 'a forward' }[mail.kind];
       return `Send ${what} from ${oneLine(mail.from)} to ${peopleLine([...mail.to, ...mail.cc, ...mail.bcc], recipientsAtMost) || 'nobody'}, subject ${quoted(mail.subject ?? '')}`;
     },
     waiting: 'Nothing has been sent; the draft is in their Drafts.',
-    // In Deleted Items, left as it was changed, sent from Outlook all the same, so it's never written again, deleted or moved there, or still in Drafts as far as Homing knows.
+    // Discarded, left as it was changed, sent from its app all the same, so it's never written again, gone from Drafts there, or still in Drafts as far as Homing knows.
     unsent: (draft) => {
       switch (draft) {
         case 'discarded':
-          return 'Nothing was sent, and Homing moved its draft to Deleted Items, where the user can get it back.';
+          return ends.discarded;
         case 'kept':
-          return 'Nothing was sent. Homing left its draft as it is, since it was changed in Outlook.';
+          return `Nothing was sent. Homing left its draft as it is, since it was changed in ${app}.`;
         case 'sent':
-          return "It was sent from Outlook already, though not by Homing: don't write it again.";
+          return `It was sent from ${app} already, though not by Homing: don't write it again.`;
         case 'gone':
-          return 'Nothing was sent, and its draft was deleted or moved in Outlook.';
+          return ends.unsentGone;
         default:
           return 'Nothing was sent, and the draft is still in their Drafts.';
       }
     },
     // Said as Homing found it, so it's never written again behind the user's back.
     takenOver: {
-      sent: "it was sent from Outlook, not by Homing, so it ended. Don't write it again.",
-      kept: "it was taken over in Outlook: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.",
-      gone: "the draft was deleted or moved in Outlook, so it ended, and Homing sent nothing. Don't write it again unless the user asks.",
+      sent: `it was sent from ${app}, not by Homing, so it ended. Don't write it again.`,
+      kept: `it was taken over in ${app}: the user changed the draft there, so it's theirs now, and Homing won't send it. Don't write it again unless they ask.`,
+      gone: ends.goneOver,
     },
     went: (named) => `it was sent.${named('sent email')}`,
     refused: "The draft is still in their Drafts. Tell the user; don't write it again unless they ask.",
-    lookIn: 'their Sent Items in Outlook',
-    undiscarded: {
-      slow: (seconds) => `Homing couldn't move its draft to Deleted Items within ${seconds} seconds, so it's still in their Drafts for now.`,
-      problem: (problem) => `Homing couldn't move its draft to Deleted Items now: ${problem}`,
-    },
+    lookIn: ends.sentPlace,
+    undiscarded: { slow: ends.slow, problem: ends.problem },
   };
 }
 
-/** An email that waits to be sent as its card and page show it, with what became of its draft. */
+/** An email that waits to be sent as its card and page show it, with what became of its draft, and its app when it isn't Outlook. */
 function emailCard(mail: OutgoingMail, draft: Unsent | null) {
   const personal = mail.personal === true;
   const people = (parties: Party[]) => parties.map((party) => ({ name: party.name, address: party.address, outside: outside(party.address, mail.from, personal) }));
@@ -407,6 +472,7 @@ function emailCard(mail: OutgoingMail, draft: Unsent | null) {
     quoting: mail.quoting,
     attachments: mail.attachments,
     link: mail.link,
+    ...(mail.app && { app: mail.app }),
     draft,
   };
 }
@@ -510,11 +576,11 @@ export interface SignatureImage {
 export type SignatureSuggested = Signature & { left: { large: number; many: number; missing: number } };
 
 /**
- * Why no signature is suggested: the person's recent emails share no ending, what they share is
- * longer than a signature may be, Homing couldn't read the mailbox just now, or the account needs
- * signing in again.
+ * Why no signature is suggested: the person's recent emails share no ending, or where the mailbox's
+ * own app keeps the person's signature, as Gmail does, it has none saved; what was found is longer
+ * than a signature may be; Homing couldn't read the mailbox just now; or the account needs signing in again.
  */
-export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+export type NoSignature = 'none shared' | 'none saved' | 'too long' | 'unreachable' | 'sign in';
 
 /** The longest a signature's text is, and its HTML. */
 export const signatureLength = 1_000;

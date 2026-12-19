@@ -1,6 +1,6 @@
 // How the card, the page and the question in the conversation word what waits to be sent (spec §6):
-// each kind in its own words, an email in Outlook's words for where its draft is, and what goes from
-// a calendar in the calendar's, so the code every send shares names no system. Ana's email to Gunnar, and her invitation, read
+// each kind in its own words, an email in its mail app's words for where its draft is, Outlook's or
+// Gmail's, and what goes from a calendar in the calendar's, so the code every send shares names no system. Ana's email to Gunnar, and her invitation, read
 // word for word the same however they ended.
 
 import assert from 'node:assert/strict';
@@ -12,7 +12,7 @@ type Said = { kind: string; heading: string; detail: string } | undefined;
 /** The app's own words, loaded as Node runs them. Its imports take the app's settings, so `tsc -p web` checks it, not this file. */
 const { outcomeOf, sendWordsOf, wantsTo }: {
   outcomeOf(proposal: object): Said;
-  sendWordsOf(send: object): { takenOver?(send: object): { status: string }; lookIn(send: object): string; instead(assistant: string): string };
+  sendWordsOf(send: object): { takenOver?(send: object): { status: string; detail: string }; lookIn(send: object): string; instead(send: object, assistant: string): string };
   wantsTo(proposal: object): string;
 } = await import(new URL('../web/src/lib/proposals.ts', import.meta.url).href);
 
@@ -145,17 +145,34 @@ test('a message reads in a chat’s words: where it went, and where to look when
   assert.equal(wantsTo(proposal(message, 'open')), 'Claude wants to send a message in acme-launch');
   assert.equal(wantsTo(proposal(direct, 'open')), 'Claude wants to send a message to Cara Lund');
   assert.equal(sendWordsOf(direct).lookIn(direct), 'your direct message with Cara Lund in Slack');
-  assert.equal(sendWordsOf(message).instead('Claude'), 'Ask Claude again');
+  assert.equal(sendWordsOf(message).instead(message, 'Claude'), 'Ask Claude again');
 });
 
 test('the card’s word for a taken-over email, and what to do instead, are each kind’s own', () => {
   const status = (draft: string) => sendWordsOf({ ...email, draft }).takenOver?.({ ...email, draft }).status;
   assert.deepEqual(['sent', 'kept', 'gone'].map(status), ['Sent from Outlook', 'Taken over', 'Taken over']);
   assert.equal(sendWordsOf(invitation).takenOver, undefined);
-  assert.equal(sendWordsOf(email).instead('Claude'), 'Send it from Outlook');
-  assert.equal(sendWordsOf(invitation).instead('Claude'), 'Ask Claude again');
+  assert.equal(sendWordsOf(email).instead(email, 'Claude'), 'Send it from Outlook');
+  assert.equal(sendWordsOf(invitation).instead(invitation, 'Claude'), 'Ask Claude again');
   assert.equal(sendWordsOf(email).lookIn(email), 'your Sent Items in Outlook');
   assert.equal(sendWordsOf(invitation).lookIn(invitation), 'your calendar in Outlook');
+});
+
+test('an email from Gmail, and what goes from Google Calendar, read in their own app’s words', () => {
+  const gmail = { ...email, app: 'Gmail' };
+  const taken = (draft: string) => sendWordsOf({ ...gmail, draft }).takenOver?.({ ...gmail, draft });
+  assert.deepEqual(['sent', 'kept', 'gone'].map((draft) => taken(draft)?.status), ['Sent from Gmail', 'Taken over', 'Taken over']);
+  // Gmail doesn't show whether a draft gone from Drafts was sent or deleted, so Homing says it can't tell.
+  assert.equal(taken('gone')?.detail, 'Its draft is gone from Gmail: you sent or deleted it there, and Homing can’t tell which, so it won’t send it.');
+  assert.equal(sendWordsOf(gmail).instead(gmail, 'Claude'), 'Send it from Gmail');
+  assert.equal(sendWordsOf(gmail).lookIn(gmail), 'your Sent mail in Gmail');
+  // Gmail keeps no deleted draft, so one Homing didn't send is deleted for good, its text kept in Homing.
+  assert.deepEqual(outcomeOf(proposal({ ...gmail, draft: 'discarded' }, 'rejected')), {
+    kind: 'rejected', heading: 'Not sent', detail: 'Nothing was sent. Homing deleted its draft in Gmail, where it can’t be got back. Its text stays in Homing.',
+  });
+  const google = { ...invitation, app: 'Google Calendar', meet: true };
+  assert.equal(sendWordsOf(google).lookIn(google), 'your calendar in Google Calendar');
+  assert.deepEqual(outcomeOf(proposal({ ...google, outcome: 'refused' }, 'approved')), { kind: 'rejected', heading: 'Not sent', detail: 'Google Calendar didn’t send it. Nothing in your calendar changed.' });
 });
 
 test('a send that ended never reads as waiting, even taken over without its kind’s words or holding no kind the app knows', () => {

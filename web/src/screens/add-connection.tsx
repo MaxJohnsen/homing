@@ -33,10 +33,10 @@ export type Asking = { app: string; asking: 'offer' | 'stop' };
 /**
  * Connecting a service in Homing's list: a decision under its mark, "Connect Linear to Homing?", with
  * what your assistant can then do, where you'll sign in and through what, what the service asks of
- * you first, and "Only for me". Microsoft 365 asks what Homing may do there, a service with servers
- * by region which is yours, and one where you set up the app Homing signs in as, such as Slack, which
- * of the apps you may use, yours or one offered to you, or to set one up, and offering yours to a
- * space. Yours there already are listed first, since this connects another.
+ * you first, and "Only for me". A mailbox, Microsoft 365's or Google's, asks what Homing may do
+ * there, a service with servers by region which is yours, and one where you set up the app Homing
+ * signs in as, such as Slack, which of the apps you may use, yours or one offered to you, or to set
+ * one up, and offering yours to a space. Yours there already are listed first, since this connects another.
  * When the service's server names another sign-in page than Homing's list has, nothing opens until
  * you've seen it. Back from the service with nothing connected, a line at the top says why.
  */
@@ -72,6 +72,7 @@ export function AddConnection({ entry, space, notice, at, start, forget, offer, 
   const shown = notice && ((service && serviceNotices[notice]) || notices(service ? entry.name : entry.vendor, undefined, undefined, undefined, own ? { words: ownWords(own), at } : undefined)[notice]);
   const another = entry.yours.length > 0;
   const [setUp, setSetUp] = useState(initialSettingUp);
+  const mailbox = mailboxes.includes(entry.connector);
 
   const go = async (chosen: Record<string, unknown> = {}, workspace?: string) => {
     if (!start) return;
@@ -97,7 +98,7 @@ export function AddConnection({ entry, space, notice, at, start, forget, offer, 
         <p className="text-base text-pretty">{whatThen(entry)}</p>
         {entry.note && <p className="text-base text-pretty">{entry.note}</p>}
       </div>
-      {entry.connector === 'microsoft' && (
+      {mailbox && (
         <RadioCards
           label="What Homing may do there"
           surface="muted"
@@ -149,6 +150,7 @@ export function AddConnection({ entry, space, notice, at, start, forget, offer, 
         <p className="text-base text-pretty [overflow-wrap:anywhere]">{signInSaid(entry, server?.signIn)}</p>
         {service && host && <p className="text-sm text-pretty text-muted-foreground">Homing reaches {entry.name} through {entry.name}’s own server, at {host}. {entry.name} sees everything your assistant asks it there.</p>}
         {entry.connector === 'microsoft' && <p className="text-sm text-pretty text-muted-foreground">If your organization approves apps first, its IT admin may need to approve Homing.</p>}
+        {entry.connector === 'google' && <p className="text-sm text-pretty text-muted-foreground">If your organization uses Google Workspace, its admin may need to trust Homing first.</p>}
       </div>
       <OnlyForMe space={space} />
       {another && <YoursThere entry={entry} />}
@@ -181,9 +183,12 @@ export function AddConnection({ entry, space, notice, at, start, forget, offer, 
   );
 }
 
+/** The connectors of a mailbox and its calendar, which ask what Homing may do there as you connect. */
+const mailboxes = ['microsoft', 'google'];
+
 /** What your assistant can then do there, as the decision says it. */
 function whatThen(entry: CatalogEntry): string {
-  if (entry.connector === 'microsoft') return 'Your assistant can then learn from your mailbox when you ask it to. Choose what Homing may do there.';
+  if (mailboxes.includes(entry.connector)) return 'Your assistant can then learn from your mailbox when you ask it to. Choose what Homing may do there.';
   if (entry.connector === 'slack') return 'Homing may then search and read your messages when your assistant asks. It posts nothing until you let it act for you, and then only what you approve.';
   if (entry.chosen.length) return `Your assistant can then read the ${entry.chosen[0].places} you add, when it asks Homing to.`;
   if (entry.connector !== 'service') return `Your assistant can then use what ${entry.name} offers there.`;
@@ -196,7 +201,7 @@ function signInSaid(entry: CatalogEntry, host: string | undefined): ReactNode {
     return <>You’ll sign in at <strong className="font-semibold">{host}</strong>, on {entry.name}’s own page. Homing never sees your password.</>;
   }
   const page = <strong className="font-semibold">{entry.vendor}’s own page</strong>;
-  if (entry.connector === 'microsoft') return <>You’ll sign in on {page}, with a work or personal account. Homing never sees your password.</>;
+  if (mailboxes.includes(entry.connector)) return <>You’ll sign in on {page}, with a work or personal account. Homing never sees your password.</>;
   if (entry.byPerson) return <>You’ll sign in on {page}, with an app made in your {entry.byPerson.tenant.one}. Homing never sees your password.</>;
   if (entry.chosen.length) return <>You’ll sign in on {page}, then add the {entry.chosen[0].places} Homing may read, each to the space it’s for. Homing never sees your password.</>;
   return <>You’ll sign in on {page}. Homing never sees your password.</>;

@@ -1,9 +1,9 @@
 // Writes web/src/lib/marks.ts: the mark of each service Homing's catalog (src/catalog.json) names,
 // from Simple Icons (https://simpleicons.org), under CC0, at the version package.json pins. Only
-// those marks, so the app carries no others. Microsoft's and GitHub's are the ones Homing ships in
-// web/src/components/provider-logos.tsx, so they aren't written. A mark shows in its own color on a
-// tile of the page's tone, unless that color is under 3:1 against it, as a very light one is, and
-// then it shows in ink. Run it whenever an entry's mark changes, and commit what it writes.
+// those marks, so the app carries no others. Microsoft's, GitHub's and Google's are the ones Homing
+// ships in web/src/components/provider-logos.tsx, so they aren't written. A mark shows in its own
+// color on a tile of the page's tone, unless that color is under 3:1 against it, as a very light one
+// is, and then it shows in ink. Run it whenever an entry's mark changes, and commit what it writes.
 //
 //   npm run marks
 
@@ -13,7 +13,7 @@ import type { SimpleIcon } from 'simple-icons';
 import { catalog } from '../src/catalog.ts';
 
 /** The marks Homing ships itself, which a catalog entry names but Simple Icons doesn't give. */
-const own = ['github', 'microsoft'];
+const own = ['github', 'microsoft', 'google'];
 
 /** The page's tone, which a mark's tile has, and ink. */
 const paper = '#F5F5F2';

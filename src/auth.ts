@@ -63,7 +63,8 @@ export function createAuth(sql: Sql, pool: Pool, settings: AuthSettings) {
     rateLimit: { enabled: settings.rateLimit },
     advanced: {
       cookiePrefix: 'homing',
-      database: { generateId: 'uuid' },
+      // A list the library reads without saying how many, such as the servers an assistant's client is linked to, holds 100 at most unless told.
+      database: { generateId: 'uuid', defaultFindManyLimit: 1_000 },
       // Only the server's own answer to who a request comes from, never a header the client sent.
       ipAddress: { ipAddressHeaders: [clientAddressHeader] },
     },

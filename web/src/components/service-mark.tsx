@@ -1,12 +1,12 @@
 import { Hash } from 'lucide-react';
 import { cn } from 'cn';
-import { GitHubLogo, MicrosoftLogo } from '@/components/provider-logos';
+import { GitHubLogo, GoogleLogo, MicrosoftLogo } from '@/components/provider-logos';
 import { marks } from '@/lib/marks';
 
 /**
  * A service's mark on a small tile of the page's tone: its own, in its own color, from Simple Icons
- * or as Homing ships Microsoft's and GitHub's, or its name's initial where Homing has no mark for it.
- * Slack keeps a plain sign of a channel until its own is added. A mark only names its service, so
+ * or as Homing ships Microsoft's, GitHub's and Google's, or its name's initial where Homing has no
+ * mark for it. Slack keeps a plain sign of a channel until its own is added. A mark only names its service, so
  * it's hidden from screen readers, which read the name beside it.
  */
 export function ServiceMark({ provider, mark, name, size = 'md', on = 'card', className }: {
@@ -25,6 +25,7 @@ export function ServiceMark({ provider, mark, name, size = 'md', on = 'card', cl
   const shown =
     provider === 'microsoft' || mark === 'microsoft' ? <MicrosoftLogo />
     : provider === 'github' || mark === 'github' ? <GitHubLogo />
+    : provider === 'google' || mark === 'google' ? <GoogleLogo />
     : provider === 'slack' ? <Hash className="text-muted-foreground" />
     : icon ? <svg viewBox="0 0 24 24"><path fill={icon.color} d={icon.path} /></svg>
     : <span className="font-semibold text-foreground">{initialOf(name)}</span>;

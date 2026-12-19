@@ -159,10 +159,11 @@ export const serviceToolActions: ServiceToolActions = {
 export type SuggestedSignature = SignatureData & { left: { large: number; many: number; missing: number } };
 
 /**
- * Why Homing suggests no signature: the emails you sent lately share no ending, what they share is
- * too long for a signature, Homing couldn't read the mailbox just now, or the account needs signing in again.
+ * Why Homing suggests no signature: the emails you sent lately share no ending, or where the
+ * mailbox's own app keeps your signature, as Gmail does, none is saved there; what was found is too
+ * long for a signature; Homing couldn't read the mailbox just now; or the account needs signing in again.
  */
-export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+export type NoSignature = 'none shared' | 'none saved' | 'too long' | 'unreachable' | 'sign in';
 
 /** A signature as you save it: written as text, or a suggestion's HTML with its images. */
 export type SavedSignature = { text: string } | { html: string; images: { id: string; data: string }[] };
@@ -350,6 +351,10 @@ export const serviceOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'se
 
 /** The name a connection's mark stands for: its service in Homing's list, or for one connected by its address, your name for it. */
 export const markedAs = (connection: Pick<YoursData, 'entry' | 'provider' | 'service' | 'name' | 'address'>) => connection.entry?.name ?? (connection.provider === 'service' ? nameOf(connection) : connection.service);
+
+/** The app where you find a mailbox or a calendar yourself: Gmail or Google Calendar for Google's, Outlook for Microsoft's, or the service itself. */
+export const appOf = (place: Pick<PlaceData, 'kind' | 'connection'>) =>
+  place.connection.vendor === 'Google' ? (place.kind === 'calendar' ? 'Google Calendar' : 'Gmail') : place.connection.vendor === 'Microsoft' ? 'Outlook' : place.connection.service;
 
 /** Who stopped letting Homing in: the vendor, such as Microsoft, a listed service by its name, or its server. */
 const whoOf = (connection: Pick<YoursData, 'entry' | 'provider' | 'vendor'>) => (connection.provider === 'service' ? (connection.entry?.name ?? 'Its server') : connection.vendor);

@@ -9,8 +9,8 @@ import type { EmailSendData } from '@/lib/proposals';
 /**
  * An email waiting for you to send it: who gets it, every one by their full address, since a name
  * can say anything, those outside the account's organization marked, then exactly what they'll read, and
- * that it's in your Drafts. One changed, deleted or sent in Outlook since says so, and can only be
- * declined.
+ * that it's in your Drafts. One changed, deleted or sent in its mail app since says so, and can only
+ * be declined.
  */
 function EmailSendDetails({ send, assistant }: { send: EmailSendData; assistant: string }) {
   const what = { new: 'a new email', reply: 'a reply', 'reply all': 'a reply to everyone on the email', forward: 'a forward' }[send.kind];
@@ -25,7 +25,7 @@ function EmailSendDetails({ send, assistant }: { send: EmailSendData; assistant:
           It’s in your Drafts too.{' '}
           {send.link && (
             <a href={send.link} target="_blank" rel="noreferrer" className={cn('rounded-sm font-semibold text-primary-ink hover:underline', focusRing)}>
-              Open it in Outlook
+              Open it in {send.app ?? 'Outlook'}
             </a>
           )}
         </p>
@@ -141,7 +141,7 @@ function Block({ block }: { block: MailBlock }) {
 
 /**
  * What an email takes along, as the card says it: each file by its name, isolated, or without one,
- * what it is, then how many images are in its text, never their names, which Outlook makes up.
+ * what it is, then how many images are in its text, never their names, which a mail app makes up.
  */
 function takesAlong(attachments: EmailSendData['attachments']): ReactNode[] {
   const files = attachments.filter((one) => !one.inline).map((one, index) => (one.name ? <bdi key={index}>{one.name}</bdi> : 'a file without a name'));

@@ -675,7 +675,7 @@ function UsedIn({ data, spaces, actions, className }: { data: ConnectionPageData
   const byId = new Map(spaces.map((space) => [space.id, space]));
   const what = (space: ConnectionPageData['spaces'][number]) => {
     // An account with places of more than one kind says which it is used for there; a service, where the space sits.
-    if (data.provider === 'microsoft') {
+    if (data.provider === 'microsoft' || data.provider === 'google') {
       const said = listed([...new Set(space.places.map((place) => kindSaid[place.kind] ?? place.kind))]);
       return said[0].toUpperCase() + said.slice(1);
     }

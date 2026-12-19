@@ -66,6 +66,7 @@ import { Assistant, assistants, skillAnswers, takesSkills, testAssistants, unkno
 import { admin, as, authDb, db, importAgain, importInto, member, person, refused, type Member, type Person, startConnecting } from './helpers.ts';
 import { inTestDatabase } from './reset.ts';
 import { MicrosoftStandIn } from './microsoft.ts';
+import { googleAccount, GoogleStandIn } from './google.ts';
 import { guardFor, ServiceStandIn } from './service.ts';
 import { searchMethod, setUpSlack, SlackStandIn, type App as SlackApp, type Person as SlackPerson } from './slack.ts';
 import { vault } from '../src/vault.ts';
@@ -2994,6 +2995,98 @@ describe('through a list by where', () => {
       }
       assert.deepEqual(await theirs.call('search', { in: 'inbox', place: `place:${anas.mailbox}` }), await theirs.call('search', { in: 'inbox', place: `place:${crypto.randomUUID()}` }));
       assert.equal(microsoft.asked.graph, asked, 'Microsoft wasn’t asked anything');
+      await theirs.close();
+    }
+  });
+});
+
+describe('through a Google mailbox', () => {
+  // Ana connected her work Gmail in Acme, only for her; Cara, her colleague, opens Acme, and Ben
+  // works for Beta, where he connected his own. Each searches Ana's mailbox, reads her email and
+  // keeps its attachment, by her place and her email's reference, through Homing, with row-level
+  // security off too, and through their assistants: neither gets anything of Ana's mail, and Google
+  // is asked nothing of Ana's mailbox for them.
+  let google: GoogleStandIn;
+  let homing: Homing;
+  let ana: Member, ben: Member, cara: Member;
+  let acmeSpace: string;
+  const anasAccount = googleAccount('Ana', 'acme.test');
+  let anas: { mailbox: string; offer: string };
+
+  before(async () => {
+    google = await new GoogleStandIn().start();
+    homing = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, google: google.settings(), ...testAssistants });
+    [ana, ben, cara] = [await member(homing.url, 'Ana'), await member(homing.url, 'Ben'), await member(homing.url, 'Cara')];
+    acmeSpace = await as({ ...ana, direct: true }, async (s) => {
+      const space = await createSpace(s, { name: 'Acme' });
+      await addMember(s, space, cara.id);
+      return space;
+    });
+    const betaSpace = await as({ ...ben, direct: true }, (s) => createSpace(s, { name: 'Beta' }));
+    const bensAccount = googleAccount('Ben', 'beta.test');
+    for (const [who, space, account] of [[ana, acmeSpace, anasAccount], [ben, betaSpace, bensAccount]] as const) {
+      const started = await startConnecting(who, 'google', space);
+      const callback = new URL(google.signIn(started.body.url as string, account));
+      assert.equal((await who.browser.fetch(callback.pathname + callback.search)).headers.get('location'), `/spaces/${space}/connections?connection=connected`);
+    }
+    const [{ mailbox }] = await admin<{ mailbox: string }[]>`select p.id as mailbox from places p join connections c on c.id = p.connection_id where c.person_id = ${ana.id} and p.kind = 'mailbox'`;
+    const gunnar = { name: 'Gunnar Lie', address: 'gunnar@northwind.test' };
+    const offer = google.deliver(anasAccount, { from: gunnar, to: [{ name: anasAccount.name, address: anasAccount.address }], subject: 'Acme offer for phase 2', text: 'Acme pays NOK 900.', at: new Date(Date.now() - 60 * 60_000), attachments: [{ name: 'offer.txt', content: 'Acme pays NOK 900.', type: 'text/plain' }] });
+    // From someone else, as what waits in Ben's own inbox shows in his context, and nothing of Gunnar's may.
+    google.deliver(bensAccount, { from: { name: 'Per Olsen', address: 'per@fabrikam.test' }, to: [{ name: bensAccount.name, address: bensAccount.address }], subject: 'Beta offer', text: 'Beta pays NOK 700.', at: new Date() });
+    anas = { mailbox, offer };
+  });
+
+  after(async () => {
+    await homing.close();
+    await google.close();
+  });
+
+  const broker = (sql: typeof db) => ({ sql, vault: vault(developmentSecret), connectors: connectorsFor({ google: google.settings() }) });
+
+  test('nobody searches, reads or keeps from someone else’s Gmail, through Homing, with or without row-level security', async () => {
+    // Ana's mailbox as she has it, which only she may search.
+    const [hers] = await as({ person: ana.id, agent: 'Claude' }, (s) => placesFor(s, undefined, anas.mailbox));
+    assert.equal(hers?.place, anas.mailbox);
+    for (const intruder of [cara, ben]) {
+      for (const sql of [db, admin]) {
+        const principal = { person: intruder.id, agent: 'Claude', clientId: 'claude' };
+        const asked = google.callsOf(anasAccount).length;
+        // Only the person's own places: everywhere, in Acme, and by Ana's place's own id.
+        const places = await as(principal, async (s) => [...(await placesFor(s)), ...(await placesFor(s, acmeSpace)), ...(await placesFor(s, undefined, anas.mailbox))], sql);
+        assert.ok(places.every((place) => place.place !== anas.mailbox));
+        // Even handed Ana's own place, Homing searches nothing of it for them, reads nothing and keeps nothing.
+        assert.deepEqual(await searchPlaces(broker(sql), principal, [hers], 'Acme offer'), []);
+        assert.equal(await readFor(broker(sql), principal, { connector: 'google', place: anas.mailbox, id: anas.offer }), undefined);
+        assert.equal(await fileFor(broker(sql), principal, { connector: 'google', place: anas.mailbox, id: anas.offer }, 'offer.txt', 1_048_576), undefined);
+        assert.equal(google.callsOf(anasAccount).length, asked);
+        assert.equal((await admin`select from connection_uses where place_id = ${anas.mailbox} and private_to = ${intruder.id}`).length, 0);
+      }
+    }
+  });
+
+  test('nor through their assistants, which learn nothing of Ana’s mail, and Google is asked nothing of it for them', async () => {
+    const own = new Assistant(homing.url);
+    await own.connect(ana.browser);
+    const hers = await own.open();
+    const reference = `google:${anas.mailbox}:${anas.offer}`;
+    assert.ok((await hers.call('search', { query: 'Acme offer' })).text.includes(reference));
+    await hers.close();
+    for (const intruder of [cara, ben]) {
+      const assistant = new Assistant(homing.url);
+      await assistant.connect(intruder.browser);
+      const theirs = await assistant.open();
+      const asked = google.callsOf(anasAccount).length;
+      const elsewhere = `google:${crypto.randomUUID()}:${anas.offer}`;
+      const found = await theirs.call('search', { query: 'Acme offer' });
+      const keep = (email: string) => theirs.call('act', { action: 'document.keep', input: { email, attachment: 'offer.txt', space: `space:${acmeSpace}` } });
+      assert.deepEqual(await theirs.call('read', { ref: reference }), await theirs.call('read', { ref: elsewhere }));
+      assert.deepEqual(await keep(reference), await keep(elsewhere));
+      const context = await theirs.call('context', { request: 'Acme offer' });
+      for (const said of [found.text, context.text, (await theirs.call('read', { ref: reference })).text]) {
+        for (const what of [anasAccount.address, anas.mailbox, anas.offer, 'NOK 900', 'Gunnar']) assert.ok(!said.includes(what), `${what}\n${said}`);
+      }
+      assert.equal(google.callsOf(anasAccount).length, asked, 'Google wasn’t asked anything of Ana’s mailbox');
       await theirs.close();
     }
   });

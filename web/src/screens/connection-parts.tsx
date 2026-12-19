@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { ConnectionData, ConnectionNotice, ConnectorData, DoneData, NeverReadData, NeverReadEntry, NoSignature, OwnAppWords, PlaceData, PlaceToChooseData, SavedSignature, ServiceSignIn, ServiceToolActions, SignatureData, SuggestedSignature, ConversationsToChoose } from '@/lib/connections';
+import { appOf, type ConnectionData, type ConnectionNotice, type ConnectorData, type DoneData, type NeverReadData, type NeverReadEntry, type NoSignature, type OwnAppWords, type PlaceData, type PlaceToChooseData, type SavedSignature, type ServiceSignIn, type ServiceToolActions, type SignatureData, type SuggestedSignature, type ConversationsToChoose } from '@/lib/connections';
 import type { SpaceData } from '@/lib/spaces';
 
 /**
@@ -48,10 +48,21 @@ export const notices = (vendor: string, chosen?: string, more?: string, where?: 
       ? 'Nothing was connected, because Slack didn’t let Homing in. If your workspace approves apps first, ask its owners to approve Homing.'
       : vendor === 'Microsoft'
         ? 'Nothing was connected, because Microsoft didn’t let Homing in. If your organization approves apps first, ask its IT admin to approve Homing.'
-        : `Nothing was connected, because ${vendor} didn’t let Homing in.`,
+        : vendor === 'Google'
+          // Google's page lets the person untick reading their mail, which connects nothing.
+          ? 'Nothing was connected, because Google didn’t let Homing read your mail. Allow that on Google’s page, and if your organization uses Google Workspace, its admin may need to trust Homing first.'
+          : `Nothing was connected, because ${vendor} didn’t let Homing in.`,
     problem: true,
   },
-  'not-allowed': { text: 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.', problem: true },
+  'not-allowed': {
+    text: vendor === 'Microsoft'
+      ? 'Nothing changed, because Microsoft didn’t let Homing act for you. If your organization approves apps first, ask its IT admin to approve what Homing asks for.'
+      : vendor === 'Google'
+        // Google's page lets the person untick some of what acting asks for, which changes nothing.
+        ? 'Nothing changed, because Google didn’t let Homing act for you. Allow everything Homing asks for on Google’s page, and if your organization uses Google Workspace, its admin may need to trust Homing first.'
+        : `Nothing changed, because ${vendor} didn’t let Homing act for you.`,
+    problem: true,
+  },
   expired: { text: 'That sign-in expired, so nothing was connected. Try again.', problem: true },
   failed: { text: `${vendor} didn’t connect the account, so nothing changed. Try again, and if it keeps happening, tell whoever looks after Homing.`, problem: true },
   unreachable: { text: `Homing couldn’t reach ${vendor}, so nothing was connected. Try again in a moment.`, problem: true },
@@ -491,31 +502,66 @@ function SignatureShown({ signature, id }: { signature: SignatureData; id?: stri
 /** What a field holds while you change the signature: one Homing found, as HTML with its images, or text you write. */
 type Editing = { found: SignatureData } | { text: string };
 
-/** Says which images of a signature Homing found it left out, and why. */
-function leftOut({ large, many, missing }: SuggestedSignature['left']): string {
+/** Says which images of a signature Homing found it left out, and why: in Gmail's, one it can't keep, and otherwise one not found in the email. */
+function leftOut({ large, many, missing }: SuggestedSignature['left'], gmail: boolean): string {
   const images = (count: number) => (count === 1 ? 'an image' : `${count} images`);
+  const so = missing === 1 ? ', so it’s' : ', so they’re';
   return [
     large ? `Homing left out ${images(large)} larger than 200 KB.` : '',
     many ? `A signature keeps up to five images, so Homing left out ${many === 1 ? 'one' : many}.` : '',
-    missing ? `Homing couldn’t find ${images(missing)} in the email${missing === 1 ? ', so it’s' : ', so they’re'} left out.` : '',
+    missing ? (gmail ? `Homing couldn’t keep ${images(missing)} of it${so} left out.` : `Homing couldn’t find ${images(missing)} in the email${so} left out.`) : '',
   ].filter(Boolean).join(' ');
 }
 
-/** Why Homing suggests no signature, as the field says it. */
-const noSignature: Record<NoSignature, string> = {
-  'none shared': 'Homing found no signature the emails you sent lately share. Write yours here.',
-  'too long': 'What the emails you sent lately end with is too long to suggest as a signature. Write yours here.',
-  unreachable: 'Homing couldn’t read your mailbox just now. Write yours here, or try again in a moment.',
-  'sign in': 'Homing needs you to sign in to Microsoft again before it can look. Write yours here.',
-};
+/**
+ * How the signature part speaks of where a suggestion comes from: Gmail keeps your signature, and
+ * adds none to mail Homing writes, so Homing suggests that one; Outlook gives no way to yours, so
+ * Homing suggests the one the emails you sent lately share. And why it suggests none, as the field
+ * says it, with the account's own system to sign in to again.
+ */
+function signatureWords(place: PlaceData): { why: string; looking: string; found: string; again: string; none: Record<NoSignature, string> } {
+  const { vendor } = place.connection;
+  const shared = {
+    unreachable: 'Homing couldn’t read your mailbox just now. Write yours here, or try again in a moment.',
+    'sign in': `Homing needs you to sign in to ${vendor} again before it can look. Write yours here.`,
+  };
+  if (vendor === 'Google') {
+    return {
+      why: 'Homing adds it below every email it writes here, since Gmail doesn’t add yours to mail Homing writes. Only you can change it, not your assistant.',
+      looking: 'Looking for your signature in Gmail…',
+      found: 'Your signature in Gmail, as a suggestion. Check it, then save it.',
+      again: 'Suggest again from Gmail',
+      none: {
+        ...shared,
+        'none saved': 'You have no signature saved in Gmail. Write yours here.',
+        'none shared': 'You have no signature saved in Gmail. Write yours here.',
+        'too long': 'Your signature in Gmail is too long to suggest. Write yours here.',
+      },
+    };
+  }
+  return {
+    why: 'Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.',
+    looking: 'Looking for the signature in the emails you sent lately…',
+    found: 'A suggestion from the end of the emails you sent lately. Check it, then save it.',
+    again: 'Suggest again from what I’ve sent',
+    none: {
+      ...shared,
+      'none shared': 'Homing found no signature the emails you sent lately share. Write yours here.',
+      'none saved': 'Homing found no signature the emails you sent lately share. Write yours here.',
+      'too long': 'What the emails you sent lately end with is too long to suggest as a signature. Write yours here.',
+    },
+  };
+}
 
 /**
  * The signature Homing adds below every email it writes in a mailbox, since it can't use the one in
- * Outlook: what's saved, as it shows in your emails, and a field to change it. Opened without one,
- * it holds the signature the emails you sent lately share, images and all, read then, and kept only
- * once you save it. Changing a saved one can ask for that again. Edited as text, it's plain text.
+ * Outlook, and Gmail adds none: what's saved, as it shows in your emails, and a field to change it.
+ * Opened without one, it holds the one the emails you sent lately share, or for Gmail the one saved
+ * there, images and all, read then, and kept only once you save it. Changing a saved one can ask for
+ * that again. Edited as text, it's plain text.
  */
 export function Signature({ place, actions }: { place: PlaceData; actions?: PartActions }) {
+  const words = signatureWords(place);
   const saved = place.signature ?? null;
   const [editing, setEditing] = useState<Editing>();
   const [hint, setHint] = useState<string>();
@@ -528,18 +574,18 @@ export function Signature({ place, actions }: { place: PlaceData; actions?: Part
     if (!actions) return;
     setProblem(undefined);
     setBusy(true);
-    setHint('Looking for the signature in the emails you sent lately…');
+    setHint(words.looking);
     const found = await actions.suggestSignature(place.id);
     setBusy(false);
     // Asking again helps only when Homing couldn't read the mailbox.
     setSuggested(!('none' in found && found.none === 'unreachable'));
     if ('none' in found) {
       setEditing({ text: '' });
-      setHint(noSignature[found.none]);
+      setHint(words.none[found.none]);
       return;
     }
     setEditing(found.html ? { found } : { text: found.text });
-    setHint(['A suggestion from the end of the emails you sent lately. Check it, then save it.', leftOut(found.left)].filter(Boolean).join(' '));
+    setHint([words.found, leftOut(found.left, place.connection.vendor === 'Google')].filter(Boolean).join(' '));
   };
   const open = async () => {
     setProblem(undefined);
@@ -573,10 +619,9 @@ export function Signature({ place, actions }: { place: PlaceData; actions?: Part
   };
   const empty = editing !== undefined && 'text' in editing && !editing.text.trim();
   const unchanged = editing !== undefined && ('found' in editing ? editing.found === saved : saved?.html === null && editing.text.trim() === saved.text) || (empty && !saved);
-  const said = 'Homing adds it below every email it writes here, since it can’t use your signature in Outlook. Only you can change it, not your assistant.';
   return (
     <div className="flex flex-col gap-4">
-      <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">{said}</p>
+      <p className="max-w-[65ch] text-sm text-pretty text-muted-foreground">{words.why}</p>
       {editing === undefined && busy ? (
         <p role="status" className="text-sm text-muted-foreground">{hint}</p>
       ) : editing !== undefined ? (
@@ -604,7 +649,7 @@ export function Signature({ place, actions }: { place: PlaceData; actions?: Part
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={busy} onClick={close}>Cancel</Button>
             {'found' in editing && <Button variant="outline" size="sm" disabled={busy} onClick={asText}>Edit as text</Button>}
-            {actions && !suggested && <Button variant="outline" size="sm" disabled={busy} onClick={suggest}>Suggest again from what I’ve sent</Button>}
+            {actions && !suggested && <Button variant="outline" size="sm" disabled={busy} onClick={suggest}>{words.again}</Button>}
             <Button size="sm" disabled={busy || unchanged} onClick={save}>{!empty || !saved ? 'Save signature' : 'Save without a signature'}</Button>
           </div>
         </div>
@@ -638,11 +683,13 @@ const doneAtFirst = 5;
 /**
  * What Homing did in a place for you lately, newest first, in three columns: who it was for and what,
  * when, and where it opens in the service's own app. What you approved sending says it was sent, and
- * a draft that wasn't sent, that Homing moved it to Deleted Items. It shows five, then all it keeps on
- * request. On a phone, when and the link go under the sentence.
+ * a draft that wasn't sent, that Homing moved it to Deleted Items, or in Gmail, which keeps no deleted
+ * draft, that it deleted it. It shows five, then all it keeps on request. On a phone, when and the
+ * link go under the sentence.
  */
 export function DoneLately({ place, done, all: opened = false }: { place: PlaceData; done: DoneData[]; all?: boolean }) {
   const [all, setAll] = useState(opened);
+  const app = appOf(place);
   const next = useRef<HTMLLIElement>(null);
   const shown = all ? done : done.slice(0, doneAtFirst);
   return (
@@ -661,14 +708,16 @@ export function DoneLately({ place, done, all: opened = false }: { place: PlaceD
                   ? `Sent what ${one.agent ?? 'your assistant'} prepared, once you approved it`
                   : `Sent an email ${one.agent ?? 'your assistant'} wrote, once you approved it`
                 : one.operation === 'discard'
-                  ? `Moved a draft ${one.agent ?? 'your assistant'} wrote to Deleted Items, as it wasn’t sent`
+                  ? app === 'Gmail'
+                    ? `Deleted a draft ${one.agent ?? 'your assistant'} wrote, as it wasn’t sent`
+                    : `Moved a draft ${one.agent ?? 'your assistant'} wrote to Deleted Items, as it wasn’t sent`
                   : `${one.agent ?? 'Your assistant'} ${doneSaid[one.operation] ?? 'acted'}`}
             </span>
             <span className="text-sm whitespace-nowrap text-muted-foreground">{dateOf(one.at)} at {timeOf(one.at)}</span>
             <span>
               {one.link && (
                 <a href={one.link} target="_blank" rel="noreferrer" className={cn('rounded-sm text-sm font-semibold whitespace-nowrap text-primary-ink hover:underline', focusRing)}>
-                  Open in Outlook
+                  Open in {app}
                 </a>
               )}
             </span>

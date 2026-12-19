@@ -112,6 +112,6 @@ export function lineOf(connection: Row): string {
     return `${service}, ${count} ${count === 1 ? chosen.place : chosen.places}`;
   }
   if (connection.provider === 'service') return nameOf(connection) === service && connection.what ? connection.what : service;
-  if (connection.provider === 'microsoft') return `${service} ${listed([...new Set(connection.places.map((place) => place.kind))])}`;
+  if (connection.provider === 'microsoft' || connection.provider === 'google') return `${service} ${listed([...new Set(connection.places.map((place) => place.kind))])}`;
   return service;
 }

@@ -20,9 +20,10 @@ import { db } from './helpers.ts';
 import { Ledger } from './ledger.ts';
 
 const service = { home: () => new URL('https://homing.example'), sql: db, vault: vault(developmentSecret) };
-/** A Homing set up for Microsoft 365, GitHub and Asana, and one set up for none. Slack needs nothing set up, since each person sets up its app. */
+/** A Homing set up for Microsoft 365, Google, GitHub and Asana, and one set up for none. Slack needs nothing set up, since each person sets up its app. */
 const setUp = connectorsFor({
   microsoft: { clientId: 'homing', tenant: 'common', credential: { secret: 'secret' }, login: 'https://login.microsoftonline.com', graph: 'https://graph.microsoft.com' },
+  google: { clientId: 'homing', secret: 'secret', accounts: 'https://accounts.google.com', token: 'https://oauth2.googleapis.com', userinfo: 'https://openidconnect.googleapis.com', api: 'https://gmail.googleapis.com', calendar: 'https://www.googleapis.com' },
   github: { clientId: 'homing', secret: 'secret', app: 'homing', login: 'https://github.com', api: 'https://api.github.com', archives: 'https://codeload.github.com' },
   service: {
     ...service,
@@ -73,14 +74,18 @@ test('every service in the catalog has a kind, a line and an address Homing take
   }
 });
 
+test('someone with nothing connected is offered the two mailboxes and calendars first, Microsoft 365, then Google', () => {
+  assert.deepEqual(catalog.starts.slice(0, 2), ['microsoft-365', 'google']);
+});
+
 test('a service resolves to Homing’s own connector only on a Homing set up for it, to its MCP server otherwise, and isn’t listed when it has neither', () => {
-  // Set up for them, Microsoft 365 and GitHub are each reached by Homing's own connector, as Slack is; Linear by its server, and Intercom by its region's.
-  assert.deepEqual(['microsoft-365', 'slack', 'github'].map((id) => reached(entry(id))), [['microsoft', []], ['slack', []], ['github', []]]);
+  // Set up for them, Microsoft 365, Google and GitHub are each reached by Homing's own connector, as Slack is; Linear by its server, and Intercom by its region's.
+  assert.deepEqual(['microsoft-365', 'google', 'slack', 'github'].map((id) => reached(entry(id))), [['microsoft', []], ['google', []], ['slack', []], ['github', []]]);
   assert.deepEqual(reached(entry('linear')), ['service', ['https://mcp.linear.app/mcp']]);
   assert.deepEqual(reached(entry('intercom')), ['service', ['us https://mcp.intercom.com/mcp', 'eu https://mcp.eu.intercom.com/mcp']]);
 
-  // On a Homing set up for neither, the two aren't listed, as nothing is offered that can't work, while Slack and Linear still are.
-  assert.deepEqual(['microsoft-365', 'slack', 'github'].map((id) => reached(entry(id), bare)), [undefined, ['slack', []], undefined]);
+  // On a Homing set up for none of them, the three aren't listed, as nothing is offered that can't work, while Slack and Linear still are.
+  assert.deepEqual(['microsoft-365', 'google', 'slack', 'github'].map((id) => reached(entry(id), bare)), [undefined, undefined, ['slack', []], undefined]);
   assert.deepEqual(reached(entry('linear'), bare), ['service', ['https://mcp.linear.app/mcp']]);
 
   // Asana's server takes only a client registered there by hand: it's listed where this Homing's settings give one, and nowhere else.

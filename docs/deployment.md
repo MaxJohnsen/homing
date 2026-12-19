@@ -14,7 +14,7 @@ docker compose logs homing
 
 The log shows a link for creating the first account. It works once, for an hour; restart Homing for a new one. That account looks after this Homing: it invites the people who use it, but gets no access to their spaces. Your account page then shows the address to add to your assistants as a connector.
 
-Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365 or Slack, and the Slack apps people set up. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again, and each Slack app to be pasted again.
+Keep the secret. It signs sessions, protects the keys that sign assistants' tokens, and seals the sign-ins of connected accounts, such as people's Microsoft 365, Google or Slack, and the Slack apps people set up. Changing it signs everyone out, stops assistants from getting new tokens, and makes each connected account need its owner to sign in again, and each Slack app to be pasted again.
 
 The log also shows what assistants ask Homing for, how long each answer took and how large it was, such as `mcp: Claude tools/call act, 420 ms, 2310 bytes`, but never what they send or get. What they read, other than Homing's own approval card, shows only as `skill` or `resource`, since an address can hold a skill's name or a file's path.
 
@@ -44,6 +44,8 @@ Put them in `.env`, next to `compose.yaml`.
 | `MICROSOFT_TENANT` | Which Microsoft accounts may connect: `common`, the default, for work and personal accounts; `organizations` for work accounts only; or one organization's directory (tenant) ID |
 | `MICROSOFT_CERTIFICATE` | The app's certificate and its private key, in one PEM file: the file's path as Homing sees it, or the PEM itself, with `\n` for line breaks |
 | `MICROSOFT_CLIENT_SECRET` | A client secret, instead of a certificate, if you can't use one |
+| `GOOGLE_CLIENT_ID` | Lets people connect their Gmail and Google Calendar, work or personal: the client ID of this Homing's OAuth client in Google Cloud. See [Google](#google) |
+| `GOOGLE_CLIENT_SECRET` | The OAuth client's secret |
 | `GITHUB_CLIENT_ID` | Lets people add GitHub repositories to a space: the client ID of this Homing's GitHub App. See [GitHub](#github) |
 | `GITHUB_CLIENT_SECRET` | A client secret the GitHub App generated |
 | `GITHUB_APP` | The GitHub App's name, as in `github.com/apps/<name>`, for the link where people install it |
@@ -125,6 +127,48 @@ Microsoft limits how often an app may ask about one mailbox, and how many reques
 
 Revoking an account in Homing deletes Homing's sign-in for it. Someone who also wants to withdraw their consent on Microsoft's side does it at [My Apps](https://myapps.microsoft.com) for a work account, or at [account.live.com/consent/Manage](https://account.live.com/consent/Manage) for a personal one. An organization that deletes or disables Homing under its Enterprise applications, or withdraws its consent, stops it for everyone there: each of their connections needs attention the next time Homing uses it. If Microsoft instead refuses Homing itself, as with a certificate or secret it doesn't know, nobody's connection is marked: the log says which setting to check.
 
+## Google
+
+People connect their Gmail and Google Calendar from Connections, signing in on Google's own page, with a work or personal account. For that, your Homing needs an OAuth client of its own in a Google Cloud project. Homing works as the person who connected it, in their own mailbox and calendar, nobody else's. Connecting asks only to read their mail. Homing asks to act only when a person allows it, with "Let Homing act for you", and sends nothing until they approve it.
+
+That approval is enforced by Homing, not by Google: once someone lets Homing act, Google lets Homing's client organize, write, send and delete in their mailbox and change their calendar. Whoever controls your Homing's server, its secrets or its database could therefore send mail and invitations, or delete, as them. Keep operator access as tight as the mail itself. Homing sends a draft or an invitation once and never repeats a send.
+
+1. In the [Google Cloud console](https://console.cloud.google.com), create a project for Homing, and under APIs & Services, enable the Gmail API and the Google Calendar API.
+2. Under Google Auth Platform, choose Get started. Give the app its name, Homing or what people know your Homing as, which people see on Google's page, and a support email. Then choose its [audience](https://support.google.com/cloud/answer/15549945): Internal for the people of your own Google Workspace organization, which needs the project to belong to it, or External for anyone with a Google account, work or personal, with the limits below.
+3. Under Data Access, add the scopes `openid`, `email` and `profile`, which Google lists as `userinfo.email` and `userinfo.profile`, and `https://www.googleapis.com/auth/gmail.readonly`, which connecting asks for, and `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/calendar.events` and `https://www.googleapis.com/auth/calendar.events.freebusy`, which Homing asks for together when someone lets it act for them.
+4. Under Clients, create an OAuth client of the type Web application, with the authorized redirect URI your `HOMING_URL` followed by `/connections/google/callback`, such as `https://homing.example.com/connections/google/callback`. A local install uses `http://localhost:4100/connections/google/callback`. Copy the client secret when the client is made: Google [shows it only then](https://support.google.com/cloud/answer/15549257#client-id-secret).
+5. Set the client ID and the secret in `.env`. Then `docker compose up -d`. Homing won't start with a client ID and no secret, and says so.
+
+   ```sh
+   GOOGLE_CLIENT_ID=1234567890-abc123def456.apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=your-client-secret
+   ```
+
+   To change the secret, [add a new one](https://support.google.com/cloud/answer/15549257#rotating-secrets) beside the old, set it and restart Homing, then disable the old one.
+
+Without these settings, Google isn't in Homing's list of services, and whoever looks after Homing is told at its end that it shows once Homing is set up for it.
+
+### Verification
+
+Gmail's scopes are [restricted](https://developers.google.com/workspace/gmail/api/auth/scopes), so an External app is limited until Google has verified it.
+
+- **Testing.** A new External app is in Testing: only the test users you list, up to 100, can connect, Google warns them first, and each sign-in [ends after seven days](https://support.google.com/cloud/answer/15549945), so the connection then needs its owner to sign in again. Publish the app under Audience once it works.
+- **Published, not verified.** People see Google's [unverified app](https://support.google.com/cloud/answer/7454865) warning before its consent page, and at most 100 people can ever connect, over the project's whole life.
+- **Verified.** Verification for restricted scopes includes a [security assessment](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification) by an assessor Google approves, repeated every year.
+- **Internal.** An Internal app [needs none of this](https://support.google.com/cloud/answer/13464323): no warning, no cap and no seven-day limit, for your organization's accounts only.
+
+### For an organization
+
+- **Trusting Homing.** A Workspace admin decides which apps reach the organization's data in the Admin console, under Security, Access and data control, [API controls](https://knowledge.workspace.google.com/admin/apps/control-which-apps-access-google-workspace-data): they find Homing by its client ID and make it Trusted, Limited or Blocked. Where Gmail or Calendar is a restricted service there, only a trusted app reaches it, and where apps nobody configured are turned away, nobody can connect Homing until the admin trusts it. An Internal app reaches a restricted service only once the admin trusts it, or trusts internal apps.
+- **What a blocked person sees.** Google's own page says the app is blocked, or shows the admin's own message, and nothing is connected. Where the admin allows it, they can ask the admin for access.
+- **Stopping.** An admin who blocks Homing, or restricts a service it uses without trusting it, stops it for everyone there. A restricted service [ends Homing's sign-ins](https://developers.google.com/identity/protocols/oauth2#expiration), so each connection needs attention the next time Homing uses it.
+
+Google gives each person 6,000 quota units a minute in the [Gmail API](https://developers.google.com/workspace/gmail/api/reference/quota), where listing emails costs 5 and reading a conversation 40, and 600 requests a minute in the [Calendar API](https://developers.google.com/workspace/calendar/api/guides/quota), and a project, for everyone together, 1,200,000 units and 10,000 requests a minute. Homing asks Gmail at most 40 times for one use of a mailbox, a batch counting once, and spends at most 4,000 units, so one stretch of mail history fetches at most about 100 conversations, and the next carries on where it stopped. A calendar's agenda takes at most 40 requests, for at most 200 events. When Google says to wait, the assistant is told for how long; nothing is lost. Homing remembers a mailbox's labels in memory for ten minutes, so a label renamed in Gmail shows in Homing within that time.
+
+Revoking an account in Homing deletes Homing's sign-in for it. Someone who also wants to withdraw Homing's access on Google's side does it on their Google Account's [linked apps page](https://support.google.com/accounts/answer/13533235), under Access to your Google Account. Google [ends a sign-in](https://developers.google.com/identity/protocols/oauth2#expiration) on its own when the person withdraws access or changes their password, when it went unused for six months, after 100 later sign-ins of the same account to this Homing, since Google keeps only the newest 100, and in Testing after seven days; the connection then needs attention the next time Homing uses it. If Google instead refuses Homing itself, as with a secret it doesn't know, nobody's connection is marked: the log says which settings to check. Google [deletes an OAuth client](https://support.google.com/cloud/answer/15549257#unused-client-deletion) nobody signed in with for six months, and it can be restored within 30 days.
+
+Google's terms bind whoever runs a Homing that connects Google accounts. From 1 February 2027, its [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools) asks a tool that is or is driven by an AI agent to reach Gmail and Google Calendar through Google's own MCP servers, and Google [holds one that calls the APIs directly](https://developers.google.com/workspace/guides/quota-usage-tiers) to the standard quotas; an organization's own internal use isn't asked to switch. Homing calls the Gmail and Calendar APIs directly. Before you connect accounts outside your own organization, read the addendum and Google's [API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy).
+
 ## Slack
 
 Nothing to set up. People set up Slack for their own workspace when they add Slack in Connections: Homing opens Slack's page for creating an app, filled in for this Homing, and they paste back its Client ID and Client Secret, which Homing keeps sealed. An app is for one workspace, the one it was made in, since Slack limits an app outside the workspace it was made in to one request a minute. Its owner can offer it to a space, so colleagues there connect with it without making their own. `HOMING_URL` must be the address people reach Homing at: it's the app's redirect address, and the app's description names its host, so a workspace's owners see which Homing it's for.
@@ -202,7 +246,7 @@ Without these settings, Asana isn't in Homing's list of services, and whoever lo
 
 People can connect any system that has its own MCP server, such as Linear, Notion or Tripletex, from Connections: from Homing's list of services, or by the server's address. Nothing needs setting up, but for Asana (above), and there's no setting to limit it. Homing's server then makes the requests to that server, as the person who connected it, and whoever runs that server sees every question their assistant asks it through Homing, which Homing tells them before they sign in.
 
-- **The list of services.** Microsoft 365, GitHub and Asana show in it only once this Homing is set up for them, above. Slack and the others need nothing.
+- **The list of services.** Microsoft 365, Google, GitHub and Asana show in it only once this Homing is set up for them, above. Slack and the others need nothing.
 - **How Homing introduces itself.** Homing serves a small document about itself at `HOMING_URL/oauth/client.json`, which the server reads while someone signs in there. So `HOMING_URL` must be a public HTTPS address, as it must for Claude.ai and ChatGPT. Each request Homing makes to a service's server says it comes from Homing, with `User-Agent: Homing (+https://homing.place)`, and nothing about the person or your Homing.
 - **A server that takes only apps registered with it,** and lets apps register themselves, gets one registration from your Homing, made when the first person connects to it and used by everyone after. A server that takes only apps registered in advance, such as Slack's, can't be connected: Homing says so when someone tries. Asana's is connected with the app you set up for it, above.
 - **A server that forgets your Homing's registration,** and says so only on its own sign-in page, keeps sending people to an error there. Delete the rows in `registrations` whose `tenant` is its issuer, such as with `docker compose exec db psql -U homing`, and the next person who signs in there registers Homing again.

@@ -15,9 +15,10 @@
 // such as a mailbox's drafts, a calendar's invitations or a chat's messages,
 // says how to send what its owner approved.
 
-import type { Agenda, ShownEvent } from './calendar.ts';
+import type { Agenda, CalendarApp, ShownEvent } from './calendar.ts';
 import type { SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
+import { googleConnector, type GoogleSettings } from './google.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
 import { serviceConnector, type ServiceSettings } from './service.ts';
 import { slackConnector } from './slack.ts';
@@ -254,6 +255,11 @@ export interface PlaceKind {
    */
   agenda?(access: Access, window: { from: Date; until: Date }): Promise<Agenda>;
   /**
+   * For a calendar whose own app isn't Outlook: its app, and what Homing takes for an event there
+   * otherwise than Outlook takes it, which Homing checks before it asks the system anything.
+   */
+  calendarApp?: CalendarApp;
+  /**
    * For `search` with days, in a kind whose items each have a moment, such as a repository's commits
    * or a chat's messages: its items from one moment until another, newest first, at most so many,
    * each with what names it, its title, or else its first words (`Found.preview`) or the words around
@@ -291,11 +297,12 @@ export interface PlaceKind {
    */
   waitsIn?: string[];
   /**
-   * For a mailbox: the signature its owner's newest sent emails that aren't withheld share at the end
-   * of what they wrote, with the images it shows, for the app to suggest, or why there's none: they
-   * share none, or what they share is too long for a signature.
+   * For a mailbox: the signature to suggest, with the images it shows, or why there's none. Either
+   * what its owner's newest sent emails that aren't withheld share at the end of what they wrote,
+   * which may be none, or, where the mailbox's own app keeps the owner's signature, as Gmail does,
+   * that one, which may not be saved; and either may be too long for a signature.
    */
-  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'too long'>;
+  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'none saved' | 'too long'>;
   /**
    * For a kind whose tools Homing's code doesn't know, such as a service: what the place can do, as
    * the system itself lists it now, held for a while unless asked fresh, and how many it listed that
@@ -857,14 +864,16 @@ const reserved = new Set(['space', 'page', 'item', 'source', 'proposal', 'task',
 
 /**
  * The connectors this Homing has: each system's module, set up from its settings, such as
- * MICROSOFT_CLIENT_ID, or there but not ready without them. GitHub is there only once it's set up, so
- * nothing about it shows on a Homing that isn't. Slack needs nothing, since each person sets up its
- * app, and is reached where the tests point it. Services, any system's own MCP server, are there once
- * Homing knows its own address, which every Homing does. Tests add stand-ins of their own.
+ * MICROSOFT_CLIENT_ID or GOOGLE_CLIENT_ID, or there but not ready without them. GitHub is there only
+ * once it's set up, so nothing about it shows on a Homing that isn't. Slack needs nothing, since each
+ * person sets up its app, and is reached where the tests point it. Services, any system's own MCP
+ * server, are there once Homing knows its own address, which every Homing does. Tests add stand-ins
+ * of their own.
  */
-export function connectorsFor(settings: { microsoft?: MicrosoftSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
+export function connectorsFor(settings: { microsoft?: MicrosoftSettings; google?: GoogleSettings; slack?: string; github?: GitHubSettings; service?: ServiceSettings }, more: Connector[] = []): Connectors {
   const all = [
     microsoftConnector(settings.microsoft),
+    googleConnector(settings.google),
     slackConnector(settings.slack),
     ...(settings.github ? [githubConnector(settings.github)] : []),
     ...(settings.service ? [serviceConnector(settings.service)] : []),

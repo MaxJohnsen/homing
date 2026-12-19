@@ -3,8 +3,9 @@ import type { Recipient, Sending, SendWords } from './proposals.ts';
 /**
  * What goes from your calendar once you send it: an invitation, a change or cancellation of a meeting
  * you organize, or your answer to one. The event as it will be, when in UTC, shown in your own time
- * zone, where, whether it has a Teams link, its organizer, everyone it reaches by address, the text
- * that goes with it, what a change changes, and your answer.
+ * zone, where, whether it has a Teams link, or from Google Calendar a Meet link, its organizer,
+ * everyone it reaches by address, the text that goes with it, what a change changes, your answer,
+ * and its calendar's own app.
  */
 export interface EventSendData extends Sending {
   what: 'invitation' | 'update' | 'cancellation' | 'answer';
@@ -18,6 +19,10 @@ export interface EventSendData extends Sending {
   zone: string | null;
   where: string | null;
   teams: boolean;
+  /** From a calendar that makes Meet links rather than Teams ones, whether it has one. */
+  meet?: boolean;
+  /** The calendar's own app, such as Google Calendar. None for Outlook's, as every event proposed before Homing kept it is. */
+  app?: string;
   organizer: Recipient | null;
   attendees: Recipient[];
   optional: Recipient[];
@@ -27,11 +32,11 @@ export interface EventSendData extends Sending {
   rooms: Recipient[];
   text: string;
   /** For a change: what it changes. */
-  changes: ('subject' | 'time' | 'where' | 'teams' | 'invited' | 'text')[];
+  changes: ('subject' | 'time' | 'where' | 'teams' | 'meet' | 'invited' | 'text')[];
   answer: 'accept' | 'tentative' | 'decline' | null;
 }
 
-/** How the card and the page word what goes from your calendar once you send it. Nothing of it is anywhere before. */
+/** How the card and the page word what goes from your calendar once you send it, in its own app's words. Nothing of it is anywhere before. */
 export const eventSends: SendWords<EventSendData> = {
   sorts: { invitation: 'an invitation', update: 'a change to a meeting', cancellation: 'a cancellation', answer: 'an answer' },
   left: () => 'Nothing in your calendar changed.',
@@ -42,7 +47,7 @@ export const eventSends: SendWords<EventSendData> = {
       cancellation: 'It’s gone from your calendar, and everyone invited was told.',
       answer: 'Your answer went to its organizer.',
     })[send.what],
-  notSent: 'Microsoft didn’t send it',
-  lookIn: () => 'your calendar in Outlook',
-  instead: (assistant) => `Ask ${assistant} again`,
+  notSent: (send) => (send.app ? `${send.app} didn’t send it` : 'Microsoft didn’t send it'),
+  lookIn: (send) => `your calendar in ${send.app ?? 'Outlook'}`,
+  instead: (_send, assistant) => `Ask ${assistant} again`,
 };

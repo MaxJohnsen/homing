@@ -65,7 +65,7 @@ import { accessibleSpaces, archiveSpace, listSpaces, newSpace, peopleNames, plac
 import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { catalog, entryOf } from './catalog.ts';
-import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShownEvent } from './calendar.ts';
+import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent } from './calendar.ts';
 import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, PlaceKind, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
 import { recipientLine } from './framing.ts';
 import { chat, goesTo, messageGoes, messageSince, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
@@ -445,7 +445,7 @@ const emailsRef = (most: number) => z.array(emailRef()).min(1).max(most).describ
 
 const mailMoveInput = z.strictObject({
   emails: emailsRef(50),
-  to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind. Never Drafts, Outbox or Junk Email; Homing makes no folders"),
+  to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind, which in Gmail is a label. Never Drafts, Outbox, Junk Email or Spam; Homing makes no folders"),
   thread: z.boolean().optional().describe(
     "True to take along the rest of each one's conversation that is in the same folder as it, since a list of mail gives a conversation by its newest email alone. " +
       'Its emails in other folders, such as what the user sent, stay where they are',
@@ -471,6 +471,7 @@ const eventFields = {
   where: text().max(255).optional(),
   text: text().max(20_000).optional(),
   teams: z.boolean().optional(),
+  meet: z.boolean().optional(),
   attendees: recipients().optional(),
   optional: recipients().optional(),
   showAs: z.enum(['free', 'tentative', 'busy', 'oof', 'workingElsewhere']).optional(),
@@ -485,6 +486,7 @@ const eventSaid: Record<keyof typeof eventFields, string> = {
   where: 'Where, as plain text',
   text: 'What it says to those invited, as plain text, which goes exactly as written',
   teams: 'True for a Teams link, false for none; work accounts only',
+  meet: 'True for a Meet link, false for none; Google calendars only',
   attendees: "Who's invited, each by email address alone, such as ben@beta.test",
   optional: "Who's invited as optional, each by email address alone",
   showAs: 'How the user shows meanwhile',
@@ -639,7 +641,8 @@ function searchInputOf(connectors: Connectors) {
   const names = [...new Set(kinds.flatMap((kind) => kind.parts))];
   const path = text().max(500);
   const where = (names.length ? z.union([z.enum(names as [string, ...string[]]), path]) : path) as z.ZodType<string>;
-  const parts = kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `).join('');
+  // Each once, as two systems' mailboxes have the same parts.
+  const parts = [...new Set(kinds.map((kind) => `a ${kind.place}'s ${either(kind.parts)}, `))].join('');
   const within = kinds[0] ? `, or ${kinds[0].parts[0]}/Offers for one in ${kinds[0].said[kinds[0].parts[0]]}` : '';
   return searchInput.extend({
     in: where
@@ -5006,7 +5009,7 @@ const htmlText =
 /**
  * Writes an email in the user's mailbox at once, as a draft, as the user: a new one from the mailbox
  * they name or their only one, or a reply or forward of an email by its reference. It's never sent
- * here. Left as a draft for them, it's theirs to send in Outlook. Otherwise sending it waits for
+ * here. Left as a draft for them, it's theirs to send in the mailbox's own app. Otherwise sending it waits for
  * them, as a proposal they approve on the card or the page, which shows exactly what goes.
  */
 async function composeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.send' | 'mail.reply' | 'mail.forward', input: unknown, card: boolean): Promise<CallToolResult> {
@@ -5068,11 +5071,13 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       draft.bcc.length ? `bcc ${draft.bcc.map(recipientLine).join(', ')}` : '',
     ].filter(Boolean).join(', ');
     const written = `Wrote it as a draft in the user's mailbox ${placeName(place)}, ${who || 'to nobody yet'}, subject ${quoted(draft.subject ?? '')}${quoting ? ', with the thread quoted below the text' : ''}${draft.attachments.length ? `, taking along ${listed(takesAlong(draft.attachments, quoted))}` : ''}.`;
+    // Where the user finds it: the mailbox's own app, as its draft says.
+    const app = draft.app ?? 'Outlook';
     if (asked.draft) {
       return {
         content: [{
           type: 'text',
-          text: `${written} It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent. It's theirs to finish and send in Outlook: Homing never sends this draft.`,
+          text: `${written} It's in their Drafts in ${app}${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent. It's theirs to finish and send in ${app}: Homing never sends this draft.`,
         }],
       };
     }
@@ -5080,7 +5085,7 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
     if (draft.hidden.length) {
       return refusedWith(
         `${written} But ${listed(draft.hidden)} on it ${draft.hidden.length === 1 ? 'has' : 'have'} characters that hide or turn text around, so it wouldn't go as the user sees it, and Homing won't send it. ` +
-          `It's in their Drafts in Outlook${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
+          `It's in their Drafts in ${app}${draft.link ? `, at ${draft.link}` : ''}. Nothing has been sent.`,
         'not allowed',
       );
     }
@@ -5099,6 +5104,8 @@ async function composeAction(broker: Broker, principal: AgentPrincipal, links: L
       quoting: quoting && { from: quoting.from, at: quoting.at?.toISOString() ?? null, subject: quoting.subject },
       attachments: draft.attachments,
       link: draft.link,
+      ...(draft.app && { app: draft.app }),
+      ...(draft.ids && { ids: draft.ids }),
     };
     const proposal = await withPrincipal(broker.sql, principal, (s) => proposeSend(s, { spaceId: place.space, placeId: place.place, mail }));
     const where = card
@@ -5488,6 +5495,34 @@ function organizationOnly(links: Links, place: Place, what: string) {
   }
 }
 
+/** A calendar's own app, where it isn't Outlook, and what it takes otherwise. */
+const calendarAppIn = (links: Links, place: Place) => kindOf(links.connectors.get(place.connector), place.kind)?.calendarApp;
+
+/** What Homing says the user shows as while an event is on, when their calendar can't show it. */
+const showsSaid: Record<string, string> = { tentative: 'tentative', oof: 'out of office', workingElsewhere: 'working elsewhere', busy: 'busy', free: 'free' };
+
+/**
+ * Refuses, before anything is asked of the calendar's system, what its own app doesn't take: the
+ * other app's online meeting link, saying which to use, how its owner shows while an event is on, of
+ * those it can't show, and a message with a cancellation it sends without one. Outlook takes Teams
+ * links, and everything else Homing names.
+ */
+function calendarTakes(links: Links, place: Place, action: string, fields: { teams?: boolean; meet?: boolean; showAs?: string; text?: string }) {
+  const app = calendarAppIn(links, place);
+  if (!app) {
+    if (fields.meet !== undefined) throw new Refused('Outlook adds a Teams link, not a Meet link: give teams instead of meet. Nothing changed.', 'bad input');
+    return;
+  }
+  if (fields.teams !== undefined) throw new Refused(`${app.name} adds a Meet link, not a Teams link: give meet instead of teams. Nothing changed.`, 'bad input');
+  if (fields.showAs !== undefined && !app.shows.includes(fields.showAs as ShowAs)) {
+    const can = app.shows.map((one) => showsSaid[one]);
+    throw new Refused(`${app.name} can't show the user as ${showsSaid[fields.showAs]} for an event Homing makes or changes, only as ${can.join(' or ')}. Nothing changed.`, 'bad input');
+  }
+  if (action === 'calendar.cancel' && !app.cancellationText && fields.text?.trim()) {
+    throw new Refused(`${app.name} sends no message with a cancellation, so Homing doesn't take one: cancel it without text, and write to those invited by email if they should know why. Nothing changed.`, 'bad input');
+  }
+}
+
 /** Busy times as an assistant reads them, at most so many for each person. */
 const busyShown = 100;
 const busySaid = { busy: 'busy', tentative: 'tentative', away: 'away', elsewhere: 'working elsewhere' } as const;
@@ -5617,7 +5652,9 @@ async function eventAction(
     let before: CalendarEvent | null = null;
     if (action === 'calendar.create') {
       place = await calendarToAct(broker, principal, links, 'create', (asked as z.infer<typeof calendarCreateInput>).calendar);
+      calendarTakes(links, place, action, fields);
       if (fields.teams) organizationOnly(links, place, 'Teams links');
+      const app = calendarAppIn(links, place);
       held = {
         what: 'invitation',
         from: place.address,
@@ -5634,27 +5671,30 @@ async function eventAction(
         iana: timing!.zone ?? null,
         where: fields.where ?? null,
         teams: fields.teams === true,
+        ...(app && { meet: fields.meet === true, app: app.name }),
         organizer: { name: null, address: place.address },
         attendees: byAddress(attendees ?? []),
         optional: byAddress(optional ?? []),
         rooms: [],
         removed: [],
         text: said,
-        change: { subject: fields.subject, ...timing, where: fields.where, text: fields.text === undefined ? undefined : said, teams: fields.teams, attendees, optional, showAs: fields.showAs },
+        change: { subject: fields.subject, ...timing, where: fields.where, text: fields.text === undefined ? undefined : said, teams: fields.teams, meet: fields.meet, attendees, optional, showAs: fields.showAs },
         answer: null,
         link: null,
       };
     } else {
       const item = await placeOfItem(broker, principal, (asked as { event: string }).event, 'calendar', calendar);
       place = item.place;
+      calendarTakes(links, place, action, fields);
       if (fields.teams) organizationOnly(links, place, 'Teams links');
+      const app = calendarAppIn(links, place);
       const found = await actIn<string, { event: ShownEvent; shown: string } | undefined>(broker, principal, place, 'event', item.id, 'read');
       if ('problem' in found) return refusedWith(actingProblem(links, place, found.problem, found.retryAfter), problemRefusal(found.problem));
       if (!found.done) return refusedWith(actingProblem(links, place, 'not there'), problemRefusal('not there'));
       const { event, shown } = found.done;
       if (event.shown !== 'whole') {
         return refusedWith(
-          `That event is ${event.shown === 'private' ? 'private' : "organized by or with someone on the never-read list of the user's mailbox"}, so Homing doesn't change, cancel or answer it. The user can, in Outlook. Nothing changed.`,
+          `That event is ${event.shown === 'private' ? 'private' : "organized by or with someone on the never-read list of the user's mailbox"}, so Homing doesn't change, cancel or answer it. The user can, in ${app?.name ?? 'Outlook'}. Nothing changed.`,
           event.shown === 'private' ? 'not allowed' : 'never read',
         );
       }
@@ -5681,6 +5721,7 @@ async function eventAction(
         iana: event.iana ?? null,
         where: event.where,
         teams: Boolean(event.join?.teams),
+        ...(app && { meet: Boolean(event.join?.meet), app: app.name }),
         organizer: event.organizer,
         attendees: invited('required'),
         optional: invited('optional'),
@@ -5699,6 +5740,7 @@ async function eventAction(
             where: fields.where,
             text: fields.text === undefined ? undefined : said,
             teams: fields.teams,
+            meet: fields.meet,
             // Everyone invited is one list: the part left out stays as it is, and so do the rooms.
             ...((attendees || optional) && {
               attendees: attendees ?? common.attendees.map((one) => one.address ?? ''),
@@ -5708,7 +5750,9 @@ async function eventAction(
             showAs: fields.showAs,
           }).filter(([, value]) => value !== undefined),
         );
-        if (Object.keys(change).length === 0) return refusedWith('Say what to change: any of subject, start and end or day, timeZone, where, text, teams, attendees, optional and showAs. Nothing changed.', 'bad input');
+        if (Object.keys(change).length === 0) {
+          return refusedWith(`Say what to change: any of subject, start and end or day, timeZone, where, text, ${app ? 'meet' : 'teams'}, attendees, optional and showAs. Nothing changed.`, 'bad input');
+        }
         const stays = new Set([...(change.attendees ?? []), ...(change.optional ?? [])].map((address) => address.toLowerCase()));
         // Someone invited before keeps the name the event gave them.
         const named = (addresses: string[]) => addresses.map((address) => [...common.attendees, ...common.optional].find((one) => one.address?.toLowerCase() === address.toLowerCase()) ?? { name: null, address });
@@ -5720,6 +5764,7 @@ async function eventAction(
           ...(timing && { start: timing.start!, end: timing.end!, allDay: timing.allDay === true, days: daysAsked(fields), zone: timing.zone ?? common.zone, iana: timing.zone ?? common.iana }),
           where: change.where ?? common.where,
           teams: change.teams ?? common.teams,
+          ...(app && { meet: change.meet ?? common.meet }),
           attendees: change.attendees ? named(change.attendees) : common.attendees,
           optional: change.optional ? named(change.optional) : common.optional,
           // Whoever the change leaves out, required or optional, is told it's cancelled for them.
@@ -5771,10 +5816,12 @@ async function ownChange(broker: Broker, principal: AgentPrincipal, links: Links
   // By its reference, unless the system gave it an id that names nothing.
   const reference = acted.done.id === null ? '' : ` It's ${referenceTo(place, acted.done.id)}.`;
   const event = `${quoted(held.subject ?? '')}, ${whenOf(timesOf(held))}`;
+  // What the calendar's own app does with what's deleted there.
+  const kept = calendarAppIn(links, place)?.deleted ?? 'Outlook keeps it in Deleted Items';
   const done =
     held.what === 'invitation' ? `Made ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody.${reference}`
     : held.what === 'update' ? `Changed ${event} at once in the user's calendar ${placeName(place)}. Nobody's invited, so it went to nobody.${reference}`
-    : held.what === 'cancellation' ? `Deleted ${event} at once from the user's calendar ${placeName(place)}; Outlook keeps it in Deleted Items. Nobody was invited, so nobody was told.`
+    : held.what === 'cancellation' ? `Deleted ${event} at once from the user's calendar ${placeName(place)}; ${kept}. Nobody was invited, so nobody was told.`
     : `Answered at once, ${answerSaid[held.answer ?? 'accept']} ${event}: its organizer, ${held.organizer ? recipientLine(held.organizer) : 'in the user\'s organization'}, was told.${reference}`;
   return { content: [{ type: 'text', text: `${done} Recorded for the user with you as the assistant.` }] };
 }
@@ -6425,7 +6472,7 @@ function eventLine(event: ShownEvent): string {
     `${at}: ${quoted(event.subject ?? '', 200)}` +
     (event.where ? `, at ${quoted(event.where, 100)}` : '') +
     `, organized by ${party(organizer)}, ${invited ? `${invited} invited` : 'nobody invited'}, ${ownAnswer[event.answer]}` +
-    (event.join ? `, with ${event.join.teams ? 'a Teams link' : 'an online meeting link'}` : '') +
+    (event.join ? `, with ${event.join.teams ? 'a Teams link' : event.join.meet ? 'a Meet link' : 'an online meeting link'}` : '') +
     `, id ${event.id}`
   );
 }
@@ -6568,7 +6615,7 @@ function describeListing(
   const box = `the user's mailbox ${placeName(place)}`;
   const at = (moment: Date) => when(moment, 'second');
   if (listing.outcome === 'problem') {
-    const wait = listing.retryAfter ? ` Microsoft asked Homing to wait ${listing.retryAfter} ${listing.retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
+    const wait = waitSaid(links, place, listing.retryAfter);
     const still = listing.reached ? ` Nothing moved: reading ${box} has reached ${at(listing.reached)}.` : ' Nothing changed.';
     return `${capitalize(problemText(links.connectors, place, listing.problem, 'listing', links.connection(place.connection)))}${wait}${still}`;
   }

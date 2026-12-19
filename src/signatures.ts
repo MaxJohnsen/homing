@@ -1,6 +1,7 @@
 // A signature for each of the person's mailboxes, kept in Homing (spec §6),
-// since Microsoft gives no way to Outlook's own. Homing suggests the one the
-// person's sent emails share, formatting and images included, the person
+// since Microsoft gives no way to Outlook's own, and Gmail adds none to mail
+// written through its API. Homing suggests the one the person's sent emails
+// share, or Gmail's own, formatting and images included, the person
 // saves it, or writes their own as text, in the app, and Homing adds it below
 // the text it writes in that mailbox. Only the person reads or sets it, never
 // their assistant: row-level security shows it and its images only to the
@@ -103,9 +104,10 @@ export async function setSignature(s: Session, placeId: string, saved: Signature
 
 /**
  * A signature to suggest for one of the person's mailboxes, the one their newest sent emails share,
- * read as the person when they ask for it, never kept, or why there's none: they share none, what
- * they share is too long for a signature, Homing can't read the mailbox now, or the account needs
- * signing in again. Undefined when there's no such mailbox of theirs.
+ * or the one the mailbox's own app keeps, such as Gmail's, read as the person when they ask for it,
+ * never kept, or why there's none: they share none, or none is saved there, what was found is too
+ * long for a signature, Homing can't read the mailbox now, or the account needs signing in again.
+ * Undefined when there's no such mailbox of theirs.
  */
 export async function suggestSignature(broker: Broker, person: string, placeId: string): Promise<SignatureSuggested | { none: NoSignature } | undefined> {
   const place = await withPrincipal(broker.sql, { person }, (s) => placeOf(s, placeId));
