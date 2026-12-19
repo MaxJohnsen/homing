@@ -237,11 +237,11 @@ export interface SendWords<Send extends SendData> {
   /** Once it went: where it is now, and who got it. */
   went(send: Send): string;
   /** Why it wasn't sent, when the system didn't say. */
-  notSent: string;
+  notSent(send: Send): string;
   /** Where to look when Homing can't tell whether it went, for what it holds. */
   lookIn(send: Send): string;
   /** What to do instead when Homing can't send it as you saw it. */
-  instead(assistant: string): string;
+  instead(send: Send, assistant: string): string;
 }
 
 /** How the card and the page word what waits to be sent, by what it is. */
@@ -606,7 +606,7 @@ export function outcomeOf(proposal: ProposalData): { kind: 'approved' | 'rejecte
       // One that holds no kind the app knows ended all the same, though the app can't say how.
       if (!send || !words) return { kind: 'gone', heading: 'Approved', detail: 'Homing can’t show how sending it ended.' };
       if (send.outcome === 'sent') return { kind: 'sent', heading: 'Sent', detail: words.went(send) };
-      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? words.notSent)}.${left}` };
+      if (send.outcome === 'refused') return { kind: 'rejected', heading: 'Not sent', detail: `${capitalize(send.problem ?? words.notSent(send))}.${left}` };
       if (send.outcome === 'unknown') return { kind: 'gone', heading: 'Homing can’t tell whether it was sent', detail: `Look in ${words.lookIn(send)}. Homing won’t send it again.` };
       return { kind: 'sent', heading: 'Sending', detail: `Homing is sending it from ${send.from}.` };
     }

@@ -445,7 +445,7 @@ const emailsRef = (most: number) => z.array(emailRef()).min(1).max(most).describ
 
 const mailMoveInput = z.strictObject({
   emails: emailsRef(50),
-  to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind. Never Drafts, Outbox or Junk Email; Homing makes no folders"),
+  to: text().max(500).describe("archive, inbox, deleted, or a folder of the user's own by its path, such as Clients/Northwind, which in Gmail is a label. Never Drafts, Outbox, Junk Email or Spam; Homing makes no folders"),
   thread: z.boolean().optional().describe(
     "True to take along the rest of each one's conversation that is in the same folder as it, since a list of mail gives a conversation by its newest email alone. " +
       'Its emails in other folders, such as what the user sent, stay where they are',

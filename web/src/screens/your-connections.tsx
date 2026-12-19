@@ -39,7 +39,8 @@ export function YourConnections({ data, listing, notice, signInAgain, search: in
   const [space, setSpace] = useState(initial?.space ?? '');
   const [kind, setKind] = useState(initial?.kind ?? '');
   const { connections } = data;
-  const shown = notice && notices('Microsoft')[notice];
+  // Only a sign-in Homing couldn't match to one of yours lands here, so it can't name the service.
+  const shown = notice === 'expired' ? notices('')[notice] : undefined;
   if (connections.length === 0) {
     const starts = (listing?.starts ?? []).map((id) => listing?.entries.find((entry) => entry.id === id)).filter((entry) => entry !== undefined).slice(0, startsShown);
     return (

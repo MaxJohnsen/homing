@@ -437,12 +437,13 @@ describe('the signature Homing suggests', () => {
     await close(w);
   });
 
-  test('says when Gmail has none for her, or one longer than a signature keeps, or Google didn’t answer', async () => {
+  test('says when Gmail has none saved for her, or one longer than a signature keeps, or Google didn’t answer', async () => {
     const w = await world({ act: false });
     const { ana, account, place } = w;
-    assert.equal(await whyNone(ana, place), 'none shared');
+    // Gmail keeps her signature itself, so none is none saved there, never that her sent emails share none.
+    assert.equal(await whyNone(ana, place), 'none saved');
     google.sendAs(account, { signature: '<div dir="ltr"><br></div>' });
-    assert.equal(await whyNone(ana, place), 'none shared');
+    assert.equal(await whyNone(ana, place), 'none saved');
     google.sendAs(account, { signature: `<div>Ana Berg</div><div>${'This e-mail is confidential and may be privileged. '.repeat(25)}</div>` });
     assert.equal(await whyNone(ana, place), 'too long');
     google.outage(account, 503, undefined, { only: /settings\/sendAs$/ });

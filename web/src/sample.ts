@@ -1064,6 +1064,27 @@ export const laidOutSendProposal: ProposalData = {
 export const changedSendProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'kept' } };
 export const sentFromOutlookProposal: ProposalData = { ...sendProposal, state: 'taken over', send: { ...sampleEmail, draft: 'sent' } };
 export const sentProposal: ProposalData = { ...sendProposal, state: 'approved', send: { ...sampleEmail, outcome: 'sent', endedAt: '2026-12-07T14:02:00+01:00' } };
+
+// Claude wrote Ana a reply to the kitchen fitter from her personal Gmail, where everyone else is outside; and how it ends in Gmail's
+// words: changed there, which made it hers, gone from Drafts there, sent or deleted, and not sent, which deletes its draft for good.
+const sampleGmail: EmailSendData = {
+  ...sampleEmail,
+  kind: 'reply',
+  from: 'ana.berg@gmail.com',
+  personal: true,
+  to: [{ name: 'Ola Nordmann', address: 'ola@kjokkenhuset.no', outside: true }],
+  cc: [],
+  subject: 'Re: Quote for the kitchen',
+  text: 'Hi Ola,\n\nThanks, the quote looks good. Can you start on January 11?\n\nBest,\nAna',
+  quoting: { from: { name: 'Ola Nordmann', address: 'ola@kjokkenhuset.no' }, at: '2026-12-02T08:30:00Z', subject: 'Quote for the kitchen' },
+  link: 'https://mail.google.com/mail/?authuser=ana.berg@gmail.com#drafts',
+  app: 'Gmail',
+  shown: 'r-5367958493047234561',
+};
+export const gmailSendProposal: ProposalData = { ...sendProposal, id: 'send-gmail', spaceId: 'kitchen', space: 'Kitchen renovation', within: 'your personal space', send: sampleGmail };
+export const changedGmailProposal: ProposalData = { ...gmailSendProposal, state: 'taken over', send: { ...sampleGmail, draft: 'kept' } };
+export const goneGmailProposal: ProposalData = { ...gmailSendProposal, state: 'taken over', send: { ...sampleGmail, draft: 'gone' } };
+export const declinedGmailProposal: ProposalData = { ...gmailSendProposal, state: 'rejected', send: { ...sampleGmail, draft: 'discarded' } };
 // Claude wrote a reply to Cara's message in acme-launch for Ana to send in Slack; one in the channel itself; and how sending each ended.
 const sampleSlackSend: MessageSendData = {
   what: 'message',
@@ -1231,6 +1252,20 @@ const calendarDone: DoneData[] = [
   { operation: 'calendar.create', agent: 'Claude', at: '2026-12-07T14:40:00+01:00', link: 'https://outlook.office365.com/calendar/item/sample' },
 ];
 
+// What Homing did with Ana's personal Gmail and its calendar lately: a draft not sent is deleted, so it opens nowhere.
+const inGmail = 'https://mail.google.com/mail/?authuser=ana.berg@gmail.com#all/18c4f2a9b7e3d150';
+const gmailDone: DoneData[] = [
+  { operation: 'discard', agent: 'Claude', at: '2026-12-09T18:20:00+01:00', link: null },
+  { operation: 'send', agent: 'Claude', at: '2026-12-09T18:02:00+01:00', link: inGmail },
+  { operation: 'mail.reply', agent: 'Claude', at: '2026-12-09T17:58:00+01:00', link: 'https://mail.google.com/mail/?authuser=ana.berg@gmail.com#drafts' },
+  { operation: 'mail.mark', agent: 'Claude', at: '2026-12-09T17:51:00+01:00', link: inGmail },
+  { operation: 'mail.move', agent: 'Claude', at: '2026-12-09T17:50:00+01:00', link: inGmail },
+];
+const googleCalendarDone: DoneData[] = [
+  { operation: 'send', agent: 'Claude', at: '2026-12-09T19:10:00+01:00', link: 'https://www.google.com/calendar/event?eid=sample' },
+  { operation: 'calendar.create', agent: 'Claude', at: '2026-12-09T18:40:00+01:00', link: 'https://www.google.com/calendar/event?eid=sample' },
+];
+
 // Claude proposed a Teams meeting with Ben, outside Acme, and Cara, for Ana to send from her calendar.
 const sampleInvitation: EventSendData = {
   what: 'invitation',
@@ -1302,6 +1337,32 @@ export const cancelProposal: ProposalData = {
   ...invitationProposal,
   id: 'send-5',
   send: { ...sampleInvitation, what: 'cancellation', text: 'We’ll plan it by email instead.', link: 'https://outlook.office365.com/calendar/item/sample' },
+};
+
+// Claude proposed a Meet call with the kitchen fitter from Ana's personal Google Calendar, which makes Meet links for personal
+// accounts too; and moving it, which takes its Meet link away.
+const sampleMeetInvitation: EventSendData = {
+  ...sampleInvitation,
+  from: 'ana.berg@gmail.com',
+  personal: true,
+  subject: 'Kitchen: going through the drawings',
+  start: '2027-01-08T15:00:00Z',
+  end: '2027-01-08T15:30:00Z',
+  where: null,
+  teams: false,
+  meet: true,
+  app: 'Google Calendar',
+  organizer: { name: null, address: 'ana.berg@gmail.com', outside: false },
+  attendees: [{ name: null, address: 'ola@kjokkenhuset.no', outside: true }],
+  optional: [],
+  text: 'Hi Ola,\n\nLet’s go through the drawings before you start.\n\nAna',
+  shown: 'homing7c1e4b2a9d3f',
+};
+export const meetInvitationProposal: ProposalData = { ...gmailSendProposal, id: 'send-meet', send: sampleMeetInvitation };
+export const meetUpdateProposal: ProposalData = {
+  ...meetInvitationProposal,
+  id: 'send-meet-update',
+  send: { ...sampleMeetInvitation, what: 'update', start: '2027-01-08T16:00:00Z', end: '2027-01-08T16:30:00Z', meet: false, where: 'Kjøkkenhuset, Storgata 12', text: '', changes: ['time', 'where', 'meet'], link: 'https://www.google.com/calendar/event?eid=sample' },
 };
 
 /** A tool as a sample lists it: asking you first, following the choice, unless more says otherwise. */
@@ -1433,6 +1494,10 @@ const spaceOf = (id: string) => {
 const connectors: Record<string, Pick<ConnectionData, 'service' | 'vendor' | 'can' | 'acting' | 'actingSaid'>> = {
   microsoft: {
     service: 'Microsoft 365', vendor: 'Microsoft', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
+    actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
+  },
+  google: {
+    service: 'Google', vendor: 'Google', can: ['read mail', 'organize mail and write drafts', 'send mail and invitations you approve', 'read and change your calendar'], acting: true,
     actingSaid: 'Homing may then search and read your calendar, organize your mail and write drafts, and send mail and invitations only after you approve each one.',
   },
   slack: { service: 'Slack', vendor: 'Slack', can: ['read messages', 'search messages'], acting: false, actingSaid: 'Homing may then send messages as you, only after you approve each one.' },
@@ -1595,6 +1660,25 @@ export const sampleMailboxNeedsYouPage: ConnectionPageData = { ...sampleMailboxP
 // Connected, and used in no space yet.
 export const sampleUnusedPage: ConnectionPageData = { ...sampleMailboxPage, spaces: [], parts: [] };
 
+// Ana's personal Gmail, which Homing acts for, used with its calendar in her personal space and on its own in Berg family.
+export const sampleGmailPage: ConnectionPageData = page(
+  { ...yours('google', 'ana.berg@gmail.com', ['personal', 'family'], {}, '2026-12-09T16:30:00+01:00') },
+  [usedFor('personal', ['mailbox', 'calendar']), usedFor('family', ['mailbox'])],
+  [
+    {
+      kind: 'mailbox', via: 'mailbox-personal', allowed: true,
+      reading: { began: '2024-01-01T00:00:00Z', reached: '2024-05-20T18:12:44Z' },
+      neverRead: [{ folder: 'Spam' }, { folder: 'Trash' }, { folder: 'Drafts' }, { folder: 'Health', by: null, at: '2026-12-10T08:15:00Z' }],
+      done: gmailDone,
+      signature: null,
+    },
+    { kind: 'calendar', via: 'calendar-personal', allowed: true, reading: null, neverRead: null, done: googleCalendarDone },
+  ],
+);
+
+// After Google stopped letting Homing in.
+export const sampleGmailNeedsYouPage: ConnectionPageData = { ...sampleGmailPage, status: 'needs attention', needs: 'sign in' };
+
 /** Conversations sorted as Homing's server sorts them: by name, case and accents aside. */
 const byName = <T extends { name: string }>(conversations: T[]) => conversations.toSorted((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
 
@@ -1675,8 +1759,8 @@ export const sampleGitHubPage: ConnectionPageData = page(
 
 // Homing's list as the catalog shows it, with Ana's connections under each: two mailboxes, her
 // Slack, two Linears, her Notion, Tripletex, Stripe, Figma and GitHub, and a wiki by its address.
-const vendors: Record<string, string> = { microsoft: 'Microsoft', slack: 'Slack', github: 'GitHub' };
-const actingConnectors = ['microsoft'];
+const vendors: Record<string, string> = { microsoft: 'Microsoft', google: 'Google', slack: 'Slack', github: 'GitHub' };
+const actingConnectors = ['microsoft', 'google'];
 const catalogEntry = (entry: ListedFile & { does?: string; note?: string; regions?: { id: string; name: string; mcp: string; signIn: string }[]; signIn?: string }): CatalogEntry => ({
   id: entry.id,
   name: entry.name,
@@ -1723,12 +1807,12 @@ export const sampleCatalogInAcme: CatalogData = {
   others: [yoursIn('service', 'mcp.wiki.acme.no/mcp', 'Acme’s wiki', false)],
 };
 
-// On a Homing not set up for Microsoft 365 or GitHub, as whoever looks after it sees it. Slack needs nothing set up.
+// On a Homing not set up for Microsoft 365, Google or GitHub, as whoever looks after it sees it. Slack needs nothing set up.
 export const sampleCatalogNothingNative: CatalogData = {
   ...sampleCatalog,
   entries: sampleCatalog.entries.filter((entry) => ['service', 'slack'].includes(entry.connector)).map((entry) => ({ ...entry, yours: [], ...(entry.byPerson && { byPerson: { ...entry.byPerson, registrations: [] } }) })),
-  starts: sampleCatalog.starts.filter((id) => !['microsoft-365', 'github'].includes(id)),
-  notSetUp: ['Microsoft 365', 'GitHub'],
+  starts: sampleCatalog.starts.filter((id) => !['microsoft-365', 'google', 'github'].includes(id)),
+  notSetUp: ['Microsoft 365', 'Google', 'GitHub'],
 };
 
 /** A service in the catalog, by its id. */
@@ -1752,7 +1836,7 @@ const usedHere = (connection: YourConnectionsData['connections'][number], space:
   };
 };
 const kindsOf = (connection: YourConnectionsData['connections'][number]) =>
-  connection.provider === 'microsoft' ? ['mailbox', 'calendar'] : connection.provider === 'slack' ? ['chat'] : connection.provider === 'github' ? ['repository'] : ['service'];
+  connection.provider === 'microsoft' || connection.provider === 'google' ? ['mailbox', 'calendar'] : connection.provider === 'slack' ? ['chat'] : connection.provider === 'github' ? ['repository'] : ['service'];
 const repositories = ['acme/handbook', 'acme/infrastructure', 'acme/website', 'acme/design-system', 'acme/terraform'];
 
 // Ana's mailbox, Acme's Slack and Acme's Linear, in Acme.

@@ -1842,16 +1842,16 @@ async function markMail(box: Mailbox, { email, ...marks }: { email: string } & M
 
 /**
  * The signature Gmail has for the account's default address to send as, which its own app adds to
- * new mail, as a suggestion, or why there's none: it has none, or it's longer than a signature may
+ * new mail, as a suggestion, or why there's none: none is saved, or it's longer than a signature may
  * be. Kept only as far as a signature keeps it (signature-html.ts): images it shows from the web over
  * https stay, and any other, such as one by a content id, which nothing here carries, is left out and
  * counted. Without a default, the account's own address's.
  */
-async function ownSignature(box: Mailbox): Promise<SignatureSuggested | 'none shared' | 'too long'> {
+async function ownSignature(box: Mailbox): Promise<SignatureSuggested | 'none saved' | 'too long'> {
   const aliases = await aliasesOf(box);
   const chosen = aliases.find((one) => one.isDefault) ?? aliases.find((one) => one.isPrimary);
   const found = chosen?.signature != null ? signatureOfHtml(chosen.signature, () => null) : undefined;
-  if (!found?.text) return 'none shared';
+  if (!found?.text) return 'none saved';
   if (found.text.length > signatureLength || found.html.length > signatureHtmlLength) return 'too long';
   return { text: found.text, html: found.html, images: [], left: { large: 0, many: 0, missing: found.dropped } };
 }

@@ -74,6 +74,10 @@ test('every service in the catalog has a kind, a line and an address Homing take
   }
 });
 
+test('someone with nothing connected is offered the two mailboxes and calendars first, Microsoft 365, then Google', () => {
+  assert.deepEqual(catalog.starts.slice(0, 2), ['microsoft-365', 'google']);
+});
+
 test('a service resolves to Homing’s own connector only on a Homing set up for it, to its MCP server otherwise, and isn’t listed when it has neither', () => {
   // Set up for them, Microsoft 365, Google and GitHub are each reached by Homing's own connector, as Slack is; Linear by its server, and Intercom by its region's.
   assert.deepEqual(['microsoft-365', 'google', 'slack', 'github'].map((id) => reached(entry(id))), [['microsoft', []], ['google', []], ['slack', []], ['github', []]]);

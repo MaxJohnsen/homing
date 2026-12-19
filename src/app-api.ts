@@ -1217,7 +1217,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
       }
 
       case 'signature': {
-        // A signature to suggest for the person's own mailbox, the one their newest sent emails share, read now, as they ask, and never kept.
+        // A signature to suggest for the person's own mailbox, the one their newest sent emails share, or the one its own app keeps, read now, as they ask, and never kept.
         const suggestion = await suggestSignature(app, person, route.id);
         if (suggestion === undefined) return answer(res, 404, { message: 'There’s nothing of yours to change here.' });
         // Or why there's none, for the field to say.

@@ -128,7 +128,7 @@ export function Confirm({ proposal, decide, withdraw, message: initialMessage, a
                   : `Only you can approve this, and ${assistant} can’t do it for you. Approving makes every change at once, and none if one can’t be made then. To change something, ask ${assistant} to revise it.`
                 : action === 'send'
                 ? proposal.send?.problem
-                  ? `Homing sends only what you saw, so it can’t send this. ${sendWordsOf(proposal.send).instead(assistant)} if you still want it to go.`
+                  ? `Homing sends only what you saw, so it can’t send this. ${sendWordsOf(proposal.send).instead(proposal.send, assistant)} if you still want it to go.`
                   : `Only you can send it, and ${assistant} can’t do it for you. It goes once, exactly as shown.`
                 : action === 'run'
                 ? declineOnly

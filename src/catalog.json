@@ -60,6 +60,7 @@
   ],
   "starts": [
     "microsoft-365",
+    "google",
     "slack",
     "github",
     "linear",
@@ -83,7 +84,7 @@
       "id": "google",
       "name": "Google",
       "kind": "mail",
-      "what": "Your Gmail, work or personal",
+      "what": "Your Gmail and calendar",
       "native": "google",
       "docs": null,
       "mark": "google"

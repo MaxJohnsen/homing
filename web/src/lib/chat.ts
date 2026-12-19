@@ -69,9 +69,9 @@ export const messageSends: SendWords<MessageSendData> = {
     detail: send.draft === 'sent' ? 'You wrote there yourself, so Homing won’t send it.' : 'The message it answers was changed or deleted, so Homing won’t send it.',
   }),
   went: (send) => `Sent ${sentTo(send)}.`,
-  notSent: 'it wasn’t posted',
+  notSent: () => 'it wasn’t posted',
   lookIn: (send) => `${send.where.sort === 'channel' ? (send.where.name ?? 'the channel') : `your ${send.where.sort} with ${inList(send.where.people.map(personOf))}`} in ${send.app}`,
-  instead: (assistant) => `Ask ${assistant} again`,
+  instead: (_send, assistant) => `Ask ${assistant} again`,
 };
 
 /** When a message that waits expires, in your own time zone: "today at 2:10 PM", "tomorrow at 2:10 PM" or "on Dec 4 at 2:10 PM". */

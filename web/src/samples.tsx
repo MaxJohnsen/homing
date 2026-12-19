@@ -6,7 +6,7 @@ import type { ProposalData } from '@/lib/proposals';
 import type { RuleActions } from '@/lib/guidance';
 import type { Route } from '@/lib/router';
 import type { SpaceData } from '@/lib/spaces';
-import { laidOutSendProposal, nestedRunProposal, messageProposal, replacedMessageProposal, sampleTextRefused, sinceMessageProposal, answeredMessageProposal, changedMessageProposal, expiredMessageProposal, channelMessageProposal, sentMessageProposal, refusedMessageProposal, unclearMessageProposal, samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, tripletexReading, tripletexNothing, tripletexEverything, tripletexLaterOn, tripletexChanged, tripletexAdded, tripletexBeforeChoosing, unmarkedServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleOfferedSlackPage, sampleNoAppSlackPage, sampleServicePage, sampleNewServicePage, sampleTripletexPage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse, sampleConversations, manyConversations, directMessageProposal } from '@/sample';
+import { gmailSendProposal, changedGmailProposal, goneGmailProposal, declinedGmailProposal, meetInvitationProposal, meetUpdateProposal, sampleGmailPage, sampleGmailNeedsYouPage, laidOutSendProposal, nestedRunProposal, messageProposal, replacedMessageProposal, sampleTextRefused, sinceMessageProposal, answeredMessageProposal, changedMessageProposal, expiredMessageProposal, channelMessageProposal, sentMessageProposal, refusedMessageProposal, unclearMessageProposal, samplePlainSignature, sampleSignature, sampleWebSignature, cancelProposal, changedRunProposal, declinedRunProposal, ranProposal, readsRunProposal, runProposal, changedSendProposal, sentFromOutlookProposal, declineProposal, forwardProposal, invitationProposal, passedInvitationProposal, sendProposal, sentInvitationProposal, sentProposal, updateProposal, sampleRepositories, sampleServiceTools, tripletexReading, tripletexNothing, tripletexEverything, tripletexLaterOn, tripletexChanged, tripletexAdded, tripletexBeforeChoosing, unmarkedServiceTools, manyRepositories, sampleListing, sampleCatalog, sampleCatalogInAcme, sampleCatalogNothingNative, listedEntry, sampleWhereLinear, sampleWhereMailbox, sampleSpaceConnections, manySpaceConnections, personalSpaceConnections, sampleYours, sampleYoursNeedingYou, manyYours, sampleMailboxPage, sampleReadingPage, sampleActingLostPage, sampleMailboxNeedsYouPage, sampleUnusedPage, sampleSlackPage, sampleOfferedSlackPage, sampleNoAppSlackPage, sampleServicePage, sampleNewServicePage, sampleTripletexPage, sampleByAddressPage, sampleGitHubPage, sampleOwnApps, sampleModelKeptOff, sampleModelOff, sampleModelOffAbove, sampleModelSpending, sampleModelUse, sampleConversations, manyConversations, directMessageProposal } from '@/sample';
 import { sampleChanges, sampleDeletion, sampleDeletionRefused, sampleChangesWithArchived, sampleOverview, sampleGathered, sampleSearch, sampleJoined, samplePage, samplePages, sampleSource, sampleSources, sampleDocument, samplePassage, sampleMessage, sampleFile, changeProposal, longProposal, requestProposal, includeProposal, includeSkillProposal, excludeProposal, closedIncludeProposal, closedExcludeProposal, sampleHiddenSkills, sampleWaitingSkills, sampleIncludes, sampleIncludable, sampleRequests, manySpaces, sampleAdmin, manyWaiting, personalProposal, proposal, removeProposal, sampleAccount, sampleRules, sampleSkill, sampleSkills, sampleSpace, sampleSpaces, sampleWaiting, suggestedSpace, memberProposal, publishProposal, sampleTasks, taskProposal, archiveProposal, convertProposal, pageArchiveProposal, planProposal, newSpacePlanProposal, blockedPlanProposal, moveProposal, changedMoveProposal } from '@/sample';
 import { Account } from '@/screens/account';
 import { Admin, type MakeInvite } from '@/screens/admin';
@@ -135,6 +135,11 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/mailbox/signature/saved': { label: 'A mailbox with its signature saved, logo and all', render: () => <SampleConnection data={withSignature(sampleSignature)} /> },
   '/connections/mailbox/signature/text': { label: 'A mailbox with a signature written as text', render: () => <SampleConnection data={withSignature(samplePlainSignature)} /> },
   '/connections/mailbox/signature/none': { label: 'A mailbox whose sent emails share no signature to suggest', render: () => <SampleConnection data={withSignature(null)} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none shared' as const }) } }} /> },
+  '/connections/gmail': { label: 'A Gmail mailbox and its Google Calendar, which Homing acts for', render: () => <SampleConnection data={sampleGmailPage} /> },
+  '/connections/gmail/calendar': { label: 'A Gmail mailbox’s Google Calendar', render: () => <SampleConnection data={sampleGmailPage} part="calendar" /> },
+  '/connections/gmail/needs-you': { label: 'A Gmail mailbox Google stopped letting Homing into', render: () => <SampleConnection data={sampleGmailNeedsYouPage} needs={1} /> },
+  '/connections/gmail/not-allowed': { label: 'A Gmail mailbox Homing only reads, back from Google not letting Homing act', render: () => <SampleConnection data={gmailReading} notice="not-allowed" /> },
+  '/connections/gmail/signature/none': { label: 'A Gmail mailbox with no signature saved in Gmail to suggest', render: () => <SampleConnection data={sampleGmailPage} actions={{ ...sampleConnectionPageActions(), parts: { ...sampleConnectionActions, suggestSignature: async () => ({ none: 'none saved' as const }) } }} /> },
   '/connections/slack': { label: 'Your Slack, with two conversations never read, signed in with your own app, offered to Acme', render: () => <SampleConnection data={sampleSlackPage} /> },
   '/connections/slack/never-read-many': {
     label: 'Your Slack, in hundreds of conversations, more than Homing could name at once',
@@ -181,7 +186,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/add': { label: 'Add a connection: the services this Homing can connect', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} /></InApp> },
   '/connections/add/in-space': { label: 'Add a connection, started in Acme, with yours already first', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalogInAcme} space={acme} use={notUsed} /></InApp> },
   '/connections/add/search-none': { label: 'Add a connection, with a search that finds nothing', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={sampleCatalog} search={{ words: 'jira' }} /></InApp> },
-  '/connections/add/nothing-native': { label: 'Add a connection on a Homing not set up for Microsoft 365 or GitHub, for whoever looks after it', render: () => <InApp route={{ name: 'catalog' }} looksAfterHoming><Catalog data={sampleCatalogNothingNative} /></InApp> },
+  '/connections/add/nothing-native': { label: 'Add a connection on a Homing not set up for Microsoft 365, Google or GitHub, for whoever looks after it', render: () => <InApp route={{ name: 'catalog' }} looksAfterHoming><Catalog data={sampleCatalogNothingNative} /></InApp> },
   '/connections/add/nothing-native/member': { label: 'The same, for everyone else', render: () => <InApp route={{ name: 'catalog' }}><Catalog data={{ ...sampleCatalogNothingNative, notSetUp: [] }} /></InApp> },
   '/connections/add/linear': { label: 'Connect Linear to Homing?', render: () => <SampleAdd entry={{ ...listedEntry('linear'), yours: [] }} /> },
   '/connections/add/linear/yours': { label: 'Connect Linear, with two of yours there already', render: () => <SampleAdd entry={listedEntry('linear')} /> },
@@ -191,6 +196,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/connections/add/intercom': { label: 'Connect Intercom, with servers by region', render: () => <SampleAdd entry={listedEntry('intercom')} /> },
   '/connections/add/microsoft': { label: 'Connect Microsoft 365, choosing what Homing may do', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} /> },
   '/connections/add/microsoft/declined': { label: 'Back from Microsoft, not allowed', render: () => <SampleAdd entry={{ ...listedEntry('microsoft-365'), yours: [] }} notice="declined" /> },
+  '/connections/add/google': { label: 'Connect Google, choosing what Homing may do', render: () => <SampleAdd entry={{ ...listedEntry('google'), yours: [] }} /> },
+  '/connections/add/google/declined': { label: 'Back from Google, not allowed to read mail', render: () => <SampleAdd entry={{ ...listedEntry('google'), yours: [] }} notice="declined" /> },
   '/connections/add/slack': { label: 'Connect Slack, with no app of yours yet', render: () => <SampleAdd entry={slackWith([], false)} /> },
   '/connections/add/slack/set-up': { label: 'Connect Slack: setting it up for a workspace, in three steps', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: '', clientSecret: '' }} /> },
   '/connections/add/slack/wrong-paste': { label: 'Connect Slack: a Client ID that isn’t one', render: () => <SampleAdd entry={slackWith([], false)} settingUp={{ clientId: 'A07HOMING', clientSecret: 'f3b1c9d2e8a74f5b9c0d1e2f3a4b5c6d' }} initial={{ problem: { field: 'clientId', message: 'That isn’t a Client ID from Slack. Copy it from Basic Information, App Credentials.' } }} /> },
@@ -279,6 +286,10 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/send/changed': { label: 'A draft changed in Outlook, which made it yours, found as you press Send', render: () => <SampleConfirm proposal={changedSendProposal} message="It was changed in Outlook, so the draft is yours now, and Homing won’t send it." /> },
   '/confirm/send/sent-from-outlook': { label: 'An email sent from Outlook while it waited', render: () => <SampleConfirm proposal={sentFromOutlookProposal} /> },
   '/confirm/send/sent': { label: 'An email sent', render: () => <SampleConfirm proposal={sentProposal} /> },
+  '/confirm/send/gmail': { label: 'Confirm sending a reply Claude wrote in Gmail, from a personal account', render: () => <SampleConfirm proposal={gmailSendProposal} /> },
+  '/confirm/send/gmail/changed': { label: 'A Gmail draft changed in Gmail while it waited, which made it yours', render: () => <SampleConfirm proposal={changedGmailProposal} /> },
+  '/confirm/send/gmail/gone': { label: 'A Gmail draft gone from Gmail while it waited, sent or deleted there', render: () => <SampleConfirm proposal={goneGmailProposal} /> },
+  '/confirm/send/gmail/declined': { label: 'A Gmail email you didn’t send, whose draft Homing deleted', render: () => <SampleConfirm proposal={declinedGmailProposal} /> },
   '/confirm/run': { label: 'Confirm running a tool Claude asked for, which changes something', render: () => <SampleConfirm proposal={runProposal} /> },
   '/confirm/run/nested': { label: 'Confirm running a tool whose arguments hold a list of people', render: () => <SampleConfirm proposal={nestedRunProposal} /> },
   '/confirm/run/reads': { label: 'Confirm running a tool its server marks as only reading', render: () => <SampleConfirm proposal={readsRunProposal} /> },
@@ -303,6 +314,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/confirm/invitation/update': { label: 'Confirm moving a meeting', render: () => <SampleConfirm proposal={updateProposal} /> },
   '/confirm/invitation/cancel': { label: 'Confirm cancelling a meeting', render: () => <SampleConfirm proposal={cancelProposal} /> },
   '/confirm/invitation/decline': { label: 'Confirm declining an invitation with a message', render: () => <SampleConfirm proposal={declineProposal} /> },
+  '/confirm/invitation/meet': { label: 'Confirm sending a Meet call Claude prepared in Google Calendar, from a personal account', render: () => <SampleConfirm proposal={meetInvitationProposal} /> },
+  '/confirm/invitation/meet-update': { label: 'Confirm moving a Google Calendar meeting, which takes its Meet link away', render: () => <SampleConfirm proposal={meetUpdateProposal} /> },
   '/confirm/changed': { label: 'Confirm: the rule changed meanwhile', render: () => <SampleConfirm proposal={changeProposal} message="This rule changed after you opened this page. Check the change again." /> },
   '/confirm/added': { label: 'Rule added', render: () => <SampleConfirm proposal={{ ...proposal, state: 'approved' }} /> },
   '/confirm/declined': { label: 'Rule not added', render: () => <SampleConfirm proposal={{ ...proposal, state: 'rejected' }} /> },
@@ -373,6 +386,8 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/send': { label: 'The card for sending an email', render: () => <CardPreview sample="send" /> },
   '/card-preview/send-laid-out': { label: 'The card for an email with bold words, a list and a table', render: () => <CardPreview sample="send-laid-out" /> },
   '/card-preview/send-changed': { label: 'The card for an email changed in Outlook, found as you press Send', render: () => <CardPreview sample="send-changed" /> },
+  '/card-preview/send-gmail': { label: 'The card for sending a reply from Gmail', render: () => <CardPreview sample="send-gmail" /> },
+  '/card-preview/send-gmail-gone': { label: 'The card for a Gmail draft gone from Gmail while it waited', render: () => <CardPreview sample="send-gmail-gone" /> },
   '/card-preview/message': { label: 'The card for sending a reply in a Slack thread', render: () => <CardPreview sample="message" /> },
   '/card-preview/message-channel': { label: 'The card for sending a message in a Slack channel', render: () => <CardPreview sample="message-channel" /> },
   '/card-preview/message-direct': { label: 'The card for starting a direct message in Slack', render: () => <CardPreview sample="message-direct" /> },
@@ -385,6 +400,7 @@ const screens: Record<string, { label: string; render: () => ReactNode }> = {
   '/card-preview/message-expired': { label: 'The card for a message nobody sent within a day', render: () => <CardPreview sample="message-expired" /> },
   '/card-preview/message-replaced': { label: 'The card for a message Claude replaced with a new one for the same place', render: () => <CardPreview sample="message-replaced" /> },
   '/card-preview/invitation': { label: 'The card for sending an invitation', render: () => <CardPreview sample="invitation" /> },
+  '/card-preview/invitation-meet': { label: 'The card for sending a Meet call from Google Calendar', render: () => <CardPreview sample="invitation-meet" /> },
   '/card-preview/update': { label: 'The card for sending a change to a meeting', render: () => <CardPreview sample="update" /> },
   '/card-preview/decline': { label: 'The card for declining an invitation', render: () => <CardPreview sample="decline" /> },
   '/card-preview/run': { label: 'The card for running a tool that changes something', render: () => <CardPreview sample="run" /> },
@@ -522,6 +538,15 @@ const sampleRepositoriesInAcme = sampleRepositories.map((place) => ({ ...place, 
 
 /** Ana's mailbox, with a signature saved, or none yet. */
 const withSignature = (signature: ConnectionPageData['parts'][number]['signature']): ConnectionPageData => ({ ...sampleMailboxPage, parts: [{ ...sampleMailboxPage.parts[0], signature }, sampleMailboxPage.parts[1]] });
+
+/** Ana's Gmail before she let Homing act for her: it only reads, so it has no calendar and no signature. */
+const gmailReading: ConnectionPageData = {
+  ...sampleGmailPage,
+  acting: false,
+  can: ['read mail'],
+  spaces: sampleGmailPage.spaces.map((space) => ({ ...space, places: space.places.filter((place) => place.kind === 'mailbox') })),
+  parts: [{ ...sampleGmailPage.parts[0], done: [], signature: null }],
+};
 
 /** Acme, as the space adding a connection started in. */
 const acme: StartedIn = { id: 'acme', name: 'Acme', personal: false, private: false };

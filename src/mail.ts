@@ -576,11 +576,11 @@ export interface SignatureImage {
 export type SignatureSuggested = Signature & { left: { large: number; many: number; missing: number } };
 
 /**
- * Why no signature is suggested: the person's recent emails share no ending, what they share is
- * longer than a signature may be, Homing couldn't read the mailbox just now, or the account needs
- * signing in again.
+ * Why no signature is suggested: the person's recent emails share no ending, or where the mailbox's
+ * own app keeps the person's signature, as Gmail does, it has none saved; what was found is longer
+ * than a signature may be; Homing couldn't read the mailbox just now; or the account needs signing in again.
  */
-export type NoSignature = 'none shared' | 'too long' | 'unreachable' | 'sign in';
+export type NoSignature = 'none shared' | 'none saved' | 'too long' | 'unreachable' | 'sign in';
 
 /** The longest a signature's text is, and its HTML. */
 export const signatureLength = 1_000;

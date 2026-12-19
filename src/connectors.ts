@@ -297,11 +297,12 @@ export interface PlaceKind {
    */
   waitsIn?: string[];
   /**
-   * For a mailbox: the signature its owner's newest sent emails that aren't withheld share at the end
-   * of what they wrote, with the images it shows, for the app to suggest, or why there's none: they
-   * share none, or what they share is too long for a signature.
+   * For a mailbox: the signature to suggest, with the images it shows, or why there's none. Either
+   * what its owner's newest sent emails that aren't withheld share at the end of what they wrote,
+   * which may be none, or, where the mailbox's own app keeps the owner's signature, as Gmail does,
+   * that one, which may not be saved; and either may be too long for a signature.
    */
-  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'too long'>;
+  signature?(access: Access): Promise<SignatureSuggested | 'none shared' | 'none saved' | 'too long'>;
   /**
    * For a kind whose tools Homing's code doesn't know, such as a service: what the place can do, as
    * the system itself lists it now, held for a while unless asked fresh, and how many it listed that

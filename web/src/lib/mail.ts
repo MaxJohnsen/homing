@@ -18,9 +18,11 @@ export interface EmailSendData extends Sending {
   quoting: { from: { name: string | null; address: string | null } | null; at: string | null; subject: string | null } | null;
   /** What it takes along: its files, each by its name if it has one, and the images in its text, which have none. */
   attachments: { name: string | null; inline: boolean }[];
+  /** The mailbox's own app, where its draft is, such as Gmail. None for Outlook's, as every email proposed before Homing kept it is. */
+  app?: string;
   /**
-   * Once it won't be sent: its draft discarded to Deleted Items, kept as it was changed in Outlook, sent from Outlook or on its way, or deleted or moved out of Drafts, or null while it's still in Drafts.
-   * Taken over in Outlook: sent from there, changed and left in Drafts, or deleted or moved out of Drafts.
+   * Once it won't be sent: its draft discarded, to Deleted Items in Outlook or for good in Gmail, kept as it was changed in its app, sent from there or on its way, or gone from Drafts, or null while it's still in Drafts.
+   * Taken over in its app: sent from there, changed and left in Drafts, or gone from Drafts.
    */
   draft: 'discarded' | 'kept' | 'sent' | 'gone' | null;
 }
@@ -45,29 +47,39 @@ export type MailBlock =
   | { list: MailList }
   | { table: { head: MailRun[][]; align: ('left' | 'center' | 'right' | null)[]; rows: MailRun[][][] } };
 
-/** Where an email's draft is once Homing sent nothing, as Homing found it. */
-const draftLeft: Record<NonNullable<EmailSendData['draft']>, string> = {
-  discarded: 'Its draft is in your Deleted Items, where you can get it back.',
-  kept: 'Homing left its draft as it is, since it was changed in Outlook.',
-  sent: 'It was sent from Outlook already, not by Homing.',
-  gone: 'Its draft was deleted or moved in Outlook.',
-};
+/** The mailbox's own app, where an email's draft is: Gmail, or Outlook for one that names none. */
+const appOf = (send: EmailSendData) => send.app ?? 'Outlook';
 
-/** How the card and the page word an email waiting for you to send it, in Outlook's own words for where its draft is. */
+/**
+ * Where an email's draft is once Homing sent nothing, as Homing found it, in its app's own words.
+ * Outlook keeps a draft Homing discards in Deleted Items, and one gone from Drafts there was deleted
+ * or moved. Gmail keeps no deleted draft, and one gone from Drafts there was sent or deleted, which
+ * Homing can't tell apart.
+ */
+function draftLeft(send: EmailSendData, draft: NonNullable<EmailSendData['draft']>): string {
+  const app = appOf(send);
+  if (draft === 'kept') return `Homing left its draft as it is, since it was changed in ${app}.`;
+  if (draft === 'sent') return `It was sent from ${app} already, not by Homing.`;
+  if (app === 'Gmail') return draft === 'discarded' ? 'Homing deleted its draft in Gmail, where it can’t be got back. Its text stays in Homing.' : 'Its draft is gone from Gmail: you sent or deleted it there, and Homing can’t tell which.';
+  return draft === 'discarded' ? 'Its draft is in your Deleted Items, where you can get it back.' : `Its draft was deleted or moved in ${app}.`;
+}
+
+/** How the card and the page word an email waiting for you to send it, in its mail app's own words for where its draft is. */
 export const emailSends: SendWords<EmailSendData> = {
   sorts: { email: 'an email' },
-  left: (send) => (send.draft ? draftLeft[send.draft] : 'It’s still in your Drafts.'),
-  // Taken over in Outlook while it waited: yours from then on, as Homing found it.
-  takenOver: (send) =>
-    send.draft === 'sent'
-      ? { status: 'Sent from Outlook', heading: 'Sent from Outlook', detail: 'It was sent from Outlook, not by Homing.' }
-      : send.draft === 'kept'
-        ? { status: 'Taken over', heading: 'Taken over in Outlook', detail: 'It was changed in Outlook, so the draft is yours now, and Homing won’t send it.' }
-        : { status: 'Taken over', heading: 'Taken over in Outlook', detail: 'Its draft was deleted or moved in Outlook, so Homing won’t send it.' },
-  // Sent from Outlook all the same, as Homing found once it ended.
-  sentAnyway: (send) => (send.draft === 'sent' ? { heading: 'Sent from Outlook', detail: draftLeft.sent } : undefined),
-  went: (send) => `It went from ${send.from}, and it’s in your Sent Items.`,
-  notSent: 'Microsoft didn’t send it',
-  lookIn: () => 'your Sent Items in Outlook',
-  instead: () => 'Send it from Outlook',
+  left: (send) => (send.draft ? draftLeft(send, send.draft) : 'It’s still in your Drafts.'),
+  // Taken over in its app while it waited: yours from then on, as Homing found it.
+  takenOver: (send) => {
+    const app = appOf(send);
+    if (send.draft === 'sent') return { status: `Sent from ${app}`, heading: `Sent from ${app}`, detail: `It was sent from ${app}, not by Homing.` };
+    if (send.draft === 'kept') return { status: 'Taken over', heading: `Taken over in ${app}`, detail: `It was changed in ${app}, so the draft is yours now, and Homing won’t send it.` };
+    const gone = app === 'Gmail' ? 'Its draft is gone from Gmail: you sent or deleted it there, and Homing can’t tell which, so it won’t send it.' : `Its draft was deleted or moved in ${app}, so Homing won’t send it.`;
+    return { status: 'Taken over', heading: `Taken over in ${app}`, detail: gone };
+  },
+  // Sent from its app all the same, as Homing found once it ended.
+  sentAnyway: (send) => (send.draft === 'sent' ? { heading: `Sent from ${appOf(send)}`, detail: draftLeft(send, 'sent') } : undefined),
+  went: (send) => `It went from ${send.from}, and it’s in your ${send.app === 'Gmail' ? 'Sent mail' : 'Sent Items'}.`,
+  notSent: (send) => (send.app ? `${send.app} didn’t send it` : 'Microsoft didn’t send it'),
+  lookIn: (send) => (send.app === 'Gmail' ? 'your Sent mail in Gmail' : `your Sent Items in ${appOf(send)}`),
+  instead: (send) => `Send it from ${appOf(send)}`,
 };
