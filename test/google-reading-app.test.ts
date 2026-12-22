@@ -176,13 +176,13 @@ describe('Ana’s assistant reads her Gmail from its oldest mail to today', () =
     assert.ok(expected.length > 300, `${expected.length} emails`);
     const quiet = { from: new Date(now - 600 * day), until: new Date(now - 180 * day) };
     let crossed = 0;
-    google.perMinute = Infinity;
 
-    /** Reads the whole mailbox from the day it begins, stretch after stretch, checking each, and returns them. */
+    /** Reads the whole mailbox from the day it begins, stretch after stretch, each a minute after the one before, so it has Google's minute to itself, checking each, and returns them. */
     const readAll = async () => {
       const confirmed: Stretch[] = [];
       let token: string | undefined;
       for (let round = 0; round < 40; round++) {
+        google.later(60_000);
         const asked = await asking(account, () => list(session, token ? { token } : { begin: dayOf(begin) }));
         const answer = asked.result;
         assert.ok(!answer.failed, answer.text);
@@ -231,18 +231,19 @@ describe('Ana’s assistant reads her Gmail from its oldest mail to today', () =
       google.includeDateEnds(false);
 
       // A stretch nobody confirms comes again, with the same token, to another conversation too.
+      google.later(60_000);
       const handed = stretchOf((await list(session, { begin: dayOf(begin), lines: 20 })).text);
       const other = await claude.open();
       const same = await list(other);
       assert.match(same.text, /isn't done yet, so this is the same stretch, with the same token/);
       assert.deepEqual(stretchOf(same.text), handed);
       // Confirmed, the place reached moves to its end.
+      google.later(60_000);
       await list(other, { token: handed.token, lines: 20 });
       assert.deepEqual((await readingOf(place)).reached, handed.until);
       await other.close();
     } finally {
       google.includeDateEnds(false);
-      google.perMinute = 6_000;
     }
     await session.close();
   });
@@ -600,10 +601,10 @@ describe('when one use can’t get through, nothing moves wrongly', () => {
     for (let one = 0; one < 150; one++) ids.push(google.deliver(account, { from: gunnar, to: [me], subject: `Note ${one}`, text: 'Hi', at: new Date(base + one * 60_000) }));
     const seen: string[] = [];
     let input: Record<string, unknown> = { begin: dayOf(new Date(base)), lines: linesAtMost };
+    // A minute apart, so each use has Google's minute to itself.
     for (let round = 0; round < 5 && seen.length < ids.length; round++) {
-      google.perMinute = Infinity;
+      google.later(60_000);
       const asked = await asking(account, () => list(session, input));
-      google.perMinute = 6_000;
       assert.ok(!asked.result.failed, asked.result.text);
       assert.ok(asked.units <= unitsAtMost && asked.requests <= mostRequests, `${asked.units} units in ${asked.requests} requests`);
       const got = stretchOf(asked.result.text);

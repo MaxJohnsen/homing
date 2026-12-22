@@ -10,17 +10,18 @@
 // and fetches an attachment for Homing to keep, when they ask for it. It lists
 // the mailbox in order, for an assistant reading it from its oldest mail, by
 // days, by where, and what waits in its inbox. Acting, it files and marks
-// emails as the person would, and writes drafts, as MIME Homing writes whole,
-// which it sends only once the person approves each. Gmail keeps labels where
-// Outlook keeps folders, and an email's conversation as its thread, which
-// Homing reads whole, in batches. Gmail lists only newest first, so oldest
-// first is read in windows of time. What's about email in general is in
-// mail.ts, and the MIME itself in mime.ts.
+// emails as the person would, many at once, and writes drafts, as MIME Homing
+// writes whole, which it sends only once the person approves each. Gmail keeps
+// labels where Outlook keeps folders, and an email's conversation as its
+// thread, which Homing reads whole, in batches. Gmail lists only newest first,
+// so oldest first is read in windows of time. Google allows each person only
+// so much a minute, which Homing keeps within by its own count. What's about
+// email in general is in mail.ts, and the MIME itself in mime.ts.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeJwt } from 'jose';
-import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Party, Sends, Sent, Standing, Taken, Tokens, Unsent, Waits } from './connectors.ts';
+import type { Access, Action, Attached, Connector, Grant, Listed, NeverRead, Nowhere, Organize, Organized, Outcome, Party, Sends, Sent, Standing, Taken, Tokens, Unsent, Waits } from './connectors.ts';
 import { googleCalendar } from './google-calendar.ts';
 import {
   emailFound, emailItem, htmlOfText, mailbox, mailOfText, signatureHtmlLength, signatureLength, signed, textOf, withheld,
@@ -42,6 +43,8 @@ export interface GoogleSettings {
   userinfo: string;
   api: string;
   calendar: string;
+  /** What time it is for Google's limits on each minute, in milliseconds since the epoch: the stand-in's own in tests, which they move on. */
+  clock?: () => number;
 }
 
 /** Reading mail, as Google names it. */
@@ -143,10 +146,27 @@ export class GoogleUnreachable extends Error {
    * which it says instead of doing what was asked, so nothing was done.
    */
   readonly limited: boolean;
-  constructor(what: string, retryAfter?: number, limited = false) {
+  /** The status Google answered with, and its reason, where it answered at all, for the log. */
+  readonly answered?: { status: number; reason?: string };
+  constructor(what: string, retryAfter?: number, limited = false, answered?: { status: number; reason?: string }) {
     super(`Google didn’t answer ${what}.`);
     this.retryAfter = retryAfter;
     this.limited = limited;
+    this.answered = answered && { status: answered.status, ...(answered.reason && { reason: answered.reason.replace(/[^\w.-]/g, '').slice(0, 60) }) };
+  }
+}
+
+/**
+ * Homing asked as much as Google allows the account in a minute, so nothing was done: by its own
+ * count, before asking, or as Google refused it without saying how long to wait. There's room again
+ * in retryAfter seconds, by Homing's count.
+ */
+export class GooglePaced extends GoogleUnreachable {
+  override name = 'GooglePaced';
+  declare readonly retryAfter: number;
+  constructor(what: string, seconds: number, answered?: { status: number; reason?: string }) {
+    super(what, seconds, true, answered);
+    this.message = `Homing kept within Google’s limit for ${what} in a minute.`;
   }
 }
 
@@ -166,14 +186,17 @@ export function googleConnector(settings?: GoogleSettings): Connector {
     if (!settings) throw new Error('Google isn’t set up on this Homing.');
     return settings;
   };
-  const memory: Memory = { labels: new Map(), threads: new Map(), windows: new Map(), addresses: new Map() };
+  const memory: Memory = { labels: new Map(), threads: new Map(), windows: new Map(), addresses: new Map(), conversations: new Map() };
+  // Google's minute for each account, for Gmail in its quota units and for Google Calendar in requests.
+  const clock = settings?.clock ?? Date.now;
+  const minutes = { gmail: new GoogleMinute('Gmail', 6_000, 'units', clock), calendar: new GoogleMinute('Google Calendar', 600, 'requests', clock) };
   // Once, that an email carried a label Homing couldn't place it by.
   let said = false;
   const unplaced = () => {
     if (!said) console.warn('google: an email carried a label its mailbox’s labels didn’t list, so Homing withheld it. If this keeps happening, Gmail’s ids for an email’s labels may not be its labels’ own. Said once.');
     said = true;
   };
-  const boxOf = (access: Access) => mailboxOf(set(), access, memory, unplaced);
+  const boxOf = (access: Access) => mailboxOf(set(), access, memory, minutes.gmail, unplaced);
   return {
     id: 'google',
     name: 'Google',
@@ -240,10 +263,8 @@ export function googleConnector(settings?: GoogleSettings): Connector {
           send: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
           reply: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
           forward: { needs: [gmailModify], run: async (access, input) => compose(await boxOf(access), input) } satisfies Action<Compose, Composed | 'withheld' | undefined>,
-          move: { needs: [gmailModify], run: async (access, input) => moveMail(await boxOf(access), input) } satisfies Action<{ email: string; to: Destination }, unknown>,
-          // What a move takes along, found before anything moves; each of them is then moved on its own.
-          thread: { needs: [gmailModify], run: async (access, email) => restOfThread(await boxOf(access), email) } satisfies Action<string, unknown>,
-          mark: { needs: [gmailModify], run: async (access, input) => markMail(await boxOf(access), input) } satisfies Action<{ email: string } & Marks, unknown>,
+          // Filing and marking many emails at once, in batches.
+          organize: { needs: [gmailModify], run: async (access, input) => organizeMail(await boxOf(access), input) } satisfies Action<Organize, Organized[]>,
         },
         sends: {
           needs: [gmailModify],
@@ -255,9 +276,10 @@ export function googleConnector(settings?: GoogleSettings): Connector {
           discard: async (access, mail) => discardDraft(await boxOf(access), mail),
         } satisfies Sends<OutgoingMail>,
       },
-      calendar: googleCalendar(set),
+      calendar: googleCalendar(set, minutes.calendar),
     },
     refused: (error) => {
+      if (error instanceof GooglePaced) return 'paced';
       if (error instanceof GoogleUnreachable) return 'try later';
       // An email Homing can't write as MIME, such as to an address that isn't plain ASCII, which nothing asked of Google can change.
       if (error instanceof NotWritable) return 'refused';
@@ -265,7 +287,7 @@ export function googleConnector(settings?: GoogleSettings): Connector {
       if (error.signInAgain) return 'sign in again';
       if (error.homingItself) return 'homing settings';
       // Google refused a token before it expired, such as after the person revoked Homing's access.
-      if (error.code === 'api_refused' && error.status === 401) return 'renew';
+      if (renewing(error)) return 'renew';
       // The account doesn't allow what was asked, such as a permission its owner withdrew.
       if (error.code === 'api_refused' && notAllowed.has(error.detail ?? '')) return 'not allowed';
       return 'refused';
@@ -412,15 +434,15 @@ const systemLabels = new Set([
  * How many requests one use of a mailbox makes to Gmail at most, a batch counting as one, and how
  * many of Google's quota units it spends at most, each call in a batch counting on its own, so each
  * use, such as a search or reading an email, stays well under a minute and within the 6,000 units a
- * minute Google gives each person, with room for another use beside it. How long it asks for more is
- * Homing's to say, by its time limit.
+ * minute Google gives each person, with room for another use beside it; uses one after another keep
+ * within it too (GoogleMinute). How long it asks for more is Homing's to say, by its time limit.
  */
 export const mostRequests = 40;
 export const unitsAtMost = 4_000;
 
 /** What each call costs in Google's quota units, as Google lists them since 1 May 2026. */
 const cost = {
-  list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1, sendAs: 1, modify: 5, trash: 20,
+  list: 5, metadata: 20, full: 60, thread: 40, attachment: 20, labels: 1, profile: 1, sendAs: 1, modify: 5, bulkModify: 50, trash: 20,
   draftCreate: 10, draftDelete: 10, draftGet: 20, draftFull: 60, draftList: 5, send: 100,
 } as const;
 
@@ -429,6 +451,142 @@ const batchMost = 50;
 
 /** One use of a mailbox has asked Gmail as much as it may. */
 class AskedEnough extends Error {}
+
+/** How long Google's limits count what an account asked: a minute. */
+const minuteLength = 60_000;
+
+/** How many accounts Homing counts Google's minute for at once, and how many lines it keeps from saying twice in a minute, the oldest forgotten first. */
+const accountsCounted = 1_000;
+
+/**
+ * Google's limit on what each account asks of one of its APIs in a minute, as Homing counts it: in
+ * memory, across uses, by the account, what each request cost and when, in what Google counts. Of
+ * Gmail, 6,000 quota units a minute for each person, and of Google Calendar, 600 requests. Homing
+ * asks for nine tenths of that at most, so Google counting a little differently still leaves room.
+ * Before each request it has room for what that costs, or waits while the use's time limit
+ * holds the wait, as it does for a short wait Google asks for, or else asks nothing and says how
+ * long until there's room. What Google answers instead of doing what was asked is a line for
+ * whoever runs Homing, never with a token, an id or anything from the account, and so is Homing
+ * holding back, each at most once a minute for an account and reason, so a burst doesn't flood the
+ * log. Google refusing for the minute without saying how long to wait waits until what Homing
+ * counted first ages out, or a minute when it counted nothing.
+ */
+export class GoogleMinute {
+  readonly api: string;
+  readonly allows: number;
+  readonly unit: string;
+  private readonly clock: () => number;
+  private readonly spent = new Map<string, { at: number; units: number }[]>();
+  private readonly said = new Map<string, number>();
+  constructor(api: string, allows: number, unit: string, clock: () => number = Date.now) {
+    this.api = api;
+    this.allows = allows;
+    this.unit = unit;
+    this.clock = clock;
+  }
+
+  /** What Homing asks of an account in a minute at most. */
+  get most(): number {
+    return Math.floor(this.allows * 0.9);
+  }
+
+  /** What the account spent in the minute up to now, oldest first. */
+  private lately(account: string, now: number): { at: number; units: number }[] {
+    const spent = (this.spent.get(account) ?? []).filter((one) => one.at > now - minuteLength);
+    if (spent.length) this.spent.set(account, spent);
+    else this.spent.delete(account);
+    return spent;
+  }
+
+  /** How many milliseconds until the account has room for so much more, or none when it has. */
+  wait(account: string, units: number): number {
+    const now = this.clock();
+    const spent = this.lately(account, now);
+    let total = spent.reduce((sum, one) => sum + one.units, 0);
+    if (total + units <= this.most) return 0;
+    for (const one of spent) {
+      total -= one.units;
+      if (total + units <= this.most) return one.at + minuteLength - now;
+    }
+    return minuteLength;
+  }
+
+  /** Counts what a request costs the account, as it's asked. */
+  spend(account: string, units: number): void {
+    const now = this.clock();
+    const spent = this.lately(account, now);
+    if (!this.spent.has(account) && this.spent.size >= accountsCounted) this.spent.delete(this.spent.keys().next().value!);
+    this.spent.set(account, [...spent, { at: now, units }]);
+  }
+
+  /** How many seconds until what the account spent first in the minute ages out, or a minute when Homing counted nothing. */
+  untilOldest(account: string): number {
+    const now = this.clock();
+    const [oldest] = this.lately(account, now);
+    return oldest ? Math.max(1, Math.ceil((oldest.at + minuteLength - now) / 1000)) : minuteLength / 1000;
+  }
+
+  /** A line for whoever runs Homing, unless it said the same of the account in the last minute. */
+  say(account: string, reason: string, line: string): void {
+    const now = this.clock();
+    const key = `${account} ${reason}`;
+    if ((this.said.get(key) ?? -Infinity) > now - minuteLength) return;
+    this.said.delete(key);
+    if (this.said.size >= accountsCounted) this.said.delete(this.said.keys().next().value!);
+    this.said.set(key, now);
+    console.warn(line);
+  }
+
+  /**
+   * What Google answered instead of doing what was asked, said for whoever runs Homing: the API, the
+   * status and Google's reason, and how long to wait, where that's known. A refusal for the minute
+   * without a wait said is Homing's pacing, with how long until what it counted first ages out.
+   */
+  heard(account: string, error: unknown): unknown {
+    if (error instanceof GooglePaced) return error;
+    const seconds = (wait: number) => `${wait} ${wait === 1 ? 'second' : 'seconds'}`;
+    if (error instanceof GoogleUnreachable) {
+      const { status, reason } = error.answered ?? {};
+      const minute = error.limited && (status === 429 || rateLimited.has(reason ?? ''));
+      const wait = error.retryAfter ?? (minute ? this.untilOldest(account) : undefined);
+      const what = status === undefined
+        ? 'didn’t answer'
+        : status < 300
+          ? `gave an answer Homing couldn’t read (${status})`
+          : `${error.limited ? 'refused for quota' : 'didn’t answer'} (${status}${reason ? ` ${reason}` : ''})`;
+      this.say(account, `${status} ${reason}`, `google: ${this.api} ${what}${wait ? `, asked to wait ${seconds(wait)}` : ''}`);
+      return minute && error.retryAfter === undefined ? new GooglePaced(this.api, wait!, error.answered) : error;
+    }
+    // What isn't there, and a token Google refused before it expired, which a new one settles, are no news.
+    if (error instanceof GoogleRefused && error.status !== undefined && ![401, 404, 410].includes(error.status)) {
+      this.say(account, `${error.status} ${error.detail}`, `google: ${this.api} refused (${error.status}${error.detail ? ` ${error.detail}` : ''})`);
+    }
+    return error;
+  }
+
+  /**
+   * Asks for an account within the minute, as the class says, for what the request costs: the
+   * request itself, waiting for room first, and what it got, or why not. Never asked twice.
+   */
+  async ask<T>(access: Access, units: number, request: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const wait = this.wait(access.resource, units);
+      if (wait <= 0) break;
+      const seconds = Math.ceil(wait / 1000);
+      const holds = seconds <= waitsAtMost && access.left() >= wait + leftToAsk;
+      const near = `${this.allows.toLocaleString('en-US')} ${this.unit} a minute`;
+      this.say(access.resource, 'paced', `google: Homing held back from ${this.api} for an account near Google’s limit of ${near}, and ${holds ? 'waited' : 'asked to wait'} ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`);
+      if (!holds) throw new GooglePaced(this.api, seconds);
+      await delay(wait, undefined, { signal: access.signal }).catch(() => Promise.reject(new GooglePaced(this.api, seconds)));
+    }
+    this.spend(access.resource, units);
+    try {
+      return await request();
+    } catch (error) {
+      throw this.heard(access.resource, error);
+    }
+  }
+}
 
 /** An email, or a thread, as Gmail gives it: plain JSON, read only through the functions below. */
 type Message = Record<string, unknown>;
@@ -448,6 +606,8 @@ interface Asking {
    * there. Never asked twice.
    */
   change(path: string, body: unknown, units: number, method?: 'POST' | 'DELETE'): Promise<Record<string, unknown>>;
+  /** Changes several things at once, each by posting what to change, if anything, as JSON, in one of Google's batches, for so many units each: what each got, in the order asked. Never asked twice. */
+  changes(calls: { path: string; body?: unknown }[], units: number): Promise<Answered[]>;
   /** How many requests and units the use has left. */
   left(): { requests: number; units: number };
 }
@@ -472,6 +632,9 @@ interface Mailbox extends Asking {
   threads(ids: string[], fresh?: boolean): Promise<Map<string, Message[] | 'gone'>>;
   /** Forgets a thread Homing remembers, once something in it changed. */
   forget(thread: string): void;
+  /** The conversation Homing last saw an email in, as it remembers for the connection, and remembering one it keeps. */
+  conversationOf(email: string): string | undefined;
+  saw(message: Message): void;
   /** The account's own address, as Gmail says, read once and remembered for the connection. */
   address(): Promise<string | null>;
   /** Records the email an action acted on, once Gmail did it. */
@@ -497,18 +660,23 @@ interface Label {
  * answered meanwhile. A label renamed meanwhile shows once it's forgotten. Of a hundred mailboxes at
  * most, the oldest forgotten first, a thousand threads each. And how long a window of the mailbox in
  * order last was that held some of its emails, so the next stretch starts from it, and the account's
- * own address, which never changes, for a link to an email Homing acted on.
+ * own address, which never changes, for a link to an email Homing acted on. And, by their ids alone,
+ * the conversation of each email it kept, for ten minutes, two thousand of them, so organizing those
+ * a list showed reads their threads without reading each email first.
  */
 interface Memory {
   labels: Map<string, { until: number; labels: Promise<Map<string, Label>> }>;
   threads: Map<string, Map<string, { until: number; messages: Message[] }>>;
   windows: Map<string, number>;
   addresses: Map<string, string>;
+  conversations: Map<string, Map<string, { until: number; conversation: string }>>;
 }
 const labelsKnownFor = 10 * 60_000;
 const threadsKeptFor = 30_000;
 const mailboxesKnown = 100;
 const threadsKept = 1_000;
+const conversationsKnownFor = 10 * 60_000;
+const conversationsKept = 2_000;
 
 /** A connection's place in one of Homing's memories, made when it has none, the oldest forgotten first when it's full. */
 function memoryOf<T>(memories: Map<string, T>, connection: string, made: () => T): T {
@@ -530,11 +698,11 @@ export const leftToAsk = 2_000;
 
 /**
  * The Gmail API as the place's owner, for one use, which asks at most so many times, for so many
- * units. When Google asks Homing to wait a few seconds before reading something, and the use's time
- * limit holds the wait and the request, Homing waits and asks once more, which counts too. A change
- * is never asked twice.
+ * units, each request within Google's minute for the account (GoogleMinute). When Google asks Homing
+ * to wait a few seconds before reading something, and the use's time limit holds the wait and the
+ * request, Homing waits and asks once more, which counts too. A change is never asked twice.
  */
-async function asking(settings: GoogleSettings, access: Access): Promise<Asking> {
+async function asking(settings: GoogleSettings, access: Access, minute: GoogleMinute): Promise<Asking> {
   const token = await access.token();
   let requests = 0;
   let units = 0;
@@ -558,21 +726,29 @@ async function asking(settings: GoogleSettings, access: Access): Promise<Asking>
       return ask();
     }
   };
+  // A batch's calls are answered each on its own, and so is what Google answered instead for each.
+  const inBatch = (calls: Call[]) => async () => (await batched(settings, token, calls, access.signal)).map((one) => (one instanceof Error ? (minute.heard(access.resource, one) as Answered) : one));
   const get = async (path: string, each: number) => {
     spend(1, each);
-    return again(() => gmail(settings, token, path, { signal: access.signal }), 1, each);
+    return again(() => minute.ask(access, each, () => gmail(settings, token, path, { signal: access.signal })), 1, each);
   };
   const batch = async (paths: string[], each: number): Promise<Answered[]> => {
     if (paths.length === 0) return [];
     if (paths.length === 1) return [await get(paths[0], each).catch(answeredOf)];
     spend(paths.length, each);
-    return again(() => batched(settings, token, paths, access.signal), paths.length, each);
+    return again(() => minute.ask(access, paths.length * each, inBatch(paths)), paths.length, each);
   };
   const change = async (path: string, body: unknown, each: number, method: 'POST' | 'DELETE' = 'POST') => {
     spend(1, each);
-    return gmail(settings, token, path, { signal: access.signal, change: { body, method } });
+    return minute.ask(access, each, () => gmail(settings, token, path, { signal: access.signal, change: { body, method } }));
   };
-  return { get, batch, change, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
+  const changes = async (calls: { path: string; body?: unknown }[], each: number): Promise<Answered[]> => {
+    if (calls.length === 0) return [];
+    if (calls.length === 1) return [await change(calls[0].path, calls[0].body, each).catch(answeredOf)];
+    spend(calls.length, each);
+    return minute.ask(access, calls.length * each, inBatch(calls));
+  };
+  return { get, batch, change, changes, left: () => ({ requests: mostRequests - requests, units: unitsAtMost - units }) };
 }
 
 /** What a call that failed got, as a batch gives it, or the error again when it isn't Google's. */
@@ -585,12 +761,15 @@ function answeredOf(error: unknown): Answered {
 /** Gmail doesn't have it: an email, a thread or an attachment, such as one deleted for good. */
 const gone = (error: unknown) => error instanceof GoogleRefused && error.code === 'api_refused' && error.status === 404;
 
+/** Google refused the token before it expired, which a new one may settle, so the whole use is asked again with it. */
+const renewing = (error: unknown) => error instanceof GoogleRefused && error.code === 'api_refused' && error.status === 401;
+
 /** Gmail took an email's id for none it could have, which names nothing in the mailbox. */
 const notAnId = (error: unknown) => error instanceof GoogleRefused && error.code === 'api_refused' && error.status === 400 && error.detail === 'invalidArgument';
 
 /** One use of the account's mailbox, with what Homing remembers of it for the connection. */
-async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memory, unplaced: () => void): Promise<Mailbox> {
-  const { get, batch, change, left } = await asking(settings, access);
+async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memory, minute: GoogleMinute, unplaced: () => void): Promise<Mailbox> {
+  const { get, batch, change, changes, left } = await asking(settings, access, minute);
   const never = access.neverRead ?? [];
   const spamAndTrash = !(['spam', 'trash'] as const).every((name) => never.some((entry) => 'standard' in entry && entry.standard === name));
   let relabeled = false;
@@ -664,8 +843,19 @@ async function mailboxOf(settings: GoogleSettings, access: Access, memory: Memor
     if (found) memoryOf(memory.addresses, access.connection, () => found);
     return found;
   };
+  const conversations = () => memoryOf(memory.conversations, access.connection, () => new Map<string, { until: number; conversation: string }>());
+  const conversationOf = (email: string) => {
+    const known = conversations().get(email);
+    return known && known.until > Date.now() ? known.conversation : undefined;
+  };
+  const saw = (message: Message) => {
+    const held = conversations();
+    held.delete(String(message.id));
+    if (held.size >= conversationsKept) held.delete(held.keys().next().value!);
+    held.set(String(message.id), { until: Date.now() + conversationsKnownFor, conversation: String(message.threadId) });
+  };
   return {
-    get, batch, change, left, never, spamAndTrash, labels, threads, unplaced, keepWindow, address,
+    get, batch, change, changes, left, never, spamAndTrash, labels, threads, unplaced, keepWindow, address, conversationOf, saw,
     window: () => memory.windows.get(access.connection),
     forget: (thread) => void memory.threads.get(access.connection)?.delete(thread),
     acted: access.acted,
@@ -758,7 +948,8 @@ type Kept = { message: Message; where: Where | null; own?: 'sent' | 'draft' };
  * it had no requests left to place, a list in order stops before; anything else leaves them out, and
  * counts them as unsure, since it can't tell whether they're never read. Whether its owner sent it,
  * or it's their draft, comes from Gmail's labels for those, never from who it says it's from. A chat
- * is never mail, and one whose ids aren't Gmail's is no answer, and both are left out.
+ * is never mail, and one whose ids aren't Gmail's is no answer, and both are left out. The
+ * conversation of each one kept is remembered, by ids alone.
  */
 async function keptOf(box: Mailbox, messages: Message[], { names = false, stop = false }: { names?: boolean; stop?: boolean } = {}): Promise<{ kept: Kept[]; stoppedAt?: Message; unsure: Set<Message> }> {
   const folders = box.never.some((entry) => 'folder' in entry);
@@ -786,6 +977,7 @@ async function keptOf(box: Mailbox, messages: Message[], { names = false, stop =
     }
     const own = ids.includes('DRAFT') ? 'draft' : ids.includes('SENT') ? 'sent' : undefined;
     kept.push({ message, where, ...(own && { own }) });
+    box.saw(message);
   }
   return { kept, unsure };
 }
@@ -1775,21 +1967,6 @@ async function destinationOf(box: Mailbox, to: Destination): Promise<{ name: str
   return { name: label.name, add: [label.id], remove: ['INBOX', ...out] };
 }
 
-/**
- * Files an email that isn't on the never-read list as its owner would, in one change. Its id stays
- * the same wherever it goes. The name of where it went, or why it can't go there.
- */
-async function moveMail(box: Mailbox, { email, to }: { email: string; to: Destination }): Promise<{ folder: string } | { refused: string } | 'withheld' | undefined> {
-  const found = await toActOn(box, email);
-  if (found === undefined || found === 'withheld') return found;
-  const going = await destinationOf(box, to);
-  if ('refused' in going) return going;
-  if ('trash' in going) await box.change(trashPath(email), undefined, cost.trash);
-  else await box.change(modifyPath(email), { addLabelIds: going.add, removeLabelIds: going.remove }, cost.modify);
-  await done(box, found);
-  return { folder: going.name };
-}
-
 /** Once Gmail changed an email: its thread, as Homing remembers it, is forgotten, and what the action acted on is recorded, with where it is in Gmail. */
 async function done(box: Mailbox, message: Message): Promise<void> {
   const thread = String(message.threadId);
@@ -1800,44 +1977,176 @@ async function done(box: Mailbox, message: Message): Promise<void> {
 /** How many more of an email's thread one move takes along at most. */
 const takenAlong = 50;
 
+/** How many emails one bulk change of labels takes at most, as Google documents messages.batchModify, and where it's asked. */
+const bulkMost = 1_000;
+const bulkPath = `${messagesPath}/batchModify`;
+
 /**
  * The rest of an email's thread that's where it is now, which a move takes along: Gmail's own place
  * for it (placeOf), the ids of the other emails of its thread there that keptOf keeps, newest first,
  * as many as a move takes along, how many it left out as never read, and whether there's more of it
- * there than that. The thread is read afresh, every email in it with its labels. Withheld when the
- * email is never read, whose thread Homing doesn't look at, and undefined when it isn't in the mailbox.
+ * there than that.
  */
-async function restOfThread(box: Mailbox, email: string): Promise<{ folder: string; others: string[]; withheld: number; more: boolean } | 'withheld' | undefined> {
-  const found = await toActOn(box, email);
-  if (found === undefined || found === 'withheld') return found;
-  const place = placeOf(labelIdsOf(found));
-  const conversation = String(found.threadId);
-  const thread = (await box.threads([conversation], true)).get(conversation);
-  if (!Array.isArray(thread)) return { folder: place, others: [], withheld: 0, more: false };
-  // Only those where it is, never itself, and never a chat, which isn't mail.
-  const there = thread
-    .filter((one) => one.id !== email && !labelIdsOf(one).includes('CHAT') && placeOf(labelIdsOf(one)) === place)
-    .sort((a, b) => byTime(b, a));
-  const looked = there.slice(0, takenAlong);
-  const { kept } = await keptOf(box, looked);
-  return { folder: place, others: kept.map(({ message }) => String(message.id)), withheld: looked.length - kept.length, more: there.length > takenAlong };
+type Rest = { folder: string; others: string[]; withheld: number; more: boolean };
+
+/**
+ * What marking an email changes of its labels: read or unread, and starred or not, and what it's
+ * marked as then. Gmail's star has no done, so one marked done loses its star, as its owner would
+ * take it away, and says so.
+ */
+function marksChange(marks: Marks): { change: { addLabelIds: string[]; removeLabelIds: string[] }; marked: Marks } {
+  const starred = marks.flag === 'flagged';
+  return {
+    change: {
+      addLabelIds: [...(marks.read === false ? ['UNREAD'] : []), ...(starred ? ['STARRED'] : [])],
+      removeLabelIds: [...(marks.read === true ? ['UNREAD'] : []), ...(marks.flag && !starred ? ['STARRED'] : [])],
+    },
+    marked: { ...marks, ...(marks.flag === 'done' && { flag: 'none' as const }) },
+  };
 }
 
 /**
- * Marks an email that isn't on the never-read list as read or unread, and stars it or takes its star
- * away, in one change of its labels. Gmail's star has no done, so one marked done loses its star, as
- * its owner would take it away, and says so.
+ * Files or marks emails of the mailbox at once (connectors.ts Organize), as its owner would, each
+ * through the checks filing or marking one alone has, in batches. Each email named is placed as a
+ * list shows it: with its thread, by the fresh thread of the conversation Homing last saw it in,
+ * which gives every email of it with its labels and headers, and otherwise by itself, and then, kept,
+ * by its thread, read afresh. One on the never-read list is left as it is, as keptOf has it, and so
+ * is the rest of its thread; placed by itself, its thread isn't read. Of the others, the rest of the
+ * thread that's where each is now goes along, as Rest has it. Then what changes is asked once, for
+ * all of it: their labels in one bulk change, or, for fewer emails than that costs, each on its own,
+ * in one batch; Trash each on its own, as Google documents nothing else for it, fifty to a batch. An
+ * email's id stays the same wherever it goes. Each email Gmail changed is recorded, with where it is
+ * in Gmail. Once the use asked as much as it may, the rest gets nothing, and once Homing held back
+ * for Google's minute, the rest isn't asked.
  */
-async function markMail(box: Mailbox, { email, ...marks }: { email: string } & Marks): Promise<{ marked: Marks } | 'withheld' | undefined> {
-  const found = await toActOn(box, email);
-  if (found === undefined || found === 'withheld') return found;
-  const starred = marks.flag === 'flagged';
-  await box.change(modifyPath(email), {
-    addLabelIds: [...(marks.read === false ? ['UNREAD'] : []), ...(starred ? ['STARRED'] : [])],
-    removeLabelIds: [...(marks.read === true ? ['UNREAD'] : []), ...(marks.flag && !starred ? ['STARRED'] : [])],
-  }, cost.modify);
-  await done(box, found);
-  return { marked: { ...marks, ...(marks.flag === 'done' && { flag: 'none' as const }) } };
+async function organizeMail(box: Mailbox, { emails, to, thread = false, marks = {} }: Organize): Promise<Organized[]> {
+  const ids = [...new Set(emails)].filter((id) => gmailIds.test(id));
+  // Each email named as Gmail gave it, or why it didn't, and each thread asked for; one that isn't there has nothing.
+  const placed = new Map<string, Message | Error>();
+  const threads = new Map<string, Message[] | 'gone' | Error>();
+  const fetchEmails = async (some: string[]) => {
+    for (let at = 0; at < some.length; at += batchMost) {
+      const chunk = some.slice(at, at + batchMost);
+      for (const [n, answer] of (await box.batch(chunk.map(metadataPath), cost.metadata)).entries()) {
+        if (renewing(answer)) throw answer;
+        if (answer === 'gone' || notAnId(answer)) continue;
+        placed.set(chunk[n], answer instanceof Error ? answer : isMessage(answer) && answer.id === chunk[n] ? answer : new GoogleUnreachable('Gmail'));
+      }
+    }
+  };
+  const fetchThreads = async (conversations: string[]) => {
+    const some = [...new Set(conversations)].filter((one) => !threads.has(one));
+    for (let at = 0; at < some.length; at += batchMost) {
+      const chunk = some.slice(at, at + batchMost);
+      for (const [n, answer] of (await box.batch(chunk.map(threadPath), cost.thread)).entries()) {
+        if (renewing(answer)) throw answer;
+        threads.set(chunk[n], answer === 'gone' || answer instanceof Error ? answer : (threadIn(answer, chunk[n]) ?? new GoogleUnreachable('Gmail')));
+      }
+    }
+  };
+  const remembered = new Map(thread ? ids.flatMap((id) => (box.conversationOf(id) ? [[id, box.conversationOf(id)!] as const] : [])) : []);
+  await fetchThreads([...remembered.values()]);
+  for (const [id, conversation] of remembered) {
+    const got = threads.get(conversation);
+    const message = Array.isArray(got) ? got.find((one) => one.id === id) : undefined;
+    if (message) placed.set(id, message);
+    else if (got instanceof Error) placed.set(id, got);
+  }
+  await fetchEmails(ids.filter((id) => !placed.has(id)));
+  const named = ids.flatMap((id) => {
+    const one = placed.get(id);
+    return one && !(one instanceof Error) ? [one] : [];
+  });
+  const keeps = new Set((await keptOf(box, named)).kept.map(({ message }) => String(message.id)));
+  // The threads of those kept, read afresh, never one of an email that's never read.
+  if (thread) await fetchThreads(named.flatMap((message) => (keeps.has(String(message.id)) ? [String(message.threadId)] : [])));
+  // Every email that may change, by its id, and the rest of each one's thread where it is.
+  const messages = new Map(named.map((message) => [String(message.id), message]));
+  const rests = new Map<string, Rest | Error>();
+  for (const message of thread ? named : []) {
+    const id = String(message.id);
+    if (!keeps.has(id)) continue;
+    const folder = placeOf(labelIdsOf(message));
+    const got = threads.get(String(message.threadId));
+    if (got instanceof Error) {
+      rests.set(id, got);
+      continue;
+    }
+    if (!Array.isArray(got)) {
+      rests.set(id, { folder, others: [], withheld: 0, more: false });
+      continue;
+    }
+    // Only those where it is, never itself, and never a chat, which isn't mail.
+    const there = got.filter((one) => one.id !== id && !labelIdsOf(one).includes('CHAT') && placeOf(labelIdsOf(one)) === folder).sort((a, b) => byTime(b, a));
+    const looked = there.slice(0, takenAlong);
+    const { kept } = await keptOf(box, looked);
+    for (const { message: one } of kept) messages.set(String(one.id), one);
+    rests.set(id, { folder, others: kept.map(({ message: one }) => String(one.id)), withheld: looked.length - kept.length, more: there.length > takenAlong });
+  }
+
+  // What changes, in turn: the rest of each one's conversation, then the email itself. One found for two goes with the first, and one named goes as itself.
+  const asNamed = new Set(ids);
+  const taken = new Set<string>();
+  const along = new Map<string, string[]>();
+  const work: string[] = [];
+  for (const id of ids) {
+    const rest = rests.get(id);
+    if (!keeps.has(id) || (thread && !(rest && !(rest instanceof Error)))) continue;
+    const its = (rest && !(rest instanceof Error) ? rest.others : []).filter((one) => !asNamed.has(one) && !taken.has(one));
+    for (const one of its) taken.add(one);
+    along.set(id, its);
+    work.push(...its, id);
+  }
+  const going = to && work.length ? await destinationOf(box, to) : undefined;
+  const outcomes = new Map<string, Outcome>();
+  if (work.length && !(going && 'refused' in going)) {
+    const { change, marked } = marksChange(marks);
+    const gave = going ? { folder: going.name } : { marked };
+    const labels = going && 'add' in going ? { addLabelIds: going.add, removeLabelIds: going.remove } : change;
+    const each = going && 'trash' in going ? { path: trashPath, units: cost.trash } : work.length * cost.modify < cost.bulkModify ? { path: modifyPath, body: labels, units: cost.modify } : undefined;
+    let stop: unknown;
+    for (let at = 0; at < work.length; at += each ? batchMost : bulkMost) {
+      const some = work.slice(at, at + (each ? batchMost : bulkMost));
+      if (stop) {
+        for (const id of some) outcomes.set(id, { failed: stop });
+        continue;
+      }
+      let answers: Answered[];
+      try {
+        answers = each ? await box.changes(some.map((id) => ({ path: each.path(id), body: each.body })), each.units) : [await box.change(bulkPath, { ids: some, ...labels }, cost.bulkModify)];
+      } catch (error) {
+        // Nothing more is asked once the use asked as much as it may, or Homing held back for Google's minute.
+        if (error instanceof AskedEnough) break;
+        if (renewing(error) || !(error instanceof GoogleRefused || error instanceof GoogleUnreachable)) throw error;
+        if (error instanceof GooglePaced) stop = error;
+        for (const id of some) outcomes.set(id, { failed: error });
+        continue;
+      }
+      for (const [n, id] of some.entries()) {
+        const answer = answers[each ? n : 0];
+        if (renewing(answer)) throw answer;
+        if (answer === 'gone') outcomes.set(id, { done: undefined });
+        else if (answer instanceof Error) outcomes.set(id, { failed: answer });
+        else {
+          await done(box, messages.get(id)!);
+          outcomes.set(id, { done: gave });
+        }
+      }
+    }
+  }
+
+  return emails.map((id): Organized => {
+    const one = gmailIds.test(id) ? placed.get(id) : undefined;
+    const said = (outcome: Outcome): Organized => (thread ? { thread: outcome, done: [] } : { done: [outcome] });
+    if (one === undefined) return said({ done: undefined });
+    if (one instanceof Error) return said({ failed: one });
+    if (!keeps.has(id)) return said({ done: 'withheld' });
+    const rest = rests.get(id);
+    if (thread && (!rest || rest instanceof Error)) return said({ failed: rest ?? new GoogleUnreachable('Gmail') });
+    const looked = thread ? { thread: { done: rest } } : {};
+    if (going && 'refused' in going) return { ...looked, done: [{ done: going }] };
+    return { ...looked, done: [...(along.get(id) ?? []), id].map((email) => outcomes.get(email)) };
+  });
 }
 
 /**
@@ -2423,19 +2732,31 @@ async function gmail(
   } catch {
     throw new GoogleUnreachable('Gmail');
   }
-  if (change && response.status === 204) return {};
+  if (change && response.ok && !text.trim()) return {};
   return answerOf(response.status, response.headers.get('retry-after'), text, path);
+}
+
+/** One call in a batch: a read, by its path, or a change, posting what to change, if anything, as JSON. */
+type Call = string | { path: string; body?: unknown };
+
+/** A call in a batch as Google takes it: its request line, its headers, and what it posts. */
+function requestOf(call: Call): string {
+  if (typeof call === 'string') return `GET ${call}\r\nAccept: application/json\r\n\r\n`;
+  const json = call.body === undefined ? undefined : JSON.stringify(call.body);
+  return `POST ${call.path}\r\nAccept: application/json\r\n${json === undefined ? '' : `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(json)}\r\n`}\r\n${json ?? ''}\r\n`;
 }
 
 /**
  * Calls the Gmail API several times at once, in one of Google's batches, with the account's token:
- * each call a read of the account's own mailbox, answered on its own, by the id it was sent with,
- * which Google's answer may give in any order. A call missing from the answer got none.
+ * each call a read or a change of the account's own mailbox, answered on its own, by the id it was
+ * sent with, which Google's answer may give in any order. A call missing from the answer got none,
+ * and a change answered with nothing in it is an empty answer.
  */
-async function batched(settings: GoogleSettings, token: string, paths: string[], signal?: AbortSignal): Promise<Answered[]> {
+async function batched(settings: GoogleSettings, token: string, calls: Call[], signal?: AbortSignal): Promise<Answered[]> {
+  const paths = calls.map((call) => (typeof call === 'string' ? call : call.path));
   if (!paths.every((path) => path.startsWith(ownPath))) throw new GoogleRefused('api_refused', 'not_own');
   const boundary = `homing_${randomBytes(12).toString('hex')}`;
-  const body = `${paths.map((path, at) => `--${boundary}\r\nContent-Type: application/http\r\nContent-ID: <item${at}>\r\n\r\nGET ${path}\r\nAccept: application/json\r\n\r\n`).join('')}--${boundary}--\r\n`;
+  const body = `${calls.map((call, at) => `--${boundary}\r\nContent-Type: application/http\r\nContent-ID: <item${at}>\r\n\r\n${requestOf(call)}`).join('')}--${boundary}--\r\n`;
   let response: Response;
   let text: string;
   try {
@@ -2455,6 +2776,7 @@ async function batched(settings: GoogleSettings, token: string, paths: string[],
   return paths.map((path, at) => {
     const one = answers.get(`item${at}`);
     if (!one) return new GoogleUnreachable('Gmail');
+    if (typeof calls[at] !== 'string' && one.status >= 200 && one.status < 300 && !one.body.trim()) return {};
     try {
       return answerOf(one.status, one.retryAfter, one.body, path);
     } catch (error) {
@@ -2498,15 +2820,16 @@ function answersIn(type: string | null, text: string): Map<string, { status: num
 export function answerOf(status: number, retryAfter: string | null, text: string, path: string, what = 'Gmail'): Record<string, unknown> {
   const body = objectIn(text);
   if (status >= 200 && status < 300) {
-    if (!body) throw new GoogleUnreachable(what);
+    if (!body) throw new GoogleUnreachable(what, undefined, false, { status });
     return body;
   }
   const wait = Number(retryAfter);
   const waiting = wait > 0 ? Math.min(Math.ceil(wait), 3600) : undefined;
-  if (status >= 500) throw new GoogleUnreachable(what, waiting);
-  if (status === 429) throw new GoogleUnreachable(what, waiting, true);
   const reasons = reasonsOf(body);
-  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable(what, waiting, true);
+  const answered = { status, reason: reasons[0] };
+  if (status >= 500) throw new GoogleUnreachable(what, waiting, false, answered);
+  if (status === 429) throw new GoogleUnreachable(what, waiting, true, answered);
+  if (status === 403 && reasons.some((reason) => rateLimited.has(reason))) throw new GoogleUnreachable(what, waiting, true, { status, reason: reasons.find((reason) => rateLimited.has(reason)) });
   if (path === profilePath && reasons.includes('failedPrecondition')) throw new GoogleRefused('no_mailbox', 'failedPrecondition');
   throw new GoogleRefused('api_refused', reasons.find((reason) => notAllowed.has(reason)) ?? reasons[0] ?? `http_${status}`, status);
 }

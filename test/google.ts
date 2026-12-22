@@ -10,7 +10,8 @@
 // insufficientPermissions): reading takes any of Gmail's permissions to read,
 // and a change takes gmail.modify or the whole mailbox's. It counts what it's
 // asked, in requests and in Google's quota units, every change it's asked for
-// too, and holds each account to the units Google gives a person in a minute.
+// too, and holds each account to the units Google gives a person in a minute,
+// by a clock of its own, which Homing reads too, and a test moves on.
 //
 // Gmail keeps a mailbox for each account: the labels Gmail makes and the
 // owner's own, nested by /, and emails in threads, each with its labels,
@@ -24,9 +25,10 @@
 // text when told to, is kept apart by an id that differs in every answer; a
 // thread with every email in it, spam and trash too; what was kept apart, by
 // that id; the mailbox's labels, its profile, and the addresses it sends as,
-// each with its signature. It takes a batch of up to 100 of those reads,
-// answered in an order of its own. It changes an email's labels, puts it in
-// Trash and takes it out again, one email at a time. Its headers can come as
+// each with its signature. It takes a batch of up to 100 of those reads, and
+// of changes to emails, answered in an order of its own. It changes an email's
+// labels, puts it in Trash and takes it out again, one email at a time, and
+// changes the labels of many at once, all or none. Its headers can come as
 // RFC 2047's encoded words. It can be told to answer badly, slowly, or with
 // rate limits, to do a change and lose its answer on the way back, and to
 // refuse refreshing an account's sign-in.
@@ -218,7 +220,7 @@ function unitsOf(path: string, format: string | null, method = 'GET'): number {
   if (method === 'POST' && /\/drafts$/.test(path)) return 10;
   if (method === 'PUT') return 15;
   if (method === 'DELETE') return 10;
-  if (method === 'POST') return /\/trash$/.test(path) ? 20 : 5;
+  if (method === 'POST') return /\/trash$/.test(path) ? 20 : /\/batchModify$/.test(path) ? 50 : 5;
   if (/^\/gmail\/v1\/users\/me\/drafts$/.test(path)) return 5;
   if (/^\/gmail\/v1\/users\/me\/drafts\/[^/]+$/.test(path)) return format === 'full' || format === 'raw' || format === null ? 60 : 20;
   if (/^\/gmail\/v1\/users\/me\/messages$/.test(path)) return 5;
@@ -440,10 +442,11 @@ export class GoogleStandIn {
    * What it was asked: codes redeemed, refreshes, who signed in, and of Gmail, its requests, a batch
    * counting as one, its calls, each call in a batch counting on its own, the quota units they cost,
    * and lists, emails read as metadata and whole, threads, what was kept apart, labels, profiles,
-   * addresses to send as and batches, and every change, whether it was made or not.
+   * addresses to send as and batches, every change, whether it was made or not, and the calls it
+   * refused as past the account's units for the minute.
    */
   readonly asked = {
-    codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, sendAs: 0, batches: 0, changes: 0, sends: 0,
+    codes: 0, refreshes: 0, userinfo: 0, requests: 0, calls: 0, units: 0, lists: 0, metadata: 0, full: 0, threads: 0, apart: 0, labels: 0, profiles: 0, sendAs: 0, batches: 0, changes: 0, sends: 0, overQuota: 0,
     // Of Google Calendar: its requests, lists of events, events read, changes asked for, made or not, and free and busy times.
     calendar: 0, eventLists: 0, eventReads: 0, eventChanges: 0, freeBusy: 0,
   };
@@ -463,6 +466,8 @@ export class GoogleStandIn {
   readonly issued: string[] = [];
   /** How many units Google gives one person in a minute. */
   perMinute = 6_000;
+  /** How far its clock is ahead of the real one, in milliseconds, as a test moves it on. */
+  private ahead = 0;
   private readonly signing = generateKeyPairSync('rsa', { modulusLength: 2048 });
   private readonly codes = new Map<string, { account: Account; redirectUri: string; challenge: string; claims: Record<string, unknown>; scopes: string[]; expiresAt: number; used: boolean }>();
   private readonly refreshTokens = new Map<string, Account>();
@@ -536,7 +541,17 @@ export class GoogleStandIn {
 
   /** Homing's settings for this stand-in. */
   settings(): GoogleSettings {
-    return { clientId: this.clientId, secret: this.secret, accounts: this.url, token: this.url, userinfo: this.url, api: this.url, calendar: this.url };
+    return { clientId: this.clientId, secret: this.secret, accounts: this.url, token: this.url, userinfo: this.url, api: this.url, calendar: this.url, clock: () => this.now() };
+  }
+
+  /** What time it is by its clock, for each account's minute, in milliseconds since the epoch. */
+  now(): number {
+    return Date.now() + this.ahead;
+  }
+
+  /** Moves its clock on, as if so many milliseconds went by. */
+  later(milliseconds: number) {
+    this.ahead += milliseconds;
   }
 
   /**
@@ -705,6 +720,11 @@ export class GoogleStandIn {
   /** The quota units spent on an account's mailbox so far. */
   unitsSpent(account: Account): number {
     return this.called.filter((one) => one.account === account.sub).reduce((sum, one) => sum + one.units, 0);
+  }
+
+  /** The quota units the account spent in the minute up to now, by its clock. */
+  unitsThisMinute(account: Account): number {
+    return (this.spent.get(account.sub) ?? []).filter((one) => one.at > this.now() - 60_000).reduce((sum, one) => sum + one.units, 0);
   }
 
   private mailboxOf(account: Account): Mailbox {
@@ -1643,40 +1663,52 @@ export class GoogleStandIn {
   /**
    * Gmail's changes to an email, as far as Homing makes them, by its id: its labels changed, those
    * asked for added and taken away, each a label the mailbox has, never what was sent or a draft, nor
-   * any label of a draft; or put in Trash, its other labels kept, or taken out of it.
+   * any label of a draft; or put in Trash, its other labels kept, or taken out of it. Or the labels
+   * of many emails, up to a thousand, changed so at once, all of them or, for any it can't, none,
+   * answered with nothing.
    */
-  private changed(account: Account, path: string, text: string): { status: number; body: unknown } {
+  private changed(account: Account, path: string, text: string): { status: number; body?: unknown } {
     const mailbox = this.mailboxOf(account);
     const found = /^\/gmail\/v1\/users\/me\/messages\/([^/]+)\/(modify|trash|untrash)$/.exec(path);
-    if (!found) return notFound;
-    const id = decodeURIComponent(found[1]);
-    if (!/^[0-9a-f]{1,32}$/.test(id)) return badRequest('Invalid id value');
-    const email = mailbox.emails.find((one) => one.id === id);
-    if (!email) return notFound;
-    if (found[2] === 'trash') email.labelIds = [...new Set([...email.labelIds, 'TRASH'])];
-    else if (found[2] === 'untrash') email.labelIds = email.labelIds.filter((label) => label !== 'TRASH');
-    else {
-      let asked: { addLabelIds?: unknown; removeLabelIds?: unknown };
+    if (!found && path !== '/gmail/v1/users/me/messages/batchModify') return notFound;
+    let asked: { ids?: unknown; addLabelIds?: unknown; removeLabelIds?: unknown } = {};
+    if (found?.[2] !== 'trash' && found?.[2] !== 'untrash') {
       try {
         asked = JSON.parse(text);
       } catch {
         return badRequest('Invalid JSON payload received.');
       }
-      const ids = (list: unknown) => (Array.isArray(list) && list.every((one) => typeof one === 'string') ? (list as string[]) : list === undefined ? [] : undefined);
-      const [add, remove] = [ids(asked.addLabelIds), ids(asked.removeLabelIds)];
+    }
+    const ids = (list: unknown) => (Array.isArray(list) && list.every((one) => typeof one === 'string') ? (list as string[]) : list === undefined ? [] : undefined);
+    const named = found ? [decodeURIComponent(found[1])] : ids(asked.ids);
+    if (!named || named.length === 0 || named.length > 1000) return badRequest('Invalid ids');
+    if (!named.every((id) => /^[0-9a-f]{1,32}$/.test(id))) return badRequest('Invalid id value');
+    const emails = named.map((id) => mailbox.emails.find((one) => one.id === id));
+    if (emails.some((email) => !email)) return notFound;
+    const [add, remove] = [ids(asked.addLabelIds), ids(asked.removeLabelIds)];
+    if (!found || found[2] === 'modify') {
       if (!add || !remove) return badRequest('Invalid value at label ids');
       if ([...add, ...remove].some((label) => label === 'SENT' || label === 'DRAFT' || !mailbox.labels.some((one) => one.id === label))) return badRequest('Invalid label');
-      if (email.labelIds.includes('DRAFT')) return badRequest('Labels can’t be applied to a draft');
-      email.labelIds = [...new Set([...email.labelIds.filter((label) => !remove.includes(label)), ...add])];
+      if (emails.some((email) => email!.labelIds.includes('DRAFT'))) return badRequest('Labels can’t be applied to a draft');
     }
+    for (const email of emails as Kept[]) {
+      if (found?.[2] === 'trash') email.labelIds = [...new Set([...email.labelIds, 'TRASH'])];
+      else if (found?.[2] === 'untrash') email.labelIds = email.labelIds.filter((label) => label !== 'TRASH');
+      else email.labelIds = [...new Set([...email.labelIds.filter((label) => !remove!.includes(label)), ...add!])];
+    }
+    if (!found) return { status: 204 };
+    const [email] = emails as Kept[];
     return { status: 200, body: { id: email.id, threadId: email.threadId, labelIds: [...email.labelIds] } };
   }
 
   /** Whether the account has the units a call costs left in this minute, which it then spends. */
   private spend(account: Account, units: number): boolean {
-    const now = Date.now();
+    const now = this.now();
     const lately = (this.spent.get(account.sub) ?? []).filter((one) => one.at > now - 60_000);
-    if (lately.reduce((sum, one) => sum + one.units, 0) + units > this.perMinute) return false;
+    if (lately.reduce((sum, one) => sum + one.units, 0) + units > this.perMinute) {
+      this.asked.overQuota++;
+      return false;
+    }
     this.spent.set(account.sub, [...lately, { at: now, units }]);
     return true;
   }
@@ -1991,7 +2023,7 @@ export class GoogleStandIn {
    * the mailbox, by an id of its own, with the batch's token. Answered as multipart/mixed, each part
    * an HTTP answer, by the id of the request it answers, in an order of Google's.
    */
-  private batch(held: { account: Account; scopes: Set<string> }, url: URL, type: string, text: string): { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; text?: string } {
+  private batch(held: { account: Account; scopes: Set<string> }, url: URL, type: string, text: string): { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; text?: string; lost?: boolean } {
     this.asked.batches++;
     const outage = this.outages.get(held.account.sub);
     if (outage?.only.test(`POST ${url.pathname}`)) {
@@ -2005,18 +2037,28 @@ export class GoogleStandIn {
     const parts = text.split(`--${boundary[1] ?? boundary[2]}`).slice(1).filter((part) => !part.startsWith('--'));
     if (parts.length < 1 || parts.length > 100) return badRequest('A batch holds 1 to 100 requests');
     const answers: string[] = [];
+    let lost = false;
     for (const part of parts) {
-      const [head, request = ''] = part.replace(/^\r\n/, '').split('\r\n\r\n');
+      const [head, request = '', ...posted] = part.replace(/^\r\n/, '').split('\r\n\r\n');
       const id = /^content-id:\s*<([^>]+)>\s*$/im.exec(head)?.[1];
       const line = /^GET (\S+)(?: HTTP\/1\.1)?$/m.exec(request)?.[1];
+      // A change of an email, posted with what to change, if anything, as JSON.
+      const change = /^POST (\/gmail\/v1\/users\/me\/messages\/[^/\s]+\/(?:modify|trash))(?: HTTP\/1\.1)?$/m.exec(request)?.[1];
       if (!id || !/^content-type:\s*application\/http\s*$/im.test(head)) return badRequest('Each part of a batch is an HTTP request with an id');
-      const answer: { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly } = line && line.startsWith('/gmail/v1/') ? this.call(held, line) : badRequest('Only reads of the mailbox');
+      let answer: { status: number; body?: unknown; headers?: Record<string, string>; badly?: Badly; lost?: boolean };
+      if (change) {
+        this.asked.changes++;
+        answer = this.change(held, 'POST', new URL(change, this.url), 'application/json', posted.join('\r\n\r\n').trim());
+        lost ||= answer.lost === true;
+      } else answer = line && line.startsWith('/gmail/v1/') ? this.call(held, line) : badRequest('Only reads of the mailbox and changes of its emails');
       const bad = answer.badly;
       const json = bad === 'not JSON' ? '<html>Something went wrong</html>' : JSON.stringify(bad === 'not what Google documents' ? { value: {} } : answer.body);
       const said = answer.status === 200 ? 'OK' : 'Error';
       const extra = Object.entries(answer.headers ?? {}).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       answers.push(`Content-Type: application/http\r\nContent-ID: <response-${id}>\r\n\r\nHTTP/1.1 ${answer.status} ${said}\r\nContent-Type: application/json; charset=UTF-8\r\n${extra}Vary: Origin\r\n\r\n${json}\r\n`);
     }
+    // A change made whose answer is lost loses the whole batch's.
+    if (lost) return { status: 200, lost: true };
     const mark = `batch_${randomBytes(9).toString('base64url')}`;
     const body = `${answers.reverse().map((answer) => `--${mark}\r\n${answer}`).join('')}--${mark}--\r\n`;
     const bad = this.badly.get(held.account.sub);

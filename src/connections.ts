@@ -564,7 +564,7 @@ export function timeLimit(milliseconds: number): TimeLimit {
  * the connector asks for it, after the use is recorded. When the system refuses a token before it
  * expires, such as after the person withdrew their consent, one new sign-in finds out whether it
  * still works, and marks the connection as needing attention if it doesn't. What an action acted on
- * is added to its use once the system did it.
+ * is added to its use once the system did it, and each more it acted on is a use of its own.
  */
 export async function using<T>(
   broker: Broker,
@@ -576,6 +576,7 @@ export async function using<T>(
   fn: (access: Access) => Promise<T>,
 ): Promise<T> {
   const recorded = use && { ...use, id: randomUUID() };
+  let actedOn = false;
   const access = (renew: boolean): Access => {
     let token: Promise<string> | undefined;
     return {
@@ -588,9 +589,15 @@ export async function using<T>(
       scopes: place.scopes,
       // The renewal is part of the same use, which is already recorded.
       token: () => (token ??= accessToken(broker, person, place.connection, renew ? undefined : recorded, { renew, signal })),
+      // One item to a use: each after the first is recorded as a use of its own, as acting on each alone would be.
       acted: async (item, link = null) => {
         if (!recorded) return;
-        await withPrincipal(broker.sql, { person }, (s) => s.tx`update connection_uses set item = ${item}, link = ${link} where id = ${recorded.id}::uuid and item is null`);
+        const id = actedOn ? randomUUID() : recorded.id;
+        actedOn = true;
+        await withPrincipal(broker.sql, { person }, async (s) => {
+          if (id !== recorded.id) await recordUse(s, place.connection, { ...recorded, id });
+          await s.tx`update connection_uses set item = ${item}, link = ${link} where id = ${id}::uuid and item is null`;
+        });
       },
     };
   };

@@ -24,7 +24,7 @@ import {
 import type { Access, Action, NeverRead, PlaceKind, Sends, Sent } from './connectors.ts';
 import {
   answerOf, calendarEvents, calendarFreeBusy, eventIds, GoogleRefused, GoogleUnreachable, leftToAsk, mostRequests, notAllowed, objectIn, personalAccounts, reasonsOf, waitsAtMost, within,
-  type GoogleSettings,
+  type GoogleMinute, type GoogleSettings,
 } from './google.ts';
 import { textOf } from './mail.ts';
 import { withoutHidden } from './places.ts';
@@ -86,11 +86,12 @@ interface Calendar {
 }
 
 /**
- * The account's calendar as its owner, for one use, which asks at most so many times. When Google
- * asks Homing to wait a few seconds before asking something that changes nothing, and the use's time
- * limit holds the wait and the request, Homing waits and asks once more. A change is never asked twice.
+ * The account's calendar as its owner, for one use, which asks at most so many times, each request
+ * within Google's minute for the account (google.ts GoogleMinute). When Google asks Homing to wait a
+ * few seconds before asking something that changes nothing, and the use's time limit holds the wait
+ * and the request, Homing waits and asks once more. A change is never asked twice.
  */
-async function calendarOf(settings: GoogleSettings, access: Access): Promise<Calendar> {
+async function calendarOf(settings: GoogleSettings, access: Access, minute: GoogleMinute): Promise<Calendar> {
   const token = await access.token();
   let asked = 0;
   const again = async (ask: () => Promise<Record<string, unknown>>) => {
@@ -107,10 +108,11 @@ async function calendarOf(settings: GoogleSettings, access: Access): Promise<Cal
   const count = () => {
     if (++asked > mostRequests) throw new AskedEnough();
   };
+  const paced = (request: () => Promise<Record<string, unknown>>) => minute.ask(access, 1, request);
   return {
-    get: async (path) => (count(), again(() => calendarApi(settings, token, path, { signal: access.signal }))),
-    post: async (path, body) => (count(), again(() => calendarApi(settings, token, path, { method: 'POST', body, signal: access.signal }))),
-    change: async (method, path, body, version) => (count(), calendarApi(settings, token, path, { method, body, version, signal: access.signal })),
+    get: async (path) => (count(), again(() => paced(() => calendarApi(settings, token, path, { signal: access.signal })))),
+    post: async (path, body) => (count(), again(() => paced(() => calendarApi(settings, token, path, { method: 'POST', body, signal: access.signal })))),
+    change: async (method, path, body, version) => (count(), paced(() => calendarApi(settings, token, path, { method, body, version, signal: access.signal }))),
     never: access.neverRead ?? [],
     acted: access.acted,
   };
@@ -146,7 +148,7 @@ async function calendarApi(
   }
   if (method !== 'GET' && response.ok && !text.trim()) return {};
   // Calendar usage limits exceeded: Google did nothing, and takes more from the account later.
-  if (response.status === 403 && reasonsOf(objectIn(text)).includes('quotaExceeded')) throw new GoogleUnreachable('the calendar', undefined, true);
+  if (response.status === 403 && reasonsOf(objectIn(text)).includes('quotaExceeded')) throw new GoogleUnreachable('the calendar', undefined, true, { status: 403, reason: 'quotaExceeded' });
   return answerOf(response.status, response.headers.get('retry-after'), text, path, 'the calendar');
 }
 
@@ -701,8 +703,8 @@ async function freeBusy(use: Calendar, { people, from, until }: { people: string
  * The account's own primary calendar, as the calendar kind of Google's connector: reached once the
  * person lets Homing act for them, and withholding by its mailbox's never-read list.
  */
-export function googleCalendar(settings: () => GoogleSettings): PlaceKind {
-  const useOf = (access: Access) => calendarOf(settings(), access);
+export function googleCalendar(settings: () => GoogleSettings, minute: GoogleMinute): PlaceKind {
+  const useOf = (access: Access) => calendarOf(settings(), access, minute);
   return {
     words: calendar,
     needs: [calendarEvents],

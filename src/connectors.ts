@@ -16,7 +16,7 @@
 // says how to send what its owner approved.
 
 import type { Agenda, CalendarApp, ShownEvent } from './calendar.ts';
-import type { SignatureSuggested } from './mail.ts';
+import type { Destination, Marks, SignatureSuggested } from './mail.ts';
 import { githubConnector, type GitHubSettings } from './github.ts';
 import { googleConnector, type GoogleSettings } from './google.ts';
 import { microsoftConnector, type MicrosoftSettings } from './microsoft.ts';
@@ -57,7 +57,8 @@ export interface Connector {
   /**
    * What an error from any of the above means, when it's the system's refusal or silence; undefined
    * when it isn't. An error may also carry retryAfter, how many seconds the system asked Homing to
-   * wait, and one that's too large, tooMuch, what the place holds too much of.
+   * wait, or, paced, until the account has room again, and one that's too large, tooMuch, what the
+   * place holds too much of.
    */
   refused(error: unknown): Refusal | undefined;
 }
@@ -66,12 +67,13 @@ export interface Connector {
  * What a refusal means for Homing. The account needs its owner to sign in again, such as after
  * withdrawing consent; a token was refused before it expired, so one new sign-in finds out whether
  * it still works; Homing's own settings are wrong, which nobody's connection is to blame for; the
- * system didn't answer, or not in time; the account doesn't allow what was asked, such as a
- * permission its owner withdrew; the words were too long for the system's search, which fewer
- * words fix; the place holds more than Homing searches by words, which reading by reference still
- * opens; or it simply refused.
+ * system didn't answer, or not in time; Homing asked as much as the system allows for the account
+ * in a while, so nothing was done, by the system's refusal or before asking; the account doesn't
+ * allow what was asked, such as a permission its owner withdrew; the words were too long for the
+ * system's search, which fewer words fix; the place holds more than Homing searches by words, which
+ * reading by reference still opens; or it simply refused.
  */
-export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'not allowed' | 'too long' | 'too large' | 'refused';
+export type Refusal = 'sign in again' | 'renew' | 'homing settings' | 'try later' | 'paced' | 'not allowed' | 'too long' | 'too large' | 'refused';
 
 /**
  * What a place holds too much of for Homing to search it by words: text; bytes as a whole, as the
@@ -357,6 +359,33 @@ export interface Action<Input = never, Output = unknown> {
   needs: string[];
   run(access: Access, input: Input): Promise<Output>;
 }
+
+/**
+ * Filing or marking several emails of a mailbox at once, as its action `organize`, for a system
+ * that changes many in one call, such as Gmail: in one use, as `thread`, `move` and `mark` would do
+ * them one at a time, through the same checks, the emails named each once, as `to` and `thread`
+ * say for mail.move, or `marks` for mail.mark. A mailbox without it is organized one email at a
+ * time, with its thread found first.
+ */
+export interface Organize {
+  emails: string[];
+  to?: Destination;
+  thread?: boolean;
+  marks?: Marks;
+}
+
+/**
+ * What came of one email `organize` named: with its thread, what `thread` would give of it; and of
+ * each of the rest of its conversation taken along, then of itself, last, as `move` or `mark` gives
+ * it. One found for two goes with the first, and one named goes as itself. Each is what the system
+ * did, or the error it answered instead, or nothing, for one Homing didn't get to, since the use
+ * had asked as much as it may.
+ */
+export interface Organized {
+  thread?: Outcome;
+  done: (Outcome | undefined)[];
+}
+export type Outcome = { done: unknown } | { failed: unknown };
 
 /**
  * Sending what its owner approved (spec §6): an email Homing wrote as a draft, a change in a
@@ -686,7 +715,11 @@ export interface Access {
    * connector asks nothing of it.
    */
   scopes?: string[];
-  /** Records the item an action acted on there, once the system did it, and a link to it in the system's own app, if there is one. */
+  /**
+   * Records the item an action acted on there, once the system did it, and a link to it in the
+   * system's own app, if there is one. One that acts on several, such as organizing many emails at
+   * once, records each, every one after the first as a use of its own.
+   */
   acted(item: string, link?: string | null): Promise<void>;
 }
 

@@ -66,7 +66,7 @@ import type { AgentPrincipal } from './assistants.ts';
 import { kindOf, type Broker } from './connections.ts';
 import { catalog, entryOf } from './catalog.ts';
 import { answerSaid, calendar, eventHas, eventSorts, reachesOthers, timesOf, unknownTime, whenOf, type Agenda, type CalendarEvent, type Days, type EventChange, type OutgoingEvent, type Schedule, type ShowAs, type ShownEvent } from './calendar.ts';
-import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Party, PlaceKind, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
+import type { Connector, Connectors, Dated, Found, Item as OutsideItem, Listed, NeverRead, Nowhere, Organize, Organized, Outcome, Party, PlaceKind, SendWords, Sent, Tool, Value, Waits, Words } from './connectors.ts';
 import { recipientLine } from './framing.ts';
 import { chat, goesTo, messageGoes, messageSince, messageSorts, type MessageAsked, type OutgoingMessage } from './chat.ts';
 import type { ToSend } from './slack.ts';
@@ -88,6 +88,7 @@ import {
   nothingKept,
   oneLine as plainLine,
   actIn,
+  actingFailed,
   grants,
   parseReference,
   hides,
@@ -119,6 +120,7 @@ import {
   runsAtOnce,
   toolsWith,
   toolSaid,
+  type Acted,
   type Between,
   type Busy,
   type FoundBetween,
@@ -3874,7 +3876,7 @@ async function withDays(broker: Broker, principal: AgentPrincipal, own: { due: s
       const said = one.problem === 'slow'
         ? `The user's ${wordsOf(links.connectors.get(one.place.connector), one.place.kind).place} ${placeName(one.place)} didn't answer within ${readTimeLimit / 1000} seconds, so this leaves it out. ` +
           (span.first === span.last ? 'Try again in a moment.' : 'Ask for fewer days at a time.')
-        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connection(one.place.connection))) + waitSaid(links, one.place, one.retryAfter);
+        : capitalize(problemText(links.connectors, one.place, one.problem, 'searching', links.connection(one.place.connection))) + waitSaid(links, one.place, one.retryAfter, one.problem);
       return { whole: 0, text: () => said };
     }),
   );
@@ -3938,7 +3940,7 @@ function describeFound(one: FoundIn, links: Links): string {
   if ('problem' in one) {
     // Connecting again happens in the catalog, and anything else a connection needs on its own page.
     const signIn = one.problem === 'connect again' ? links.adding(place) : links.connection(place.connection);
-    return capitalize(problemText(links.connectors, place, one.problem, 'searching', signIn, undefined, one.tooMuch)) + waitSaid(links, place, one.retryAfter);
+    return capitalize(problemText(links.connectors, place, one.problem, 'searching', signIn, undefined, one.tooMuch)) + waitSaid(links, place, one.retryAfter, one.problem);
   }
   const section = sectionOf(place);
   if (section) holds(section, one.found.length);
@@ -4396,7 +4398,7 @@ async function readConnected(broker: Broker, principal: AgentPrincipal, links: L
     return wrong();
   }
   if (!read) return refusedWith(noItem(words), 'not found');
-  if ('problem' in read) return refusedWith(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connection(read.place.connection), ref.id)) + waitSaid(links, read.place, read.retryAfter), problemRefusal(read.problem));
+  if ('problem' in read) return refusedWith(capitalize(problemText(broker.connectors, read.place, read.problem, 'reading', links.connection(read.place.connection), ref.id)) + waitSaid(links, read.place, read.retryAfter, read.problem), problemRefusal(read.problem));
   // Its text is read from the place the reference names, as a document's is, and never past its end.
   const { place, item } = read;
   const stretch = stretchOf(item.text ?? '', ref.at ?? 0);
@@ -4992,13 +4994,18 @@ const mailboxOfEmail = (broker: Broker, principal: AgentPrincipal, value: string
 /** Why acting in a place didn't happen, in a sentence for the assistant, with how long to wait when the system said. */
 function actingProblem(links: Links, place: Place, problem: Problem | 'never read' | 'not there', retryAfter?: number): string {
   const never = problem === 'never read' ? ' Homing doesn’t reply to, forward, move or mark it. Nothing changed.' : '';
-  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connection(place.connection)))}${never}${waitSaid(links, place, retryAfter)}`;
+  return `${capitalize(problemText(links.connectors, place, problem, 'acting', links.connection(place.connection)))}${never}${waitSaid(links, place, retryAfter, problem)}`;
 }
 
-/** How long the system asked Homing to wait before asking a place again, after a sentence of its own, when it said. */
-function waitSaid(links: Links, place: Place, retryAfter?: number): string {
+/**
+ * How long to wait before asking a place again, after a sentence of its own, when that's known: as
+ * the system asked Homing to, or, paced, until the account has room again by Homing's own count.
+ */
+function waitSaid(links: Links, place: Place, retryAfter?: number, problem?: string): string {
+  if (!retryAfter) return '';
   const vendor = links.connectors.get(place.connector)?.vendor ?? place.connector;
-  return retryAfter ? ` ${vendor} asked Homing to wait ${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}, so ask again after that.` : '';
+  const seconds = `${retryAfter} ${retryAfter === 1 ? 'second' : 'seconds'}`;
+  return problem === 'paced' ? ` Ask again in ${seconds}.` : ` ${vendor} asked Homing to wait ${seconds}, so ask again after that.`;
 }
 
 /** What an assistant is told when it wrote an email's text as HTML, which would go as typed, tags and all. */
@@ -5213,7 +5220,8 @@ const cantGoSaid = (why: string) => `${capitalize(why)}, so it stays where it is
  * its own, through the same checks, before the one named, so one that stays where it is can be filed
  * with its thread again. One found for two goes with the first, and one named goes as itself. Nothing
  * starts once the call has had the time one action has, so the answer comes in time, and says where
- * it stopped.
+ * it stopped. A mailbox that organizes many at once, such as Gmail, does all of its emails named in
+ * one use, through the same checks, and they're answered the same way.
  */
 async function organizeAction(broker: Broker, principal: AgentPrincipal, links: Links, action: 'mail.move' | 'mail.mark', input: unknown): Promise<CallToolResult> {
   try {
@@ -5250,21 +5258,26 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
       to
         ? actIn<{ email: string; to: Destination }, { folder: string } | { refused: string } | 'withheld' | undefined>(broker, principal, place, 'move', { email: id, to }, action)
         : actIn<{ email: string } & Marks, { marked: Marks } | 'withheld' | undefined>(broker, principal, place, 'mark', { email: id, read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined }, action);
+    type Done = Awaited<ReturnType<typeof act>> | undefined;
     // A folder it can't go to is the same for all of them, so none starts once one can't go there, and none once the call's time is up.
-    const cantGo = (acted: Awaited<ReturnType<typeof act>> | undefined) => acted !== undefined && 'done' in acted && typeof acted.done === 'object' && 'refused' in acted.done;
+    const cantGo = (acted: Done) => acted !== undefined && 'done' in acted && typeof acted.done === 'object' && 'refused' in acted.done;
     // With its thread, the rest of each one's conversation in its folder, all found before anything moves.
     const thread = 'thread' in asked && asked.thread === true;
     type Rest = { folder: string; others: string[]; withheld: number; more: boolean };
-    const looked = thread
-      ? await inTurn(emails, organizedAtOnce, async (email) => ('why' in email ? undefined : actIn<string, Rest | 'withheld' | undefined>(broker, principal, email.place, 'thread', email.id, 'read')), late)
+    type Look = Acted<Rest | 'withheld' | undefined> | undefined;
+    // A mailbox that organizes many at once (connectors.ts Organize) does all of its emails in one use; any other, one email at a time.
+    const atOnce = (email: (typeof emails)[number]): email is Named => !('why' in email) && Object.hasOwn(kindOf(broker.connectors.get(email.place.connector), email.place.kind)?.actions ?? {}, 'organize');
+    const alone = (email: (typeof emails)[number]): email is Named => !('why' in email) && !atOnce(email);
+    const looked: Look[] = thread
+      ? await inTurn(emails, organizedAtOnce, async (email) => (alone(email) ? actIn<string, Rest | 'withheld' | undefined>(broker, principal, email.place, 'thread', email.id, 'read') : undefined), late)
       : [];
-    const restOf = (look: (typeof looked)[number]) => (look && 'done' in look && typeof look.done === 'object' ? look.done : undefined);
+    const restOf = (look: Look) => (look && 'done' in look && typeof look.done === 'object' ? look.done : undefined);
     // What's done, in turn: the rest of each one's conversation, then the email itself.
     const named = new Set(emails.flatMap((email) => ('why' in email ? [] : [email.reference])));
     const taken = new Set<string>();
     const work: { email: Named; of: number }[] = [];
     for (const [at, email] of emails.entries()) {
-      if ('why' in email || (thread && !restOf(looked[at]))) continue;
+      if (!alone(email) || (thread && !restOf(looked[at]))) continue;
       for (const id of restOf(looked[at])?.others ?? []) {
         const reference = referenceTo(email.place, id);
         if (named.has(reference) || taken.has(reference)) continue;
@@ -5273,7 +5286,38 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
       }
       work.push({ email, of: at });
     }
-    const outcomes = late() ? [] : await inTurn(work, organizedAtOnce, ({ email }) => act(email), (acted) => cantGo(acted) || late());
+    // What came of each email, in turn: the rest of its conversation, then itself.
+    const its: Done[][] = emails.map(() => []);
+    // Each mailbox that organizes many at once, with all of its emails, as it says came of each.
+    const organizeIn = async (place: Place) => {
+      const mine = emails.flatMap((email, at) => (atOnce(email) && email.place.place === place.place ? [at] : []));
+      const ids = mine.map((at) => (emails[at] as Named).id);
+      const input: Organize = to ? { emails: ids, to, thread } : { emails: ids, marks: { read: 'read' in asked ? asked.read : undefined, flag: 'flag' in asked ? asked.flag : undefined } };
+      const acted = await actIn<Organize, Organized[]>(broker, principal, place, 'organize', input, action);
+      // Each error once, so what the system answered for many is logged once.
+      const failed = new Map<unknown, { problem: Problem; retryAfter?: number }>();
+      const asActed = (outcome: Outcome) => {
+        if ('done' in outcome) return outcome;
+        if (!failed.has(outcome.failed)) failed.set(outcome.failed, actingFailed(broker.connectors.get(place.connector)!, place, outcome.failed));
+        return failed.get(outcome.failed)!;
+      };
+      for (const [n, at] of mine.entries()) {
+        if ('problem' in acted) {
+          if (thread) looked[at] = acted;
+          else its[at] = [acted];
+          continue;
+        }
+        const one = acted.done[n];
+        if (thread) looked[at] = one?.thread && (asActed(one.thread) as Look);
+        its[at] = (one?.done ?? []).map((outcome) => outcome && (asActed(outcome) as Done));
+      }
+    };
+    const together = [...new Map(emails.filter(atOnce).map((email) => [email.place.place, email.place] as const)).values()];
+    const [outcomes] = await Promise.all([
+      late() ? [] : inTurn(work, organizedAtOnce, ({ email }) => act(email), (acted) => cantGo(acted) || late()),
+      Promise.all(together.map(organizeIn)),
+    ]);
+    for (const [index, { of }] of work.entries()) its[of].push(outcomes[index]);
     const lines: string[] = [];
     let done = 0;
     // Why the first one left as it is was, which is why the call was refused when none was done.
@@ -5300,20 +5344,20 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
         continue;
       }
       // What came of the rest of its conversation, done before it.
-      const its = work.flatMap(({ of }, index) => (of === at ? [outcomes[index]] : []));
+      const came = its[at];
       let moved = 0;
       let never = rest?.withheld ?? 0;
       let into = '';
       let refused: string | undefined;
       const failed: { problem: Problem; retryAfter?: number }[] = [];
-      for (const along of its.slice(0, -1)) {
-        if (!along) continue;
-        if ('problem' in along) failed.push(along);
-        else if (along.done === 'withheld') never++;
-        else if (along.done && 'refused' in along.done) refused ??= along.done.refused;
-        else if (along.done && 'folder' in along.done) {
+      for (const one of came.slice(0, -1)) {
+        if (!one) continue;
+        if ('problem' in one) failed.push(one);
+        else if (one.done === 'withheld') never++;
+        else if (one.done && 'refused' in one.done) refused ??= one.done.refused;
+        else if (one.done && 'folder' in one.done) {
           moved++;
-          into = along.done.folder;
+          into = one.done.folder;
         }
       }
       done += moved;
@@ -5326,7 +5370,7 @@ async function organizeAction(broker: Broker, principal: AgentPrincipal, links: 
             rest.more ? ` There's more of it in ${from} than one move takes along: list ${from} again for the rest.` : '',
           ].join('')
         : '';
-      const acted = its.at(-1);
+      const acted = came.at(-1);
       // Never started: once the call's time was up, or after one whose folder it can't go to. Nor did the rest.
       if (!acted || refused) {
         first ??= refused ? 'not found' : 'unreachable';
@@ -6615,7 +6659,7 @@ function describeListing(
   const box = `the user's mailbox ${placeName(place)}`;
   const at = (moment: Date) => when(moment, 'second');
   if (listing.outcome === 'problem') {
-    const wait = waitSaid(links, place, listing.retryAfter);
+    const wait = waitSaid(links, place, listing.retryAfter, listing.problem);
     const still = listing.reached ? ` Nothing moved: reading ${box} has reached ${at(listing.reached)}.` : ' Nothing changed.';
     return `${capitalize(problemText(links.connectors, place, listing.problem, 'listing', links.connection(place.connection)))}${wait}${still}`;
   }
