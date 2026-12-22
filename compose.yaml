@@ -50,6 +50,9 @@ services:
       MICROSOFT_TENANT: ${MICROSOFT_TENANT:-}
       MICROSOFT_CERTIFICATE: ${MICROSOFT_CERTIFICATE:-}
       MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      # Optional: lets people connect their Gmail and Google Calendar. See docs/deployment.md.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       # Optional: lets people add GitHub repositories to a space. See docs/deployment.md.
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
