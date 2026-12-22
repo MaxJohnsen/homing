@@ -303,11 +303,12 @@ describe('when Google doesn’t answer as it should', () => {
     google.slow(account, 0);
     assert.ok(performance.now() - started < searchTimeLimit + 1_000);
     assert.match(slow, new RegExp(`The user's mailbox ${account.address} didn't answer within 2\\.5 seconds`));
-    // Once Ana spent what Google gives her in a minute, Gmail refuses, and Homing says it didn't answer.
+    // Once Ana spent what Google gives her in a minute, Gmail refuses without saying for how long, and Homing says when there's room, by what it counted first.
     google.perMinute = 0;
     const spent = (await claude.call('search', { query: 'Gunnar' })).text;
     google.perMinute = 6_000;
-    assert.ok(spent.endsWith(`\n\n${unanswered}`), spent);
+    const wait = new RegExp(`\n\nHoming has asked Google as much as Google allows for the user's mailbox ${account.address} in a minute, so this leaves it out\\. Ask again in (\\d+) seconds\\.$`).exec(spent);
+    assert.ok(wait && Number(wait[1]) > 45 && Number(wait[1]) <= 60, spent);
     await close(w);
   });
 

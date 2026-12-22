@@ -412,10 +412,11 @@ const plainWords: Words = { place: 'place', places: 'places', item: 'item', item
  * Why Homing couldn't search or read a place, for its owner only: among them, that the system hasn't
  * granted what it needs there, which Homing knows before it asks, or refused it as not allowed, as
  * when its owner withdrew a permission; that the sign-in lacks what this use needs besides, which
- * connecting the account again adds; that the words were too long for the system's search; or that
- * the place holds more than Homing searches by words.
+ * connecting the account again adds; that Homing asked the system as much as it allows for the
+ * account in a while; that the words were too long for the system's search; or that the place
+ * holds more than Homing searches by words.
  */
-export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'too long' | 'too large' | 'refused' | 'failed';
+export type Problem = 'needs attention' | 'not set up' | 'not allowed' | 'withdrawn' | 'connect again' | 'slow' | 'unreachable' | 'paced' | 'too long' | 'too large' | 'refused' | 'failed';
 
 /** Why reading, listing or acting in a place didn't happen, by its refusal's name, for the record of an assistant's call. */
 export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not kept' | 'never read'): Refusal =>
@@ -427,6 +428,7 @@ export const problemRefusal = (problem: Problem | 'removed' | 'not there' | 'not
     'connect again': 'needs permission',
     slow: 'unreachable',
     unreachable: 'unreachable',
+    paced: 'too much',
     'too long': 'too much',
     'too large': 'too much',
     refused: 'refused there',
@@ -1030,9 +1032,14 @@ export async function actIn<I, O>(broker: Broker, principal: AgentPrincipal, pla
   try {
     return { done: await asOwner(broker, connector, principal, place, operation, timeLimit(listTimeLimit), (access) => (run.run as (access: Access, input: I) => Promise<O>)(access, input)) };
   } catch (error) {
-    const problem = problemOf(connector, place, error);
-    return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
+    return actingFailed(connector, place, error);
   }
+}
+
+/** Why acting in a place didn't happen, from the error it ended in, with how long to wait when that's known. */
+export function actingFailed(connector: Connector, place: Place, error: unknown): { problem: Problem; retryAfter?: number } {
+  const problem = problemOf(connector, place, error);
+  return { problem: problem === 'gone' ? 'failed' : problem, retryAfter: (error as { retryAfter?: number } | undefined)?.retryAfter };
 }
 
 export function problemOf(connector: Connector, place: Place, error: unknown): Problem | 'gone' {
@@ -1040,6 +1047,7 @@ export function problemOf(connector: Connector, place: Place, error: unknown): P
   if (error instanceof Unanswered) return 'unreachable';
   const meaning = connector.refused(error);
   if (meaning === 'try later') return 'unreachable';
+  if (meaning === 'paced') return 'paced';
   if (meaning === 'not allowed') return 'withdrawn';
   if (meaning === 'too long') return 'too long';
   if (meaning === 'too large') return 'too large';
@@ -1125,6 +1133,8 @@ export function problemText(
       return `${box} didn't answer within ${searchTimeLimit / 1000} seconds${left}. Try again in a moment.`;
     case 'unreachable':
       return `${vendor} didn't answer for ${box}${left}. Try again later.`;
+    case 'paced':
+      return `Homing has asked ${vendor} as much as ${vendor} allows for ${box} in a minute${left}.`;
     case 'too long':
       return `the words were too long for ${vendor} to ${verb} ${box}${left}. Ask again with fewer words.`;
     case 'too large':
