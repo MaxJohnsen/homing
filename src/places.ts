@@ -848,12 +848,21 @@ export async function conversationsFor(
 }
 
 /**
- * Why Homing didn't ask a system for the person now: it asked their services as often as it does for
- * one person in an hour, and how long, in milliseconds, until it asks again.
+ * Why Homing didn't ask one of the person's services for them now: it asked it as often as it does in
+ * an hour, and how long, in milliseconds, until it asks again.
  */
 export interface Busy {
   problem: 'busy';
   wait: number;
+}
+
+/** Homing would ask a service more often than it does in an hour, so it doesn't. */
+class AskedTooOften extends Error {
+  readonly wait: number;
+  constructor(wait: number) {
+    super('asked a service as often as Homing does in an hour');
+    this.wait = wait;
+  }
 }
 
 /** What a place can do, as the system lists it, or why Homing couldn't ask. */
@@ -862,8 +871,9 @@ export type Offered = { place: Place; catalog: Catalog } | { place: Place; probl
 /**
  * What one of the person's places can do, as its system lists it, held for a while unless asked
  * fresh, for them or their assistant, as its owner, recorded as a read, noting for them what the
- * system added or changed while later tools are let in. Each counts toward how often Homing asks
- * services for the person, but one looked at again, such as to explain what was just asked.
+ * system added or changed while later tools are let in. Asking the system counts toward how often
+ * Homing asks that service for the person, but a list held doesn't, nor one looked at again, such as
+ * to explain what was just asked.
  */
 export async function catalogFor(
   broker: Broker,
@@ -875,13 +885,20 @@ export async function catalogFor(
   const catalog = kindOf(connector, place.kind)?.catalog;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
   if (!connector?.ready || !catalog) return { place, problem: 'not set up' };
-  const wait = again ? 0 : (broker.asks?.(principal.person) ?? 0);
-  if (wait > 0) return { place, problem: 'busy', wait };
+  // Once, also where a token refused early has it listed again.
+  let counted = again;
+  const asking = () => {
+    if (counted) return;
+    const wait = broker.asks?.(place.connection) ?? 0;
+    if (wait > 0) throw new AskedTooOften(wait);
+    counted = true;
+  };
   try {
-    const listed = await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, fresh));
+    const listed = await asOwner(broker, connector, principal, place, 'read', timeLimit(readTimeLimit), (access) => catalog(access, { fresh, asking }));
     await notice(broker, principal.person, place, listed.tools);
     return { place, catalog: listed };
   } catch (error) {
+    if (error instanceof AskedTooOften) return { place, problem: 'busy', wait: error.wait };
     const problem = problemOf(connector, place, error);
     return { place, problem: problem === 'gone' ? 'failed' : problem };
   }
@@ -915,7 +932,7 @@ export async function askTool(
   const call = kindOf(connector, place.kind)?.call;
   if (place.status === 'needs attention') return { place, problem: 'needs attention' };
   if (!connector?.ready || !call) return { place, problem: 'not set up' };
-  const wait = broker.asks?.(principal.person) ?? 0;
+  const wait = broker.asks?.(place.connection) ?? 0;
   if (wait > 0) return { place, problem: 'busy', wait };
   try {
     const gate = async (tool: Tool) => {

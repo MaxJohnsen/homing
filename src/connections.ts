@@ -352,10 +352,10 @@ export interface Broker {
   vault: Vault;
   connectors: Connectors;
   /**
-   * How long a person waits, in milliseconds, before Homing asks one of their services once more for
-   * them, or 0 when it asks now, which counts it. Without it, Homing doesn't count.
+   * How long a person waits, in milliseconds, before Homing asks one of their services, by its
+   * connection, once more for them, or 0 when it asks now, which counts it. Without it, Homing doesn't count.
    */
-  asks?: (person: string) => number;
+  asks?: (connection: string) => number;
 }
 
 /** One use of a connection, through one of the person's places, recorded as it's made (spec §8). */

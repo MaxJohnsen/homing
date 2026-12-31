@@ -89,7 +89,7 @@ export interface ServiceTools {
   leftOut: number;
 }
 
-/** What a service can do, or why Homing couldn't ask it, with how many minutes to wait when it asked your services as often as it does in an hour. */
+/** What a service can do, or why Homing couldn't ask it, with how many minutes to wait when it asked it as often as it does in an hour. */
 export type ServiceToolsData = ServiceTools | { problem: 'sign in' | 'unreachable' } | { problem: 'busy'; minutes: number };
 
 /** Why a change to what runs without asking didn't happen, and when a tool it took changed meanwhile, the list as it is now. */

@@ -524,26 +524,44 @@ test('what Ana allowed holds in every place of the same service: one added here 
   assert.match((await ask(again)).text, /^get_issue isn't one the user allowed .* `act` service\.run with tool /);
 });
 
-test('Homing asks a person’s services at most so many times an hour, then says how long to wait', async () => {
-  const limited = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, ...testAssistants, logRequests: false, serviceAsks: 3 });
+test('Homing asks each of a person’s services at most so many times an hour, then says how long to wait, and what it holds doesn’t count', async () => {
+  const notion = await new ServiceStandIn('notion.service.test').start();
+  const limited = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard: { ...guardFor(() => [linear, notion]), time: 3_000 }, ...testAssistants, logRequests: false, serviceAsks: 2 });
   try {
-    const { ana, place, claude } = await connected(linearTools(), limited);
-    // Her assistant's list, then Connections' list and accepting, each counted, whether the list was held or not.
+    const { ana, acme, place, claude } = await connected(linearTools(), limited);
+    // The list, asked once. Her assistant reading it, a tool in it and searching it again and again asks nothing more.
     assert.equal((await claude.call('read', { ref: `place:${place}` })).failed, false);
+    const asked = linear.asked.length;
+    for (let n = 0; n < 5; n++) {
+      for (const [tool, input] of [['read', { ref: `place:${place}` }], ['read', { ref: `service:${place}:get_issue` }], ['search', { place: `place:${place}`, query: 'issue' }]] as const) {
+        assert.equal((await claude.call(tool, input)).failed, false);
+      }
+    }
     const { fingerprint } = (await toolsShown(ana, place)).tools[0];
     assert.equal((await ana.browser.json(`/api/places/${place}/tools`, { tool: 'get_issue', fingerprint, runs: 'reads' })).status, 200);
-    const busy = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } });
-    assert.deepEqual(busy, { failed: true, text: 'Homing asked the user\'s services as often as it does for one person in an hour, so it didn\'t ask the user\'s service "Acme’s Linear" now: try again in 60 minutes.' });
-    assert.deepEqual((await ana.browser.json(`/api/places/${place}/tools`)).body, { problem: 'busy', minutes: 60 });
-    assert.deepEqual(linear.called, []);
-    // Allowing asks the server again, but taking one back asks nothing, so it still works.
-    const refused = await ana.browser.json(`/api/places/${place}/tools`, { tool: 'get_issue', fingerprint, runs: 'reads' });
-    assert.deepEqual([refused.status, refused.body.message], [429, 'Homing asked your services as often as it does in an hour, so it can’t check that tool now. Try again in 60 minutes.']);
+    assert.equal(linear.asked.length, asked);
+
+    // One call, and then the hour's asks are used.
+    assert.equal((await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-41' } })).failed, false);
+    const busy = await claude.call('read', { ref: `service:${place}:get_issue`, input: { id: 'WEB-42' } });
+    assert.deepEqual(busy, { failed: true, text: 'Homing asked the user\'s service "Acme’s Linear" as often as it does for one person in an hour, so it didn\'t ask it now: try again in 60 minutes.' });
+    assert.deepEqual((await ana.browser.json(`/api/places/${place}/tools?fresh`)).body, { problem: 'busy', minutes: 60 });
+    assert.deepEqual(linear.called, ['get_issue']);
+    // What Homing holds still reads, and taking a tool back asks nothing.
+    assert.equal((await claude.call('read', { ref: `service:${place}:get_issue` })).failed, false);
     assert.equal((await ana.browser.json(`/api/places/${place}/tools`, { tool: 'get_issue', fingerprint, runs: null })).status, 200);
-    // Cara has her own count.
+
+    // Her other service has its own count, and so has Cara.
+    notion.tools = linearTools();
+    const started = await startConnecting(ana, '', acme, { address: notion.address, name: 'Acme’s Notion' });
+    const callback = new URL(await notion.signIn(started.body.url as string));
+    await ana.browser.fetch(callback.pathname + callback.search);
+    const other = ((await placesOf(ana, acme)) as { id: string }[]).find((one) => one.id !== place)!;
+    assert.equal((await claude.call('read', { ref: `place:${other.id}` })).failed, false);
     const cara = await connected(linearTools(), limited);
     assert.equal((await cara.claude.call('read', { ref: `place:${cara.place}` })).failed, false);
   } finally {
     await limited.close();
+    await notion.close();
   }
 });

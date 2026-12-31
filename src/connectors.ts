@@ -308,9 +308,10 @@ export interface PlaceKind {
   /**
    * For a kind whose tools Homing's code doesn't know, such as a service: what the place can do, as
    * the system itself lists it now, held for a while unless asked fresh, and how many it listed that
-   * Homing leaves out.
+   * Homing leaves out. It says when it's about to ask the system, never for a list held, which throws
+   * when Homing asked it too often.
    */
-  catalog?(access: Access, fresh?: boolean): Promise<Catalog>;
+  catalog?(access: Access, options?: { fresh?: boolean; asking?: () => void }): Promise<Catalog>;
   /**
    * For a kind with a catalog: runs one of its tools once, with these arguments, as the system lists
    * it fresh, only if runs says so of the tool as it's listed then, and gives what the system answered.
