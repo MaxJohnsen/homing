@@ -1338,7 +1338,7 @@ export async function handleAppApi(app: App, req: IncomingMessage, res: ServerRe
         // list as Homing holds it, uncounted; without one, the tool is taken back all the same.
         const offered = allows ? await catalogFor(app, { person }, place) : place.unasked === null ? await catalogFor(app, { person }, place, { again: true }) : undefined;
         if (allows && offered && 'problem' in offered && offered.problem === 'busy') {
-          return answer(res, 429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutesSaid(offered.wait)}.` });
+          return answer(res, 429, { message: `Homing asked ${service} as often as it does in an hour, so it can’t check ${named.length === 1 ? 'that tool' : 'those tools'} now. Try again in ${minutesSaid(offered.wait)}.` });
         }
         const listed = offered && 'catalog' in offered ? offered.catalog.tools : [];
         const changed = named.some(({ tool: name, fingerprint }, at) => {
@@ -2011,7 +2011,7 @@ function toolsData(place: Place, { tools, leftOut }: Offered) {
 
 /** Why Homing couldn't check a service's tools to change what runs, so nothing changed: asked too often, signed out, or not reached. */
 function notChecked(offered: { problem: string; wait?: number }, service: string, what: string): [number, { message: string }] {
-  if (offered.problem === 'busy') return [429, { message: `Homing asked your services as often as it does in an hour, so it can’t check ${what} now. Try again in ${minutesSaid(offered.wait ?? 0)}.` }];
+  if (offered.problem === 'busy') return [429, { message: `Homing asked ${service} as often as it does in an hour, so it can’t check ${what} now. Try again in ${minutesSaid(offered.wait ?? 0)}.` }];
   if (offered.problem === 'needs attention' || offered.problem === 'withdrawn') return [409, { message: `Sign in to ${service} again first. Nothing changed.` }];
   return [503, { message: `Homing couldn’t reach ${service} just now, so nothing changed. Try again in a moment.` }];
 }

@@ -4284,12 +4284,12 @@ async function askService(
 
 /**
  * Why Homing didn't ask one of the user's services, in a sentence for their assistant: how long to
- * wait, when it asked their services as often as it does in an hour, or else as problemText says.
+ * wait, when it asked that service as often as it does in an hour, or else as problemText says.
  */
 function notAsked(broker: Broker, links: Links, { place, ...why }: { place: Place } & ({ problem: Problem } | Busy), doing: 'reading' | 'searching'): CallToolResult {
   if (why.problem === 'busy') {
     const minutes = Math.max(1, Math.ceil(why.wait / 60_000));
-    return refusedWith(`Homing asked the user's services as often as it does for one person in an hour, so it didn't ask ${serviceSaid(place)} now: try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`, 'too much');
+    return refusedWith(`Homing asked ${serviceSaid(place)} as often as it does for one person in an hour, so it didn't ask it now: try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`, 'too much');
   }
   return refusedWith(capitalize(problemText(broker.connectors, place, why.problem, doing, links.connection(place.connection))), problemRefusal(why.problem));
 }

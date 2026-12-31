@@ -456,11 +456,12 @@ export function serviceConnector(settings: ServiceSettings): Connector {
     kinds: {
       service: {
         words: { place: 'service', places: 'services', item: 'answer', items: 'answers', anItem: 'an answer' },
-        catalog: async (access, fresh = false) => {
+        catalog: async (access, { fresh = false, asking } = {}) => {
           // The token first, even for a list held: it's only the person's own connection's, and it records the use.
           const token = await access.token();
           const kept = held.get(`${access.connection} ${access.resource}`);
           if (!fresh && kept && kept.until > Date.now()) return kept.catalog;
+          asking?.();
           const { catalog, ttl } = await translated(async () => session(using, access, token, (client) => listed(client, access.signal)));
           hold(access, catalog, ttl);
           return catalog;

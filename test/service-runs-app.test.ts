@@ -449,7 +449,7 @@ test('arguments with characters that hide or turn text around aren’t proposed,
   await close(w);
 });
 
-test('running a call counts toward how often Homing asks Ana’s services in an hour, and past it nothing runs and the call still waits', async () => {
+test('running a call counts toward how often Homing asks Ana’s service in an hour, and past it nothing runs and the call still waits', async () => {
   const limited = await startServer(db, { port: 0, host: '127.0.0.1', authDatabase: inTestDatabase(authDatabaseUrl), microsoft: null, guard, cardClients: [assistants.claude.client_id], ...testAssistants, serviceAsks: 3 });
   const served = homing;
   homing = limited;
@@ -462,7 +462,7 @@ test('running a call counts toward how often Homing asks Ana’s services in an 
     const ran = await decideOnPage(ana, second, { approve: true, shown: (await page(ana, second)).body.proposal.run.shown });
     assert.equal(ran.body.proposal.run.outcome, 'sent');
     const busy = await decideOnPage(ana, first, { approve: true, shown: (await page(ana, first)).body.proposal.run.shown });
-    assert.deepEqual([busy.status, busy.body.message], [409, 'Homing asked your services as often as it does in an hour, so it didn’t ask Acme’s Linear now. Try again in 60 minutes. Nothing ran.']);
+    assert.deepEqual([busy.status, busy.body.message], [409, 'Homing asked Acme’s Linear as often as it does in an hour, so it didn’t ask it now. Try again in 60 minutes. Nothing ran.']);
     assert.deepEqual([(await page(ana, first)).body.proposal.state, linear.called], ['open', ['get_issue']]);
     await close(w);
   } finally {

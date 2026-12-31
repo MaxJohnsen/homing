@@ -76,7 +76,7 @@ export interface ServerOptions {
   catalog?: Catalog;
   /** How requests to a service's MCP server, and the addresses it names, are checked. By default only public addresses, which tests widen to their stand-in. */
   guard?: Guard;
-  /** How many times an hour Homing asks a person's services for them, lists and calls together: 120, fewer in tests. */
+  /** How many times an hour Homing asks each of a person's services for them, lists and calls together: 600, fewer in tests. */
   serviceAsks?: number;
   /** Homing's own model, for learning. By default from the model settings in the environment; null for none. */
   model?: ModelSettings | null;
@@ -197,8 +197,9 @@ export async function startServer(sql: Sql, options: ServerOptions): Promise<Hom
   }
   const logging = options.logRequests ?? true;
   // What reading a person's places for them, such as their mailbox, needs: their sealed sign-in, opened only in the server.
-  // Each person's lists and calls of services, across all of them, counted in the process.
-  const asks = waiting(options.serviceAsks ?? 120, 60 * 60_000);
+  // The lists and calls each of a person's services was asked for, by its connection, counted in the process: room for an
+  // assistant working through many small lookups, and a stop for one that repeats itself.
+  const asks = waiting(options.serviceAsks ?? 600, 60 * 60_000);
   const broker = { sql, vault: sealing, connectors, asks };
   // Links to send a document's file to, kept in sign-in's own store.
   const links = uploads({ authPool: pool, url });

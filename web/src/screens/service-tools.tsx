@@ -228,7 +228,7 @@ export function ServiceTools({ state, service }: { state: ToolsState; service: s
           {problem?.problem === 'sign in'
             ? 'Homing needs you to sign in to it again before it can ask.'
             : problem?.problem === 'busy'
-              ? `Homing asked your services what they can do as often as it does in an hour. Try again in ${problem.minutes} ${problem.minutes === 1 ? 'minute' : 'minutes'}. What you allowed stays as it was.`
+              ? `Homing asked ${words.name} as often as it does in an hour. Try again in ${problem.minutes} ${problem.minutes === 1 ? 'minute' : 'minutes'}. What you allowed stays as it was.`
               : `Homing couldn’t reach ${words.name} just now, so it can’t show what it can do. What you allowed stays as it was.`}
         </p>
         {problem?.problem === 'unreachable' && <Button variant="outline" size="sm" onClick={state.look}>Try again</Button>}
