@@ -18,6 +18,10 @@ Keep the secret. It signs sessions, protects the keys that sign assistants' toke
 
 The log also shows what assistants ask Homing for, how long each answer took and how large it was, such as `mcp: Claude tools/call act, 420 ms, 2310 bytes`, but never what they send or get. What they read, other than Homing's own approval card, shows only as `skill` or `resource`, since an address can hold a skill's name or a file's path.
 
+## Memory
+
+Homing reads an email's attachment in a process of its own, two at once at most. One usually takes 120 to 350 MB for a second or less, and never more than 1 GB. Homing itself holds at most four files of up to 20 MB meanwhile, each about four times that for a moment while it arrives. Leave room for that beside the rest of Homing. Only Linux holds it to that, so run Homing in its container if it's open to others.
+
 ## HTTPS
 
 Claude.ai and ChatGPT reach Homing at a public HTTPS address, and passkeys need HTTPS everywhere but localhost. Put Homing behind a reverse proxy that handles HTTPS, such as Caddy, and set `HOMING_URL` to the address people use. Compose publishes Homing only on this machine, at `127.0.0.1:4100`, for the proxy to forward to.
@@ -61,7 +65,7 @@ Put them in `.env`, next to `compose.yaml`.
 
 Homing keeps a record of each call an assistant makes, so you can see how assistants use it: which tool and action, how long it took and how large the answer was, how it ended, which inputs were given and how long each was, and how much the answer held, such as how many emails a search found. By default it keeps none of the words asked or answered. Each record is its person's own, and goes after 90 days. They're in the `assistant_calls` table, which the admin role reads, such as with `docker compose exec db psql -U homing`.
 
-`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call, for 30 days; the rest of the record stays its 90. Those answers hold what assistants read through Homing, such as the text of emails and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
+`ASSISTANT_CALLS=full` keeps what assistants ask, and Homing's answers, with each call, for 30 days; the rest of the record stays its 90. Those answers hold what assistants read through Homing, such as the text of emails and their attachments, and passages of documents, which Homing otherwise reads live and doesn't keep. It's for a Homing you run for yourself, or for developing Homing, not for one that holds other people's mail. Homing says in its log when it starts that it's on. `ASSISTANT_CALLS=off` keeps no record at all. Homing won't start with anything else, and says so.
 
 To see what a session asked and got, newest first:
 

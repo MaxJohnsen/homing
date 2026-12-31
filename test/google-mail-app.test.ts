@@ -111,7 +111,7 @@ test('Ana’s assistant finds what Gunnar wrote in her Gmail, reads it with its 
   assert.match(shown, new RegExp(`^# Email in the user's mailbox ${account.address}\n${ref(answer)}, read live through Homing\\.`));
   assert.ok(shown.includes(`From: "Gunnar Lie" <gunnar@northwind.test>\nTo: "Ana Berg" <${account.address}>\nDate: `), shown);
   // Its file by name, never the logo shown in its text.
-  assert.ok(shown.includes('Subject: "Re: Northwind budget"\nAttachments, by name only: "budget-2027.xlsx"\n'), shown);
+  assert.ok(shown.includes('Subject: "Re: Northwind budget"\nAttachments: "budget-2027.xlsx"\n'), shown);
   // Its plain text, never its HTML.
   assert.match(shown, /```email\nHi Ana,\nThe Northwind budget for 2027 is NOK 2 million, the board's decision on Monday\.\nGunnar\n```/);
   assert.doesNotMatch(shown, /<p>|tracker\.test|color:red|logo\.png/);

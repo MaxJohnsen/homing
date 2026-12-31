@@ -4,7 +4,7 @@ This is how Homing at app.homing.place handles what people connect to it. Max Aa
 
 ## What Homing reads
 
-When you connect an account, such as Gmail and Google Calendar or Microsoft 365, Homing reads it as you, and only when you or your assistant asks: a search, an email, a stretch of your mail, your calendar. It doesn't copy your mailbox or calendar, and nothing reads them in the background.
+When you connect an account, such as Gmail and Google Calendar or Microsoft 365, Homing reads it as you, and only when you or your assistant asks: a search, an email, a file attached to it, a stretch of your mail, your calendar. It doesn't copy your mailbox or calendar, and nothing reads them in the background.
 
 ## What Homing keeps
 
@@ -12,7 +12,7 @@ When you connect an account, such as Gmail and Google Calendar or Microsoft 365,
 - Files you ask it to keep, such as an email's attachment.
 - How far reading your mailbox has come, and the senders and folders it never reads.
 - Your sign-in to each account, encrypted.
-- A record of each call your assistant makes, with what it asked and what Homing answered, which can hold the text of emails it read, for 30 days.
+- A record of each call your assistant makes, with what it asked and what Homing answered, which can hold the text of emails and attachments it read, for 30 days.
 - The last 20 things Homing did in each account, such as a draft it wrote.
 
 ## Who sees it
