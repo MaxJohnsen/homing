@@ -1128,7 +1128,9 @@ export async function readMail(box: Mailbox, id: string, { thread: withThread = 
   const [before, after, attachments] = await Promise.all([
     conversation ? side('le', 'desc') : undefined,
     conversation ? side('gt', 'asc') : undefined,
-    withThread && message.hasAttachments === true ? attachmentsOn(box, path) : undefined,
+    // Whatever hasAttachments says, since Graph leaves out of it a file marked as shown in the text, as some mail programs mark an ordinary
+    // one. Where it says there are none, the email still reads when they can't be listed.
+    withThread ? attachmentsOn(box, path).catch((error) => (message.hasAttachments === true ? Promise.reject(error) : undefined)) : undefined,
   ]);
   const { kept, unsure } = await keptOf(box, [...(before?.value ?? []).reverse(), ...(after?.value ?? [])], { sent: true });
   const thread = kept.map(({ message, own }) => ({ ...summaryOf(message), own }));
@@ -1151,7 +1153,7 @@ export async function readMail(box: Mailbox, id: string, { thread: withThread = 
       body: textIn(message.body) ?? '',
       unique: textIn(message.uniqueBody),
       attachments: (attachments?.value ?? [])
-        .filter((attachment) => attachment.isInline !== true)
+        .filter((attachment) => !imageInText(attachment))
         .flatMap((attachment) => (typeof attachment.name === 'string' && attachment.name.trim() ? [attachment.name.trim()] : [])),
     },
     thread: thread.sort((a, b) => (a.at?.getTime() ?? 0) - (b.at?.getTime() ?? 0)),
@@ -1262,6 +1264,15 @@ async function attachmentsOn(box: Mailbox, path: string): Promise<{ value: Recor
   return { value, more: link !== undefined };
 }
 
+/**
+ * Whether an attachment is an image shown in the email's text, which isn't one to its reader. Any
+ * other file is, even one marked as shown in the text, as some mail programs mark an ordinary PDF.
+ */
+function imageInText(attachment: Record<string, unknown>): boolean {
+  if (attachment.isInline !== true) return false;
+  return /^image\//i.test(String(attachment.contentType ?? '')) || /\.(png|jpe?g|gif|webp|bmp|svg|tiff?|heic|emz|wmz)$/i.test(String(attachment.name ?? '').trim()) || !String(attachment.name ?? '').includes('.');
+}
+
 /** What Graph calls an attachment that's a file, as against an attached email, contact or event, or a link to a file kept elsewhere. */
 const fileAttachment = 'microsoft.graph.fileAttachment';
 /** What Graph says an attachment is, with its leading # or without, or undefined when it doesn't say. */
@@ -1270,9 +1281,9 @@ const typeOf = (attachment: Record<string, unknown>) => (typeof attachment['@oda
 const sizeMargin = 64 * 1024;
 
 /**
- * One file attached to an email, by its name as `read` gives it, for Homing to keep: the email is
+ * One file attached to an email, by its name as `read` gives it, for Homing to read or keep: the email is
  * placed as reading places it first, so nothing of one on the never-read list is asked for. Then its
- * attachments are listed as `read` lists them, and an image in the text isn't one, as `read` leaves it
+ * attachments are listed as `read` lists them, without the images in the text, as `read` leaves them
  * out. One Graph says is something else, such as an attached email, isn't a file, and nor is one
  * fetched without its content. Only once Graph's size for it is within most and a little more is the
  * one file asked for, by its id, and its exact size, counted before it's decoded, decides. Undefined
@@ -1285,7 +1296,7 @@ async function attachedFile(box: Mailbox, id: string, name: string, most: number
     const placing = emailIn(await box.get(`${path}?$select=id,${placingFields}`));
     if ((await keptOf(box, [placing])).kept.length === 0) return 'withheld';
     const { value, more } = await attachmentsOn(box, path);
-    const listed = value.filter((one) => one.isInline !== true && shown(one.name));
+    const listed = value.filter((one) => !imageInText(one) && shown(one.name));
     const named = listed.filter((one) => shown(one.name) === shown(name));
     if (named.length === 0) return { none: listed.map((one) => (one.name as string).trim()), ...(more && { looked: value.length }) };
     if (named.length > 1) return { several: named.length };
@@ -1392,10 +1403,10 @@ export async function listMail(
  * text, only to fingerprint it, with Microsoft turning it into text, and the attachments it takes
  * along by name and size, never the files.
  */
-const readDraft = (id: string) => `/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,isDraft,parentFolderId,from,replyTo,toRecipients,ccRecipients,bccRecipients,subject,body,webLink&$expand=attachments($select=name,isInline,size)`;
+const readDraft = (id: string) => `/v1.0/me/messages/${encodeURIComponent(id)}?$select=id,isDraft,parentFolderId,from,replyTo,toRecipients,ccRecipients,bccRecipients,subject,body,webLink&$expand=attachments($select=name,isInline,size,contentType)`;
 
 /** How Homing asks for the attachments an email takes along: their names only, never the files. */
-const attachmentNames = '$expand=attachments($select=name,isInline)';
+const attachmentNames = '$expand=attachments($select=name,isInline,contentType)';
 
 /**
  * An email an action is about, placed as reading places it, so one on the never-read list is
@@ -1568,11 +1579,11 @@ const changedIn = (was: string, now: string) => draftParts.filter((_, at) => was
  * characters; and each image shown in its text, never by its name, which Outlook makes up.
  */
 function attachmentsOf(body: Record<string, unknown>): { all: Attachment[]; hidden: string[] } {
-  const given = Array.isArray(body.attachments) ? (body.attachments as ({ name?: unknown; isInline?: unknown } | null)[]) : [];
+  const given = Array.isArray(body.attachments) ? (body.attachments as (Record<string, unknown> | null)[]) : [];
   const all: Attachment[] = [];
   const hidden: string[] = [];
   for (const one of given) {
-    if (one?.isInline === true) {
+    if (one && imageInText(one)) {
       all.push({ name: null, inline: true });
       continue;
     }

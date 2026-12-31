@@ -244,7 +244,7 @@ export interface PlaceKind {
   /**
    * For a kind whose items have files attached, such as an email's attachments: one of an item's
    * files, by its name as `read` gives it, with its bytes once it's no larger than most, for Homing to
-   * keep as a document. Undefined when the item isn't there any more, and withheld when it's on the
+   * read, or keep as a document. Undefined when the item isn't there any more, and withheld when it's on the
    * place's never-read list, whose files Homing never asks for.
    */
   file?(access: Access, id: string, name: string, most: number): Promise<Attached | 'withheld' | undefined>;

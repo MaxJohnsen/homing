@@ -1100,7 +1100,7 @@ export class MicrosoftStandIn {
     const select = (url.searchParams.get('$select') ?? '').split(',').filter(Boolean);
     const expand = url.searchParams.get('$expand');
     // Attachments by name, and for a draft Homing checks, by size too, never the files themselves.
-    const expanded = ({ 'attachments($select=name,isInline)': ['name', 'isInline'], 'attachments($select=name,isInline,size)': ['name', 'isInline', 'size'] } as Record<string, string[]>)[expand ?? ''];
+    const expanded = ({ 'attachments($select=name,isInline,contentType)': ['name', 'isInline', 'contentType'], 'attachments($select=name,isInline,size,contentType)': ['name', 'isInline', 'size', 'contentType'] } as Record<string, string[]>)[expand ?? ''];
     // Or the one extended property Homing asks for, what its owner last did with it, which Exchange gives only where it's set.
     const lastVerb = expand === lastVerbExpand;
     const fields = (email: Kept) => this.fieldsOf(account, email, { immutable, prefer, select, attachments: expanded, lastVerb });
@@ -1200,7 +1200,7 @@ export class MicrosoftStandIn {
       // As Graph: a meeting's message says what it is, whatever is selected.
       if (email.invitation) chosen['@odata.type'] = '#microsoft.graph.eventMessageRequest';
       if (lastVerb && email.lastVerb) chosen.singleValueExtendedProperties = [{ id: 'Integer 0x1081', value: { replied: '102', 'replied all': '103', forwarded: '104' }[email.lastVerb] }];
-      const attachment = (one: NonNullable<Email['attachments']>[number]): Record<string, unknown> => ({ name: one.name, isInline: one.inline ?? false, size: one.size ?? 2048 });
+      const attachment = (one: NonNullable<Email['attachments']>[number]): Record<string, unknown> => ({ name: one.name, isInline: one.inline ?? false, size: one.size ?? 2048, contentType: one.contentType ?? 'application/octet-stream' });
       return attachments ? { ...chosen, attachments: (email.attachments ?? []).map((one) => Object.fromEntries(Object.entries(attachment(one)).filter(([name]) => attachments.includes(name)))) } : chosen;
     }
   }

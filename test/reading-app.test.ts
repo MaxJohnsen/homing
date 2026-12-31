@@ -958,9 +958,9 @@ describe('Homing reads a mailbox’s folders once for a while, four at a time', 
 
   test('reading an email, and then another', async () => {
     const { place, session, ids } = await nested();
-    // Where it is, the four, Contracts, Northwind and Clients, Sent Items, its text, and its thread before it and after, which reaches its newest.
-    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + sentFolder + 3);
-    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[2]}` })))[0], 4);
+    // Where it is, the four, Contracts, Northwind and Clients, Sent Items, its text, its attachments, and its thread before it and after, which reaches its newest.
+    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[3]}` })))[0], 1 + 4 + 3 + sentFolder + 4);
+    assert.equal((await asked(() => session.call('read', { ref: `microsoft:${place}:${ids[2]}` })))[0], 5);
     await session.close();
   });
 

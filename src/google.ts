@@ -1367,7 +1367,7 @@ function dataIn(body: Record<string, unknown>): string {
 }
 
 /**
- * One file attached to an email, by its name as `read` gives it, for Homing to keep: the email is
+ * One file attached to an email, by its name as `read` gives it, for Homing to read or keep: the email is
  * placed as reading places it first, so nothing of one on the never-read list is asked for. Then its
  * MIME tree is read, its files listed as `read` lists them, and an attached email isn't a file. Only
  * once Gmail's size for the file is within most are its bytes asked for, by the id Gmail keeps them

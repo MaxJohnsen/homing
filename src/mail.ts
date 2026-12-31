@@ -110,7 +110,7 @@ export function emailItem(email: Email, thread: EmailSummary[], moreInThread: It
   if (email.to.length) fields.push(['To', { parties: email.to }]);
   if (email.cc.length) fields.push(['Cc', { parties: email.cc }]);
   fields.push(['Date', { at: email.at }], ['Subject', { text: email.subject ?? '' }]);
-  if (email.attachments.length) fields.push(['Attachments, by name only', { texts: email.attachments }]);
+  if (email.attachments.length) fields.push(['Attachments', { texts: email.attachments }]);
   return {
     envelope: envelopeOf(email, audience),
     fields,

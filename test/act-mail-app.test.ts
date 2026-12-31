@@ -661,13 +661,13 @@ describe('writing and sending', () => {
       subject: 'Site photos',
       html: '<p>Photos attached.</p>',
       at: new Date('2026-12-03T09:00:00Z'),
-      // An image's name, which Outlook makes up, is never shown, so one that hides characters doesn't stop it.
-      attachments: [{ name: 'Site plan.pdf' }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }, { name: 'image\u202egnp.exe', inline: true }],
+      // An image's name, which Outlook makes up, is never shown, so one that hides characters doesn't stop it. A PDF marked as shown in the text is still a file.
+      attachments: [{ name: 'Site plan.pdf' }, { name: 'photo.jpg', inline: true }, { name: null, inline: true }, { name: 'image\u202egnp.exe', inline: true, contentType: 'image/png' }, { name: 'Contract.pdf', inline: true, contentType: 'application/pdf' }],
     });
     const proposed = await claude.act('mail.forward', { email: ref(photos), to: ['ben@beta.test'] });
-    assert.ok(proposed.text.includes('taking along "Site plan.pdf" and 3 images in the text.'), proposed.text);
+    assert.ok(proposed.text.includes('taking along "Site plan.pdf", "Contract.pdf" and 3 images in the text.'), proposed.text);
     const shown = (await claude.card('approval', { proposal: proposalIn(proposed.text)! })).proposal!.send;
-    assert.deepEqual(shown.attachments, [{ name: 'Site plan.pdf', inline: false }, ...Array(3).fill({ name: null, inline: true })]);
+    assert.deepEqual(shown.attachments, [{ name: 'Site plan.pdf', inline: false }, ...Array(3).fill({ name: null, inline: true }), { name: 'Contract.pdf', inline: false }]);
     await close(w);
   });
 

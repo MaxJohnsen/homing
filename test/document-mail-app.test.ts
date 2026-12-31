@@ -116,7 +116,7 @@ describe('keeping a transcript from an email', () => {
     const { ana, website, account, ref, meeting, claude } = w;
     // Reading the email says its transcript can be kept, and how, but none of what it says.
     const read = (await claude.call('read', { ref: ref(meeting) })).text;
-    assert.match(read, /Attachments, by name only: "transcript\.txt"/);
+    assert.match(read, /Attachments: "transcript\.txt"/);
     assert.ok(read.endsWith(
       "\nIts attachment \"transcript.txt\" is a text file Homing can keep whole as the user's document, such as a meeting's transcript: `act` document.keep with this reference and the attachment's name, " +
         'in the space it belongs in, named so it says what it is. Homing fetches it itself.',
@@ -195,7 +195,7 @@ describe('keeping a transcript from an email', () => {
     const images = Array.from({ length: 27 }, (_, at): Attachment => ({ name: `image${String(at + 1).padStart(3, '0')}.png`, inline: true }));
     const email = recording(account, 13, [...images, { name: 'transcript.txt', content: transcript(13) }]);
     const read = (await claude.call('read', { ref: ref(email) })).text;
-    assert.match(read, /Attachments, by name only: "transcript\.txt"\n/);
+    assert.match(read, /Attachments: "transcript\.txt"\n/);
     assert.match(read, /\nIts attachment "transcript\.txt" is a text file Homing can keep whole/);
     assert.match((await claude.keep({ email: ref(email), attachment: 'transcript.txt', space: `space:${website}`, name: 'Arbeidsmøte 13.txt' })).text, /^Kept "Arbeidsmøte 13\.txt" in Website/);
     // Two of one name a page apart are two.
@@ -389,7 +389,7 @@ describe('what Homing doesn’t keep', () => {
     const { account, ref, claude } = w;
     const pdf = recording(account, 13, [{ name: 'Board pack.pdf', content: '%PDF-1.7\n' }, { name: 'Budget.xlsx', content: 'PK' }]);
     const read = (await claude.call('read', { ref: ref(pdf) })).text;
-    assert.match(read, /Attachments, by name only: "Board pack\.pdf", "Budget\.xlsx"/);
+    assert.match(read, /Attachments: "Board pack\.pdf", "Budget\.xlsx"/);
     assert.doesNotMatch(read, /document\.keep|text file/);
     const long = `${'Referat fra styremøtet om lanseringen av den nye nettsiden, '.repeat(2)}uke 49.txt`;
     const many = recording(account, 14, ['a.txt', long, 'c.md', 'd.vtt', 'e.srt', 'f.pdf'].map((name) => ({ name, content: `${name}\n` })));
@@ -445,7 +445,7 @@ describe('what Homing doesn’t keep', () => {
         { name: 'Full recording.txt', size: 3_355_000 },
         { name: 'minutes.txt', content: 'Minutes, first draft.' },
         { name: 'minutes.txt', content: 'Minutes, second draft.' },
-        { name: 'notes.txt', inline: true, content: 'Inline notes.' },
+        { name: 'photo.jpg', inline: true, contentType: 'image/jpeg', content: 'A photo.' },
         { name: 'Referat.txt', kind: 'item' },
         { name: 'Notater.md', kind: 'reference' },
         { name: 'utf16.txt', content: new Uint8Array(Buffer.from('﻿Møtenotater', 'utf16le')) },
@@ -454,14 +454,14 @@ describe('what Homing doesn’t keep', () => {
     const keep = (attachment: string) => claude.keep({ email: ref(board), attachment, space: `space:${website}` });
     const before = { ...microsoft.asked };
     // A PDF by its name, before Microsoft is asked anything.
-    assert.deepEqual(await keep('Board pack.pdf'), { failed: true, text: 'Homing keeps only text attachments for now: .txt, .md, .vtt and .srt files. Nothing was kept.' });
+    assert.deepEqual(await keep('Board pack.pdf'), { failed: true, text: 'Homing keeps only text attachments for now: .txt, .md, .vtt and .srt files. `read` opens others, with attachment. Nothing was kept.' });
     assert.equal(microsoft.asked.graph, before.graph);
     // Over 1 MB, by the size Microsoft lists, never fetched.
     assert.deepEqual(await keep('Full recording.txt'), { failed: true, text: '"Full recording.txt" is 3.2 MB, more than Homing keeps as a document, 1 MB. Nothing was kept.' });
     assert.deepEqual(await keep('minutes.txt'), { failed: true, text: 'That email has 2 attachments called "minutes.txt", so Homing can’t tell which. The user can add the right one in Homing. Nothing was kept.' });
-    // An image's or a file's place in the text isn't an attachment `read` names.
+    // An image in the text isn't an attachment `read` names.
     const named = '"Board pack.pdf", "Full recording.txt", "minutes.txt", "minutes.txt", "Referat.txt", "Notater.md" and "utf16.txt"';
-    assert.deepEqual(await keep('notes.txt'), { failed: true, text: `That email has no attachment called "notes.txt". It has ${named}. Nothing was kept.` });
+    assert.deepEqual(await keep('photo.txt'), { failed: true, text: `That email has no attachment called "photo.txt". It has ${named}. Nothing was kept.` });
     for (const attachment of ['Referat.txt', 'Notater.md']) {
       assert.deepEqual(await keep(attachment), { failed: true, text: `"${attachment}" isn’t a file: it’s another email, or a link to a file kept elsewhere. Nothing was kept.` });
     }
