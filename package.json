@@ -33,7 +33,7 @@
     "nodemailer": "^10.6.1",
     "pdfjs-dist": "^6.5.438",
     "pg": "^8.23.1",
-    "postgres": "^3.4.9",
+    "postgres": "^4.4.0",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "saxes": "^6.0.0",
