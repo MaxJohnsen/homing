@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@base-ui/react": "^1.10.0",
-    "@fontsource-variable/figtree": "^5.3.0",
+    "@fontsource-variable/figtree": "^6.0.0",
     "@simplewebauthn/browser": "^14.2.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^24.19.5",
